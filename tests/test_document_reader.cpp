@@ -329,7 +329,7 @@ TEST_CASE("The pane hands web links to its host and owns keys only while focused
     pane.show({doc, {}});
     const auto output = draw(tui::render_document_pane(pane), 70, 10);
     CHECK_THAT(output, ContainsSubstring("doc.md"));
-    CHECK_THAT(output, ContainsSubstring("Esc back"));
+    CHECK_THAT(output, ContainsSubstring("Esc hide"));
 
     std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Tab);
     std::ignore = draw(tui::render_document_pane(pane), 60, 10);
@@ -337,18 +337,35 @@ TEST_CASE("The pane hands web links to its host and owns keys only while focused
     CHECK(action.kind == tui::DocumentPaneAction::Kind::open_url);
     CHECK(action.url == "https://example.com");
 
-    // Esc lets go of the link first, then of the keyboard.
-    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Escape);
-    CHECK(pane.focused);
-    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Escape);
+    // F6 hands the keyboard back to the prompt and leaves the pane shown;
+    // the prompt's keys, Esc included, are no longer the pane's.
+    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::F6);
     CHECK_FALSE(pane.focused);
+    CHECK(pane.open);
     CHECK(tui::handle_document_pane_event(pane, ftxui::Event::Character('a')).kind
           == tui::DocumentPaneAction::Kind::ignored);
+    CHECK(tui::handle_document_pane_event(pane, ftxui::Event::Escape).kind
+          == tui::DocumentPaneAction::Kind::ignored);
+    CHECK_THAT(draw(tui::render_document_pane(pane), 70, 10), ContainsSubstring("F6 read"));
     CHECK(tui::handle_document_pane_event(pane, ftxui::Event::F6).kind
           == tui::DocumentPaneAction::Kind::handled);
     CHECK(pane.focused);
 
-    // q closes the pane; the file stays for /open to bring back.
+    // Esc lets go of the link first, then hides the pane; the file stays for
+    // F6 or /open to bring back.
+    REQUIRE(pane.reader.selected()->selected_link);
+    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Escape);
+    CHECK(pane.open);
+    CHECK(pane.focused);
+    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Escape);
+    CHECK_FALSE(pane.open);
+    CHECK_FALSE(pane.focused);
+    CHECK_FALSE(pane.reader.empty());
+    CHECK(tui::handle_document_pane_event(pane, ftxui::Event::F6).kind
+          == tui::DocumentPaneAction::Kind::handled);
+    CHECK(pane.open);
+
+    // q hides it as well.
     std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Character('q'));
     CHECK_FALSE(pane.open);
     CHECK_FALSE(pane.reader.empty());

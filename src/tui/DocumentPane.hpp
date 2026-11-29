@@ -74,8 +74,11 @@ struct DocumentPaneAction {
 /// Keys while the pane is focused, and the mouse over it:
 /// ↑/↓ j/k PgUp/PgDn Space Home/End scroll · ←/→ or [ ] tab · Tab/Shift+Tab
 /// link · Enter open link · / find, n/N next/previous match · x close tab ·
-/// q hide the pane · Esc or F6 back to the prompt. F6 from the prompt focuses
-/// the pane, opening it again when it was hidden with tabs left. A link to a
+/// Esc lets go of the selected link, then the find matches, then hides the
+/// pane (as q does) · F6 back to the prompt with the pane still shown. F6
+/// from the prompt focuses the pane, opening it again when it was hidden with
+/// tabs left; Esc from the prompt is the host's to map (it hides the pane
+/// once nothing nearer claims it). A link to a
 /// local file opens in the pane (relative to the document it is in); any
 /// other link asks the host to open it.
 [[nodiscard]] DocumentPaneAction handle_document_pane_event(DocumentPaneState& state,

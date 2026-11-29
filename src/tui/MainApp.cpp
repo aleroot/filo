@@ -11062,6 +11062,16 @@ RunResult run(RunOptions opts) {
             }
         }
 
+        // An open document pane is the nearest thing Esc can dismiss once a
+        // running turn and the pickers have had it (the focused pane handles
+        // its own Esc above). F6 or /open brings it back.
+        if (event == Event::Escape && document_pane.open) {
+            document_pane.close();
+            document_pane_open.store(false, std::memory_order_relaxed);
+            wake_ui();
+            return true;
+        }
+
         if (event == Event::Escape) {
             if (!record_escape_press(double_escape_state)) {
                 return true;

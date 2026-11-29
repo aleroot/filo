@@ -168,14 +168,17 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
     if (handle_scroll_event(tab->offset, event, state.metrics.viewport_rows,
                             state.metrics.content_rows)) {
         tab->pending_line.reset();
-    } else if (is_any(Event::Escape, Event::F6)) {
-        if (event == Event::Escape && tab->selected_link) {
+    } else if (event == Event::F6) {
+        state.focused = false;
+    } else if (event == Event::Escape) {
+        // Peels one layer at a time: the link, the matches, then the pane.
+        if (tab->selected_link) {
             tab->selected_link.reset();
-        } else if (event == Event::Escape && state.find.has_matches()) {
+        } else if (state.find.has_matches()) {
             state.find = {};
             tab->marked_line.reset();
         } else {
-            state.focused = false;
+            state.close();
         }
     } else if (is_any(Event::ArrowLeft, Event::Character('['))) {
         state.reader.select_relative(-1);
@@ -255,11 +258,11 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
         });
     }
     // Most useful first: a narrow pane cuts the tail.
-    std::string hints = "F6 or click to read";
+    std::string hints = "F6 read · Esc hide";
     if (state.focused) {
-        hints = "↑↓ read · / find · Tab link · Esc back · x close";
+        hints = "↑↓ read · / find · Tab link · Esc hide · F6 prompt";
         if (state.reader.tabs().size() > 1) hints += " · ←/→ tab";
-        hints += " · q hide";
+        hints += " · x close tab";
     }
     return hbox({
         scroll_status(state.metrics) | size(WIDTH, EQUAL, kScrollStatusColumns),
