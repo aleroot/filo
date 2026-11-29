@@ -159,6 +159,19 @@ struct ExecPragma {
     return text.substr(start);
 }
 
+[[nodiscard]] std::uint64_t token_count(std::size_t bytes) noexcept {
+    return (bytes + kBytesPerToken - 1) / kBytesPerToken;
+}
+
+/// codex-rs utils/string truncate.rs plan_token_truncation: keep the head and
+/// the tail of @p budget bytes, and say how many tokens were cut between them.
+[[nodiscard]] std::string token_truncated(std::string_view text, std::size_t budget) {
+    const auto head = utf8_prefix(text, budget / 2);
+    const auto tail = utf8_suffix(text, budget - budget / 2);
+    return std::format("{}…{} tokens truncated…{}", head,
+                       token_count(text.size() - head.size() - tail.size()), tail);
+}
+
 /// Keeps the head and the tail, the way a long command output is read.
 [[nodiscard]] std::string bounded(std::string text, std::size_t budget) {
     if (text.size() <= budget) return text;
@@ -1012,6 +1025,27 @@ private:
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
+bool is_tool_script_result(std::string_view tool_name) noexcept {
+    return tool_name == names::kExec || tool_name == names::kWait;
+}
+
+std::size_t tool_script_history_bytes() noexcept {
+    // codex-rs models.json truncation_policy (every code-mode model) ×
+    // output-truncation with_serialization_allowance (1.2).
+    constexpr std::size_t kHistoryTokens = kDefaultMaxOutputTokens * 12 / 10;
+    return kHistoryTokens * kBytesPerToken;
+}
+
+std::string truncate_tool_script_result(std::string_view result, std::size_t budget) {
+    if (result.size() <= budget) return std::string(result);
+    // Rust's str::lines().count(): a trailing newline ends a line.
+    const auto lines = static_cast<std::size_t>(std::ranges::count(result, '\n'))
+        + (result.ends_with('\n') ? 0 : 1);
+    return std::format(
+        "Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}",
+        token_count(result.size()), lines, token_truncated(result, budget));
+}
+
 ToolDefinition exec_argument_definition() {
     return ToolDefinition{
         .name = std::string(names::kExec),
@@ -1314,20 +1348,14 @@ std::string script_alias_result(const ScriptToolAlias& alias, std::string_view r
     double wall_time_seconds = 0;
     std::ignore = document["wall_time_seconds"].get(wall_time_seconds);
 
-    // codex-rs utils/string truncate.rs plan_token_truncation: keep the head
-    // and the tail of the budget, and say how many tokens were cut.
     const std::size_t budget = alias.max_output_tokens * kBytesPerToken;
     std::string text;
     std::optional<std::uint64_t> original_tokens;
     if (output.size() <= budget) {
         text = std::string(output);
     } else {
-        const auto head = utf8_prefix(output, budget / 2);
-        const auto tail = utf8_suffix(output, budget - budget / 2);
-        const auto removed = output.size() - budget;
-        text = std::format("{}…{} tokens truncated…{}", head,
-                           (removed + kBytesPerToken - 1) / kBytesPerToken, tail);
-        original_tokens = (output.size() + kBytesPerToken - 1) / kBytesPerToken;
+        text = token_truncated(output, budget);
+        original_tokens = token_count(output.size());
     }
 
     std::string json = std::format(R"({{"wall_time_seconds":{:.3f})", wall_time_seconds);

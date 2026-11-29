@@ -273,6 +273,41 @@ TEST_CASE("ToolOutputHistory scales limits from a regression-free token budget",
     CHECK(limits_for_tool("run_terminal_command", 6144).max_chars == 20 * 1024);
     CHECK(limits_for_tool("activate_skill", 1536).max_chars == 2 * 1024 * 1024);
     CHECK(limits_for_tool("read_tool_result", 256).max_chars == 32 * 1024);
+    // Code mode follows the model's truncation policy, not Filo's setting.
+    CHECK(limits_for_tool("exec", 1536).max_chars == 48'000);
+    CHECK(limits_for_tool("wait", 6144).max_chars == 48'000);
+}
+
+TEST_CASE("Code-mode results stay plain text and are cut the way Codex cuts them",
+          "[agent][tool-history][codex]") {
+    namespace history = core::agent::tool_output_history;
+    const auto limits = history::limits_for_tool("exec", 3072);
+
+    // A 22 KB diff, which used to be cut to 8 KB, now reaches the model whole.
+    const std::string diff = "Script completed\nWall time 0.1 seconds\nOutput:\n"
+        + std::string(22'000, 'd');
+    const auto kept = history::prepare_for_history("exec", diff, limits, "full", {});
+    CHECK(kept.content == diff);
+    CHECK_FALSE(kept.needs_recovery);
+
+    std::string huge;
+    for (int line = 0; line < 2'000; ++line) huge += std::format("line {:04} {}\n", line, std::string(40, 'x'));
+    const auto cut = history::prepare_for_history("wait", huge, limits, "off", {});
+    CHECK(cut.needs_recovery);
+    CHECK(cut.plain_text);
+    CHECK_THAT(cut.content, Catch::Matchers::StartsWith(std::format(
+        "Warning: truncated output (original token count: {})\nTotal output lines: 2000\n\n"
+        "line 0000 ", (huge.size() + 3) / 4)));
+    CHECK_THAT(cut.content, Catch::Matchers::ContainsSubstring(" tokens truncated…"));
+    CHECK_THAT(cut.content, Catch::Matchers::EndsWith("line 1999 " + std::string(40, 'x') + "\n"));
+    CHECK_THAT(cut.content, !Catch::Matchers::ContainsSubstring(R"("truncated":true)"));
+    CHECK(cut.content.size() < 48'000 + 200);
+
+    const auto referenced = core::agent::ToolResultStore::attach_plain_reference(
+        cut.content, {.reference = "s/call-1.result", .original_bytes = huge.size()});
+    CHECK_THAT(referenced, Catch::Matchers::EndsWith(std::format(
+        "\n\n[The full output ({} bytes) is saved: read_tool_result with reference "
+        "\"s/call-1.result\" returns it, paged by offset and limit.]", huge.size())));
 }
 
 TEST_CASE("ToolOutputHistory truncates oversized non-error outputs", "[agent][tool-history]") {

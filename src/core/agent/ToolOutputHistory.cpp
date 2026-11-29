@@ -3,6 +3,7 @@
 
 #include "../context/SteeringLoader.hpp"
 #include "../session/SessionTranscriptReader.hpp"
+#include "../tools/ExecTool.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"
@@ -1923,6 +1924,10 @@ Limits limits_for_tool(std::string_view tool_name) {
             .tail_chars = 0,
         };
     }
+    if (core::tools::is_tool_script_result(tool_name)) {
+        const std::size_t bytes = core::tools::tool_script_history_bytes();
+        return Limits{.max_chars = bytes, .head_chars = bytes / 2, .tail_chars = bytes - bytes / 2};
+    }
     return Limits{};
 }
 
@@ -1932,7 +1937,9 @@ Limits limits_for_tool(std::string_view tool_name, std::size_t token_limit) {
         || token_limit == 3072
         || tool_name == core::tools::names::kActivateSkill
         || tool_name == core::tools::names::kReadToolResult
-        || tool_name == core::tools::names::kConversation) {
+        || tool_name == core::tools::names::kConversation
+        // The script tool sets this budget, not Filo's setting.
+        || core::tools::is_tool_script_result(tool_name)) {
         return limits;
     }
 
@@ -2008,6 +2015,13 @@ HistoryOutput prepare_for_history(
     Limits limits,
     std::string_view compression_mode,
     Context context) {
+    if (core::tools::is_tool_script_result(tool_name)) {
+        // Script output mixes whatever the script printed; shell or source
+        // compression would misread it, so the tool's own cut bounds it.
+        const std::size_t budget = sanitize(limits).max_chars;
+        if (raw_output.size() <= budget) return {std::string(raw_output), false};
+        return {core::tools::truncate_tool_script_result(raw_output, budget), true, true};
+    }
     const CompressionProfile profile =
         compression_profile(tool_name, limits, parse_compression_mode(compression_mode));
     if (core::tools::names::is_read_tool(tool_name)) {

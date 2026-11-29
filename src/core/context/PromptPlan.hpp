@@ -13,6 +13,8 @@ enum class ContextLayerKind {
     ProjectSteering,
     SkillCatalog,
     ProjectFacts,
+    /// The summary that replaced compacted conversation turns.
+    ConversationSummary,
     ConversationState,
 };
 

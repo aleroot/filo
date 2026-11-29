@@ -20,9 +20,10 @@ struct CodexPromptText {
     std::string collaboration_plan;
 };
 
-/// Codex's `render_model_instructions`: the catalog template verbatim when the
+/// Codex's `render_model_instructions`: the catalog template when the
 /// endpoint published one, otherwise the bundled GPT-6.2 template for a model
-/// trained on code mode. Anything else keeps Filo's doctrine.
+/// trained on code mode. Anything else keeps Filo's doctrine. The template's
+/// one line that sends searches to `rg` names Filo's search tools instead.
 ///
 /// @p mode selects the collaboration text the way Codex selects Default or
 /// Plan. PLAN and RESEARCH are Plan; every other Filo mode is Default.

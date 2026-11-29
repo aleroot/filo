@@ -252,6 +252,16 @@ std::string ToolResultStore::attach_reference(
     return std::move(fallback).take();
 }
 
+std::string ToolResultStore::attach_plain_reference(
+    std::string text,
+    const StoredToolResult& stored) {
+    text += std::format(
+        "\n\n[The full output ({} bytes) is saved: read_tool_result with reference \"{}\" "
+        "returns it, paged by offset and limit.]",
+        stored.original_bytes, stored.reference);
+    return text;
+}
+
 std::string ToolResultStore::sanitize_component(
     std::string_view value,
     std::string_view fallback) {

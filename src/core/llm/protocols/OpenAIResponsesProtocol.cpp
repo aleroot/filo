@@ -19,6 +19,7 @@
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/JsonWriter.hpp"
 #include "../../utils/AsciiUtils.hpp"
+#include "../../utils/StringUtils.hpp"
 #include "core/utils/TimeUtils.hpp"
 #include "core/version/Version.hpp"
 #include <simdjson.h>
@@ -692,7 +693,61 @@ void collapse_adjacent_effort_updates(std::vector<std::string>& items) {
 }
 
 // The ChatGPT backend rejects `instructions`. The official client sends the
-// same stable prompt as a developer message at the front of `input`.
+// prompt as messages at the front of `input`, each part with the role it
+// speaks with (codex-rs core/src/context): base instructions, permissions,
+// the collaboration mode, skills and memories (memory.rs) are developer
+// messages; the environment (environment_context.rs), AGENTS.md
+// (user_instructions.rs) and the compaction summary (compaction_summary.rs)
+// are user messages.
+[[nodiscard]] std::string_view codex_role(core::context::ContextLayerKind kind) noexcept {
+    using Kind = core::context::ContextLayerKind;
+    switch (kind) {
+        case Kind::WorkspaceFacts:
+        case Kind::ProjectSteering:
+        case Kind::ProjectFacts:
+        case Kind::ConversationSummary:
+            return "user";
+        case Kind::RuntimeInstructions:
+        case Kind::Memory:
+        case Kind::SkillCatalog:
+        case Kind::ConversationState:
+            break;
+    }
+    return "developer";
+}
+
+/// The items the prompt becomes. Adjacent layers with the same role share one
+/// message, a text part each, and keep the plan's stable-to-dynamic order so
+/// the stable layers stay a cacheable prefix.
+[[nodiscard]] std::vector<std::string> codex_context_items(const ChatRequest& request) {
+    std::vector<std::string> items;
+    Message message;
+    const auto flush = [&] {
+        if (message.content_parts.empty() && message.content.empty()) return;
+        std::string item;
+        append_message_item(item, message);
+        items.push_back(std::move(item));
+        message = Message{};
+    };
+    if (request.prompt_plan.empty()) {
+        message = Message{.role = "developer", .content = collect_instructions(request)};
+        flush();
+        return items;
+    }
+    for (const auto& layer : request.prompt_plan.layers()) {
+        const auto text = core::utils::str::trim_ascii_view(layer.content);
+        if (text.empty()) continue;
+        if (const auto role = codex_role(layer.kind); message.role != role) {
+            flush();
+            message.role = role;
+        }
+        message.content_parts.push_back(
+            ContentPart{.type = ContentPartType::Text, .text = std::string(text)});
+    }
+    flush();
+    return items;
+}
+
 [[nodiscard]] std::vector<std::string> codex_input_items(const ChatRequest& request) {
     // codex-rs protocol/src/models.rs DEFAULT_IMAGE_DETAIL is `high`;
     // client_common.rs normalize_image_detail clears it for Responses Lite.
@@ -700,19 +755,13 @@ void collapse_adjacent_effort_updates(std::vector<std::string>& items) {
                                    responses_lite(request) ? std::string_view{} : "high",
                                    request.catalog_supports_reasoning_effort_updates,
                                    uses_tool_script(request));
-    const std::string instructions = collect_instructions(request);
-    if (!instructions.empty()) {
-        Message developer;
-        developer.role = "developer";
-        developer.content = instructions;
-        std::string item;
-        append_message_item(item, developer);
-        items.insert(items.begin(), std::move(item));
-    }
+    auto context = codex_context_items(request);
     if (responses_lite(request)) {
         if (auto tools = lite_tools_item(request); !tools.empty())
-            items.insert(items.begin(), std::move(tools));
+            context.insert(context.begin(), std::move(tools));
     }
+    items.insert(items.begin(), std::make_move_iterator(context.begin()),
+                 std::make_move_iterator(context.end()));
     // codex-rs compact_remote_v2_attempt.rs: a compaction request is the
     // conversation followed by a `compaction_trigger` control item.
     if (request.native_compaction) items.emplace_back(R"({"type":"compaction_trigger"})");
@@ -2302,16 +2351,10 @@ std::string CodexResponsesProtocol::serialize_websocket_request_impl(
 
     // Compare request controls and stable instructions without copying the
     // complete conversation just to discard it for the signature.
-    std::vector<std::string> signature_input;
+    std::vector<std::string> signature_input = codex_context_items(request);
     if (responses_lite(request)) {
         if (auto tools = lite_tools_item(request); !tools.empty())
-            signature_input.push_back(std::move(tools));
-    }
-    if (const auto instructions = collect_instructions(request); !instructions.empty()) {
-        Message developer{.role = "developer", .content = instructions};
-        std::string item;
-        append_message_item(item, developer);
-        signature_input.push_back(std::move(item));
+            signature_input.insert(signature_input.begin(), std::move(tools));
     }
     // The signature covers the request's shape: the model, its controls and
     // the stable instructions. The client metadata names the turn, so it

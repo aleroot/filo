@@ -22,6 +22,9 @@ struct HistoryOutput {
     std::string content;
     // All current transforms that change the output discard information.
     bool needs_recovery = false;
+    // The content is plain text rather than a JSON envelope, so a recovery
+    // reference is appended as text.
+    bool plain_text = false;
 };
 
 [[nodiscard]] HistoryOutput prepare_for_history(

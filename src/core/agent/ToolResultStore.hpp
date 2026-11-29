@@ -47,6 +47,12 @@ public:
         std::string compact_payload,
         const StoredToolResult& stored);
 
+    /// attach_reference for a plain-text payload: a closing line that names
+    /// the reference, so the text is not re-escaped inside a JSON object.
+    [[nodiscard]] static std::string attach_plain_reference(
+        std::string text,
+        const StoredToolResult& stored);
+
 private:
     [[nodiscard]] static std::string sanitize_component(
         std::string_view value,

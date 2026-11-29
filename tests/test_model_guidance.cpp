@@ -156,6 +156,20 @@ TEST_CASE("A code-mode model reads Codex's instructions instead of Filo's doctri
     CHECK(core::context::codex_prompt_for("gpt-4o", "BUILD", {}, {}, {}, false)
               .instructions.empty());
 
+    // Filo ships no `rg`: the template's search line names Filo's tools.
+    CHECK_THAT(bundled.instructions, !Catch::Matchers::ContainsSubstring("`rg`"));
+    CHECK_THAT(bundled.instructions, Catch::Matchers::ContainsSubstring(
+        "- When you search for text or files, you reach first for the `grep_search` tool"));
+    const auto catalog = core::context::codex_prompt_for(
+        "gpt-6.2-sol", "BUILD",
+        "Intro.\n- When you search for text or files, you reach first for `rg` or `rg --files`.\n"
+        "- Next rule.",
+        {}, {}, true);
+    CHECK(catalog.instructions == std::string("Intro.\n- When you search for text or files, you "
+        "reach first for the `grep_search` tool for text and the `file_search` tool for file "
+        "names; they are faster than shell commands like `grep` or `find` and need no shell "
+        "escaping.\n- Next rule."));
+
     const auto prompt = runtime_layer(workspace.path(), "BUILD", nullptr);
     const auto context = test_support::make_session_context(core::workspace::WorkspaceSnapshot{
         .primary = workspace.path(), .enforce = true, .version = 1});

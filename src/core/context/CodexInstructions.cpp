@@ -14,6 +14,23 @@ constexpr std::string_view kCollaborationClose = "</collaboration_mode>";
     return mode == "PLAN" || mode == "RESEARCH";
 }
 
+// The template sends searches to `rg`, which Filo does not ship. Filo's own
+// search tools take its place.
+constexpr std::string_view kSearchLineStart = "- When you search for text or files";
+constexpr std::string_view kFiloSearchLine =
+    "- When you search for text or files, you reach first for the `grep_search` tool for text "
+    "and the `file_search` tool for file names; they are faster than shell commands like "
+    "`grep` or `find` and need no shell escaping.";
+
+void use_filo_search_tools(std::string& instructions) {
+    const auto start = instructions.find(kSearchLineStart);
+    if (start == std::string::npos || (start > 0 && instructions[start - 1] != '\n')) return;
+    const auto end = instructions.find('\n', start);
+    const auto length = (end == std::string::npos ? instructions.size() : end) - start;
+    if (instructions.substr(start, length).find("`rg`") == std::string::npos) return;
+    instructions.replace(start, length, kFiloSearchLine);
+}
+
 [[nodiscard]] std::string collaboration_block(std::string_view body) {
     std::string block;
     block.reserve(kCollaborationOpen.size() + body.size() + kCollaborationClose.size());
@@ -37,6 +54,7 @@ CodexPrompt codex_prompt_for(std::string_view model_id,
         instructions.assign(kBundledCodexInstructions);
     }
     if (instructions.empty()) return {};
+    use_filo_search_tools(instructions);
 
     const std::string_view selected = plan_mode(mode)
         ? (catalog_collaboration_plan.empty()

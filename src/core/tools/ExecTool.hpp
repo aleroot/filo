@@ -36,6 +36,21 @@ namespace core::tools {
 /// script's `// @exec:` line asks for another. Codex's default.
 inline constexpr std::uint64_t kDefaultExecYieldMs = 10'000;
 
+/// Whether @p tool_name is `exec` or `wait`, whose result is a script's
+/// output, already bounded by the script's own token budget.
+[[nodiscard]] bool is_tool_script_result(std::string_view tool_name) noexcept;
+
+/// How many bytes of a script result the conversation keeps: the 10,000-token
+/// truncation policy of Codex's code-mode models plus its serialization
+/// allowance (codex-rs context_manager history.rs record_item_with_metadata).
+[[nodiscard]] std::size_t tool_script_history_bytes() noexcept;
+
+/// @p result cut in the middle to @p budget bytes as plain text, under
+/// Codex's warning (codex-rs utils/output-truncation formatted_truncate_text).
+/// A result within budget is returned unchanged.
+[[nodiscard]] std::string truncate_tool_script_result(std::string_view result,
+                                                      std::size_t budget);
+
 /// The argument contract of an `exec` call: the script, as `{"source": ...}`.
 [[nodiscard]] ToolDefinition exec_argument_definition();
 [[nodiscard]] std::string arguments_for_source(std::string_view source);

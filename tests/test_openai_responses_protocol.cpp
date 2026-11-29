@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <simdjson.h>
 
@@ -464,6 +465,55 @@ TEST_CASE("CodexResponsesProtocol - HTTP replay includes system context and encr
     CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
         R"("reasoning":{"summary":"auto"})"));
     CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("previous_response_id"));
+}
+
+TEST_CASE("CodexResponsesProtocol - sends each prompt layer with the role Codex gives it",
+          "[openai][responses][codex][prompt]") {
+    using core::context::ContextLayer;
+    using core::context::ContextLayerKind;
+    using core::context::PromptStability;
+    CodexResponsesProtocol protocol;
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::RuntimeInstructions,
+        .stability = PromptStability::Stable, .name = "runtime", .content = "You are Codex."});
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::WorkspaceFacts,
+        .stability = PromptStability::Workspace, .name = "workspace",
+        .content = "\n\n<environment_context>cwd</environment_context>"});
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::ProjectSteering,
+        .stability = PromptStability::Workspace, .name = "project_steering",
+        .content = "\n\n# AGENTS.md instructions for /repo"});
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::SkillCatalog,
+        .stability = PromptStability::Workspace, .name = "skill_catalog",
+        .content = "\n\n<skills_instructions>"});
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::Memory,
+        .stability = PromptStability::Session, .name = "memory", .content = "\n\n[Memory]"});
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::ConversationSummary,
+        .stability = PromptStability::Session, .name = "conversation_summary",
+        .content = "\n\nSummary of earlier conversation context:"});
+    req.prompt_plan.append(ContextLayer{.kind = ContextLayerKind::ConversationState,
+        .stability = PromptStability::Dynamic, .name = "conversation_state",
+        .content = "\n\nCurrent task plan"});
+    req.messages = {{.role = "user", .content = "Fix it."}};
+
+    const std::string payload = protocol.serialize(req);
+    const auto text = [](std::string_view value) {
+        return std::format(R"({{"type":"input_text","text":"{}"}})", value);
+    };
+    // codex-rs: developer instructions, then the user's AGENTS.md and
+    // environment in one message; Filo keeps its stable-to-dynamic order.
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        R"("input":[{"type":"message","role":"developer","content":[)" + text("You are Codex.")
+        + R"(]},{"type":"message","role":"user","content":[)"
+        + text("<environment_context>cwd</environment_context>") + ","
+        + text("# AGENTS.md instructions for /repo")
+        + R"(]},{"type":"message","role":"developer","content":[)"
+        + text("<skills_instructions>") + "," + text("[Memory]")
+        + R"(]},{"type":"message","role":"user","content":[)"
+        + text("Summary of earlier conversation context:")
+        + R"(]},{"type":"message","role":"developer","content":[)" + text("Current task plan")
+        + R"(]},{"type":"message","role":"user","content":[)" + text("Fix it.") + "]}"));
+    CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("instructions")"));
 }
 
 TEST_CASE("CodexResponsesProtocol - parses subscription quota headers",

@@ -3035,7 +3035,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 // The summary precedes live task state so each protocol can
                 // place its cache boundary without changing the plan itself.
                 plan.append(core::context::ContextLayer{
-                    .kind = core::context::ContextLayerKind::ConversationState,
+                    .kind = core::context::ContextLayerKind::ConversationSummary,
                     .stability = core::context::PromptStability::Session,
                     .name = "conversation_summary",
                     .content = std::move(session_state_prompt),
@@ -4328,9 +4328,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                                     tc.id,
                                     result);
                                 stored.has_value()) {
-                                compact_result.content = ToolResultStore::attach_reference(
-                                    std::move(compact_result.content),
-                                    *stored);
+                                compact_result.content = compact_result.plain_text
+                                    ? ToolResultStore::attach_plain_reference(
+                                          std::move(compact_result.content), *stored)
+                                    : ToolResultStore::attach_reference(
+                                          std::move(compact_result.content), *stored);
                             } else {
                                 core::logging::warn(
                                     "[Agent] Could not offload {} result; preserving original: {}",
