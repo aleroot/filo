@@ -185,7 +185,9 @@ std::string ReadTool::execute(const std::string& args, const ToolInvocationConte
             }
         }
         if (answer) {
-            writer.comma().kv_str("reader_model", answer->model).comma().kv_num("worker_input_bytes", answer->input_bytes).comma().key("citations");
+            writer.comma().kv_str("reader_model", answer->model).comma().kv_num("worker_input_bytes", answer->input_bytes);
+            if (answer->citations_trimmed) writer.comma().kv_bool("citations_trimmed", true);
+            writer.comma().key("citations");
             auto citations = writer.array();
             for (std::size_t i = 0; i < answer->citations.size(); ++i) {
                 if (i) writer.comma();

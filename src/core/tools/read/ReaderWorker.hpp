@@ -23,6 +23,7 @@ struct Answer {
     std::string model;
     std::size_t input_bytes = 0;
     bool partial = false;
+    bool citations_trimmed = false; // a cited range was cut to supplied lines or dropped
 };
 // The resolver creates an isolated provider per call. Dependency injection
 // keeps transport/configuration separate from evidence validation.

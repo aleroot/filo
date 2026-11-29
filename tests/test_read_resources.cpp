@@ -5,6 +5,7 @@
 #include "TestEnvironment.hpp"
 #include "core/tools/ToolSchema.hpp"
 #include "core/tools/read/ReaderProfile.hpp"
+#include "core/tools/read/EvidenceSelector.hpp"
 #include "core/tools/read/ReadTypes.hpp"
 #include "core/tools/read/SerializedPathRecovery.hpp"
 #include "core/tools/read/PathDiagnostics.hpp"
@@ -17,6 +18,7 @@
 #include "TestSessionContext.hpp"
 #include <simdjson.h>
 #include <array>
+#include <format>
 #include <fstream>
 #include <atomic>
 #include <cstdlib>
@@ -403,7 +405,7 @@ TEST_CASE("Unified read sends relevant late lines and rejects references to omit
     CHECK(result.size() * 10 < text.size());
     provider->response = R"({"answer":"Claims omitted code was reviewed.","citations":[{"source":1,"first_line":4500,"last_line":4500}]})";
     const auto invalid = tool.execute(R"({"path":"large.cpp","question":"What is retry_limit?"})", fixture.context());
-    CHECK_THAT(invalid, ContainsSubstring("outside its supplied evidence"));
+    CHECK_THAT(invalid, ContainsSubstring("cited nothing from its supplied evidence"));
     CHECK(invalid.find("Claims omitted code") == std::string::npos);
 }
 TEST_CASE("Unified read validates every batched source before invoking the worker", "[read][worker]") {
@@ -889,4 +891,52 @@ TEST_CASE("read offers question only while a reader model is configured", "[read
             definition, R"({"path":"a.txt","question":"why?"})").has_value());
     }
     config.load();
+}
+
+TEST_CASE("Reader citations are cut to supplied lines instead of discarding the answer", "[read][worker][regression]") {
+    // GPT-6-luna answered correctly but cited a range crossing one omitted
+    // line, or longer than 12 lines; the whole answer used to be thrown away.
+    Fixture fixture;
+    std::string text;
+    for (int i = 1; i <= 4000; ++i) text += "// unrelated boilerplate for fixture line\n";
+    for (int i = 1; i <= 30; ++i) text += std::format("int retry_limit_part_{} = {};\n", i, i);
+    fixture.write("large.cpp", text);
+    auto provider = std::make_shared<RecordingReader>();
+    // 3990..4002 crosses omitted boilerplate; 4001..4030 is 30 lines long;
+    // source 7 does not exist.
+    provider->response = R"({"answer":"Thirty parts.","citations":[)"
+        R"({"source":1,"first_line":3990,"last_line":4002},)"
+        R"({"source":1,"first_line":4001,"last_line":4030},)"
+        R"({"source":7,"first_line":1,"last_line":1}]})";
+    ReadTool tool(read::ResourceReader{}, worker_for(provider));
+    const auto result = tool.execute(R"({"path":"large.cpp","question":"What are the retry_limit_part values?"})", fixture.context());
+    INFO(result);
+    REQUIRE(field(result, "read_view") == "answer");
+    simdjson::dom::parser parser;
+    const auto doc = parser.parse(result).value();
+    CHECK(doc["citations_trimmed"].get_bool().value());
+    for (auto citation : doc["citations"].get_array().value()) {
+        const auto first = citation["first_line"].get_int64().value();
+        const auto last = citation["last_line"].get_int64().value();
+        CHECK(last - first < 12);
+        // Every quoted line is one the reader was actually given.
+        for (auto line = first; line <= last; ++line)
+            CHECK_THAT(provider->requests.back().messages.back().content,
+                       ContainsSubstring(std::format("\\n{}: ", line)));
+    }
+    CHECK(provider->requests.back().messages.back().content.find("\\n3990: ") == std::string::npos);
+}
+
+TEST_CASE("Evidence selection favors rare question terms and keeps their surroundings", "[read][worker]") {
+    // A term on most lines ("provider") must not crowd out the one place the
+    // rare term ("smart_code") appears, nor the lines that follow it.
+    read::Resource source{.uri = "config.cpp", .kind = "text"};
+    for (int i = 0; i < 3000; ++i) source.text += std::format("provider_{} = default_model();\n", i);
+    source.text += "policy smart_code {\n  first = grok;\n  second = openai;\n}\n";
+    for (int i = 0; i < 3000; ++i) source.text += std::format("provider_late_{} = default_model();\n", i);
+    const std::array sources{source};
+    const auto evidence = read::select_evidence(sources, "Which provider is first in the smart_code default policy?", 8000);
+    CHECK_THAT(evidence.text, ContainsSubstring("3001: policy smart_code {"));
+    CHECK_THAT(evidence.text, ContainsSubstring("3002:   first = grok;"));
+    CHECK_THAT(evidence.text, ContainsSubstring("3003:   second = openai;"));
 }
