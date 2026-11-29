@@ -109,6 +109,44 @@ void TurnChangeTracker::set_observation_filter(ObservationFilter filter) {
     observation_filter_ = std::move(filter);
 }
 
+void TurnChangeTracker::widen_scope(std::vector<fs::path> roots, ObservationFilter filter) {
+    std::lock_guard lock(mutex_);
+    // No filter observes everything: widening to it, or from it, leaves none.
+    if (!filter) {
+        observation_filter_ = {};
+    } else if (observation_filter_) {
+        observation_filter_ = [narrow = std::move(observation_filter_),
+                               wide = std::move(filter)](const fs::path& path, bool canonical) {
+            return narrow(path, canonical) || wide(path, canonical);
+        };
+    }
+    std::erase_if(roots, [&](const fs::path& root) {
+        return root.empty() || std::ranges::contains(workspace_roots_, root);
+    });
+    if (roots.empty()) return;
+    workspace_roots_.insert(workspace_roots_.end(), roots.begin(), roots.end());
+    if (unbounded_observed_) {
+        observation_windows_.push_back(observations_->observe(observation_owner_, roots, true));
+    }
+    // Before the first inventory there is no baseline to extend: that
+    // inventory walks every root, these included.
+    if (!workspace_observed_) return;
+    auto inventory = workspace_inventory(roots, limits_.max_workspace_files,
+        [&](const auto& path) { return observable_unlocked(path, true); });
+    partial_enumeration_ |= inventory.partial();
+    inventory_complete_ = inventory_complete_ && inventory.complete;
+    if (recovery_) {
+        recovery_->before_workspace(inventory.paths, workspace_roots_, inventory_complete_);
+    }
+    for (const auto& path : inventory.paths) {
+        const Key key = path.generic_string();  // Canonical already.
+        if (files_.contains(key)) continue;
+        Snapshot current = found_unlocked(path, Claim::Inventory);
+        track_unlocked(key, current);
+        store_current_unlocked(key, std::move(current));
+    }
+}
+
 void TurnChangeTracker::set_recovery(std::shared_ptr<TurnRecovery> recovery) {
     std::lock_guard lock(mutex_);
     if (!observation_windows_.empty())

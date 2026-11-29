@@ -5,6 +5,7 @@
 #include "../context/PromptFraming.hpp"
 #include "../context/ContextWindowTracker.hpp"
 #include "../context/SessionContext.hpp"
+#include "SessionUpdate.hpp"
 #include "../hooks/HookManager.hpp"
 #include "../llm/Advisor.hpp"
 #include "../llm/ProviderManager.hpp"
@@ -203,10 +204,14 @@ public:
     // Atomically extends the session workspace and refreshes prompt state that
     // describes or depends on its roots. Returns the number of paths
     // actually granted (existing files/directories not already in scope).
+    // A running turn keeps the prompt it froze at its first step: its tools
+    // reach the new paths from its next step, where a new directory also
+    // reaches the model as a [Session Update] message (step_scope_unlocked).
     std::size_t grant_workspace_paths(
         const std::vector<std::filesystem::path>& paths);
     // Atomically replaces the session's primary workspace root and refreshes
-    // prompt state that describes or depends on it. Unlike
+    // prompt state that describes or depends on it; a running turn learns of
+    // it as for grant_workspace_paths. Unlike
     // grant_workspace_paths, this swaps the root rather than extending it;
     // callers that also need the OS process and any global workspace
     // defaults updated (e.g. the /workspace change command) must do so
@@ -628,6 +633,8 @@ private:
         // a delegated worker can record into its parent's tracker; a worker
         // that borrows one never publishes it (see inherit_change_tracker).
         std::shared_ptr<core::changes::TurnChangeTracker> change_tracker;
+        // The workspace version change_tracker follows (follow_step_workspace).
+        std::uint64_t tracked_workspace_version = 0;
         // How many times this turn resumed a paused server-side advisor call.
         int advisor_resumes = 0;
         // The advisor this turn declares. A delegated worker inherits it and
@@ -658,6 +665,24 @@ private:
     // delegated worker, otherwise a fresh one rooted at the workspace.
     [[nodiscard]] std::shared_ptr<core::changes::TurnChangeTracker> make_change_tracker(
         const core::context::SessionContext& session_context) const;
+
+    // What one step of a running turn works in: one snapshot of the session
+    // context and the mode, taken together.
+    struct StepScope {
+        core::context::SessionContext session;
+        AgentMode mode;
+    };
+
+    // The scope one step of a running turn works in, taken under the lock
+    // that builds its request. The user may change the workspace or the mode
+    // while the turn runs; this is where the turn catches up: the model is
+    // told what changed (append_session_update_unlocked), in the same request
+    // whose tools follow the new mode.
+    [[nodiscard]] StepScope step_scope_unlocked();
+    // Lets the turn's change tracker follow roots the step's workspace
+    // gained. Outside the history lock: it may inventory the new roots.
+    void follow_step_workspace(TurnState& turn_state,
+                               const core::context::SessionContext& session);
 
     // Tool-recovery hooks. note_argument_validation_failure runs on the agent
     // thread while a batch is being gated; it recalls a proven lesson or
@@ -841,6 +866,14 @@ private:
     [[nodiscard]] std::string build_task_state_prompt() const;
     void append_project_facts_update_unlocked(
         std::optional<core::context::ProjectFactsSnapshot> current);
+    /// Tells the model, in a [Session Update] message, how the session
+    /// settings differ from the ones it was last told about. Nothing before
+    /// the conversation's first request: its system prompt tells it.
+    void append_session_update_unlocked();
+    [[nodiscard]] SessionSettings session_settings_unlocked() const;
+    /// What the model was told about the repository and the session belongs
+    /// to the conversation that told it; a replaced one is told afresh.
+    void forget_announced_context_unlocked() noexcept;
     void refresh_stable_prompt_prefix_unlocked();
     void mark_stable_prompt_prefix_dirty() noexcept { stable_prompt_prefix_dirty_ = true; }
     void refresh_context_window_snapshot_unlocked() noexcept;
@@ -974,6 +1007,13 @@ private:
     std::optional<core::session::SessionGoal> session_goal_;
     std::function<std::string()> goal_graph_context_fn_;
     std::optional<core::context::ProjectFactsSnapshot> project_facts_snapshot_;
+    /// The session settings the model was last told about: by the system
+    /// prompt of the first request it saw, then by [Session Update]
+    /// messages. Unset until that request, and again once the conversation is
+    /// replaced, compacted or rewound, when the next frozen prompt tells it.
+    std::optional<SessionSettings> announced_settings_;
+    /// The session settings stable_prompt_plan_ describes.
+    SessionSettings prompt_settings_;
     core::context::PromptPlan stable_prompt_plan_;
     std::string stable_prompt_prefix_;
     std::vector<std::string> stable_memory_entry_ids_;

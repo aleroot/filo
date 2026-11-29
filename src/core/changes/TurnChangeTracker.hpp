@@ -128,6 +128,12 @@ public:
     /// without following a symlink, so the filter need not resolve it again.
     using ObservationFilter = std::function<bool(const std::filesystem::path& path, bool canonical)>;
     void set_observation_filter(ObservationFilter filter);
+    /// Follows a workspace that grew while the turn runs: `roots` not yet
+    /// followed are added, and a path is observable when the current filter
+    /// or `filter` accepts it. Never narrows, so what the turn already follows
+    /// stays followed. Once an inventory has run, the new roots get one now:
+    /// what they already held is baseline, not something the turn created.
+    void widen_scope(std::vector<std::filesystem::path> roots, ObservationFilter filter);
     void note_process_group(int group);
     void finish_recovery();
 

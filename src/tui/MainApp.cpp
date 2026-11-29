@@ -5888,7 +5888,10 @@ RunResult run(RunOptions opts) {
             append_history(std::format(
                 "\n{}\n",
                 added > 0
-                    ? std::format("\xe2\x9c\x93  Added '{}' to the workspace.", chosen.string())
+                    ? std::format("\xe2\x9c\x93  Added '{}' to the workspace.{}", chosen.string(),
+                                  agent->turn_in_progress()
+                                      ? " The running turn is told at its next step."
+                                      : "")
                     : std::format(
                         "\xe2\x9c\x97  '{}' was not added. It must be an existing directory "
                         "that isn't already in scope.",

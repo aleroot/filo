@@ -776,6 +776,21 @@ bool Agent::is_turn_current(const std::shared_ptr<TurnState>& turn_state) const 
     return turn_state->conversation_generation == conversation_generation_;
 }
 
+namespace {
+
+/// What a turn's change tracker may observe: what the session's tools may
+/// reach.
+[[nodiscard]] core::changes::TurnChangeTracker::ObservationFilter change_observation_filter(
+    core::context::SessionContext session_context) {
+    return [session_context = std::move(session_context)](
+               const std::filesystem::path& path, bool canonical) {
+        return !core::tools::detail::check_workspace_access(
+            path, path.string(), session_context, nullptr, {}, canonical);
+    };
+}
+
+} // namespace
+
 std::shared_ptr<core::changes::TurnChangeTracker> Agent::make_change_tracker(
     const core::context::SessionContext& session_context) const {
     if (inherited_change_tracker_) {
@@ -784,10 +799,7 @@ std::shared_ptr<core::changes::TurnChangeTracker> Agent::make_change_tracker(
     auto tracker = std::make_shared<core::changes::TurnChangeTracker>(
         session_context.workspace_view().primary(), skill_manager_.mutation_observations());
     tracker->set_workspace_roots(session_context.workspace_view().ordered_roots());
-    tracker->set_observation_filter([session_context](const std::filesystem::path& path, bool canonical) {
-        return !core::tools::detail::check_workspace_access(
-            path, path.string(), session_context, nullptr, {}, canonical);
-    });
+    tracker->set_observation_filter(change_observation_filter(session_context));
     if (execution_journal_) {
         const auto root = core::changes::RecoveryStore::session_root(
             execution_journal_->path_for(session_context.session_id), session_context.session_id);
@@ -1077,11 +1089,11 @@ void Agent::set_mode(const std::string &mode) {
   std::lock_guard lock(history_mutex_);
   if (current_mode_ != parsed) {
     current_mode_ = parsed;
-
-    if (!history_.empty() && history_[0].role == "system") {
-      history_.erase(history_.begin());
-    }
+    // The prompt states the mode whatever its framing, so it is rebuilt even
+    // when the framing stays the same (retarget then leaves it alone).
+    mark_stable_prompt_prefix_dirty();
     retarget_prompt_unlocked(active_model_);
+    refresh_stable_prompt_state_unlocked();
   }
 }
 
@@ -1118,6 +1130,57 @@ bool Agent::change_workspace_root(const std::filesystem::path& new_primary) {
         refresh_stable_prompt_state_unlocked();
     }
     return changed;
+}
+
+SessionSettings Agent::session_settings_unlocked() const {
+    return SessionSettings{
+        .workspace = core::context::workspace_scope(session_context_.workspace_view()),
+        .mode = current_mode_,
+    };
+}
+
+void Agent::append_session_update_unlocked() {
+    if (!announced_settings_.has_value()) {
+        return;
+    }
+    auto now = session_settings_unlocked();
+    if (now == *announced_settings_) {
+        return;
+    }
+    auto content = render_session_update(*announced_settings_, now);
+    announced_settings_ = std::move(now);
+    if (content.empty()) {
+        return;
+    }
+    history_.push_back(core::llm::Message{
+        .role = "user",
+        .content = std::move(content),
+        .synthetic = true,
+    });
+    journal_message_unlocked(history_.back());
+}
+
+void Agent::forget_announced_context_unlocked() noexcept {
+    project_facts_snapshot_.reset();
+    announced_settings_.reset();
+}
+
+Agent::StepScope Agent::step_scope_unlocked() {
+    append_session_update_unlocked();
+    return StepScope{.session = session_context_, .mode = current_mode_};
+}
+
+void Agent::follow_step_workspace(TurnState& turn_state,
+                                  const core::context::SessionContext& session) {
+    const auto version = session.workspace_view().version();
+    if (version == turn_state.tracked_workspace_version) {
+        return;
+    }
+    turn_state.tracked_workspace_version = version;
+    if (turn_state.change_tracker) {
+        turn_state.change_tracker->widen_scope(session.workspace_view().ordered_roots(),
+                                               change_observation_filter(session));
+    }
 }
 
 core::workspace::SessionWorkspace Agent::workspace_snapshot() const {
@@ -1439,6 +1502,7 @@ void Agent::refresh_stable_prompt_prefix_unlocked() {
         ? std::move(memory_projection.recalled_entry_ids)
         : std::vector<std::string>{};
     stable_prompt_prefix_ = stable_prompt_plan_.render();
+    prompt_settings_ = session_settings_unlocked();
     if (stable_prompt_prefix_.empty()) {
         stable_prompt_prefix_tokens_ = 0;
     } else {
@@ -1585,7 +1649,7 @@ void Agent::clear_history() {
         tool_scripts_.clear();
         clear_script_media();
         context_summary_.clear();
-        project_facts_snapshot_.reset();
+        forget_announced_context_unlocked();
         consecutive_failure_rounds_ = 0;
         orchestrator_.clear_sessions();
         reset_efficiency_tracking_unlocked();
@@ -1653,7 +1717,7 @@ void Agent::apply_compaction_unlocked(
         active_skill_context);
 
     history_.clear();
-    project_facts_snapshot_.reset();
+    forget_announced_context_unlocked();
     // Efficiency samples describe the old prompt shape and must start a fresh
     // baseline. Execution-owned state (loop breaker, todos, goals, resumable
     // subagents, and tool-result storage) deliberately survives compaction.
@@ -2126,6 +2190,9 @@ void Agent::undo_last() {
     }
     journal_unlocked("rewind", event.view());
     history_.erase(erase_from, history_.end());
+    // The rewound turn may have carried a session update; the next frozen
+    // prompt describes the settings instead.
+    announced_settings_.reset();
     ++conversation_generation_;
     refresh_context_window_snapshot_unlocked();
 }
@@ -2607,6 +2674,7 @@ void Agent::send_message(core::llm::Message user_message,
     std::string mode_snapshot;
     const auto session_context = session_context_snapshot();
     turn_state->change_tracker = make_change_tracker(session_context);
+    turn_state->tracked_workspace_version = session_context.workspace_view().version();
     auto project_facts = core::context::capture_project_facts(session_context);
     const std::string auto_repository_context =
         project_facts.has_value()
@@ -2617,6 +2685,7 @@ void Agent::send_message(core::llm::Message user_message,
     {
         std::lock_guard lock(history_mutex_);
         append_project_facts_update_unlocked(std::move(project_facts));
+        append_session_update_unlocked();
         mode_snapshot = std::string(to_string(current_mode_));
         capture_turn_provider_snapshot_unlocked(*turn_state, turn_callbacks);
         // The advisor this turn declares, decided once: a turn keeps one tool
@@ -2814,7 +2883,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         // A turn entered without state still records what it changes: making
         // the summary depend on which caller built the state would silently
         // drop it.
-        turn_state->change_tracker = make_change_tracker(session_context_snapshot());
+        const auto session_context = session_context_snapshot();
+        turn_state->change_tracker = make_change_tracker(session_context);
+        turn_state->tracked_workspace_version = session_context.workspace_view().version();
         std::lock_guard lock(history_mutex_);
         turn_state->max_steps = sanitize_max_steps_per_turn(
             turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
@@ -2886,7 +2957,10 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     ++turn_state->steps_taken;
 
     auto self = shared_from_this();
-    const auto step_session_context = session_context_snapshot();
+    // Taken with the request, under one lock: the update the model reads,
+    // the prompt this step freezes and the tools it is offered describe the
+    // same settings.
+    std::optional<StepScope> step;
     core::llm::ChatRequest request;
     std::shared_ptr<core::llm::LLMProvider> provider;
     std::string mode_snapshot;
@@ -2902,6 +2976,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         if (turn_state->conversation_generation != conversation_generation_) {
             stale_turn = true;
         } else {
+            step = step_scope_unlocked();
             request.messages = history_;
             request_history_size = history_.size();
             request.model = turn_state->model;
@@ -2919,7 +2994,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             if (turn_callbacks.response_format_override.has_value()) {
                 request.response_format = *turn_callbacks.response_format_override;
             }
-            request.session_id = step_session_context.session_id;
+            request.session_id = step->session.session_id;
             request.transport_turn_id = turn_state->transport_turn_id;
             request.subagent_label = subagent_label_;
             request.parent_thread_id = parent_thread_id_;
@@ -2929,11 +3004,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             // thread and keeps its own prompt cache, never the ones of the
             // conversation that spawned it.
             request.conversation_scope = conversation_scope_.empty()
-                ? step_session_context.session_id
+                ? step->session.session_id
                 : conversation_scope_;
             request.continuation_scope = request.conversation_scope;
             request.prompt_cache_scope =
-                holds_user_conversation_ && step_session_context.delegation_depth == 0
+                holds_user_conversation_ && step->session.delegation_depth == 0
                 ? core::llm::PromptCacheScope::Conversation
                 : core::llm::PromptCacheScope::Auxiliary;
             provider = turn_state->provider;
@@ -2945,7 +3020,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     .model = turn_state->advisor_model};
             }
             advisor_refusal = turn_state->advisor_refusal;
-            mode_snapshot = std::string(to_string(current_mode_));
+            mode_snapshot = std::string(to_string(step->mode));
             session_state_prompt = build_session_state_prompt();
             task_state_prompt = build_task_state_prompt();
             if (turn_state->auto_turn) {
@@ -2972,6 +3047,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     .content = std::move(task_state_prompt),
                 });
                 turn_state->prompt_plan = std::move(plan);
+                // A conversation not told about its settings yet is told by
+                // this prompt; later changes arrive as session updates.
+                if (!announced_settings_.has_value()) {
+                    announced_settings_ = prompt_settings_;
+                }
             }
             request_memory_entry_ids = turn_state->memory_entry_ids;
             request.prompt_plan = *turn_state->prompt_plan;
@@ -2982,6 +3062,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         done_callback();
         return;
     }
+    const auto& step_session_context = step->session;
+    follow_step_workspace(*turn_state, step_session_context);
     // A provider that records how the next answer is produced in the
     // conversation needs those items recorded where the change happened,
     // before the request goes out.
@@ -4650,7 +4732,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
     clear_script_media();
     current_mode_ = agent_mode_from_string(mode);
     context_summary_ = context_summary;
-    project_facts_snapshot_.reset();
+    forget_announced_context_unlocked();
     for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
       if (!is_repository_context_message(*it))
         continue;

@@ -2135,10 +2135,15 @@ public:
                 requested = ctx.agent->workspace_snapshot().resolve_path(requested);
             }
             const auto added = ctx.agent->grant_workspace_paths({requested});
+            // An attached file is not announced: the message that uses it names it.
+            std::error_code directory_error;
+            const bool announced = added > 0 && ctx.agent->turn_in_progress()
+                && std::filesystem::is_directory(requested, directory_error);
             ctx.append_history_fn(std::format(
                 "\n{}\n",
                 added > 0
                     ? "✓  Added '" + requested.string() + "' to the workspace."
+                        + (announced ? " The running turn is told at its next step." : "")
                     : "✗  '" + requested.string()
                         + "' was not added. It must be an existing file or directory "
                           "that isn't already in scope."));

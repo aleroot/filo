@@ -3034,6 +3034,337 @@ TEST_CASE("A turn whose prompt says nothing about mid-turn messages refuses them
     CHECK(provider->requests_snapshot().size() == 1);
 }
 
+namespace {
+
+[[nodiscard]] bool is_session_update(const core::llm::Message& message) {
+    return message.role == "user" && message.synthetic
+        && message.content.starts_with("[Session Update]");
+}
+
+[[nodiscard]] core::llm::StreamChunk write_file_call(std::string id,
+                                                     const std::filesystem::path& file,
+                                                     std::string_view content) {
+    core::llm::ToolCall call;
+    call.id = std::move(id);
+    call.type = "function";
+    call.function.name = "write_file";
+    call.function.arguments = std::format(R"({{"file_path":"{}","content":"{}"}})",
+                                          file.string(), content);
+    core::llm::StreamChunk chunk;
+    chunk.tools = {std::move(call)};
+    chunk.is_final = true;
+    return chunk;
+}
+
+/// A project and a sibling folder outside it, canonical so paths compare
+/// as the tools and the change tracker spell them.
+struct ProjectWithSibling {
+    TempDir root;
+    std::filesystem::path project;
+    std::filesystem::path sibling;
+
+    explicit ProjectWithSibling(std::string_view label)
+        : root(std::filesystem::temp_directory_path()
+               / std::format("filo_{}_{}", label,
+                             std::chrono::steady_clock::now().time_since_epoch().count())) {
+        const auto base = std::filesystem::canonical(root.path());
+        project = base / "project";
+        sibling = base / "sibling";
+        std::filesystem::create_directories(project);
+        std::filesystem::create_directories(sibling);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A folder added while a turn runs reaches the model at its next step",
+          "[agent][workspace]") {
+    ProjectWithSibling dirs("midturn_workspace");
+    std::ofstream(dirs.sibling / "existing.txt") << "kept\n";
+
+    core::tools::ToolManager tool_manager;
+    tool_manager.register_tool(std::make_shared<core::tools::WriteFileTool>());
+    auto provider = std::make_shared<ScriptedProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager,
+        test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+            .primary = dirs.project,
+            .enforce = true,
+            .version = 1,
+        }));
+    agent->set_permission_fn([](std::string_view, std::string_view) { return true; });
+
+    std::atomic<std::size_t> granted{0};
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&,
+                            const auto& callback) {
+        if (index == 0) {
+            // The user adds the folder from the settings while the model answers.
+            granted = agent->grant_workspace_paths({dirs.sibling});
+            callback(write_file_call("call-1", dirs.project / "notes.txt", "notes"));
+        } else if (index == 1) {
+            callback(write_file_call("call-2", dirs.sibling / "made.txt", "made"));
+        } else {
+            callback(core::llm::StreamChunk::make_content("done"));
+            callback(core::llm::StreamChunk::make_final());
+        }
+    };
+    std::mutex published_mutex;
+    std::vector<core::changes::TurnChanges> published;
+    send_and_wait(agent, "Write the notes.",
+                  core::agent::Agent::TurnCallbacks{
+                      .on_turn_changes =
+                          [&](const core::changes::TurnChanges& changes) {
+                              std::lock_guard lock(published_mutex);
+                              published.push_back(changes);
+                          },
+                  });
+    send_and_wait(agent, "Anything else?");
+
+    REQUIRE(granted.load() == 1);
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 4);
+    const auto prompt = [&](std::size_t i) { return requests[i].prompt_plan.render(); };
+
+    // The next step is told, after the tool result it follows; the turn was
+    // neither interrupted nor made to take an extra step.
+    const auto& step = requests[1].messages;
+    REQUIRE(step.size() >= 2);
+    CHECK(step[step.size() - 2].role == "tool");
+    CHECK(is_session_update(step.back()));
+    CHECK_THAT(step.back().content, Catch::Matchers::ContainsSubstring(dirs.sibling.string()));
+    // The running turn keeps the prefix its requests are cached under.
+    CHECK(prompt(1) == prompt(0));
+    CHECK(prompt(0).find(dirs.sibling.string()) == std::string::npos);
+
+    // That step's tools reach the folder, and the turn's summary lists the
+    // file written there, so /changes and /revert cover it.
+    CHECK(std::filesystem::exists(dirs.sibling / "made.txt"));
+    std::lock_guard lock(published_mutex);
+    REQUIRE(published.size() == 1);
+    const auto& files = published[0].files;
+    CHECK(std::ranges::any_of(files, [](const core::changes::FileChange& change) {
+        return std::filesystem::path(change.path).filename() == "made.txt"
+            && change.kind == core::changes::FileChangeKind::Added;
+    }));
+    CHECK_FALSE(std::ranges::any_of(files, [](const core::changes::FileChange& change) {
+        return std::filesystem::path(change.path).filename() == "existing.txt";
+    }));
+
+    // From the next turn the system prompt lists the folder, and the update
+    // is not repeated.
+    CHECK_THAT(prompt(3), Catch::Matchers::ContainsSubstring(dirs.sibling.string()));
+    CHECK(std::ranges::count_if(requests[3].messages, is_session_update) == 1);
+}
+
+TEST_CASE("A folder added between turns is announced before the next prompt",
+          "[agent][workspace]") {
+    ProjectWithSibling dirs("idle_workspace");
+    const auto early = dirs.sibling / "early";
+    const auto late = dirs.sibling / "late";
+    std::filesystem::create_directories(early);
+    std::filesystem::create_directories(late);
+    const auto screenshot = dirs.sibling / "shot.png";
+    std::ofstream(screenshot, std::ios::binary) << "png";
+
+    core::tools::ToolManager tool_manager;
+    auto provider = std::make_shared<ScriptedProvider>();
+    provider->respond = [](std::size_t, const core::llm::ChatRequest&, const auto& callback) {
+        callback(core::llm::StreamChunk::make_content("ok"));
+        callback(core::llm::StreamChunk::make_final());
+    };
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager,
+        test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+            .primary = dirs.project,
+            .enforce = true,
+            .version = 1,
+        }));
+
+    REQUIRE(agent->grant_workspace_paths({early}) == 1);
+    send_and_wait(agent, "first");
+    REQUIRE(agent->grant_workspace_paths({late}) == 1);
+    send_and_wait(agent, "second");
+    REQUIRE(agent->grant_workspace_paths({screenshot}) == 1);
+    send_and_wait(agent, "third");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 3);
+    const auto prompt = [&](std::size_t i) { return requests[i].prompt_plan.render(); };
+
+    // Before the first prompt there is nothing to update: the system prompt
+    // of the first request already describes the folder.
+    CHECK(std::ranges::none_of(requests[0].messages, is_session_update));
+    CHECK_THAT(prompt(0), Catch::Matchers::ContainsSubstring(early.string()));
+
+    // Between turns the update comes right before the prompt, naming only
+    // what changed, and the system prompt is rebuilt while nothing runs.
+    const auto& second = requests[1].messages;
+    const auto update = std::ranges::find_if(second, is_session_update);
+    REQUIRE(update != second.end());
+    REQUIRE(std::next(update) != second.end());
+    CHECK(std::next(update)->content == "second");
+    CHECK_THAT(update->content, Catch::Matchers::ContainsSubstring(late.string()));
+    CHECK(update->content.find(early.string()) == std::string::npos);
+    CHECK_THAT(prompt(1), Catch::Matchers::ContainsSubstring(late.string()));
+
+    // An attached file is not a workspace change: no update, same prefix.
+    CHECK(std::ranges::count_if(requests[2].messages, is_session_update) == 1);
+    CHECK(prompt(2) == prompt(1));
+}
+
+TEST_CASE("A workspace update survives neither a cleared nor a rewound conversation",
+          "[agent][workspace]") {
+    ProjectWithSibling dirs("reset_workspace");
+    core::tools::ToolManager tool_manager;
+    auto provider = std::make_shared<ScriptedProvider>();
+    provider->respond = [](std::size_t, const core::llm::ChatRequest&, const auto& callback) {
+        callback(core::llm::StreamChunk::make_content("ok"));
+        callback(core::llm::StreamChunk::make_final());
+    };
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager,
+        test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+            .primary = dirs.project,
+            .enforce = true,
+            .version = 1,
+        }));
+
+    send_and_wait(agent, "first");
+    SECTION("cleared") {
+        agent->clear_history();
+    }
+    SECTION("rewound") {
+        agent->undo_last();
+    }
+    REQUIRE(agent->grant_workspace_paths({dirs.sibling}) == 1);
+    send_and_wait(agent, "again");
+
+    // The conversation the update would refer to is gone; the system prompt
+    // describes the workspace instead.
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    CHECK(std::ranges::none_of(requests[1].messages, is_session_update));
+    CHECK_THAT(requests[1].prompt_plan.render(),
+               Catch::Matchers::ContainsSubstring(dirs.sibling.string()));
+}
+
+TEST_CASE("A session update names the new mode with its rules",
+          "[agent][session-update]") {
+    using core::agent::AgentMode;
+    using core::agent::render_session_update;
+    using core::agent::SessionSettings;
+    using Catch::Matchers::ContainsSubstring;
+    const SessionSettings build{.workspace = {.primary = "/work/app"}, .mode = AgentMode::Build};
+
+    auto research = build;
+    research.mode = AgentMode::Research;
+    const auto to_research = render_session_update(build, research);
+    CHECK(to_research.starts_with("[Session Update]\n"));
+    CHECK_THAT(to_research, ContainsSubstring("not a new instruction"));
+    CHECK_THAT(to_research, ContainsSubstring(
+        "Mode is now RESEARCH (was BUILD): Inspect and plan without modifying the workspace. "
+        "Do not modify files; the tools that would are no longer offered."));
+    CHECK(to_research.find("workspace is now") == std::string::npos);
+    CHECK_FALSE(to_research.ends_with('\n'));
+
+    CHECK_THAT(render_session_update(research, build),
+               ContainsSubstring("Mode is now BUILD (was RESEARCH): Build software methodically "
+                                 "with normal agent autonomy. You may modify files again."));
+
+    // One message carries every change, the mode first.
+    auto both = research;
+    both.workspace.directories = {"/work/lib"};
+    const auto combined = render_session_update(build, both);
+    const auto mode_at = combined.find("Mode is now RESEARCH");
+    const auto added_at = combined.find("Added to the workspace");
+    REQUIRE(mode_at != std::string::npos);
+    REQUIRE(added_at != std::string::npos);
+    CHECK(mode_at < added_at);
+
+    CHECK(render_session_update(build, build).empty());
+}
+
+TEST_CASE("Switching mode between turns rewrites the system prompt",
+          "[agent][session-update][regression]") {
+    auto provider = std::make_shared<CapturingProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    // Filo's own framing: one framing for every mode, which is what left the
+    // prompt stating the old mode.
+    agent->set_active_model("claude-opus-5-5");
+
+    send_and_wait(agent, "first");
+    agent->set_mode("PLAN");
+    send_and_wait(agent, "second");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    CHECK_THAT(requests[0].prompt_plan.render(),
+               Catch::Matchers::ContainsSubstring("running in BUILD mode"));
+    const auto second = requests[1].prompt_plan.render();
+    CHECK_THAT(second, Catch::Matchers::ContainsSubstring("running in RESEARCH mode"));
+    CHECK(second.find("running in BUILD mode") == std::string::npos);
+    // The history's system message says the same as the plan.
+    REQUIRE_FALSE(requests[1].messages.empty());
+    CHECK(requests[1].messages[0].role == "system");
+    CHECK_THAT(requests[1].messages[0].content,
+               Catch::Matchers::ContainsSubstring("running in RESEARCH mode"));
+}
+
+TEST_CASE("A mode switched while a turn runs reaches the model at its next step",
+          "[agent][session-update]") {
+    core::tools::ToolManager tool_manager;
+    tool_manager.register_tool(std::make_shared<core::tools::WriteFileTool>());
+    tool_manager.register_tool(std::make_shared<NamedNoopTool>("probe"));
+    auto provider = std::make_shared<ScriptedProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    agent->set_active_model("claude-opus-5-5");
+    agent->set_permission_fn([](std::string_view, std::string_view) { return true; });
+
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&,
+                            const auto& callback) {
+        if (index == 0) {
+            // The user presses F2 while the model answers.
+            agent->set_mode("RESEARCH");
+            core::llm::ToolCall call;
+            call.id = "call-probe";
+            call.type = "function";
+            call.function.name = "probe";
+            call.function.arguments = "{}";
+            core::llm::StreamChunk chunk;
+            chunk.tools = {std::move(call)};
+            chunk.is_final = true;
+            callback(chunk);
+            return;
+        }
+        callback(core::llm::StreamChunk::make_content("planned"));
+        callback(core::llm::StreamChunk::make_final());
+    };
+    send_and_wait(agent, "Refactor the parser.");
+    send_and_wait(agent, "And then?");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 3);
+    const auto prompt = [&](std::size_t i) { return requests[i].prompt_plan.render(); };
+
+    // The next step is told, after the tool result, with the new mode's rules,
+    // and is offered the tools that mode allows: the two agree.
+    const auto& step = requests[1].messages;
+    REQUIRE(step.size() >= 2);
+    CHECK(step[step.size() - 2].role == "tool");
+    REQUIRE(is_session_update(step.back()));
+    CHECK_THAT(step.back().content,
+               Catch::Matchers::ContainsSubstring("Mode is now RESEARCH (was BUILD)"));
+    CHECK(offers(requests[0], "write_file"));
+    CHECK_FALSE(offers(requests[1], "write_file"));
+    // The running turn keeps its cached prompt; the next turn states the mode.
+    CHECK(prompt(1) == prompt(0));
+    CHECK_THAT(prompt(2), Catch::Matchers::ContainsSubstring("running in RESEARCH mode"));
+    CHECK(std::ranges::count_if(requests[2].messages, is_session_update) == 1);
+}
+
 TEST_CASE("send_message_to_user_async shows the user a message and the turn goes on",
           "[agent][turn][steering]") {
     auto provider = std::make_shared<ScriptedProvider>();

@@ -426,6 +426,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/DelegatedAgentRunner.cpp
     src/core/agent/HistoryCompactor.cpp
     src/core/agent/PromptCacheGuard.cpp
+    src/core/agent/SessionUpdate.cpp
     src/core/agent/PromptCacheTracker.cpp
     src/core/agent/HistoryCompactionPlanner.cpp
     src/core/agent/SemanticHistoryEditor.cpp
@@ -490,6 +491,7 @@ set(FILO_CORE_SOURCES
     src/core/context/SteeringGuard.cpp
     src/core/context/SteeringLoader.cpp
     src/core/context/WorkingRules.cpp
+    src/core/context/WorkspaceUpdate.cpp
     src/core/code/CodeBlock.cpp
     src/core/code/InteractiveCodeRunner.cpp
     src/core/landrun/LandrunDriverFactory.cpp

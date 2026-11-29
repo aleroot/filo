@@ -428,6 +428,92 @@ TEST_CASE("A workspace of a few thousand files is inventoried whole", "[changes]
     CHECK_FALSE(summary.partial_enumeration);
 }
 
+namespace {
+
+/// What a session reaching only `root` lets a tracker observe.
+TurnChangeTracker::ObservationFilter only_under(const fs::path& root) {
+    return [prefix = root.string() + "/"](const fs::path& path, bool) {
+        return path.lexically_normal().string().starts_with(prefix);
+    };
+}
+
+[[nodiscard]] const FileChange* change_named(const std::vector<FileChange>& files,
+                                             std::string_view name) {
+    const auto found = std::ranges::find_if(files, [&](const FileChange& change) {
+        return fs::path(change.path).filename() == name;
+    });
+    return found == files.end() ? nullptr : &*found;
+}
+
+} // namespace
+
+TEST_CASE("A directory added to the workspace mid-turn is followed from then on",
+          "[changes][workspace]") {
+    TempDir dir;
+    const auto project = dir.path / "project";
+    const auto extra = dir.path / "extra";
+    put(project / "main.txt", "main\n");
+    put(extra / "existing.txt", "one\n");
+    put(extra / "untouched.txt", "same\n");
+    TurnChangeTracker tracker(project);
+    tracker.set_workspace_roots({project});
+    tracker.set_observation_filter(only_under(project));
+
+    // A shell command ran before the user added the folder: the inventory
+    // that baselines shell commands has already been taken.
+    edit(tracker, MutationScope{.unbounded = true, .tool = "run_terminal_command"}, [] {});
+    // A command still running when the folder is added: its pre-inventory
+    // never saw the folder, its post-inventory does.
+    edit(tracker, MutationScope{.unbounded = true, .tool = "exec_command"}, [&] {
+        tracker.widen_scope({project, extra}, only_under(extra));
+        put(extra / "existing.txt", "one\ntwo\n");
+        put(extra / "generated.txt", "new\n");
+    });
+    edit(tracker, scope_of({extra / "named.txt"}), [&] { put(extra / "named.txt", "named\n"); });
+
+    const auto files = files_of(tracker);
+    // What the folder held when it was added is baseline, not a creation.
+    CHECK(change_named(files, "untouched.txt") == nullptr);
+    const auto* existing = change_named(files, "existing.txt");
+    REQUIRE(existing != nullptr);
+    CHECK(existing->kind == FileChangeKind::Modified);
+    CHECK(existing->added == 1);
+    const auto* generated = change_named(files, "generated.txt");
+    REQUIRE(generated != nullptr);
+    CHECK(generated->kind == FileChangeKind::Added);
+    const auto* named = change_named(files, "named.txt");
+    REQUIRE(named != nullptr);
+    CHECK(named->kind == FileChangeKind::Added);
+    CHECK(files.size() == 3);
+}
+
+TEST_CASE("Widening a turn's workspace never stops following what it followed",
+          "[changes][workspace]") {
+    TempDir dir;
+    const auto project = dir.path / "project";
+    const auto other = dir.path / "other";
+    put(project / "main.txt", "main\n");
+    fs::create_directories(other);
+    TurnChangeTracker tracker(project);
+    tracker.set_workspace_roots({project});
+    tracker.set_observation_filter(only_under(project));
+
+    // The new scope alone would not reach the old primary.
+    tracker.widen_scope({other}, only_under(other));
+    edit(tracker, scope_of({project / "main.txt"}), [&] { put(project / "main.txt", "main\nmore\n"); });
+    // Before any inventory, the next one covers the added root.
+    edit(tracker, MutationScope{.unbounded = true, .tool = "run_terminal_command"},
+         [&] { put(other / "made.txt", "x\n"); });
+
+    const auto files = files_of(tracker);
+    const auto* edited = change_named(files, "main.txt");
+    REQUIRE(edited != nullptr);
+    CHECK(edited->kind == FileChangeKind::Modified);
+    const auto* made = change_named(files, "made.txt");
+    REQUIRE(made != nullptr);
+    CHECK(made->kind == FileChangeKind::Added);
+}
+
 TEST_CASE("A workspace past the inventory says its file list may be short", "[changes][inventory]") {
     TempDir dir;
     for (int i = 0; i < 4; ++i) put(dir.path / std::format("f{}.txt", i), "x\n");

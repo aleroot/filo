@@ -4,6 +4,7 @@
 #include "core/context/ContextBuilder.hpp"
 #include "core/context/SessionContext.hpp"
 #include "core/context/SteeringLoader.hpp"
+#include "core/context/WorkspaceUpdate.hpp"
 #include "core/llm/Models.hpp"
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
 #include "core/scm/ScmFactory.hpp"
@@ -393,6 +394,80 @@ TEST_CASE("Project fact updates render only materially changed sections",
     CHECK(tree_update.find("Status:") == std::string::npos);
 
     CHECK(core::context::render_project_facts_update(previous, previous).empty());
+}
+
+TEST_CASE("Workspace changes name only what changed",
+          "[context][workspace-update]") {
+    using core::context::render_workspace_changes;
+    using core::context::WorkspaceScope;
+    using Catch::Matchers::ContainsSubstring;
+    const WorkspaceScope previous{
+        .primary = "/work/app",
+        .directories = {"/work/lib"},
+    };
+
+    SECTION("an added directory") {
+        auto current = previous;
+        current.directories.push_back("/work/docs");
+        const auto update = render_workspace_changes(previous, current);
+        CHECK(update == "Added to the workspace, usable by your tools from now on:\n"
+                        "- /work/docs\n");
+    }
+
+    SECTION("a new primary that was an additional directory") {
+        const WorkspaceScope current{.primary = "/work/lib", .directories = {}};
+        const auto update = render_workspace_changes(previous, current);
+        CHECK_THAT(update, ContainsSubstring(
+            "Primary workspace is now /work/lib (was /work/app). Relative paths resolve against it."));
+        // The promoted root has not left; the former primary has.
+        CHECK_THAT(update, ContainsSubstring("No longer in the workspace:\n- /work/app"));
+        CHECK(update.find("- /work/lib") == std::string::npos);
+        CHECK(update.find("Added") == std::string::npos);
+    }
+
+    SECTION("a new primary that contains the old roots") {
+        // set_primary drops the additional roots nested in the new primary,
+        // which keeps them reachable.
+        const WorkspaceScope current{.primary = "/work", .directories = {}};
+        const auto update = render_workspace_changes(previous, current);
+        CHECK_THAT(update, ContainsSubstring(
+            "Primary workspace is now /work (was /work/app, which stays in the workspace)."));
+        CHECK(update.find("No longer in the workspace") == std::string::npos);
+    }
+
+    SECTION("a removed directory") {
+        const WorkspaceScope current{.primary = "/work/app", .directories = {}};
+        CHECK_THAT(render_workspace_changes(previous, current),
+                   ContainsSubstring("No longer in the workspace:\n- /work/lib"));
+    }
+
+    SECTION("nothing the model is told about") {
+        CHECK(render_workspace_changes(previous, previous).empty());
+        const WorkspaceScope two{.primary = "/work/app", .directories = {"/a", "/b"}};
+        const WorkspaceScope reordered{.primary = "/work/app", .directories = {"/b", "/a"}};
+        CHECK(render_workspace_changes(two, reordered).empty());
+    }
+}
+
+TEST_CASE("The workspace scope leaves attached files out", "[context][workspace-update]") {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path()
+        / std::format("filo_workspace_scope_{}", stamp);
+    std::filesystem::create_directories(root / "lib");
+    std::filesystem::create_directories(root / "app");
+    std::ofstream(root / "shot.png") << "png";
+    const core::workspace::SessionWorkspace workspace(core::workspace::WorkspaceSnapshot{
+        .primary = root / "app",
+        .additional = {root / "lib", root / "shot.png"},
+        .attached_files = {root / "shot.png"},
+        .enforce = true,
+    });
+
+    const auto scope = core::context::workspace_scope(workspace);
+    CHECK(scope.primary == workspace.primary());
+    REQUIRE(scope.directories.size() == 1);
+    CHECK(scope.directories[0].filename() == "lib");
+    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("Git project facts capture status and batch ignored paths",

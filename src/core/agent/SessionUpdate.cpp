@@ -1,0 +1,46 @@
+#include "SessionUpdate.hpp"
+
+#include <algorithm>
+
+namespace core::agent {
+
+namespace {
+
+[[nodiscard]] std::string_view mode_description(AgentMode mode) {
+    const auto found = std::ranges::find(kAgentModes, mode, &AgentModeDescriptor::mode);
+    return found == kAgentModes.end() ? std::string_view{} : found->description;
+}
+
+/// The line naming the new mode, with its rules: the system prompt still
+/// states the old mode's until the next turn.
+[[nodiscard]] std::string render_mode_change(AgentMode told, AgentMode now) {
+    std::string line = std::string("Mode is now ") + std::string(to_string(now)) + " (was "
+        + std::string(to_string(told)) + "): " + std::string(mode_description(now));
+    if (is_read_only_mode(now)) {
+        line += " Do not modify files; the tools that would are no longer offered.";
+    } else if (is_read_only_mode(told)) {
+        line += " You may modify files again.";
+    }
+    return line + "\n";
+}
+
+} // namespace
+
+std::string render_session_update(const SessionSettings& told, const SessionSettings& now) {
+    std::string changes;
+    if (told.mode != now.mode) {
+        changes += render_mode_change(told.mode, now.mode);
+    }
+    changes += core::context::render_workspace_changes(told.workspace, now.workspace);
+    if (changes.empty()) {
+        return {};
+    }
+    changes.pop_back();
+    return "[Session Update]\n"
+           "The user changed this session's settings. This is information, not a new "
+           "instruction: carry on with the current task under these settings. Where they "
+           "differ, they supersede the system prompt.\n"
+        + changes;
+}
+
+} // namespace core::agent
