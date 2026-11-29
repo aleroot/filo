@@ -29,20 +29,17 @@ using core::llm::routing::RouterConfig;
     return smallest;
 }
 
-/// First fast-tier candidate across policy defaults and rules in declaration
-/// order; falls back to the first usable default candidate when nothing is
-/// pinned "fast".
+/// First candidate explicitly pinned "fast", across policy defaults and rules
+/// in declaration order. Only an explicit pin counts: an unpinned candidate
+/// says nothing about cost, and Filo's built-in policy lists providers the
+/// user may not even have an account for.
 [[nodiscard]] const RouteCandidate* fast_tier_candidate(const PolicyDefinition& policy) noexcept {
-    const RouteCandidate* first_default = nullptr;
-    for (const auto& candidate : policy.defaults) {
-        if (!usable(candidate)) continue;
-        if (!first_default) first_default = &candidate;
-        if (candidate.tier == "fast") return &candidate;
-    }
+    for (const auto& candidate : policy.defaults)
+        if (usable(candidate) && candidate.tier == "fast") return &candidate;
     for (const auto& rule : policy.rules)
         for (const auto& candidate : rule.candidates)
             if (usable(candidate) && candidate.tier == "fast") return &candidate;
-    return first_default;
+    return nullptr;
 }
 
 } // namespace

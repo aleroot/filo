@@ -1667,7 +1667,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                         "\n[Error connecting to " + url + ": "
                         + transport_message + "]"));
                 } else if (r.status_code != 200) {
-                    core::logging::error("[HTTP] Error status={}", r.status_code);
+                    core::logging::error("[HTTP] Error status={} url={}", r.status_code, url);
                     callback(StreamChunk::make_error(
                         "\n" + protocol->format_error_message(http_resp)));
                 } else if (!done_signalled) {

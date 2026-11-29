@@ -11,6 +11,8 @@ public:
     ToolDefinition get_definition() const override;
     std::string execute(const std::string& json_args,
                         const core::context::SessionContext& context) override;
+    std::string execute(const std::string& json_args,
+                        const ToolInvocationContext& invocation) override;
 };
 
 } // namespace core::tools

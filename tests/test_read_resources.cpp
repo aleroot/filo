@@ -57,9 +57,14 @@ public:
     std::string response = R"({"answer":"The retry limit is three.","citations":[{"source":1,"first_line":2,"last_line":2}]})";
     bool block = false;
     bool retry = false;
+    std::string fail_with;
     std::atomic<bool> cancelled = false;
     void stream_response(const core::llm::ChatRequest& request, std::function<void(const core::llm::StreamChunk&)> callback) override {
         requests.push_back(request);
+        if (!fail_with.empty()) {
+            callback(core::llm::StreamChunk::make_error(fail_with));
+            return;
+        }
         if (block) while (!cancelled.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (retry) {
             callback(core::llm::StreamChunk::make_content("Abandoned attempt"));
@@ -665,21 +670,27 @@ TEST_CASE("Reader profile fast tier is searched in rules when absent from defaul
     CHECK(selection.model == "gpt-5-mini");
 }
 
-TEST_CASE("Reader profile uses the first default candidate when nothing is pinned fast", "[read][reader-profile]") {
+TEST_CASE("Reader profile never borrows an unpinned routing candidate", "[read][reader-profile]") {
+    // An unpinned candidate says nothing about cost. Borrowing the first
+    // default sent every question to the built-in policy's Grok model, which
+    // failed with HTTP 402 for anyone without xAI credits.
     core::config::AppConfig config;
-    config.router.policies["main"] = {
-        .name = "main",
-        .defaults = {candidate("anthropic", "claude-opus-4", "powerful")},
+    config.router.enabled = true;
+    config.router.default_policy = "smart-code";
+    config.router.policies["smart-code"] = {
+        .name = "smart-code",
+        .defaults = {candidate("grok", "grok-4.6"), candidate("anthropic", "claude-opus-4", "powerful")},
+        .rules = {{.name = "quick", .candidates = {candidate("grok-mini-fast", "grok-3-mini-fast")}}},
     };
-    const auto selection = resolve(config);
-    CHECK(selection.provider == "anthropic");
-    CHECK(selection.model == "claude-opus-4");
+    const auto selection = read::resolve_reader_profile(config);
+    REQUIRE_FALSE(selection.has_value());
+    CHECK_THAT(selection.error(), ContainsSubstring("subagents.reader"));
 }
 
 TEST_CASE("Reader profile selects policies deterministically without a named default", "[read][reader-profile]") {
     core::config::AppConfig config;
-    config.router.policies["zebra"] = {.name = "zebra", .defaults = {candidate("zai", "glm")}};
-    config.router.policies["alpha"] = {.name = "alpha", .defaults = {candidate("ollama", "qwen3")}};
+    config.router.policies["zebra"] = {.name = "zebra", .defaults = {candidate("zai", "glm", "fast")}};
+    config.router.policies["alpha"] = {.name = "alpha", .defaults = {candidate("ollama", "qwen3", "fast")}};
     const auto selection = resolve(config);
     CHECK(selection.provider == "ollama");
 }
@@ -826,4 +837,19 @@ TEST_CASE("Reader excludes retry metadata and abandoned output", "[read][worker]
     CHECK_THAT(output, ContainsSubstring("The retry limit is three."));
     CHECK_THAT(output, !ContainsSubstring("Retrying upstream"));
     CHECK_THAT(output, !ContainsSubstring("Abandoned attempt"));
+}
+
+TEST_CASE("Reader failure names the provider and keeps its reason", "[read][worker][regression]") {
+    // A reader account out of credits used to surface only as a bare
+    // "[HTTP] Error status=402" on stderr and a generic fallback reason.
+    Fixture fixture;
+    fixture.write("retry.cpp", "// retry policy\nconst int limit = 3;\n");
+    auto provider = std::make_shared<RecordingReader>();
+    provider->fail_with = "\n[xAI API Error 402: You have run out of credits.]";
+    ReadTool tool(read::ResourceReader{}, worker_for(provider));
+    const auto output = tool.execute(R"({"path":"retry.cpp","question":"What is the retry limit?"})", fixture.context());
+    const auto reason = field(output, "fallback_reason");
+    CHECK_THAT(reason, ContainsSubstring("local-reader · test-reader"));
+    CHECK_THAT(reason, ContainsSubstring("402: You have run out of credits"));
+    CHECK_THAT(output, ContainsSubstring("const int limit = 3;"));
 }

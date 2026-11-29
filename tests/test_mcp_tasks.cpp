@@ -1078,3 +1078,34 @@ TEST_CASE("MCP task operations use spec-compliant errors for invalid and termina
         sandbox.context);
     REQUIRE(int_at(parse_json(missing_cancel_response), {"error", "code"}) == -32602);
 }
+
+TEST_CASE("delegate_task runs on the calling conversation's provider, not the configured default",
+          "[mcp][tasks][regression]") {
+    // Without the invocation's provider a worker with none of its own ran on
+    // config.default_provider (built-in "grok"), not on the model in use.
+    TaskTestSandbox sandbox("delegate_inherits_conversation");
+    auto& tools = core::tools::ToolManager::get_instance();
+    (void)dispatcher();
+    auto decoy = std::make_shared<RecordingProvider>("decoy answered");
+    core::llm::ProviderManager::get_instance().register_provider("mcp-task-decoy", decoy);
+    load_project_config(sandbox.project_dir, R"({
+        "default_provider":"mcp-task-decoy",
+        "providers":{"mcp-task-decoy":{"api_type":"openai","base_url":"https://example.test/v1","model":"decoy-model"}}
+    })");
+    auto conversation = std::make_shared<RecordingProvider>("conversation answered");
+
+    const auto result = tools.execute_tool("delegate_task",
+        R"({"action":"start","title":"Inherit","instructions":"Say hello.","worker":"general"})",
+        core::tools::ToolInvocationContext{
+            .session_context = sandbox.context,
+            .provider_name = "conversation-provider",
+            .model_name = "conversation-model",
+            .provider = conversation,
+        });
+    INFO(result);
+    CHECK(decoy->requests_snapshot().empty());
+    const auto requests = conversation->requests_snapshot();
+    REQUIRE_FALSE(requests.empty());
+    CHECK(requests.front().model == "conversation-model");
+    CHECK_THAT(result, ContainsSubstring(R"("provider":"conversation-provider")"));
+}

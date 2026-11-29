@@ -404,7 +404,8 @@ TaskService& TaskService::get_instance() {
 
 std::string TaskService::execute(std::string_view json_args,
                                  const core::context::SessionContext& context,
-                                 std::shared_ptr<ExecutionControl> control) {
+                                 std::shared_ptr<ExecutionControl> control,
+                                 const Conversation& conversation) {
     std::string parse_error;
     const auto request = parse_request(json_args, parse_error);
     if (!request.has_value()) {
@@ -493,7 +494,10 @@ std::string TaskService::execute(std::string_view json_args,
         .worker = request->worker.empty() ? std::string_view(item.worker) : std::string_view(request->worker),
         .worker_label = "worker",
         .parent_mode = item.mode,
-        .inherited_model = item.model,
+        .inherited_provider = conversation.provider,
+        .inherited_provider_name = conversation.provider_name,
+        .inherited_model = conversation.provider ? std::string_view(conversation.model) : std::string_view(item.model),
+        .prefer_inherited_provider = conversation.provider != nullptr,
         .provider_override = request->provider.empty() ? std::string_view(item.provider) : std::string_view(request->provider),
         .model_override = request->model.empty() ? std::string_view(item.model) : std::string_view(request->model),
         .max_steps_override = request->max_steps > 0 ? std::optional<int>{request->max_steps}

@@ -621,9 +621,6 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
     if (provider_name.empty() && !request.prefer_inherited_provider) {
         provider_name = config.default_provider;
     }
-    if (provider_name.empty() && !request.prefer_inherited_provider && !config.providers.empty()) {
-        provider_name = config.providers.begin()->first;
-    }
     if (provider_name.empty() && request.prefer_inherited_provider) {
         provider_name = std::string(request.inherited_provider_name);
     }
@@ -656,7 +653,10 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
     std::string model_name = request.model_override.empty()
         ? profile->model_override
         : std::string(request.model_override);
-    if (model_name.empty() && request.prefer_inherited_provider) {
+    // The inherited model belongs to the inherited provider: handing it to a
+    // different provider sends one vendor's model id to another's API.
+    const bool same_provider = provider_name == request.inherited_provider_name;
+    if (model_name.empty() && request.prefer_inherited_provider && same_provider) {
         model_name = std::string(request.inherited_model);
     }
     if (model_name.empty()) {
@@ -666,8 +666,13 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
             }
         }
     }
-    if (model_name.empty()) {
+    if (model_name.empty() && same_provider) {
         model_name = std::string(request.inherited_model);
+    }
+    if (model_name.empty() && !same_provider) {
+        return std::unexpected(std::format(
+            "Provider '{}' has no model for worker '{}'; set subagents.{}.model.",
+            provider_name, profile->name, profile->name));
     }
 
     auto tools = build_tools_for_profile(*profile, request.parent_mode);

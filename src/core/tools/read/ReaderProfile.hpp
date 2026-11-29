@@ -18,9 +18,10 @@ struct ReaderProfileSelection {
 ///
 /// Resolution order:
 ///   1. `subagents.reader` — explicit worker configuration always wins.
-///   2. The active routing policy's fast-tier candidate. A user who pinned
-///      tiers already told Filo which model is cheap, so question answering
-///      works out of the box wherever routing is configured.
+///   2. The active routing policy's candidate explicitly pinned `tier: "fast"`.
+///      A user who pinned tiers already told Filo which model is cheap. An
+///      unpinned candidate is never borrowed: that silently sent every
+///      question to the built-in policy's first provider (Grok).
 ///   3. Otherwise an error explaining both configuration paths.
 [[nodiscard]] std::expected<ReaderProfileSelection, std::string>
 resolve_reader_profile(const core::config::AppConfig& config);

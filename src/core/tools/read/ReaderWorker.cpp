@@ -7,10 +7,12 @@
 #include "../../budget/BudgetTracker.hpp"
 #include "../../session/SessionStats.hpp"
 #include "../../utils/JsonWriter.hpp"
+#include "../../utils/StringUtils.hpp"
 #include <simdjson.h>
 #include <algorithm>
 #include <condition_variable>
 #include <exception>
+#include <format>
 #include <mutex>
 #include <thread>
 
@@ -44,6 +46,7 @@ struct Stream {
     bool failed = false;
     bool terminal = false;
     std::string output;
+    std::string error;
 };
 constexpr std::string_view instructions =
     "You are Filo's bounded evidence reader. Answer only the supplied question using the numbered source lines. "
@@ -109,6 +112,7 @@ std::expected<Answer, std::string> ReaderWorker::answer(
                     stream->output.clear();
                     return;
                 }
+                if (chunk.is_error) stream->error += chunk.content;
                 if (chunk.is_error || !chunk.tools.empty()) stream->failed = true;
                 stream->terminal |= chunk.is_final;
                 if (stream->output.size() + chunk.content.size() > kMaxOutputChars) stream->failed = true;
@@ -149,13 +153,14 @@ std::expected<Answer, std::string> ReaderWorker::answer(
     // yet, and an empty usage records no cost either way.
     core::llm::TokenUsage usage{};
     bool failed = false, terminal = false, estimate_cost = false;
-    std::string output;
+    std::string output, error;
     if (settled) {
         worker.join();
         usage = provider->get_last_usage();
         failed = stream->failed;
         terminal = stream->terminal;
         output = std::move(stream->output);
+        error = std::move(stream->error);
         estimate_cost = provider->should_estimate_cost();
     } else {
         worker.detach();
@@ -179,7 +184,22 @@ std::expected<Answer, std::string> ReaderWorker::answer(
         .billable = estimate_cost,
     });
     if (cancelled) return std::unexpected("Reader cancelled or timed out.");
-    if (failed || !terminal) return std::unexpected("Reader failed to return a complete bounded answer.");
+    if (failed || !terminal) {
+        // Name the provider and keep its reason: a bare "failed" hid a
+        // reader account that had run out of credits for weeks.
+        std::string message = std::format(
+            "Reader ({} · {}) failed to return a complete bounded answer",
+            profile.provider_name, profile.model);
+        if (auto reason = core::utils::str::trim_ascii_copy(error); !reason.empty()) {
+            if (reason.size() > 400) {
+                std::size_t cut = 400;  // back off to a UTF-8 character boundary
+                while (cut > 0 && (static_cast<unsigned char>(reason[cut]) & 0xC0) == 0x80) --cut;
+                reason.resize(cut);
+            }
+            message += ": " + reason;
+        }
+        return std::unexpected(message + ".");
+    }
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
     simdjson::dom::array refs;

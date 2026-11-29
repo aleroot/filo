@@ -1,6 +1,7 @@
 #include "TaskTool.hpp"
 
 #include "../task/TaskService.hpp"
+#include "../llm/LLMProvider.hpp"
 
 namespace core::tools {
 
@@ -27,6 +28,23 @@ ToolDefinition TaskTool::get_definition() const {
 std::string TaskTool::execute(const std::string& json_args,
                               const core::context::SessionContext& context) {
     return core::task::TaskService::get_instance().execute(json_args, context);
+}
+
+std::string TaskTool::execute(const std::string& json_args,
+                              const ToolInvocationContext& invocation) {
+    // Pass the calling conversation through: without it a worker with no
+    // provider of its own ran on config.default_provider, not on the model
+    // the user is talking to. A fork keeps the worker's usage and cancel()
+    // off the conversation's own provider instance.
+    auto provider = invocation.provider;
+    if (provider) {
+        if (auto isolated = provider->fork_for_parallel_request()) provider = std::move(isolated);
+    }
+    return core::task::TaskService::get_instance().execute(
+        json_args, invocation.session_context, {},
+        {.provider = std::move(provider),
+         .provider_name = invocation.provider_name,
+         .model = invocation.model_name});
 }
 
 } // namespace core::tools

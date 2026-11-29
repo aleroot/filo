@@ -7,6 +7,7 @@
 #include "core/commands/SkillCommand.hpp"
 #include "core/config/ConfigManager.hpp"
 #include "core/llm/LLMProvider.hpp"
+#include "core/llm/ProviderManager.hpp"
 #include "core/tools/ActivateSkillTool.hpp"
 #include "core/tools/FileSearchTool.hpp"
 #include "core/tools/Frontmatter.hpp"
@@ -826,4 +827,41 @@ TEST_CASE("Nested delegation stops at the depth limit", "[agent][orchestration]"
          .permission_check = {}});
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring("Delegation depth limit"));
     CHECK(provider->requests().empty());
+}
+
+TEST_CASE("A worker pinned to another provider never borrows the conversation's model",
+          "[agent][orchestration][regression]") {
+    // A profile naming only a provider used to inherit the conversation's
+    // model id, sending e.g. a Claude model name to OpenAI.
+    core::tools::ToolManager tools;
+    core::config::AppConfig config;
+    config.providers["plugin-test-other"].model = "other-default";
+    core::config::SubagentConfig pinned;
+    pinned.provider = "plugin-test-other";
+    config.subagents.emplace("general", std::move(pinned));
+    core::llm::ProviderManager::get_instance().register_provider("plugin-test-other", std::make_shared<RecordingProvider>());
+    core::agent::SubagentOrchestrator orchestrator(tools, &config);
+
+    const auto plan = orchestrator.build_execution_plan({
+        .worker = "general",
+        .inherited_provider = std::make_shared<RecordingProvider>(),
+        .inherited_provider_name = "conversation",
+        .inherited_model = "conversation-model",
+        .prefer_inherited_provider = true,
+    });
+    REQUIRE(plan.has_value());
+    CHECK(plan->provider_name == "plugin-test-other");
+    CHECK(plan->model_name == "other-default");
+
+    config.providers["plugin-test-other"].model.clear();
+    orchestrator.reload_profiles(config);
+    const auto unset = orchestrator.build_execution_plan({
+        .worker = "general",
+        .inherited_provider = std::make_shared<RecordingProvider>(),
+        .inherited_provider_name = "conversation",
+        .inherited_model = "conversation-model",
+        .prefer_inherited_provider = true,
+    });
+    REQUIRE_FALSE(unset.has_value());
+    CHECK_THAT(unset.error(), Catch::Matchers::ContainsSubstring("subagents.general.model"));
 }

@@ -12,6 +12,10 @@ namespace core::agent {
 class Agent;
 }
 
+namespace core::llm {
+class LLMProvider;
+}
+
 namespace core::task {
 
 class TaskService {
@@ -31,10 +35,20 @@ public:
 
     static TaskService& get_instance();
 
+    /// The conversation that called the tool. A worker without its own
+    /// provider runs on this one, as `task` workers do; only a caller with no
+    /// conversation (an MCP client) falls back to the configured default.
+    struct Conversation {
+        std::shared_ptr<core::llm::LLMProvider> provider;
+        std::string provider_name;
+        std::string model;
+    };
+
     [[nodiscard]] std::string execute(
         std::string_view json_args,
         const core::context::SessionContext& context,
-        std::shared_ptr<ExecutionControl> control = {});
+        std::shared_ptr<ExecutionControl> control = {},
+        const Conversation& conversation = {});
 
 private:
     TaskService() = default;
