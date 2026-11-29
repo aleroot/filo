@@ -99,6 +99,8 @@ struct AnthropicSerializationOptions {
     /// because the API requires longer lifetimes to precede shorter ones.
     PromptCacheTtl cache_ttl = PromptCacheTtl::Standard;
     bool image_urls = false;
+    /// Maximum base64 image source length. 0 leaves the size unrestricted.
+    std::size_t max_base64_image_bytes = 0;
     /// Send `ContentPartType::Video` as a Messages `type: "video"` block.
     /// Left off for endpoints that only accept images.
     bool videos = false;

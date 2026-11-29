@@ -372,6 +372,31 @@ TEST_CASE("ClaudeSerializer - remote image URLs are not sent as base64 blocks",
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring("[Attached image unavailable: https://example.com/shot.png]"));
 }
 
+TEST_CASE("ClaudeSerializer enforces the base64 image limit in replayed history",
+          "[claude][serializer][vision]") {
+    constexpr std::size_t limit = 10 * 1024 * 1024;
+    std::size_t encoded_size = limit;
+    SECTION("image at the limit is sent") {}
+    SECTION("image above the limit is replaced with an explanation") {
+        encoded_size += 4;
+    }
+    auto image = ContentPart::make_image_url(
+        "data:image/png;base64," + std::string(encoded_size, 'A'));
+    ChatRequest req;
+    req.model = "claude-opus-5-5";
+    req.messages.push_back(Message{.role = "user", .content_parts = {std::move(image)}});
+    req.messages.push_back(Message{.role = "assistant", .content = "Ready."});
+    req.messages.push_back(Message{.role = "user", .content = "Continue."});
+
+    const auto payload = ClaudeSerializer::serialize(req);
+    require_valid_json(payload);
+    const bool has_image = payload.find(R"("type":"image")") != std::string::npos;
+    const bool has_explanation = payload.find("Attached image omitted") != std::string::npos;
+    CHECK(has_image == (encoded_size == limit));
+    CHECK(has_explanation == (encoded_size > limit));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("Continue."));
+}
+
 TEST_CASE("ClaudeSerializer - image/jpg is sent as image/jpeg",
           "[claude][serializer][vision]") {
     const auto image = make_temp_image_file("filo-claude-image.jpg");

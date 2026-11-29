@@ -577,16 +577,8 @@ namespace {
                 return "[Anthropic API Error 403: Permission denied. Your account may not have access to this model or feature.]";
             case 404:
                 return "[Anthropic API Error 404: Not found. The requested model or endpoint does not exist.]";
-            case 429: {
-                std::string msg = "[Anthropic API Error 429: Rate limit exceeded. ";
-                if (!error.message.empty()) {
-                    msg += "Please wait before retrying. Consider reducing request frequency or context size.";
-                } else {
-                    msg += "Please wait before retrying.";
-                }
-                msg += ']';
-                return msg;
-            }
+            case 429:
+                return "[Anthropic API Error 429: Rate limit exceeded.]";
             case 500:
                 return "[Anthropic API Error 500: Internal server error. This is a temporary issue on Anthropic's side.]";
             case 529:
@@ -765,6 +757,8 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
             claude::first_user_text(req), lineage ? lineage->billing : claude::BillingLineage{});
     }
     options.system_as_text = true;
+    // Messages validates the encoded source length, including base64 expansion.
+    options.max_base64_image_bytes = 10 * 1024 * 1024;
     options.cache_control = true;
     options.cache_ttl = cache_ttl;
     options.tool_schema_dialect = configured_strict_tool_dialect(ToolSchemaWire::Anthropic, req.model);
@@ -1192,13 +1186,20 @@ void ClaudeProtocol::enrich_rate_limit(std::string_view base_url,
 std::string ClaudeProtocol::format_error_message(const HttpResponse& response) const {
     const auto error = error_details(response);
     std::string message;
-    if (response.status_code == 429 && permanent_rate_limit(error)) {
+    const bool spend_limited = response.status_code == 429 && permanent_rate_limit(error);
+    if (spend_limited) {
         message = "[Anthropic API Error 429: Account spend limit reached. Check billing or increase the spend limit before retrying.]";
     } else {
         message = impl_format_error_message(response.status_code, error);
     }
     if (response.status_code != 400 && !error.message.empty()) {
         message += " " + error.message;
+    }
+    if (response.status_code == 429 && !spend_limited) {
+        if (const auto retry_after = find_header_case_insensitive(response.headers, "retry-after");
+            retry_after && !retry_after->empty()) {
+            message += " (Retry-After: " + std::string(*retry_after) + ")";
+        }
     }
     if (!error.request_id.empty()) message += " (request-id: " + error.request_id + ")";
     return message;

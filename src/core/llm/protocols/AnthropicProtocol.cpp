@@ -308,7 +308,12 @@ std::string AnthropicSerializer::serialize(
         const auto media_type = encoded.has_value() && !encoded->is_url_reference()
             ? anthropic_image_media_type(encoded->mime_type)
             : std::nullopt;
-        if (options.image_urls && encoded && encoded->is_url_reference()) {
+        if (media_type && options.max_base64_image_bytes != 0
+            && encoded->base64_data.size() > options.max_base64_image_bytes) {
+            payload += R"({"type":"text","text":"[Attached image omitted: base64 source exceeds the provider limit of )";
+            payload += std::to_string(options.max_base64_image_bytes);
+            payload += R"( bytes. Resize the image and attach it again.]"})";
+        } else if (options.image_urls && encoded && encoded->is_url_reference()) {
             payload += R"({"type":"image","source":{"type":"url","url":")";
             payload += core::utils::escape_json_string(encoded->url);
             payload += R"("}})";
