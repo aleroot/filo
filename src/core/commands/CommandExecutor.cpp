@@ -32,6 +32,7 @@
 #include "core/session/SessionStats.hpp"
 #include "core/utils/Base64.hpp"
 #include "core/utils/PathUtils.hpp"
+#include "core/utils/ShellCommand.hpp"
 #include "GoalExecutor.hpp"
 #include "IssueQueueExecutor.hpp"
 #include "ModelInUseNotice.hpp"
@@ -372,40 +373,17 @@ bool is_valid_provider_token(std::string_view value) {
     return true;
 }
 
-FILE* open_pipe_write(const char* command) {
-#if defined(_WIN32)
-    return _popen(command, "w");
-#else
-    return popen(command, "w");
-#endif
-}
-
-int close_pipe(FILE* pipe) {
-#if defined(_WIN32)
-    return _pclose(pipe);
-#else
-    return pclose(pipe);
-#endif
-}
-
 bool write_text_to_pipe(std::string_view command,
                         std::string_view text,
                         std::string& error) {
     const std::string command_str(command);
-    FILE* pipe = open_pipe_write(command_str.c_str());
-    if (!pipe) {
+    const auto run = core::utils::process::run_shell_command(command, {.input = text});
+    if (!run.started) {
         error = std::format("could not execute `{}`", command_str);
         return false;
     }
-
-    const std::size_t written = std::fwrite(text.data(), sizeof(char), text.size(), pipe);
-    const int status = close_pipe(pipe);
-    if (written != text.size()) {
-        error = std::format("failed writing data to `{}`", command_str);
-        return false;
-    }
-    if (status != 0) {
-        error = std::format("`{}` exited with status {}", command_str, status);
+    if (run.exit_code != 0) {
+        error = std::format("`{}` exited with status {}", command_str, run.exit_code);
         return false;
     }
     return true;

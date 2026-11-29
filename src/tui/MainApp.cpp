@@ -62,6 +62,7 @@
 #include "core/scm/ScmFactory.hpp"
 #include "core/history/PromptHistoryStore.hpp"
 #include "core/utils/PathUtils.hpp"
+#include "core/utils/ShellCommand.hpp"
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/app.hpp>
 #include <ftxui/dom/elements.hpp>
@@ -319,7 +320,7 @@ bool command_exists_in_path(std::string_view command) {
 #else
     const std::string probe =
         "command -v " + shell_single_quote(command) + " >/dev/null 2>&1";
-    return std::system(probe.c_str()) == 0;
+    return core::utils::process::run_shell_command(probe).exit_code == 0;
 #endif
 }
 
@@ -328,20 +329,10 @@ std::optional<std::string> run_command_capture(std::string_view command) {
     (void)command;
     return std::nullopt;
 #else
-    std::array<char, 4096> buffer{};
     std::string output;
-    const std::string command_str(command);
-    FILE* pipe = ::popen(command_str.c_str(), "r");
-    if (pipe == nullptr) {
-        return std::nullopt;
-    }
-
-    while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-        output += buffer.data();
-    }
-
-    const int status = ::pclose(pipe);
-    if (status != 0) {
+    const auto run = core::utils::process::run_shell_command(
+        command, {}, [&](std::string_view chunk) { output.append(chunk); });
+    if (run.exit_code != 0) {
         return std::nullopt;
     }
     return output;
@@ -399,8 +390,7 @@ bool write_clipboard_image_with_command(const std::string& command,
     (void)out_path;
     return false;
 #else
-    const int status = std::system(command.c_str());
-    if (status != 0) {
+    if (core::utils::process::run_shell_command(command).exit_code != 0) {
         remove_file_if_exists(out_path);
         return false;
     }

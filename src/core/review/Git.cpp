@@ -3,59 +3,21 @@
 #include "../landrun/ConfinedCommand.hpp"
 #include "../landrun/LandrunPolicyCompiler.hpp"
 #include "../landrun/LandrunSettings.hpp"
+#include "../utils/ShellCommand.hpp"
 #include "../utils/StringUtils.hpp"
 #include "../workspace/SessionWorkspace.hpp"
 
-#include <array>
-#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <sstream>
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <sys/wait.h>
-#endif
-
 namespace core::review {
 namespace {
 
 using core::utils::str::to_lower_ascii_copy;
 using core::utils::str::trim_ascii_copy;
-
-FILE* open_pipe_read(const char* command) {
-#if defined(_WIN32)
-    return _popen(command, "r");
-#else
-    return popen(command, "r");
-#endif
-}
-
-int close_pipe(FILE* pipe) {
-#if defined(_WIN32)
-    return _pclose(pipe);
-#else
-    return pclose(pipe);
-#endif
-}
-
-int normalize_pipe_exit_status(int status) {
-    if (status == -1) {
-        return -1;
-    }
-#if defined(_WIN32)
-    return status;
-#else
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
-    if (WIFSIGNALED(status)) {
-        return 128 + WTERMSIG(status);
-    }
-    return status;
-#endif
-}
 
 bool run_command_capture(const std::filesystem::path& repository,
                          std::string_view command,
@@ -66,6 +28,12 @@ bool run_command_capture(const std::filesystem::path& repository,
     error.clear();
 
     const std::string command_str(command);
+    // The command names the repository with `git -C`, so the shell starts in
+    // it. A relative repository keeps meaning what it always meant: relative
+    // to the process directory, which is then where the shell starts.
+    std::error_code cwd_error;
+    const std::filesystem::path shell_start = repository.is_absolute()
+        ? repository : std::filesystem::current_path(cwd_error);
     const auto mode = core::landrun::LandrunSettings::instance().mode();
     if (core::landrun::landrun_enabled(mode)) {
         if (repository.empty()) {
@@ -77,7 +45,8 @@ bool run_command_capture(const std::filesystem::path& repository,
             core::workspace::WorkspaceSnapshot{.primary = repository, .enforce = true}};
         const auto policy = core::landrun::LandrunPolicyCompiler::compile(workspace, mode);
         const auto result = core::landrun::run_confined_command(
-            policy, command, [&](std::string_view chunk) { output.append(chunk); });
+            policy, command, [&](std::string_view chunk) { output.append(chunk); },
+            core::landrun::kDefaultConfinedCommandTimeout, shell_start);
         if (exit_code) *exit_code = result.exit_code;
         if (result.exit_code != 0) {
             error = result.error.empty()
@@ -87,20 +56,16 @@ bool run_command_capture(const std::filesystem::path& repository,
         }
         return true;
     }
-    FILE* pipe = open_pipe_read(command_str.c_str());
-    if (!pipe) {
+    const auto run = core::utils::process::run_shell_command(
+        command, {.working_directory = shell_start},
+        [&](std::string_view chunk) { output.append(chunk); });
+    if (!run.started) {
         error = std::format("could not execute `{}`", command_str);
         if (exit_code) *exit_code = -1;
         return false;
     }
 
-    std::array<char, 4096> buffer{};
-    while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-        output += buffer.data();
-    }
-
-    const int status = close_pipe(pipe);
-    const int normalized = normalize_pipe_exit_status(status);
+    const int normalized = run.exit_code;
     if (exit_code) {
         *exit_code = normalized;
     }

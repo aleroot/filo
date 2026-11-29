@@ -463,6 +463,7 @@ set(FILO_CORE_SOURCES
     src/core/utils/ImageHeader.cpp
     src/core/utils/MountTable.cpp
     src/core/utils/ProcessUtils.cpp
+    src/core/utils/ShellCommand.cpp
     src/core/hooks/HookManager.cpp
     src/core/memory/MemoryBackgroundService.cpp
     src/core/memory/MemoryStore.cpp
@@ -986,6 +987,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_patch_export.cpp
     tests/test_conversation_changes.cpp
     tests/test_turn_revert.cpp
+    tests/test_shell_command.cpp
     tests/test_amended_file.cpp
     tests/test_object_store.cpp
     tests/test_diff_comparer.cpp

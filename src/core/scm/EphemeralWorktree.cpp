@@ -1,20 +1,17 @@
 #include "EphemeralWorktree.hpp"
 #include "../landrun/LandrunSettings.hpp"
+#include "../utils/ShellCommand.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <fstream>
 #include <limits>
-#include <memory>
 #include <system_error>
 #include <utility>
 
-#include <sys/wait.h>
 #include <unistd.h>
 
 namespace core::scm {
@@ -30,23 +27,19 @@ struct CommandResult {
 CommandResult run(const std::string &command,
                   std::size_t max_output =
                       std::numeric_limits<std::size_t>::max()) {
-  std::array<char, 4096> buffer{};
   CommandResult result;
   const std::string full = command + " 2>&1";
-  std::unique_ptr<FILE, int (*)(FILE *)> pipe(popen(full.c_str(), "r"), pclose);
-  if (!pipe)
-    return result;
-  while (const auto count =
-             std::fread(buffer.data(), sizeof(char), buffer.size(), pipe.get())) {
-    const std::size_t remaining =
-        max_output - std::min(max_output, result.output.size());
-    const std::size_t kept = std::min(count, remaining);
-    result.output.append(buffer.data(), kept);
-    result.truncated = result.truncated || kept != count;
-  }
-  const int status = pclose(pipe.release());
-  if (status >= 0 && WIFEXITED(status))
-    result.exit_code = WEXITSTATUS(status);
+  // Every command names its repository with `git -C`, so the shell starts in
+  // the temporary directory rather than the process working directory.
+  const auto outcome = core::utils::process::run_shell_command(
+      full, {}, [&](std::string_view chunk) {
+        const std::size_t remaining =
+            max_output - std::min(max_output, result.output.size());
+        const std::size_t kept = std::min(chunk.size(), remaining);
+        result.output.append(chunk.data(), kept);
+        result.truncated = result.truncated || kept != chunk.size();
+      });
+  result.exit_code = outcome.exit_code;
   return result;
 }
 

@@ -2,15 +2,13 @@
 #include "../landrun/ConfinedCommand.hpp"
 #include "../landrun/LandrunPolicyCompiler.hpp"
 #include "../landrun/LandrunSettings.hpp"
+#include "../utils/ShellCommand.hpp"
 #include "../workspace/SessionWorkspace.hpp"
-#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -18,7 +16,6 @@
 #include <unordered_set>
 #include <utility>
 #include <unistd.h>
-#include <sys/wait.h>
 
 namespace core::scm {
 
@@ -35,7 +32,6 @@ CommandResult exec_cmd(
     const std::filesystem::path &root,
     const std::string &cmd,
     std::size_t max_output = std::numeric_limits<std::size_t>::max()) {
-  std::array<char, 128> buffer;
   CommandResult result;
   const auto append = [&](std::string_view chunk) {
     for (const unsigned char byte : chunk) {
@@ -55,23 +51,14 @@ CommandResult exec_cmd(
     const core::workspace::SessionWorkspace workspace{
         core::workspace::WorkspaceSnapshot{.primary = root, .enforce = true}};
     const auto policy = core::landrun::LandrunPolicyCompiler::compile(workspace, mode);
-    const auto confined = core::landrun::run_confined_command(policy, full_cmd, append);
+    const auto confined = core::landrun::run_confined_command(
+        policy, full_cmd, append, core::landrun::kDefaultConfinedCommandTimeout, root);
     result.exit_code = confined.exit_code;
     return result;
   }
-  std::unique_ptr<FILE, int(*)(FILE*)> pipe(popen(full_cmd.c_str(), "r"),
-                                            pclose);
-  if (!pipe)
-    return result;
-  while (const auto count = std::fread(
-             buffer.data(), sizeof(char), buffer.size(), pipe.get())) {
-    append(std::string_view(buffer.data(), count));
-  }
-
-  const int status = pclose(pipe.release());
-  if (status >= 0 && WIFEXITED(status)) {
-    result.exit_code = WEXITSTATUS(status);
-  }
+  const auto run = core::utils::process::run_shell_command(
+      full_cmd, {.working_directory = root}, append);
+  result.exit_code = run.exit_code;
   return result;
 }
 

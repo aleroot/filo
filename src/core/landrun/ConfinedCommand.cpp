@@ -21,7 +21,8 @@ namespace core::landrun {
 ConfinedCommandResult run_confined_command(
     const LandrunPolicy& policy, std::string_view command,
     const std::function<void(std::string_view)>& consume,
-    std::chrono::milliseconds timeout) {
+    std::chrono::milliseconds timeout,
+    const std::filesystem::path& working_directory) {
     if (!policy.confines() || policy.allow_network || !consume || timeout.count() <= 0)
         return {.error = "a network-denying confinement policy and a valid consumer are required"};
 
@@ -65,8 +66,11 @@ ConfinedCommandResult run_confined_command(
             close_pipe();
             return {.error = "could not initialize spawn actions"};
         }
+        const std::string directory = working_directory.string();
         const bool actions_ok =
-            ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0
+            (directory.empty()
+             || ::posix_spawn_file_actions_addchdir(&actions, directory.c_str()) == 0)
+            && ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0
             && ::posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) == 0
             && ::posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) == 0
             && ::posix_spawn_file_actions_addclose(&actions, pipefd[0]) == 0
