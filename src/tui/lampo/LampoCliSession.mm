@@ -48,6 +48,21 @@ constexpr auto kStopCheckSlice = std::chrono::milliseconds(20);
     return [NSPasteboard pasteboardWithName:NSPasteboardName(to_ns(name))];
 }
 
+/// The copy of Lampo to open a session with. A running copy is the one the user
+/// means: Launch Services can resolve the bundle identifier to another
+/// registered copy, which starts, finds the running one and quits with the open
+/// undelivered.
+[[nodiscard]] NSURL* lampo_application() {
+    NSString* identifier = to_ns(kBundleIdentifier);
+    for (NSRunningApplication* running in
+         [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier]) {
+        if (!running.terminated && running.bundleURL != nil) {
+            return running.bundleURL;
+        }
+    }
+    return [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:identifier];
+}
+
 } // namespace
 
 /// Bridges NSWorkspace's asynchronous launch result to the waiting session and
@@ -282,8 +297,7 @@ void CliSession::publish(std::string_view published_state, std::string_view erro
 
 std::expected<void, std::string> CliSession::launch(std::stop_token cancellation) {
     @autoreleasepool {
-        NSURL* application = [[NSWorkspace sharedWorkspace]
-            URLForApplicationWithBundleIdentifier:to_ns(kBundleIdentifier)];
+        NSURL* application = lampo_application();
         if (application == nil) {
             return std::unexpected(
                 "Lampo is not installed. Install Lampo, or choose another option in /settings.");
