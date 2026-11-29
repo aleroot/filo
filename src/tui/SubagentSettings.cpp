@@ -16,21 +16,24 @@ namespace {
         return "Its model also runs /review.";
     }
     if (name == core::tools::read::kReaderProfile) {
-        return "Answers the read tool's questions; it needs a provider and a model.";
+        return "Answers read questions with cited excerpts, so large files stay out of "
+               "the conversation. Pick a cheap, fast model; the conversation's model is "
+               "never used for it.";
     }
     return {};
 }
 
 /// The reader does not fall back to the conversation: unset, it takes a
-/// routing policy's fast model, or question answering is off.
+/// routing candidate pinned "fast", or question answering is off and the
+/// read tool stops offering it.
 [[nodiscard]] std::string describe_reader(const core::config::AppConfig& config) {
     const auto it = config.subagents.find(std::string(core::tools::read::kReaderProfile));
     const bool configured = it != config.subagents.end()
         && !it->second.provider.empty() && !it->second.model.empty();
     const auto resolved = core::tools::read::resolve_reader_profile(config);
-    if (!resolved) return "Off";
+    if (!resolved) return "Off · Enter to choose a model";
     const std::string choice = describe_subagent_choice({resolved->provider, resolved->model});
-    return configured ? choice : choice + " (routing fast model)";
+    return configured ? choice : choice + " (pinned fast in routing)";
 }
 
 } // namespace

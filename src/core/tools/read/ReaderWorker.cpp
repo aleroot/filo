@@ -57,7 +57,14 @@ constexpr std::string_view instructions =
     "The answer must be at most 3000 bytes. You cannot edit, execute code, fetch resources, or delegate.";
 }
 ReaderWorker::ReaderWorker(Resolver resolver, std::chrono::milliseconds timeout)
-    : resolver_(resolver ? std::move(resolver) : configured_profile), timeout_(timeout) {}
+    : injected_(static_cast<bool>(resolver)),
+      resolver_(resolver ? std::move(resolver) : configured_profile), timeout_(timeout) {}
+
+bool ReaderWorker::available() const {
+    // An injected resolver is its own configuration (tests, embedders).
+    if (injected_) return true;
+    return resolve_reader_profile(core::config::ConfigManager::get_instance().get_config()).has_value();
+}
 
 std::expected<Answer, std::string> ReaderWorker::answer(
     std::span<const Resource> resources, std::string_view question,

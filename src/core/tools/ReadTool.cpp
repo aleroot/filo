@@ -66,11 +66,18 @@ std::optional<std::string> read_image(const read::Options& options,
 }
 }
 ToolDefinition ReadTool::get_definition() const {
+    // `question` is offered only while a reader model is configured: an
+    // advertised option that always falls back costs a round trip per call.
+    const bool reader = worker_.available();
     return {
         .name = std::string(names::kRead),
         .title = "Read",
-        .description = "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views; question answers via a reader model with validated citations. Recover evidence with exact, line ranges and select.",
-        .input_schema = R"({"type":"object","properties":{"path":{"description":"A non-empty local path, HTTP(S) URL, or result:// reference.","oneOf":[{"type":"string","minLength":1,"maxLength":1024},{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":8}]},"view":{"type":"string","enum":["exact","auto","outline"]},"question":{"type":"string","maxLength":8192},"offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":10000},"select":{"type":"object","minProperties":1,"maxProperties":1,"properties":{"cell":{"type":"string"}},"additionalProperties":false},"expected_digest":{"type":"string"}},"required":["path"],"additionalProperties":false})",
+        .description = reader
+            ? "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views; question answers via a reader model with validated citations. Recover evidence with exact, line ranges and select."
+            : "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views. Recover evidence with exact, line ranges and select.",
+        .input_schema = std::string(R"({"type":"object","properties":{"path":{"description":"A non-empty local path, HTTP(S) URL, or result:// reference.","oneOf":[{"type":"string","minLength":1,"maxLength":1024},{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":8}]},"view":{"type":"string","enum":["exact","auto","outline"]},)")
+            + (reader ? R"("question":{"type":"string","maxLength":8192},)" : "")
+            + R"("offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":10000},"select":{"type":"object","minProperties":1,"maxProperties":1,"properties":{"cell":{"type":"string"}},"additionalProperties":false},"expected_digest":{"type":"string"}},"required":["path"],"additionalProperties":false})",
         .annotations = {
             .read_only_hint = true,
             .idempotent_hint = true,
@@ -198,7 +205,7 @@ std::string ReadTool::execute(const std::string& args, const ToolInvocationConte
             " Locations refer to decoded text. Digests cover bounded snapshots, not unread bytes.";
         // Suggest the delegation path only when this read actually truncated:
         // normal reads keep the hint at zero additional tokens.
-        if (!answer && omitted)
+        if (!answer && omitted && worker_.available())
             recovery += " For synthesis across large sources, pass question to get a validated, cited answer without slicing.";
         writer.comma().kv_str("recovery", recovery);
     }

@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include "core/tools/ReadTool.hpp"
+#include "core/config/ConfigManager.hpp"
+#include "TestEnvironment.hpp"
 #include "core/tools/ToolSchema.hpp"
 #include "core/tools/read/ReaderProfile.hpp"
 #include "core/tools/read/ReadTypes.hpp"
@@ -852,4 +854,39 @@ TEST_CASE("Reader failure names the provider and keeps its reason", "[read][work
     CHECK_THAT(reason, ContainsSubstring("local-reader · test-reader"));
     CHECK_THAT(reason, ContainsSubstring("402: You have run out of credits"));
     CHECK_THAT(output, ContainsSubstring("const int limit = 3;"));
+}
+
+TEST_CASE("read offers question only while a reader model is configured", "[read][reader-profile][regression]") {
+    // An advertised question with no reader always fell back to an outline:
+    // about forty wasted round trips a month in real sessions.
+    Fixture fixture;
+    const auto project = fixture.root / "project";
+    std::filesystem::create_directories(project / ".filo");
+    auto& config = core::config::ConfigManager::get_instance();
+    const auto load = [&](std::string_view json) {
+        std::ofstream(project / ".filo" / "config.json") << json;
+        config.load(project);
+    };
+    {
+        test_support::ScopedEnvVar xdg_config("XDG_CONFIG_HOME", (fixture.root / "xdg-config").string());
+        test_support::ScopedEnvVar xdg_data("XDG_DATA_HOME", (fixture.root / "xdg-data").string());
+        ReadTool tool;
+
+        load(R"({"subagents":{"reader":{"provider":"openai","model":"gpt-6-luna"}}})");
+        auto definition = tool.get_definition();
+        CHECK_THAT(definition.input_schema, ContainsSubstring("\"question\""));
+        CHECK_THAT(definition.description, ContainsSubstring("question"));
+
+        load("{}");
+        definition = tool.get_definition();
+        CHECK_THAT(definition.input_schema, !ContainsSubstring("question"));
+        CHECK_THAT(definition.description, !ContainsSubstring("question"));
+        simdjson::dom::parser parser;
+        CHECK(parser.parse(definition.input_schema).error() == simdjson::SUCCESS);
+        // Without the option, a stray question is an unknown argument, not a
+        // silent fallback.
+        CHECK_FALSE(core::tools::schema::validate_arguments(
+            definition, R"({"path":"a.txt","question":"why?"})").has_value());
+    }
+    config.load();
 }

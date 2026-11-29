@@ -210,9 +210,9 @@ public:
     /**
      * @brief Returns the tool's schema and metadata.
      *
-     * Called once at startup by @c McpDispatcher::register_tools() to populate
-     * the @c ToolManager.  The result is cached; this method is not called
-     * again during normal operation.
+     * Read on every request that lists tools (ToolManager::get_all_tools),
+     * so a definition may follow configuration, e.g. `read` offers
+     * `question` only while a reader model is set. Keep it cheap.
      *
      * @return A @c ToolDefinition describing the tool's name, description,
      *         parameters, and behavioral annotations.

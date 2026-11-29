@@ -30,10 +30,14 @@ class ReaderWorker {
 public:
     using Resolver = std::function<std::expected<WorkerProfile, std::string>()>;
     explicit ReaderWorker(Resolver resolver = {}, std::chrono::milliseconds timeout = std::chrono::seconds(45));
+    /// Whether a reader model is configured, so `read` may offer `question`.
+    /// Cheap: it resolves the configured profile but creates no provider.
+    [[nodiscard]] bool available() const;
     [[nodiscard]] std::expected<Answer, std::string> answer(
         std::span<const Resource> resources, std::string_view question,
         const ToolInvocationContext& invocation) const;
 private:
+    bool injected_ = false;
     Resolver resolver_;
     std::chrono::milliseconds timeout_;
 };

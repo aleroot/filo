@@ -240,8 +240,8 @@ TEST_CASE("The Agents page lists built-ins first and marks what the scope sets",
     CHECK_FALSE(rows[1].inherited);
     CHECK(rows[2].value == "gpt-6.1-terra");
     CHECK_THAT(rows[2].description, ContainsSubstring("/review"));
-    CHECK_THAT(rows[3].description, ContainsSubstring("read tool"));
-    CHECK(rows[3].value == "Off");
+    CHECK_THAT(rows[3].description, ContainsSubstring("read questions"));
+    CHECK(rows[3].value == "Off · Enter to choose a model");
     CHECK(tui::describe_subagent_choice({"openai", ""}) == "openai · its default model");
 }
 

@@ -222,8 +222,14 @@ TEST_CASE("a payload shaped by the strict schema still validates",
           "[tools][strict]") {
     // Under the OpenAI projection a model cannot omit an unused optional; it
     // sends null instead. Those nulls must reduce to omission at every depth,
-    // or strict mode would trade a shape error for a type error.
-    const core::tools::ReadTool read;
+    // or strict mode would trade a shape error for a type error. The reader
+    // is injected so `question` is advertised whatever the config says.
+    const core::tools::ReadTool read(
+        core::tools::read::ResourceReader{},
+        core::tools::read::ReaderWorker(
+            []() -> std::expected<core::tools::read::WorkerProfile, std::string> {
+                return std::unexpected("not called");
+            }));
     const auto normalized = core::tools::schema::normalize_arguments(
         read.get_definition(),
         R"({"path":"a.cpp","view":null,"question":null,"offset_line":null,)"
