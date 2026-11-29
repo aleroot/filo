@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <system_error>
+#include <utility>
 
 namespace tui {
 namespace {
@@ -54,6 +56,7 @@ void load_document(DocumentTab& tab) {
     tab.size = state.size;
     tab.content.clear();
     tab.problem.clear();
+    tab.image.reset();
     tab.truncated = false;
     tab.selected_link.reset();
     ++tab.generation;
@@ -73,7 +76,25 @@ void load_document(DocumentTab& tab) {
     in.read(bytes.data(), static_cast<std::streamsize>(keep));
     bytes.resize(static_cast<std::size_t>(std::max<std::streamsize>(in.gcount(), 0)));
     if (looks_binary(bytes)) {
-        tab.problem = "This is a binary file.";
+        if (!looks_like_document_image(bytes)) {
+            tab.problem = "This is a binary file.";
+            return;
+        }
+        if (state.size > kMaxDocumentImageBytes) {
+            tab.problem = "This picture is too large to show.";
+            return;
+        }
+        // A picture is shown whole: read the rest of it.
+        const auto start = bytes.size();
+        bytes.resize(static_cast<std::size_t>(state.size));
+        in.read(bytes.data() + start, static_cast<std::streamsize>(bytes.size() - start));
+        bytes.resize(start + static_cast<std::size_t>(std::max<std::streamsize>(in.gcount(), 0)));
+        auto image = decode_document_image(bytes);
+        if (!image) {
+            tab.problem = "This picture cannot be shown.";
+            return;
+        }
+        tab.image = std::make_shared<const DocumentImage>(std::move(*image));
         return;
     }
     tab.truncated = state.size > DocumentReader::kMaxBytes;

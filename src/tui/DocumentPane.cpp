@@ -276,6 +276,17 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
         state.metrics = {};
         return vbox({text(""), text("  " + tab.problem) | color(ColorTextSecondary)}) | flex;
     }
+    if (tab.image) {
+        state.metrics = {};
+        const auto& image = *tab.image;
+        return vbox({
+                   text(std::format("  {} · {}×{}", image.kind, image.source_width,
+                                    image.source_height))
+                       | color(ColorTextMuted),
+                   render_document_image(tab.image) | flex,
+               })
+            | flex;
+    }
     // A Markdown document is parsed once per version and selection, not once
     // per frame. Its link boxes belong to that tree, so they are cleared only
     // when the tree is rebuilt.

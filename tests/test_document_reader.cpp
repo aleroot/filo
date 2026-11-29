@@ -10,18 +10,24 @@
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/screen/screen.hpp>
 
+#include <zlib.h>
+
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <random>
 #include <unistd.h>
 #include <tuple>
 #include <unordered_map>
 #include <string>
 #include <thread>
+#include <vector>
 
 using Catch::Matchers::ContainsSubstring;
 using tui::DocumentTarget;
@@ -478,4 +484,201 @@ TEST_CASE("A tab opened in the background leaves the selected one in front",
     reader.open({dir.write("b.txt", "b"), 1}, /*select=*/false);
     CHECK(reader.selected()->path == dir.path() / "a.txt");
     CHECK(reader.tabs().back().marked_line == 1);
+}
+
+namespace {
+
+/// A 24-bit BMP of @p rows (top row first) of 0xRRGGBB pixels.
+[[nodiscard]] std::string bmp(const std::vector<std::vector<std::uint32_t>>& rows) {
+    const auto height = static_cast<std::uint32_t>(rows.size());
+    const auto width = static_cast<std::uint32_t>(rows.front().size());
+    const std::uint32_t stride = (width * 3 + 3) / 4 * 4;
+    std::string out;
+    const auto u16 = [&](std::uint32_t v) { out += static_cast<char>(v & 0xff); out += static_cast<char>((v >> 8) & 0xff); };
+    const auto u32 = [&](std::uint32_t v) { u16(v & 0xffff); u16(v >> 16); };
+    out += "BM";
+    u32(54 + stride * height); u32(0); u32(54);
+    u32(40); u32(width); u32(height); u16(1); u16(24); u32(0); u32(stride * height);
+    u32(2835); u32(2835); u32(0); u32(0);
+    for (auto row = rows.rbegin(); row != rows.rend(); ++row) {  // Stored bottom up.
+        std::uint32_t written = 0;
+        for (const auto rgb : *row) {
+            out += static_cast<char>(rgb & 0xff);
+            out += static_cast<char>((rgb >> 8) & 0xff);
+            out += static_cast<char>((rgb >> 16) & 0xff);
+            written += 3;
+        }
+        out.append(stride - written, '\0');
+    }
+    return out;
+}
+
+/// A PNG of @p width × @p height, @p color type at @p depth, whose scanlines
+/// (filter byte first, every pass in order) are @p scanlines.
+[[nodiscard]] std::string png(std::uint32_t width, std::uint32_t height, int depth, int color,
+                              const std::string& scanlines, bool interlaced = false,
+                              const std::string& palette = {},
+                              const std::string& transparency = {}) {
+    std::string out = "\x89PNG\r\n\x1a\n";
+    const auto be32 = [](std::string& s, std::uint32_t v) {
+        for (int shift = 24; shift >= 0; shift -= 8) s += static_cast<char>((v >> shift) & 0xff);
+    };
+    const auto chunk = [&](std::string_view type, const std::string& data) {
+        be32(out, static_cast<std::uint32_t>(data.size()));
+        out += type;
+        out += data;
+        be32(out, 0);  // The reader does not check CRCs.
+    };
+    std::string header;
+    be32(header, width);
+    be32(header, height);
+    header += {static_cast<char>(depth), static_cast<char>(color), 0, 0,
+               static_cast<char>(interlaced ? 1 : 0)};
+    chunk("IHDR", header);
+    if (!palette.empty()) chunk("PLTE", palette);
+    if (!transparency.empty()) chunk("tRNS", transparency);
+    uLongf size = compressBound(static_cast<uLong>(scanlines.size()));
+    std::string compressed(size, '\0');
+    compress(reinterpret_cast<Bytef*>(compressed.data()), &size,
+             reinterpret_cast<const Bytef*>(scanlines.data()), static_cast<uLong>(scanlines.size()));
+    compressed.resize(size);
+    // Split in two: a picture's data may span several chunks.
+    chunk("IDAT", compressed.substr(0, compressed.size() / 2));
+    chunk("IDAT", compressed.substr(compressed.size() / 2));
+    chunk("IEND", {});
+    return out;
+}
+
+/// The kept pixel at @p x, @p y as {r, g, b, a} (premultiplied).
+[[nodiscard]] std::vector<int> pixel(const tui::DocumentImage& image, int x, int y) {
+    const auto* p = image.rgba.data() + (static_cast<std::size_t>(y) * image.width + x) * 4;
+    return {p[0], p[1], p[2], p[3]};
+}
+
+[[nodiscard]] std::string bytes(std::initializer_list<int> values) {
+    std::string out;
+    for (const int v : values) out += static_cast<char>(v);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("PNG rows are unfiltered with every filter", "[document][image]") {
+    // RGB 8-bit, 2×5: row 0 None, then Sub, Up, Average, Paeth, each
+    // encoding the same two pixels {10,20,30} {40,60,80}.
+    std::string rows = bytes({0, 10, 20, 30, 40, 60, 80});
+    rows += bytes({1, 10, 20, 30, 30, 40, 50});        // Sub: minus the pixel left.
+    rows += bytes({2, 0, 0, 0, 0, 0, 0});              // Up: same as above.
+    rows += bytes({3, 5, 10, 15, 15, 20, 25});         // Average of left and up.
+    rows += bytes({4, 0, 0, 0, 0, 0, 0});              // Paeth picks up.
+    const auto image = tui::decode_document_image(png(2, 5, 8, 2, rows));
+    REQUIRE(image.has_value());
+    CHECK(image->kind == "PNG");
+    for (int y = 0; y < 5; ++y) {
+        CHECK(pixel(*image, 0, y) == std::vector<int>{10, 20, 30, 255});
+        CHECK(pixel(*image, 1, y) == std::vector<int>{40, 60, 80, 255});
+    }
+}
+
+TEST_CASE("PNG palettes, transparency, bit depths and interlacing", "[document][image]") {
+    SECTION("2-bit palette with a transparent entry") {
+        const auto image = tui::decode_document_image(
+            png(4, 1, 2, 3, bytes({0, 0b00'01'10'01}), false,
+                bytes({255, 0, 0, 0, 255, 0, 0, 0, 255}), bytes({255, 0})));
+        REQUIRE(image.has_value());
+        CHECK(pixel(*image, 0, 0) == std::vector<int>{255, 0, 0, 255});
+        CHECK(pixel(*image, 1, 0) == std::vector<int>{0, 0, 0, 0});  // Clear, premultiplied.
+        CHECK(pixel(*image, 2, 0) == std::vector<int>{0, 0, 255, 255});
+    }
+    SECTION("16-bit grey keeps the high byte; the keyed grey is clear") {
+        const auto image = tui::decode_document_image(
+            png(2, 1, 16, 0, bytes({0, 0x12, 0x34, 0xab, 0xcd}), false, {}, bytes({0x12, 0x34})));
+        REQUIRE(image.has_value());
+        CHECK(pixel(*image, 0, 0)[3] == 0);
+        CHECK(pixel(*image, 1, 0) == std::vector<int>{0xab, 0xab, 0xab, 255});
+    }
+    SECTION("1-bit grey scales to black and white") {
+        const auto image = tui::decode_document_image(png(3, 1, 1, 0, bytes({0, 0b101'00000})));
+        REQUIRE(image.has_value());
+        CHECK(pixel(*image, 0, 0) == std::vector<int>{255, 255, 255, 255});
+        CHECK(pixel(*image, 1, 0) == std::vector<int>{0, 0, 0, 255});
+    }
+    SECTION("Adam7: a 2×2 grey picture in passes 1, 6 and 7") {
+        // Pass 1 holds (0,0); pass 6 holds (1,0); pass 7 holds row 1.
+        const auto image = tui::decode_document_image(
+            png(2, 2, 8, 0, bytes({0, 10, 0, 20, 0, 30, 40}), true));
+        REQUIRE(image.has_value());
+        CHECK(pixel(*image, 0, 0)[0] == 10);
+        CHECK(pixel(*image, 1, 0)[0] == 20);
+        CHECK(pixel(*image, 0, 1)[0] == 30);
+        CHECK(pixel(*image, 1, 1)[0] == 40);
+    }
+}
+
+TEST_CASE("Damaged or unsupported pictures are refused", "[document][image]") {
+    const auto good = png(2, 1, 8, 6, bytes({0, 1, 2, 3, 255, 4, 5, 6, 255}));
+    REQUIRE(tui::decode_document_image(good).has_value());
+    CHECK_FALSE(tui::decode_document_image(good.substr(0, good.size() - 20)).has_value());
+    // Rows short of what the header promises.
+    CHECK_FALSE(tui::decode_document_image(png(2, 2, 8, 6, bytes({0, 1, 2, 3, 4}))).has_value());
+    // An unknown filter.
+    CHECK_FALSE(tui::decode_document_image(png(1, 1, 8, 0, bytes({9, 1}))).has_value());
+    // A header claiming far more pixels than its data could hold.
+    CHECK_FALSE(tui::decode_document_image(png(8000, 8000, 16, 6, bytes({0}))).has_value());
+    // JPEG is not decoded: it reads as any binary file.
+    CHECK_FALSE(tui::looks_like_document_image("\xff\xd8\xff\xe0"));
+}
+
+TEST_CASE("A picture opens as a picture, a binary file as a notice", "[document][image]") {
+    TempDir dir;
+    tui::DocumentReader reader;
+    reader.open({dir.write("shot.png", bmp({{0xff0000, 0x00ff00}, {0x0000ff, 0xffffff}}))});
+    const auto* tab = reader.selected();
+    REQUIRE(tab != nullptr);
+    CHECK(tab->problem.empty());
+    REQUIRE(tab->image != nullptr);
+    CHECK(tab->image->kind == "BMP");
+    CHECK(tab->image->source_width == 2);
+    CHECK(tab->image->source_height == 2);
+
+    reader.open({dir.write("blob.bin", std::string("\x01\x00\x02", 3))});
+    CHECK(reader.selected()->image == nullptr);
+    CHECK(reader.selected()->problem == "This is a binary file.");
+
+    reader.open({dir.write("broken.png", std::string("\x89PNG\r\n\x1a\n\0\0\0\0", 12))});
+    CHECK(reader.selected()->image == nullptr);
+    CHECK(reader.selected()->problem == "This picture cannot be shown.");
+}
+
+TEST_CASE("A picture is drawn two pixels a cell, centred and never enlarged", "[document][image]") {
+    const auto decoded =
+        tui::decode_document_image(bmp({{0xff0000, 0x00ff00}, {0x0000ff, 0xffffff}}));
+    REQUIRE(decoded.has_value());
+    auto element = tui::render_document_image(std::make_shared<const tui::DocumentImage>(*decoded));
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(6), ftxui::Dimension::Fixed(3));
+    ftxui::Render(screen, element);
+
+    using ftxui::Color;
+    CHECK(screen.PixelAt(2, 0).character == "▀");
+    CHECK(screen.PixelAt(2, 0).foreground_color == Color::RGB(255, 0, 0));
+    CHECK(screen.PixelAt(2, 0).background_color == Color::RGB(0, 0, 255));
+    CHECK(screen.PixelAt(3, 0).foreground_color == Color::RGB(0, 255, 0));
+    CHECK(screen.PixelAt(3, 0).background_color == Color::RGB(255, 255, 255));
+    CHECK(screen.PixelAt(1, 0).character != "▀");
+    CHECK(screen.PixelAt(2, 1).character != "▀");
+}
+
+TEST_CASE("A large picture is reduced to fit, averaging what it drops", "[document][image]") {
+    std::vector<std::vector<std::uint32_t>> rows(4, std::vector<std::uint32_t>(8));
+    for (auto& row : rows) {
+        for (std::size_t x = 0; x < row.size(); ++x) row[x] = x % 2 == 0 ? 0xffffff : 0x000000;
+    }
+    const auto decoded = tui::decode_document_image(bmp(rows));
+    REQUIRE(decoded.has_value());
+    auto element = tui::render_document_image(std::make_shared<const tui::DocumentImage>(*decoded));
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(4), ftxui::Dimension::Fixed(1));
+    ftxui::Render(screen, element);
+    // 8×4 into 4 columns × 2 half rows: each kept pixel is one white and one black.
+    CHECK(screen.PixelAt(0, 0).foreground_color == ftxui::Color::RGB(128, 128, 128));
+    CHECK(screen.PixelAt(3, 0).background_color == ftxui::Color::RGB(128, 128, 128));
 }

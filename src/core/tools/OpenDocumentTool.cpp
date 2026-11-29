@@ -62,9 +62,9 @@ ToolDefinition OpenDocumentTool::get_definition() const {
         .description =
             "Show a file to the user in Filo's document pane, beside the conversation, "
             "optionally scrolled to a line. Use it when the user should look at a file "
-            "itself: a plan, report or document you wrote, or the code an answer is "
-            "about. It returns no content; use read to see a file. It never takes the "
-            "keyboard from the user.",
+            "itself: a plan, report or document you wrote, the code an answer is "
+            "about, or a PNG picture, which the pane draws. It returns "
+            "no content; use read to see a file. It never takes the keyboard from the user.",
         .parameters = {
             {"path", "string", "File path, absolute or relative to the workspace.", true},
             {

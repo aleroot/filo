@@ -251,6 +251,7 @@ set(FILO_CORE_SOURCES
     src/tui/MarkdownRenderer.cpp
     src/tui/DocumentLink.cpp
     src/tui/DocumentView.cpp
+    src/tui/DocumentImage.cpp
     src/tui/DocumentReader.cpp
     src/tui/DocumentPane.cpp
     src/tui/MainApp.cpp

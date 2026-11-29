@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DocumentImage.hpp"
 #include "DocumentLink.hpp"
 #include "DocumentView.hpp"
 
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,6 +24,8 @@ struct DocumentTab {
     std::string content;
     /// Why the file is not shown ("not found", "binary"), or empty.
     std::string problem;
+    /// The picture the file holds, shown instead of @c content.
+    std::shared_ptr<const DocumentImage> image;
     /// The file is longer than the reader keeps; @c content is its start.
     bool truncated = false;
 
