@@ -263,8 +263,12 @@ std::string_view stainless_arch() noexcept {
 #endif
 }
 
+std::string user_agent() {
+    return std::format("claude-cli/{} (external, cli)", claude_code_version());
+}
+
 void apply_client_headers(cpr::Header& headers) {
-    headers["User-Agent"] = std::string(kUserAgent);
+    headers["User-Agent"] = user_agent();
     headers["anthropic-dangerous-direct-browser-access"] = "true";
     headers["x-app"] = "cli";
     headers["x-stainless-arch"] = std::string(stainless_arch());
@@ -321,6 +325,11 @@ std::string_view device_id() {
 std::string metadata_user_id(std::string_view account_uuid, std::string_view session_id) {
     return std::format(R"({{"device_id":"{}","account_uuid":"{}","session_id":"{}"}})",
                        device_id(), account_uuid, session_id);
+}
+
+bool is_first_party_url(std::string_view url) {
+    const auto parts = split_url(url);
+    return parts && parts->host == kGzipHost && core::utils::ascii::istarts_with(url, "https://");
 }
 
 bool should_gzip_body(std::string_view url, std::string_view body) {

@@ -99,6 +99,8 @@ ModelInfo merge_model_metadata(ModelInfo baseline, ModelInfo discovered) {
         baseline.wire.between_tools_thinking || discovered.wire.between_tools_thinking;
 
     baseline.wire.disabled_thinking = baseline.wire.disabled_thinking || discovered.wire.disabled_thinking;
+    baseline.wire.server_side_fallback =
+        baseline.wire.server_side_fallback || discovered.wire.server_side_fallback;
 
     // wire_protocol describes the endpoint that served this row, not the model.
     // Copying it onto the curated card would publish one deployment's wire

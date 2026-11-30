@@ -123,7 +123,7 @@ TEST_CASE("A loop with no break trips as a run-on", "[loop-guard]") {
         // A cut at the unit limit can split one word in two.
         CHECK(trip->units.size() >= 6);
         CHECK(trip->units.size() <= 8);
-        CHECK(std::ranges::find(trip->units, "writing") != trip->units.end());
+        CHECK(std::ranges::find(trip->units, std::string{"writing"}) != trip->units.end());
     }
 }
 

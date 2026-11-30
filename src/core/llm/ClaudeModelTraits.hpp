@@ -64,10 +64,20 @@ inline constexpr ModelWireConstraints kWireAdaptive = {
     .reasoning_text_hidden = true,
     .fixed_sampling = true,
 };
+// The models Anthropic lists for server-side fallback
+// (platform.claude.com/docs/en/build-with-claude/fallback-credit): Fable 5.2,
+// Mythos 5.2, Fable 5.1, Mythos 5.1, Fable 5, Opus 5.5, Opus 5, Sonnet 5.5.
+// Haiku 5.5 has none.
+inline constexpr ModelWireConstraints kWireAdaptiveFallback = {
+    .reasoning_text_hidden = true,
+    .fixed_sampling = true,
+    .server_side_fallback = true,
+};
 inline constexpr ModelWireConstraints kWireNoForcedTools = {
     .reasoning_text_hidden = true,
     .fixed_sampling = true,
     .forced_tool_choice_rejected = true,
+    .server_side_fallback = true,
 };
 inline constexpr ModelWireConstraints kWireBoundThinking = {
     .thinking_always_on = true,
@@ -75,6 +85,7 @@ inline constexpr ModelWireConstraints kWireBoundThinking = {
     .reasoning_bound_to_prefix = true,
     .fixed_sampling = true,
     .forced_tool_choice_rejected = true,
+    .server_side_fallback = true,
 };
 
 inline constexpr ModelWireConstraints kWireHaiku55 = {
@@ -89,6 +100,7 @@ inline constexpr ModelWireConstraints kWireSonnet55 = {
     .fixed_sampling = true,
     .forced_tool_choice_rejected = true,
     .between_tools_thinking = true,
+    .server_side_fallback = true,
 };
 
 inline constexpr ReasoningCapabilities kEffortMax =
@@ -105,7 +117,7 @@ inline constexpr std::array<ModelPolicy, 16>
         {"mythos-5-2", kEffortMaxXHigh, false, false, kWireBoundThinking},
         {"fable-5-1", kEffortMaxXHigh, false, false, kWireBoundThinking},
         {"mythos-5-1", kEffortMaxXHigh, false, false, kWireNoForcedTools},
-        {"fable-5", kEffortMaxXHigh, false, false, kWireAdaptive},
+        {"fable-5", kEffortMaxXHigh, false, false, kWireAdaptiveFallback},
         {"mythos-5", kEffortMaxXHigh, false, false, kWireAdaptive},
         {"opus-5-5", kEffortMaxXHigh, true, false, kWireBoundThinking},
         {"haiku-5-5", kEffortMaxXHigh, true, false, kWireHaiku55},
@@ -113,7 +125,7 @@ inline constexpr std::array<ModelPolicy, 16>
         {"sonnet-5", kEffortMaxXHigh, false, false, kWireAdaptive},
         {"opus-4-8", kEffortMaxXHigh, true, false, kWireAdaptive},
         {"opus-4-7", kEffortMaxXHigh, true, false, kWireAdaptive},
-        {"opus-5", kEffortMaxXHigh, true, false, kWireAdaptive},
+        {"opus-5", kEffortMaxXHigh, true, false, kWireAdaptiveFallback},
         {"sonnet-4-6", kEffortMax, false, true, kWireNone},
         // Unversioned family ids keep the family's adaptive wire.
         {"fable", kEffortMaxXHigh, false, false, kWireAdaptive},

@@ -236,11 +236,15 @@ struct ModelWireConstraints {
     /// Lowest thinking mode suppresses up-front reasoning, retaining tool reasoning.
     bool between_tools_thinking = false;
     bool disabled_thinking = false;
+    /// The model accepts `fallbacks: "default"`: a refused turn is retried on
+    /// Anthropic's recommended fallback model inside the same response.
+    bool server_side_fallback = false;
 
     [[nodiscard]] constexpr bool empty() const noexcept {
         return !thinking_always_on && !reasoning_text_hidden
             && !reasoning_bound_to_prefix && !fixed_sampling
-            && !forced_tool_choice_rejected && !between_tools_thinking && !disabled_thinking;
+            && !forced_tool_choice_rejected && !between_tools_thinking && !disabled_thinking
+            && !server_side_fallback;
     }
 };
 

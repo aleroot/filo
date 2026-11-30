@@ -16,11 +16,14 @@
 /// against a local api.anthropic.com endpoint.
 namespace core::llm::claude {
 
-inline constexpr std::string_view kUserAgent = "claude-cli/2.1.322 (external, cli)";
+/// `claude-cli/<claude_code_version()> (external, cli)`.
+[[nodiscard]] std::string user_agent();
 inline constexpr std::string_view kStainlessPackageVersion = "0.128.0";
 inline constexpr std::string_view kStainlessRuntimeVersion = "v26.12.1";
 inline constexpr std::string_view kOAuthBeta = "oauth-2025-04-20";
 inline constexpr std::string_view kStructuredOutputsBeta = "structured-outputs-2025-12-15";
+/// Gates `fallbacks: "default"` (the 2026-06-01 beta accepts only model lists).
+inline constexpr std::string_view kServerSideFallbackBeta = "server-side-fallback-2026-07-01";
 /// Smallest body, in UTF-16 code units, that Claude Code sends gzipped.
 inline constexpr std::size_t kGzipMinBodyChars = 4096;
 
@@ -58,6 +61,9 @@ void record_message_id(std::string_view conversation, std::string_view message_i
 /// `metadata.user_id`: a JSON string of device, account and session ids.
 [[nodiscard]] std::string metadata_user_id(std::string_view account_uuid,
                                            std::string_view session_id);
+
+/// Whether @p url is the first-party Claude API (https://api.anthropic.com).
+[[nodiscard]] bool is_first_party_url(std::string_view url);
 
 /// Whether Claude Code would gzip @p body for @p url: api.anthropic.com only,
 /// at least kGzipMinBodyChars, no proxy, no client certificate,

@@ -712,6 +712,7 @@ ClaudeWirePolicy claude_wire_policy(
         policy.forced_tool_choice_rejected = wire->forced_tool_choice_rejected;
         policy.between_tools_thinking = wire->between_tools_thinking;
         policy.disabled_thinking = wire->disabled_thinking;
+        policy.server_side_fallback = wire->server_side_fallback;
         return policy;
     }
 
@@ -732,9 +733,10 @@ std::string ClaudeSerializer::serialize(const ChatRequest& req, int default_max_
                                         const ClaudeThinkingConfig& thinking,
                                         PromptCacheTtl cache_ttl,
                                         const claude::RequestLineage* lineage,
-                                        std::string_view advisor_tool_json) {
+                                        std::string_view advisor_tool_json,
+                                        bool server_fallback) {
     auto body = serialize_unsigned(req, default_max_tokens, thinking, cache_ttl, lineage,
-                                   advisor_tool_json);
+                                   advisor_tool_json, server_fallback);
     if (body.signs) claude::sign_body(body.payload);
     return std::move(body.payload);
 }
@@ -742,7 +744,7 @@ std::string ClaudeSerializer::serialize(const ChatRequest& req, int default_max_
 ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
     const ChatRequest& req, int default_max_tokens, const ClaudeThinkingConfig& thinking,
     PromptCacheTtl cache_ttl, const claude::RequestLineage* lineage,
-    std::string_view advisor_tool_json) {
+    std::string_view advisor_tool_json, bool server_fallback) {
     const auto wire_policy = claude_wire_policy(
         req.model, req.catalog_reasoning ? &*req.catalog_reasoning : nullptr);
     AnthropicSerializationOptions options;
@@ -784,6 +786,7 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
                 : '"' + core::utils::escape_json_string(lineage->previous_message_id) + '"';
             payload += '}';
         }
+        if (server_fallback) payload += R"(,"fallbacks":"default")";
         // Effort can reduce output/token spend for tool-heavy sessions.
         // Anthropic docs (Apr 2026): generally available, no beta header needed.
         ReasoningCapabilities reasoning_capabilities = wire_policy.effort;
@@ -911,11 +914,14 @@ void ClaudeProtocol::prepare_request(ChatRequest& request) {
     AnthropicProtocol::prepare_request(request);
     request_uses_context_1m_ = false;
     request_structured_output_ = request.response_format.type == ResponseFormat::Type::JsonSchema;
+    request_server_fallback_ = false;
+    hold_reply_until_stop(false);
     last_requested_model_.clear();
     conversation_ = request.session_id;
     lineage_ = claude::begin_request(conversation_, claude::count_user_prompts(request));
     client_request_id_ = core::utils::random_uuid_v4();
     header_attempts_ = 0;
+    sent_version_ = claude::claude_code_version();
     thread_.reset();
 
     if (!request.model.empty()) {
@@ -943,6 +949,16 @@ void ClaudeProtocol::prepare_request(ChatRequest& request) {
     }
 }
 
+void ClaudeProtocol::prepare_context(ChatRequest& request, std::string_view base_url,
+                                     const core::auth::AuthInfo&, const std::function<bool()>&,
+                                     const ProtocolRequester&) {
+    request_server_fallback_ = claude::is_first_party_url(base_url)
+        && claude_wire_policy(request.model, request.catalog_reasoning ? &*request.catalog_reasoning : nullptr)
+               .server_side_fallback;
+    // The declining model's tool calls must not run once the turn is handed over.
+    hold_reply_until_stop(request_server_fallback_);
+}
+
 std::string ClaudeProtocol::serialize(const ChatRequest& req) const {
     // Only a prepared request belongs to a conversation.
     const auto* lineage = lineage_.session_id.empty() ? nullptr : &lineage_;
@@ -950,16 +966,24 @@ std::string ClaudeProtocol::serialize(const ChatRequest& req) const {
     const auto advisor_json = advisor_tool_json(req);
     if (!thread_.threaded()) {
         return ClaudeSerializer::serialize(req, default_max_tokens_, thinking_, cache_ttl, lineage,
-                                           advisor_json);
+                                           advisor_json, request_server_fallback_);
     }
     auto body = ClaudeSerializer::serialize_unsigned(req, default_max_tokens_, thinking_, cache_ttl, lineage,
-                                                      advisor_json);
+                                                      advisor_json, request_server_fallback_);
     auto payload = thread_.body(body.payload).value_or(std::move(body.payload));
     claude::sign_body(payload);
     return payload;
 }
 
 bool ClaudeProtocol::rebuilds_after_rejection(const HttpResponse& response) {
+    // A stale pinned Claude Code version costs one request: the server names
+    // the minimum it accepts, and the request goes again presenting it.
+    if (response.status_code >= 400 && response.status_code < 500
+        && claude::adopt_required_version(response.body, sent_version_)) {
+        sent_version_ = claude::claude_code_version();
+        core::logging::warn("[Claude] Claude Code version rejected as too old; now presenting {}", sent_version_);
+        return true;
+    }
     // The advisor is refused before the thread ladder: a request the account
     // cannot run with an advisor is rebuilt without it, then threaded.
     if (AnthropicProtocol::rebuilds_after_rejection(response)) return true;
@@ -1096,6 +1120,7 @@ cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) cons
         append_beta_unique(flag);
     }
     if (request_uses_context_1m_) append_beta_unique(ANTHROPIC_BETA_CONTEXT_1M);
+    if (request_server_fallback_) append_beta_unique(claude::kServerSideFallbackBeta);
 
     for (const auto& [k, raw_v] : auth.headers) {
         if (core::utils::ascii::iequals(k, "anthropic-beta") && !raw_v.empty()) {
@@ -1138,6 +1163,8 @@ void ClaudeProtocol::reset_state() {
     last_rate_limit_ = {};
     request_uses_context_1m_ = false;
     request_structured_output_ = false;
+    request_server_fallback_ = false;
+    hold_reply_until_stop(false);
     last_requested_model_.clear();
     conversation_.clear();
     lineage_ = {};

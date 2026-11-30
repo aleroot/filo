@@ -11,6 +11,9 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
+#include <mutex>
+#include <optional>
+#include <regex>
 #include <vector>
 
 namespace core::llm::claude {
@@ -21,6 +24,41 @@ constexpr std::string_view kSuffixSalt = "59cf53e54c78";
 constexpr std::array<std::size_t, 3> kSuffixPositions{4, 7, 20};
 constexpr std::uint64_t kBodySignatureSeed = 0x4d659218e32a3268ULL;
 constexpr std::string_view kUnsignedToken = "cch=00000;";
+constexpr std::string_view kVersionTooOldCode = "claude_code_version_too_old";
+
+std::mutex g_version_mutex;
+std::string g_adopted_version;
+
+struct Semver {
+    std::array<unsigned, 3> parts{};
+    std::string text;
+};
+
+/// `MAJOR.MINOR.PATCH` with nothing around it.
+[[nodiscard]] std::optional<Semver> parse_semver(std::string_view text) {
+    Semver version{.text = std::string(text)};
+    const char* p = text.data();
+    const char* const end = text.data() + text.size();
+    for (std::size_t i = 0; i < version.parts.size(); ++i) {
+        if (i > 0) {
+            if (p == end || *p != '.') return std::nullopt;
+            ++p;
+        }
+        const auto [next, ec] = std::from_chars(p, end, version.parts[i]);
+        if (ec != std::errc{} || next == p) return std::nullopt;
+        p = next;
+    }
+    if (p != end) return std::nullopt;
+    return version;
+}
+
+/// The version in "... version X.Y.Z or newer is required ...".
+[[nodiscard]] std::optional<Semver> required_version_in(std::string_view message) {
+    static const std::regex pattern(R"(version (\d+\.\d+\.\d+) or newer is required)", std::regex::icase);
+    std::match_results<std::string_view::const_iterator> match;
+    if (!std::regex_search(message.begin(), message.end(), match, pattern)) return std::nullopt;
+    return parse_semver(match[1].str());
+}
 /// Claude Code's top-level body order; members it does not know follow.
 constexpr std::array<std::string_view, 15> kBodyFieldOrder{
     "model", "messages", "system", "tools", "tool_choice", "metadata", "max_tokens",
@@ -263,9 +301,40 @@ int count_user_prompts(const ChatRequest& request) noexcept {
         request.messages, [](const Message& message) { return message.role == "user"; }));
 }
 
+std::string claude_code_version() {
+    std::lock_guard lock(g_version_mutex);
+    return g_adopted_version.empty() ? std::string(kClaudeCodeVersion) : g_adopted_version;
+}
+
+bool adopt_required_version(std::string_view error_body, std::string_view sent_version) {
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    const simdjson::padded_string padded(error_body);
+    if (parser.parse(padded).get(doc) != simdjson::SUCCESS) return false;
+    std::string_view code;
+    std::string_view message;
+    if (doc["error"]["message"].get(message) != simdjson::SUCCESS) return false;
+    const bool coded = doc["error"]["details"]["error_code"].get(code) == simdjson::SUCCESS
+        && code == kVersionTooOldCode;
+    if (!coded && message.find(kVersionTooOldCode) == std::string_view::npos) return false;
+    const auto required = required_version_in(message);
+    const auto sent = parse_semver(sent_version);
+    if (!required || !sent || required->parts <= sent->parts) return false;
+    std::lock_guard lock(g_version_mutex);
+    const auto adopted = parse_semver(g_adopted_version);
+    if (!adopted || required->parts > adopted->parts) g_adopted_version = required->text;
+    return true;
+}
+
+void reset_adopted_version() {
+    std::lock_guard lock(g_version_mutex);
+    g_adopted_version.clear();
+}
+
 std::string billing_block(std::string_view first_user_text, const BillingLineage& lineage) {
-    auto block = std::format("{} cc_version={}.{}; cc_entrypoint={}; {}", kBillingMarker, kClaudeCodeVersion,
-                             version_suffix(first_user_text), kBillingEntrypoint, kUnsignedToken);
+    const auto version = claude_code_version();
+    auto block = std::format("{} cc_version={}.{}; cc_entrypoint={}; {}", kBillingMarker, version,
+                             version_suffix(first_user_text, version), kBillingEntrypoint, kUnsignedToken);
     if (is_valid_request_id(lineage.previous_request_id)) {
         block += std::format(" cc_prev_req={};", lineage.previous_request_id);
     }

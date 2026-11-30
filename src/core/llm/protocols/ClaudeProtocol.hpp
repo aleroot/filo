@@ -24,6 +24,7 @@ struct ClaudeWirePolicy {
     bool forced_tool_choice_rejected = false; ///< `tool_choice` `any`/`tool` are rejected.
     bool between_tools_thinking = false;
     bool disabled_thinking = false;
+    bool server_side_fallback = false;        ///< `fallbacks: "default"` is accepted.
 
     /// Manual budgets are refused by every known adaptive-only model, but an
     /// unrecognized id keeps the permissive historical behavior.
@@ -47,11 +48,14 @@ struct ClaudeSerializer {
     /// `auth_properties`) and `diagnostics.previous_message_id`.
     /// @p advisor_tool_json, when given, is the provider's advisor declaration,
     /// already rendered as one JSON tool entry.
+    /// @p server_fallback adds `fallbacks: "default"`: a refused turn is
+    /// retried server-side on Anthropic's recommended fallback model.
     static std::string serialize(const ChatRequest& req, int default_max_tokens = kAnthropicDefaultMaxTokens,
                                  const ClaudeThinkingConfig& thinking = {},
                                  PromptCacheTtl cache_ttl = PromptCacheTtl::Standard,
                                  const claude::RequestLineage* lineage = nullptr,
-                                 std::string_view advisor_tool_json = {});
+                                 std::string_view advisor_tool_json = {},
+                                 bool server_fallback = false);
 
     /// The body before Claude Code's signature, for callers that reshape it.
     struct UnsignedBody {
@@ -63,7 +67,8 @@ struct ClaudeSerializer {
                                            const ClaudeThinkingConfig& thinking = {},
                                            PromptCacheTtl cache_ttl = PromptCacheTtl::Standard,
                                            const claude::RequestLineage* lineage = nullptr,
-                                           std::string_view advisor_tool_json = {});
+                                           std::string_view advisor_tool_json = {},
+                                           bool server_fallback = false);
 };
 
 class ClaudeProtocol : public AnthropicProtocol {
@@ -89,6 +94,10 @@ public:
     /// one. Claude overrides neither media nor context preparation, so the
     /// request is final here.
     void prepare_request(ChatRequest& request) override;
+    /// Allows server-side fallback for a model that has it, on the
+    /// first-party Claude API only: other hosts may refuse the field.
+    void prepare_context(ChatRequest& request, std::string_view base_url, const core::auth::AuthInfo& auth,
+                         const std::function<bool()>& cancelled, const ProtocolRequester& requester) override;
     /// Walks the thread fallback ladder: continue -> create -> unthreaded.
     bool rebuilds_after_rejection(const HttpResponse& response) override;
     std::string model_id(std::string_view model) const override;
@@ -127,6 +136,8 @@ private:
     PromptCacheTtlPolicy cache_ttl_;
     bool request_uses_context_1m_ = false;
     bool request_structured_output_ = false;
+    /// The request carries `fallbacks: "default"` and its beta.
+    bool request_server_fallback_ = false;
     std::string last_requested_model_;
     /// Filo conversation the request belongs to, and the lineage snapshot
     /// taken when it was prepared; both survive transport retries.
@@ -134,6 +145,9 @@ private:
     claude::RequestLineage lineage_;
     std::string client_request_id_;
     int header_attempts_ = 0;
+    /// The Claude Code version this request presents; a rejection naming a
+    /// newer minimum is compared against it.
+    std::string sent_version_ = claude::claude_code_version();
     RateLimitInfo last_rate_limit_;
 
     void settle_thread(const ParseResult& result) noexcept;

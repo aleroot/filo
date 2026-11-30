@@ -71,7 +71,24 @@ public:
      */
     Result process_event(std::string_view event_type, std::string_view json_str);
 
+    /// Hold completed tool calls and thinking blocks until `message_stop`.
+    /// A request that allows server-side fallback needs it: a `fallback`
+    /// block hands the turn to another model, and the declining model's tool
+    /// calls and reasoning before it must reach no one.
+    void hold_until_stop(bool hold) noexcept { hold_until_stop_ = hold; }
+
 private:
+    /// Apply Anthropic's echo rules for the blocks before a `fallback` block:
+    /// text, paired server tool calls and their results stay; reasoning,
+    /// client tool calls and unpaired server tool calls go.
+    void drop_blocks_before_fallback();
+
+    bool hold_until_stop_ = false;
+    std::vector<ToolCall> held_tools_;
+    std::vector<ContinuationItem> held_continuations_;
+    /// A held tool call whose arguments did not parse. A fallback that
+    /// follows discards it; otherwise it fails the stream at `message_stop`.
+    bool held_tool_error_ = false;
     std::optional<AnthropicToolBlockState> current_tool_;
     std::optional<AnthropicContinuationBlockState> current_continuation_;
     int text_index_ = -1;
@@ -165,6 +182,11 @@ public:
         return ToolResultMediaPlacement::native;
     }
 protected:
+    /// See AnthropicSSEParser::hold_until_stop; survives reset_state().
+    void hold_reply_until_stop(bool hold) noexcept {
+        hold_reply_ = hold;
+        sse_parser_.hold_until_stop(hold);
+    }
     virtual AnthropicReasoningEmitter reasoning_emitter() const;
     virtual bool preserves_native_assistant_content() const noexcept { return true; }
     /// The advisor declaration for @p req, or empty when it asks for none.
@@ -174,6 +196,7 @@ protected:
     int default_max_tokens_;
 private:
     AnthropicSSEParser sse_parser_;
+    bool hold_reply_ = false;
     int32_t accumulated_input_ = 0, accumulated_output_ = 0;
     int32_t accumulated_cached_input_ = 0, accumulated_cache_creation_ = 0;
     std::string last_stop_reason_;

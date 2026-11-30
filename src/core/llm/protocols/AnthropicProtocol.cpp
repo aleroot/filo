@@ -9,12 +9,14 @@
 #include "../../tools/StrictToolSchema.hpp"
 #include "../../tools/ToolSchema.hpp"
 #include <simdjson.h>
+
 #include <stdexcept>
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <limits>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 
 namespace core::llm::protocols {
@@ -189,7 +191,8 @@ namespace {
                     || arguments_parser.parse(arguments).get_object().get(expected) != simdjson::SUCCESS
                     || simdjson::to_string(input) != simdjson::to_string(expected)) { matches = false; break; }
             } else if (type != "thinking" && type != "redacted_thinking"
-                       && type != "server_tool_use" && type != "advisor_tool_result") {
+                       && type != "server_tool_use" && type != "advisor_tool_result"
+                       && type != "fallback") {
                 matches = false; break;
             }
             if (omit_thinking && (type == "thinking" || type == "redacted_thinking")) continue;
@@ -469,6 +472,32 @@ std::string AnthropicSerializer::serialize(
     return payload;
 }
 
+void AnthropicSSEParser::drop_blocks_before_fallback() {
+    // platform.claude.com/docs/en/build-with-claude/refusals-and-fallback,
+    // "Continuing the conversation".
+    simdjson::dom::parser parser;
+    std::unordered_set<std::string> results;
+    for (const auto& block : replay_blocks_) {
+        simdjson::dom::element doc;
+        std::string_view id;
+        if (parser.parse(block).get(doc) == simdjson::SUCCESS
+            && doc["tool_use_id"].get(id) == simdjson::SUCCESS) {
+            results.emplace(id);
+        }
+    }
+    std::erase_if(replay_blocks_, [&](const std::string& block) {
+        simdjson::dom::element doc;
+        std::string_view type;
+        if (parser.parse(block).get(doc) != simdjson::SUCCESS
+            || doc["type"].get(type) != simdjson::SUCCESS) return true;
+        if (type == "thinking" || type == "redacted_thinking" || type == "connector_text"
+            || type == "tool_use") return true;
+        if (type != "server_tool_use") return false;
+        std::string_view id;
+        return doc["id"].get(id) != simdjson::SUCCESS || !results.contains(std::string(id));
+    });
+}
+
 AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view event_type,
                                                               std::string_view json_str) {
     Result result;
@@ -634,6 +663,22 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
             std::string_view text;
             current_text_ = content_block["text"].get(text) == simdjson::SUCCESS ? std::string(text) : "";
             result.text = *current_text_;
+        } else if (type_v == "fallback") {
+            // Server-side fallback: the declining model's turn ends here and
+            // the fallback model continues from its text. The block is echoed
+            // back where it appeared; what came before it follows the echo
+            // rules, and nothing held from the declining model is released.
+            drop_blocks_before_fallback();
+            replay_blocks_.push_back(simdjson::to_string(content_block));
+            held_tools_.clear();
+            held_continuations_.clear();
+            held_tool_error_ = false;
+            std::string_view from;
+            std::string_view to;
+            (void)content_block["from"]["model"].get(from);
+            (void)content_block["to"]["model"].get(to);
+            core::logging::info("[Anthropic] {} declined the turn; {} continues it (server-side fallback)",
+                                from.empty() ? "the requested model" : from, to.empty() ? "a fallback model" : to);
         } else if (type_v == "server_tool_use" || type_v == "advisor_tool_result") {
             // Provider-side blocks are replayed verbatim: Anthropic requires
             // the advisor's blocks to be echoed back in later requests.
@@ -711,6 +756,13 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
             simdjson::dom::object arguments;
             simdjson::padded_string padded_args(args);
             if (arguments_parser.parse(padded_args).get_object().get(arguments) != simdjson::SUCCESS) {
+                // A declining model's open block closes when the fallback
+                // takes over, so a held call may be cut short.
+                if (hold_until_stop_) {
+                    held_tool_error_ = true;
+                    current_tool_.reset();
+                    return result;
+                }
                 result.stream_error = true;
                 result.retryable_stream_error = true;
                 result.error_type = "invalid_tool_input";
@@ -727,7 +779,7 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
             tc.type               = "function";
             tc.function.name      = std::move(current_tool_->name);
             tc.function.arguments = args;
-            result.completed_tools.push_back(std::move(tc));
+            (hold_until_stop_ ? held_tools_ : result.completed_tools).push_back(std::move(tc));
             current_tool_.reset();
         }
         if (current_continuation_.has_value() && (!has_index || index == current_continuation_->index)) {
@@ -742,7 +794,7 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
                 block += R"("})";
             }
             replay_blocks_.push_back(block);
-            result.continuation_items.push_back(ContinuationItem{
+            (hold_until_stop_ ? held_continuations_ : result.continuation_items).push_back(ContinuationItem{
                 .provider = "anthropic",
                 .kind = current_continuation_->type,
                 .payload = std::move(block),
@@ -753,6 +805,18 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
     }
 
     if (event_type == "message_stop") {
+        if (held_tool_error_) {
+            held_tool_error_ = false;
+            held_tools_.clear();
+            held_continuations_.clear();
+            result.stream_error = true;
+            result.retryable_stream_error = true;
+            result.error_type = "invalid_tool_input";
+            result.error_message = "Messages endpoint returned incomplete or malformed tool arguments";
+            return result;
+        }
+        result.completed_tools = std::exchange(held_tools_, {});
+        result.continuation_items = std::exchange(held_continuations_, {});
         result.done = true;
         result.incomplete_tool_call = current_tool_.has_value();
         // A terminal max_tokens stop can legitimately interrupt a block. The
@@ -931,6 +995,7 @@ std::unique_ptr<ApiProtocolBase> AnthropicProtocol::clone() const {
 
 void AnthropicProtocol::reset_state() {
     sse_parser_ = AnthropicSSEParser{};
+    sse_parser_.hold_until_stop(hold_reply_);
     accumulated_input_ = 0;
     accumulated_output_ = 0;
     accumulated_cached_input_ = 0;

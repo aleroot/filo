@@ -2406,6 +2406,7 @@ int ModelRegistry::load_from_json(std::string_view json_data) {
                 info.wire.forced_tool_choice_rejected);
             get_json_bool(wire_obj, "between_tools_thinking", info.wire.between_tools_thinking);
             get_json_bool(wire_obj, "disabled_thinking", info.wire.disabled_thinking);
+            get_json_bool(wire_obj, "server_side_fallback", info.wire.server_side_fallback);
         }
 
         simdjson::dom::object pricing_obj;
@@ -2579,7 +2580,8 @@ std::string ModelRegistry::export_to_json() const {
                             "forced_tool_choice_rejected",
                             info.wire.forced_tool_choice_rejected).comma();
                         writer.kv_bool("between_tools_thinking", info.wire.between_tools_thinking).comma();
-                        writer.kv_bool("disabled_thinking", info.wire.disabled_thinking);
+                        writer.kv_bool("disabled_thinking", info.wire.disabled_thinking).comma();
+                        writer.kv_bool("server_side_fallback", info.wire.server_side_fallback);
                     }
                     writer.comma();
                 }

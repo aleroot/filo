@@ -2197,6 +2197,124 @@ TEST_CASE("Claude replay preserves interleaved native blocks and survives edited
     CHECK_THAT(disabled, Catch::Matchers::ContainsSubstring("tool_use"));
 }
 
+TEST_CASE("Claude asks for server-side fallback on the first-party API for models that have it",
+          "[claude][fallback]") {
+    CHECK(claude_wire_policy("claude-fable-5-2").server_side_fallback);
+    CHECK(claude_wire_policy("claude-mythos-5-1").server_side_fallback);
+    CHECK(claude_wire_policy("claude-fable-5").server_side_fallback);
+    CHECK(claude_wire_policy("claude-opus-5").server_side_fallback);
+    CHECK(claude_wire_policy("claude-opus-5-5[1m]").server_side_fallback);
+    CHECK(claude_wire_policy("claude-sonnet-5-5").server_side_fallback);
+    CHECK_FALSE(claude_wire_policy("claude-haiku-5-5").server_side_fallback);
+    CHECK_FALSE(claude_wire_policy("claude-sonnet-5").server_side_fallback);
+    CHECK_FALSE(claude_wire_policy("claude-opus-4-8").server_side_fallback);
+
+    const auto send = [](std::string_view model, std::string_view base_url) {
+        ClaudeProtocol protocol;
+        auto request = make_simple_request(std::string(model));
+        protocol.prepare_request(request);
+        protocol.prepare_context(request, base_url, {}, [] { return false; }, {});
+        return std::pair{protocol.serialize(request), protocol.build_headers({}).at("anthropic-beta")};
+    };
+    const auto [body, betas] = send("claude-fable-5-2", "https://api.anthropic.com");
+    CHECK_THAT(body, Catch::Matchers::ContainsSubstring(R"("fallbacks":"default")"));
+    CHECK_THAT(betas, Catch::Matchers::ContainsSubstring("server-side-fallback-2026-07-01"));
+    for (const auto& [model, base_url] : {std::pair{"claude-fable-5-2", "https://proxy.example/v1"},
+                                          std::pair{"claude-fable-5-2", "http://api.anthropic.com"},
+                                          std::pair{"claude-haiku-5-5", "https://api.anthropic.com"}}) {
+        CAPTURE(model, base_url);
+        const auto [plain_body, plain_betas] = send(model, base_url);
+        CHECK_THAT(plain_body, !Catch::Matchers::ContainsSubstring("fallbacks"));
+        CHECK_THAT(plain_betas, !Catch::Matchers::ContainsSubstring("server-side-fallback"));
+    }
+}
+
+TEST_CASE("A server-side fallback mid-output hands the turn over and replays by the echo rules",
+          "[claude][fallback][continuation]") {
+    AnthropicSSEParser parser;
+    parser.hold_until_stop(true);
+    std::vector<ContinuationItem> items;
+    std::vector<ToolCall> tools;
+    std::string text;
+    const auto consume = [&](std::string_view type, std::string_view json) {
+        auto result = parser.process_event(type, json);
+        CHECK_FALSE(result.stream_error);
+        text += result.text;
+        items.insert(items.end(), result.continuation_items.begin(), result.continuation_items.end());
+        tools.insert(tools.end(), result.completed_tools.begin(), result.completed_tools.end());
+        return result;
+    };
+    // The declining model: text, signed reasoning, a client tool call, a
+    // server tool call with its result, and one left unpaired.
+    consume("content_block_start", R"({"index":0,"content_block":{"type":"thinking","thinking":"Before","signature":"old"}})");
+    consume("content_block_stop", R"({"index":0})");
+    consume("content_block_start", R"({"index":1,"content_block":{"type":"text","text":"Partial "}})");
+    consume("content_block_stop", R"({"index":1})");
+    consume("content_block_start", R"({"index":2,"content_block":{"type":"tool_use","id":"declined","name":"read","input":{"path":"a"}}})");
+    consume("content_block_stop", R"({"index":2})");
+    consume("content_block_start", R"({"index":3,"content_block":{"type":"server_tool_use","id":"srv_paired","name":"advisor","input":{}}})");
+    consume("content_block_start", R"({"index":4,"content_block":{"type":"advisor_tool_result","tool_use_id":"srv_paired","content":{"type":"advisor_result","text":"ok"}}})");
+    consume("content_block_start", R"({"index":5,"content_block":{"type":"server_tool_use","id":"srv_unpaired","name":"advisor","input":{}}})");
+    // Its last tool call is cut short when the turn is handed over.
+    consume("content_block_start", R"({"index":6,"content_block":{"type":"tool_use","id":"cut","name":"read"}})");
+    consume("content_block_delta", R"({"index":6,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}})");
+    consume("content_block_stop", R"({"index":6})");
+    CHECK(tools.empty());
+    CHECK(items.empty());
+
+    consume("content_block_start", R"({"index":7,"content_block":{"type":"fallback","from":{"model":"claude-fable-5-2"},"to":{"model":"claude-opus-4-8"},"trigger":{"type":"refusal","category":"cyber"}}})");
+    consume("content_block_stop", R"({"index":7})");
+    // The fallback model continues the text, reasons and calls a tool.
+    consume("content_block_start", R"({"index":8,"content_block":{"type":"text","text":"rest."}})");
+    consume("content_block_stop", R"({"index":8})");
+    consume("content_block_start", R"({"index":9,"content_block":{"type":"thinking","thinking":"After","signature":"new"}})");
+    consume("content_block_stop", R"({"index":9})");
+    consume("content_block_start", R"({"index":10,"content_block":{"type":"tool_use","id":"served","name":"read","input":{"path":"b"}}})");
+    consume("content_block_stop", R"({"index":10})");
+    CHECK(tools.empty());
+    consume("message_delta", R"({"delta":{"stop_reason":"tool_use"}})");
+    const auto stop = consume("message_stop", R"({"type":"message_stop"})");
+    CHECK(stop.done);
+
+    CHECK(text == "Partial rest.");
+    REQUIRE(tools.size() == 1);
+    CHECK(tools[0].id == "served");
+    const auto content = std::ranges::find_if(items, [](const auto& item) { return item.kind == "assistant_content"; });
+    REQUIRE(content != items.end());
+    CHECK(std::ranges::count_if(items, [](const auto& item) { return item.kind == "thinking"; }) == 1);
+    simdjson::dom::parser json;
+    const auto blocks = json.parse(content->payload)["content"].get_array().value();
+    std::vector<std::string> types;
+    for (const auto block : blocks) types.emplace_back(block["type"].get_string().value());
+    CHECK(types == std::vector<std::string>{"text", "server_tool_use", "advisor_tool_result", "fallback",
+                                            "text", "thinking", "tool_use"});
+    CHECK_THAT(content->payload, !Catch::Matchers::ContainsSubstring("declined"));
+    CHECK_THAT(content->payload, !Catch::Matchers::ContainsSubstring("srv_unpaired"));
+    CHECK_THAT(content->payload, !Catch::Matchers::ContainsSubstring(R"("signature":"old")"));
+
+    // The next request echoes the turn natively, fallback block in place.
+    auto request = make_simple_request("claude-fable-5-2");
+    request.messages.push_back(Message{.role = "assistant", .content = text, .tool_calls = tools,
+                                       .continuation_items = items});
+    request.messages.push_back(Message{.role = "tool", .content = "file", .tool_call_id = "served"});
+    const auto payload = ClaudeSerializer::serialize(request);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(R"("type":"fallback")"));
+    CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("signature":"old")"));
+}
+
+TEST_CASE("A held tool call with broken arguments fails only when no fallback follows",
+          "[claude][fallback][sse]") {
+    AnthropicSSEParser parser;
+    parser.hold_until_stop(true);
+    parser.process_event("content_block_start", R"({"index":0,"content_block":{"type":"tool_use","id":"cut","name":"read"}})");
+    parser.process_event("content_block_delta", R"({"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}})");
+    CHECK_FALSE(parser.process_event("content_block_stop", R"({"index":0})").stream_error);
+    const auto stop = parser.process_event("message_stop", R"({"type":"message_stop"})");
+    CHECK(stop.stream_error);
+    CHECK(stop.error_type == "invalid_tool_input");
+    CHECK(stop.completed_tools.empty());
+}
+
 TEST_CASE("Claude parser keeps cache accounting and clears it between attempts", "[claude][hardening][usage]") {
     ClaudeProtocol protocol;
     (void)protocol.parse_event("event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":200}}}\n\n");
@@ -2442,6 +2560,57 @@ TEST_CASE("Claude requests carry Claude Code's client headers and URL", "[claude
           == "https://api.anthropic.com/v1/messages?beta=true");
     CHECK(protocol.build_url("https://proxy.example/v1", request.model)
           == "https://proxy.example/v1/messages?beta=true");
+}
+
+TEST_CASE("A claude_code_version_too_old rejection is retried once at the required version",
+          "[claude][client][version]") {
+    struct Reset {
+        ~Reset() { claude::reset_adopted_version(); }
+    } reset;
+    const auto too_old = [](std::string_view sent, std::string_view required) {
+        return std::format(
+            R"({{"type":"error","error":{{"type":"invalid_request_error","message":"Claude Code {} does not )"
+            R"(support this model; version {} or newer is required.","details":{{"error_code":)"
+            R"("claude_code_version_too_old"}}}}}})",
+            sent, required);
+    };
+
+    const cpr::Header no_headers;
+    ClaudeProtocol protocol;
+    auto request = make_simple_request("claude-sonnet-5-5");
+    request.session_id = "version-adoption-session";
+    protocol.prepare_request(request);
+    core::auth::AuthInfo auth;
+    auth.properties["oauth"] = "1";
+
+    // Not the version error, an older or malformed requirement: no rebuild.
+    const auto body = too_old("2.1.322", "2.1.330");
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, "{}", no_headers}));
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, too_old("2.1.322", "2.1.300"), no_headers}));
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, too_old("2.1.322", "2.1"), no_headers}));
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{500, body, no_headers}));
+    CHECK(claude::claude_code_version() == "2.1.322");
+
+    REQUIRE(protocol.rebuilds_after_rejection(HttpResponse{400, body, no_headers}));
+    CHECK(claude::claude_code_version() == "2.1.330");
+    CHECK(protocol.build_headers(auth).at("User-Agent") == "claude-cli/2.1.330 (external, cli)");
+    CHECK_THAT(protocol.serialize(request), Catch::Matchers::ContainsSubstring("cc_version=2.1.330."));
+    // The same rejection at the version just adopted ends the ladder.
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, body, no_headers}));
+
+    // A request that went out at the stale version still retries, and adoption
+    // never moves backwards.
+    claude::reset_adopted_version();
+    ClaudeProtocol stale;
+    stale.prepare_request(request);
+    CHECK(claude::adopt_required_version(too_old("2.1.322", "2.1.340"), "2.1.322"));
+    CHECK(stale.rebuilds_after_rejection(HttpResponse{400, body, no_headers}));
+    CHECK(claude::claude_code_version() == "2.1.340");
+    // The code alone, in the message, is also recognised.
+    claude::reset_adopted_version();
+    CHECK(claude::adopt_required_version(
+        R"({"error":{"message":"claude_code_version_too_old: version 3.0.0 or newer is required"}})", "2.1.322"));
+    CHECK(claude::claude_code_version() == "3.0.0");
 }
 
 TEST_CASE("Claude billing lineage follows the Claude Code vectors", "[claude][billing][lineage]") {

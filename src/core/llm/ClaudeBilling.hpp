@@ -14,6 +14,19 @@
 namespace core::llm::claude {
 
 inline constexpr std::string_view kClaudeCodeVersion = "2.1.322";
+
+/// The Claude Code version Filo presents (User-Agent, billing block):
+/// kClaudeCodeVersion until the server names a newer minimum.
+[[nodiscard]] std::string claude_code_version();
+
+/// Adopt, for the rest of the process, the minimum version a
+/// `claude_code_version_too_old` rejection names. True only when that version
+/// is newer than @p sent_version, the version the rejected request carried,
+/// so a rejection at an already adopted version is not retried. Adoption
+/// never moves backwards.
+[[nodiscard]] bool adopt_required_version(std::string_view error_body, std::string_view sent_version);
+/// Forget an adopted version (tests).
+void reset_adopted_version();
 inline constexpr std::string_view kBillingEntrypoint = "cli";
 inline constexpr std::string_view kBillingMarker = "x-anthropic-billing-header:";
 
