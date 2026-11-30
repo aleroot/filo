@@ -1539,7 +1539,8 @@ void Agent::refresh_context_window_snapshot_unlocked() noexcept {
         history_,
         provider_,
         active_model_,
-        stable_prompt_prefix_tokens_);
+        stable_prompt_prefix_tokens_,
+        &context_calibration_);
     ++history_revision_;
 }
 
@@ -3108,6 +3109,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     }
     const auto context_before_edit = core::context::ContextWindowTracker::snapshot(
         request.messages, provider, request.model);
+    // What this request carries, so the prompt size its response reports
+    // calibrates later estimates for the same target.
+    const core::context::ContextMeasurement request_measurement{
+        .estimated_tokens = context_before_edit.estimated_context_tokens,
+        .anchor = core::llm::conversation::Anchor::of(request.messages),
+    };
     if (SemanticHistoryEditor::should_edit(
             context_before_edit.estimated_context_tokens,
             static_cast<std::size_t>(std::max(0, context_before_edit.max_context_tokens)),
@@ -3283,7 +3290,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
          tool_cost_attribution, text_callback, tool_callback, done_callback, turn_callbacks,
          already_stopped, turn_state,
          step_session_context, provider_name_snapshot,
-         shared_request, request_started_at, request_history_size, pending_continuation](
+         shared_request, request_started_at, request_history_size, pending_continuation,
+         request_measurement](
              const core::llm::StreamChunk& chunk) {
 
         if (already_stopped->load(std::memory_order_acquire)) {
@@ -3500,6 +3508,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             core::context::ContextWindowSnapshot context_window;
             {
                 std::lock_guard lock(self->history_mutex_);
+                if (!chunk.is_error && usage.prompt_tokens > 0 && provider) {
+                    auto measurement = request_measurement;
+                    measurement.prompt_tokens = static_cast<std::size_t>(usage.prompt_tokens);
+                    self->context_calibration_.record(
+                        provider->context_key(turn_state->model), measurement);
+                }
                 context_window = core::context::ContextWindowTracker::snapshot(
                     self->history_,
                     provider,
@@ -5018,7 +5032,8 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
             history_,
             provider,
             model,
-            auto_compact_policy_);
+            auto_compact_policy_,
+            &context_calibration_);
         if (threshold > 0 && compaction.should_compact) {
             plan = HistoryCompactionPlanner::plan(
                 history_,

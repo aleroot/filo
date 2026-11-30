@@ -2,6 +2,7 @@
 
 #include "core/llm/HttpLLMProvider.hpp"
 #include "core/llm/ContextTokenEstimator.hpp"
+#include "core/llm/ConversationDigest.hpp"
 
 #include <unordered_set>
 
@@ -31,8 +32,9 @@ public:
     void cancel() override;
     void reset_conversation_state() override;
     [[nodiscard]] int max_context_size() const noexcept override;
+    [[nodiscard]] int max_context_size_for(std::string_view model) const noexcept override;
     [[nodiscard]] std::size_t estimate_context_tokens(
-        const std::vector<Message>& messages) const noexcept override;
+        const std::vector<Message>& messages, std::string_view model) const noexcept override;
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(std::string_view model) const noexcept override;
     [[nodiscard]] std::shared_ptr<LLMProvider> fork_for_parallel_request() const override;
 
@@ -42,10 +44,14 @@ private:
         std::unordered_set<std::string> required_thinking_models;
         std::size_t last_context_estimate = 0;
         int32_t last_prompt_tokens = 0;
+        /// The conversation last_prompt_tokens measured; a request that does
+        /// not extend it (compacted, rewound, edited) is not calibrated by it.
+        conversation::Anchor last_anchor;
         // Per-attempt values; parallel callers receive independent forks.
         std::optional<int> requested_max_tokens;
         std::string model;
         std::size_t context_estimate = 0;
+        conversation::Anchor anchor;
         int status = 0;
         std::string error_message;
         int32_t prompt_tokens = 0;
@@ -55,7 +61,7 @@ private:
     [[nodiscard]] static std::unique_ptr<protocols::ApiProtocolBase> make_protocol(
         const Options& options, const std::shared_ptr<State>& state);
     [[nodiscard]] static std::size_t calibrated_estimate(
-        const State& state, std::size_t estimate) noexcept;
+        const State& state, std::span<const Message> messages, std::size_t estimate) noexcept;
     [[nodiscard]] bool repair_request(ChatRequest& request);
     void record_context_usage();
 

@@ -441,6 +441,7 @@ void RouterProvider::stream_response(
 
                             std::lock_guard lock(state_mutex_);
                             last_model_ = dec.model;
+                            last_provider_ = tp;
                             last_should_estimate_cost_ = tp->should_estimate_cost();
                             last_prompt_cache_profile_ = tp->prompt_cache_profile(dec.model);
                             if (!guardrail_blocks.empty()) {
@@ -657,6 +658,26 @@ PromptCacheProfile RouterProvider::prompt_cache_profile(std::string_view) const 
     // it cannot be relied on to renew this one.
     profile.replay_renews = false;
     return profile;
+}
+
+std::pair<std::shared_ptr<LLMProvider>, std::string> RouterProvider::last_route() const {
+    std::lock_guard lock(state_mutex_);
+    return {last_provider_, last_model_};
+}
+
+int RouterProvider::max_context_size_for(std::string_view) const noexcept {
+    const auto [provider, model] = last_route();
+    return provider ? provider->max_context_size_for(model) : 0;
+}
+
+std::string RouterProvider::context_key(std::string_view requested) const {
+    const auto [provider, model] = last_route();
+    return provider ? provider->context_key(model) : std::string(requested);
+}
+
+bool RouterProvider::replays(const ContinuationItem& item, std::string_view) const noexcept {
+    const auto [provider, model] = last_route();
+    return !provider || provider->replays(item, model);
 }
 
 void RouterProvider::cancel() {

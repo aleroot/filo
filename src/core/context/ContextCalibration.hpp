@@ -1,0 +1,54 @@
+#pragma once
+
+#include "../llm/ConversationDigest.hpp"
+#include "../llm/Models.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace core::context {
+
+/// A prompt size a provider reported, and what Filo estimated for the same
+/// request.
+struct ContextMeasurement {
+    std::size_t prompt_tokens = 0;     ///< As reported (cached and uncached input).
+    std::size_t estimated_tokens = 0;  ///< Filo's estimate of the history it sent.
+    core::llm::conversation::Anchor anchor; ///< The history it sent.
+};
+
+/// Measured prompt sizes, one per measurement target
+/// (LLMProvider::context_key: provider, endpoint and model).
+///
+/// A conversation can move between providers on every turn, and each one
+/// tokenizes and frames it differently, so a size one target reported never
+/// calibrates another. A target keeps its measurement while it serves other
+/// turns: when the conversation returns to it, the measurement still covers
+/// the part of the history it saw, and only what was added since is estimated.
+/// A history that no longer begins with the measured one (compacted, rewound,
+/// edited) falls back to the plain estimate until the target reports again.
+class ContextCalibration {
+public:
+    static constexpr std::size_t kMaxTargets = 16;
+
+    void record(std::string key, ContextMeasurement measurement);
+
+    /// Tokens @p history takes for @p key, given Filo's @p estimate of it;
+    /// nullopt when @p key has no measurement that covers @p history.
+    [[nodiscard]] std::optional<std::size_t> calibrated(
+        std::string_view key,
+        const std::vector<core::llm::Message>& history,
+        std::size_t estimate) const;
+
+    void clear() noexcept { targets_.clear(); }
+    [[nodiscard]] bool empty() const noexcept { return targets_.empty(); }
+
+private:
+    /// Most recently recorded first.
+    std::vector<std::pair<std::string, ContextMeasurement>> targets_;
+};
+
+} // namespace core::context

@@ -8,28 +8,57 @@
 
 namespace core::context {
 namespace {
-std::size_t context_tokens(const std::vector<core::llm::Message>& history,
-                           const std::shared_ptr<core::llm::LLMProvider>& provider) noexcept {
-    const auto* estimator = dynamic_cast<const core::llm::ContextTokenEstimator*>(provider.get());
-    return estimator ? estimator->estimate_context_tokens(history) : ContextWindowTracker::estimate_tokens(history);
-}
-} // namespace
-
-std::size_t ContextWindowTracker::estimate_tokens(
-    const std::vector<core::llm::Message>& history) noexcept {
+std::size_t generic_estimate(
+    const std::vector<core::llm::Message>& history,
+    const core::llm::LLMProvider* provider,
+    std::string_view model) noexcept {
     std::size_t total_chars = 0;
     for (const auto& msg : history) {
         total_chars += msg.content.size();
         total_chars += msg.reasoning_content.size();
         for (const auto& item : msg.continuation_items) {
             // Native block snapshots duplicate text, tools, and signed reasoning.
-            if (item.kind != "assistant_content") total_chars += item.payload.size();
+            if (item.kind == "assistant_content") continue;
+            // Another provider's or model's opaque state is not sent.
+            if (provider && !provider->replays(item, model)) continue;
+            total_chars += item.payload.size();
         }
         for (const auto& tc : msg.tool_calls) {
             total_chars += tc.function.name.size() + tc.function.arguments.size();
         }
     }
     return total_chars / 4 + 1;
+}
+} // namespace
+
+std::size_t ContextWindowTracker::estimate_tokens(
+    const std::vector<core::llm::Message>& history) noexcept {
+    return generic_estimate(history, nullptr, {});
+}
+
+std::size_t ContextWindowTracker::estimate_for(
+    const std::vector<core::llm::Message>& history,
+    const std::shared_ptr<core::llm::LLMProvider>& provider,
+    std::string_view model) noexcept {
+    if (const auto* estimator = dynamic_cast<const core::llm::ContextTokenEstimator*>(provider.get())) {
+        return estimator->estimate_context_tokens(history, model);
+    }
+    return generic_estimate(history, provider.get(), model);
+}
+
+std::size_t ContextWindowTracker::context_tokens(
+    const std::vector<core::llm::Message>& history,
+    const std::shared_ptr<core::llm::LLMProvider>& provider,
+    std::string_view model,
+    const ContextCalibration* calibration) noexcept {
+    const std::size_t estimate = estimate_for(history, provider, model);
+    if (!calibration || calibration->empty() || !provider) return estimate;
+    try {
+        return calibration->calibrated(provider->context_key(model), history, estimate)
+            .value_or(estimate);
+    } catch (...) {
+        return estimate;
+    }
 }
 
 int32_t ContextWindowTracker::resolve_max_context_tokens(
@@ -57,10 +86,12 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
     const std::vector<core::llm::Message>& history,
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model,
-    std::size_t metered_tokens_to_exclude) noexcept {
+    std::size_t metered_tokens_to_exclude,
+    const ContextCalibration* calibration) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
-    const std::size_t estimated_context_tokens = context_tokens(history, provider);
+    const std::size_t estimated_context_tokens =
+        context_tokens(history, provider, model, calibration);
     const std::size_t metered_context_tokens =
         estimated_context_tokens > metered_tokens_to_exclude
             ? estimated_context_tokens - metered_tokens_to_exclude
@@ -109,10 +140,12 @@ CompactionDecision ContextWindowTracker::compaction_decision(
     const std::vector<core::llm::Message>& history,
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model,
-    const CompactionTriggerPolicy& policy) noexcept {
+    const CompactionTriggerPolicy& policy,
+    const ContextCalibration* calibration) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
-    const std::size_t estimated_context_tokens = context_tokens(history, provider);
+    const std::size_t estimated_context_tokens =
+        context_tokens(history, provider, model, calibration);
     int effective_threshold =
         effective_compaction_threshold(policy, max_context_tokens);
     if (effective_threshold > 0 && provider) {

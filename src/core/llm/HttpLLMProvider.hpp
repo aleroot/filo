@@ -136,6 +136,10 @@ public:
      *        Recognizes common models and their context window sizes.
      */
     [[nodiscard]] int max_context_size() const noexcept override;
+    /// The window of @p model as this endpoint serves it.
+    [[nodiscard]] int max_context_size_for(std::string_view model) const noexcept override;
+    [[nodiscard]] bool replays(
+        const ContinuationItem& item, std::string_view model) const noexcept override;
     [[nodiscard]] std::optional<int> auto_compaction_limit(std::string_view model) const noexcept override;
 
     /**
@@ -195,6 +199,8 @@ private:
     /// The model a request is served by: the one it names, else the
     /// endpoint's default, in the form the catalog is keyed by.
     [[nodiscard]] std::string request_model(const ChatRequest& request) const;
+    /// @p model (else the configured default) as the catalog keys it.
+    [[nodiscard]] std::string card_model(std::string_view model) const;
     /// The identity of this provider and endpoint. A continuation item
     /// belongs to it, so another provider or endpoint never replays it.
     [[nodiscard]] std::string continuation_service() const;

@@ -3587,6 +3587,13 @@ RunResult run(RunOptions opts) {
                 ? provider + " · <provider default>"
                 : provider + " · " + model_id;
         }
+        // The window the context gauge measures against: the endpoint's
+        // serving window for this model, which can differ from the card.
+        if (llm_provider && manual_provider_name != "local") {
+            if (const int window = llm_provider->max_context_size_for(model_id); window > 0) {
+                context_tokens = window;
+            }
+        }
         return core::commands::format_model_in_use_notice(
             label, context_tokens, session_effort_value);
     };

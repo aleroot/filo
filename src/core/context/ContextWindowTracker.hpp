@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../llm/LLMProvider.hpp"
+#include "ContextCalibration.hpp"
 
 #include <cstddef>
 #include <memory>
@@ -56,6 +57,23 @@ public:
     [[nodiscard]] static std::size_t estimate_tokens(
         const std::vector<core::llm::Message>& history) noexcept;
 
+    /// Tokens @p history would take in a request for @p model on
+    /// @p provider: the provider's own estimator when it has one, else a
+    /// generic estimate that skips opaque state the request would not carry.
+    /// Uncalibrated.
+    [[nodiscard]] static std::size_t estimate_for(
+        const std::vector<core::llm::Message>& history,
+        const std::shared_ptr<core::llm::LLMProvider>& provider,
+        std::string_view model) noexcept;
+
+    /// estimate_for, calibrated by what the same target reported
+    /// when @p calibration covers the history.
+    [[nodiscard]] static std::size_t context_tokens(
+        const std::vector<core::llm::Message>& history,
+        const std::shared_ptr<core::llm::LLMProvider>& provider,
+        std::string_view model,
+        const ContextCalibration* calibration) noexcept;
+
     [[nodiscard]] static int32_t resolve_max_context_tokens(
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model) noexcept;
@@ -64,7 +82,8 @@ public:
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model,
-        std::size_t metered_tokens_to_exclude = 0) noexcept;
+        std::size_t metered_tokens_to_exclude = 0,
+        const ContextCalibration* calibration = nullptr) noexcept;
 
     [[nodiscard]] static int effective_compaction_threshold(
         const CompactionTriggerPolicy& policy,
@@ -74,7 +93,8 @@ public:
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model,
-        const CompactionTriggerPolicy& policy) noexcept;
+        const CompactionTriggerPolicy& policy,
+        const ContextCalibration* calibration = nullptr) noexcept;
 };
 
 } // namespace core::context

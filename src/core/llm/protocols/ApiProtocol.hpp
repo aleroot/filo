@@ -90,6 +90,7 @@
 #include "../AdvisorSupport.hpp"
 #include "../PromptCacheProfile.hpp"
 #include "../ReasoningCapabilities.hpp"
+#include "../ToolCallIds.hpp"
 #include "../transport/StreamResilience.hpp"
 #include "../../auth/ICredentialSource.hpp"
 #include <cpr/cpr.h>
@@ -589,6 +590,11 @@ public:
     /// Legacy opaque state predates provenance. Adapters must opt out where
     /// sharing a wire format does not imply compatible continuation state.
     [[nodiscard]] virtual bool accepts_legacy_continuation() const noexcept { return true; }
+
+    /// Tool-call ids this wire accepts. Calls another provider produced are
+    /// rewritten to fit before the request is serialized; unrestricted by
+    /// default.
+    [[nodiscard]] virtual ToolIdFormat tool_id_format() const noexcept { return {}; }
 
     /**
      * @brief Whether this protocol can upload local video files and replace

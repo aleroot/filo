@@ -446,6 +446,8 @@ set(FILO_CORE_SOURCES
     src/core/tools/StrictToolSchema.cpp
     src/core/llm/ToolCallAssembly.cpp
     src/core/llm/ToolTranscript.cpp
+    src/core/llm/ToolCallIds.cpp
+    src/core/llm/ConversationDigest.cpp
     src/core/llm/StrictToolPolicy.cpp
     src/core/scm/GitProvider.cpp
     src/core/scm/GitWorkspaceCoordinator.cpp
@@ -488,6 +490,7 @@ set(FILO_CORE_SOURCES
     src/core/context/PromptCode.cpp
     src/core/context/PromptPlan.cpp
     src/core/context/ContextWindowTracker.cpp
+    src/core/context/ContextCalibration.cpp
     src/core/context/MentionPathUtils.cpp
     src/core/context/SessionContext.cpp
     src/core/context/SteeringGuard.cpp
@@ -900,6 +903,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_model_guidance.cpp
     tests/test_steering_guard.cpp
     tests/test_context_window.cpp
+    tests/test_provider_switching.cpp
     tests/test_openai_provider.cpp
     tests/test_openai_stream_encoder.cpp
     tests/test_openai_responses_protocol.cpp

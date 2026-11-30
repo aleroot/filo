@@ -82,6 +82,7 @@ namespace {
         }
         req.auth_properties = auth.properties;
         fit_tool_result_media(req, prepared.protocol->tool_result_media());
+        conform_tool_ids(req.messages, prepared.protocol->tool_id_format());
         prepared.protocol->prepare_request(req);
         prepared.protocol->prepare_media_uploads(req, base_url, auth, requester);
         prepared.protocol->prepare_context(req, base_url, auth,
@@ -254,6 +255,10 @@ std::string HttpLLMProvider::request_model(const ChatRequest& request) const {
     return normalize_metadata_model(model, protocol_.get());
 }
 
+std::string HttpLLMProvider::card_model(std::string_view model) const {
+    return normalize_metadata_model(model.empty() ? default_model_ : model, protocol_.get());
+}
+
 std::string HttpLLMProvider::continuation_service() const {
     return provider_name_ + "|" + base_url_;
 }
@@ -305,13 +310,21 @@ void HttpLLMProvider::WebSocketTransportState::reset() {
 }
 
 int HttpLLMProvider::max_context_size() const noexcept {
-    const std::string model =
-        normalize_metadata_model(default_model_, protocol_.get());
-    if (const auto info = resolved_model_info(model);
+    return max_context_size_for(default_model_);
+}
+
+int HttpLLMProvider::max_context_size_for(std::string_view model) const noexcept {
+    const std::string card = card_model(model);
+    if (const auto info = resolved_model_info(card);
         info && info->resolved_context_window() > 0) {
         return info->resolved_context_window();
     }
-    return core::llm::get_max_context_size(model);
+    return core::llm::get_max_context_size(card);
+}
+
+bool HttpLLMProvider::replays(const ContinuationItem& item, std::string_view model) const noexcept {
+    return !protocol_ || item.replays_on(card_model(model), continuation_service(),
+                                         protocol_->accepts_legacy_continuation());
 }
 
 std::optional<int> HttpLLMProvider::auto_compaction_limit(std::string_view model) const noexcept {
@@ -756,10 +769,10 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
 
         const std::string metadata_model = request_model(effective_request);
         const std::string service = continuation_service();
+        const bool legacy = protocol_->accepts_legacy_continuation();
         for (auto& message : effective_request.messages) {
             std::erase_if(message.continuation_items, [&](const auto& item) {
-                if (item.origin_model.empty() || item.origin_service.empty()) return !protocol_->accepts_legacy_continuation();
-                return item.origin_model != metadata_model || item.origin_service != service;
+                return !item.replays_on(metadata_model, service, legacy);
             });
         }
         project_live_catalog(effective_request, metadata_model);

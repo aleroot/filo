@@ -142,6 +142,11 @@ public:
     std::unique_ptr<ApiProtocolBase> clone() const override;
     void reset_state() override;
     bool accepts_legacy_continuation() const noexcept override { return false; }
+    /// `tool_use.id` must match ^[a-zA-Z0-9_-]+$; ids such as Kimi's
+    /// `functions.read:0` are refused with HTTP 400.
+    [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
+        return {.max_length = 64, .identifier = true};
+    }
     /// The provider's advisor capability.
     [[nodiscard]] std::shared_ptr<const core::llm::IAdvisorSupport>
     advisor_support() const override {

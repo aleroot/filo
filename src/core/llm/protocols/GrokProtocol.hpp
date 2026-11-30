@@ -341,6 +341,9 @@ private:
         const noexcept override {
         return ConversationContextStrategy::ReplayInput;
     }
+    [[nodiscard]] bool replay_system_messages_in_input() const noexcept override {
+        return true;
+    }
 
     bool enable_hosted_tools_;
     std::string default_effort_;

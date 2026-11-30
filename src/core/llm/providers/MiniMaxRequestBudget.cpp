@@ -41,13 +41,17 @@ std::size_t MiniMaxRequestBudget::estimate_text(std::string_view utf8) noexcept 
     return cjk + (other + 2) / 3;
 }
 
-std::size_t MiniMaxRequestBudget::estimate_history(std::span<const Message> messages) noexcept {
+std::size_t MiniMaxRequestBudget::estimate_history(
+    std::span<const Message> messages,
+    const std::function<bool(const ContinuationItem&)>& carried) noexcept {
     std::size_t tokens = 0;
     std::size_t media = 0;
     for (const auto& message : messages) {
         tokens += estimate_text(message.content) + estimate_text(message.reasoning_content) + kMessageOverhead;
         for (const auto& item : message.continuation_items) {
-            if (item.kind != "assistant_content") tokens += estimate_text(item.payload);
+            if (item.kind != "assistant_content" && (!carried || carried(item))) {
+                tokens += estimate_text(item.payload);
+            }
         }
         for (const auto& tool : message.tool_calls) {
             tokens += estimate_text(tool.function.name) + estimate_text(tool.function.arguments) + kToolCallOverhead;

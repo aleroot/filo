@@ -1045,6 +1045,11 @@ private:
     /// accepted by a turn that has already decided to end.
     [[nodiscard]] bool steering_pending_or_close();
     core::context::ContextWindowSnapshot context_window_snapshot_;
+    /// Prompt sizes each target (provider, endpoint, model) reported for this
+    /// conversation; calibrates the context gauge and compaction per target,
+    /// so a switch or a turn served elsewhere never borrows another
+    /// tokenizer's numbers. Guarded by history_mutex_.
+    core::context::ContextCalibration context_calibration_;
     core::session::SessionEfficiencyController efficiency_controller_;
     HistoryCompactor history_compactor_;
     std::function<void(const core::session::SessionEfficiencyDecision&)> efficiency_decision_fn_;

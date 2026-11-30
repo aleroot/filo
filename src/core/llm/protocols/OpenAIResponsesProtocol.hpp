@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ApiProtocol.hpp"
+#include "../ConversationDigest.hpp"
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -53,6 +54,10 @@ public:
     [[nodiscard]] bool uses_provider_reasoning_catalog() const noexcept override { return true; }
     [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
     [[nodiscard]] std::string_view name() const noexcept override { return "openai_responses"; }
+    /// `call_id` is limited to 64 characters.
+    [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
+        return {.max_length = 64};
+    }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
 
@@ -96,22 +101,30 @@ protected:
         std::string_view message,
         const cpr::Header& advice) const;
     /// Defines how a Responses API implementation carries conversation context.
-    /// The default preserves state through previous_response_id; replay-only
-    /// implementations can instead place the complete conversation in input.
+    /// The default replays the complete conversation in `input`: Filo sends
+    /// `store:false`, so a response cannot be addressed by previous_response_id
+    /// afterwards, and any provider may have served the turns in between.
+    /// A stateful implementation continues a stored response and must then
+    /// send only the messages after it (see DashScopeResponsesProtocol);
+    /// prepare_request chains only while the conversation still extends the
+    /// request that produced the stored response.
     enum class ConversationContextStrategy {
         StatefulPreviousResponse,
         ReplayInput,
+        /// ReplayInput that keeps a previous_response_id the caller set: an
+        /// API gateway client continuing a response it stored itself.
+        CallerChain,
     };
 
     [[nodiscard]] virtual ConversationContextStrategy conversation_context_strategy()
         const noexcept {
-        return ConversationContextStrategy::StatefulPreviousResponse;
+        return ConversationContextStrategy::CallerChain;
     }
 
-    /// Replay-only APIs carry system messages inside `input` instead of the
+    /// Whether a replay carries system messages inside `input` instead of the
     /// top-level `instructions` field.
     [[nodiscard]] virtual bool replay_system_messages_in_input() const noexcept {
-        return true;
+        return false;
     }
 
     /// `service_tier` to send, empty to omit: the request's, else the
@@ -153,6 +166,13 @@ protected:
         struct SessionState {
             std::string previous_response_id;
             std::string prompt_cache_key;
+            /// The request previous_response_id answered: its model, the
+            /// conversation it carried and the reply. A later request
+            /// continues it only while it extends that conversation by
+            /// exactly that reply.
+            std::string previous_model;
+            conversation::Anchor previous_anchor;
+            std::uint64_t previous_reply = 0;
         };
 
         std::mutex  mutex;
@@ -181,7 +201,14 @@ protected:
     std::shared_ptr<SharedState> shared_state_ = std::make_shared<SharedState>();
 
 private:
+    [[nodiscard]] ParseResult decode(std::string_view raw_event);
+
     std::string active_conversation_;
+    /// What this clone's request carried and what came back, committed with
+    /// its response id.
+    std::string request_model_;
+    conversation::Anchor request_anchor_;
+    Message reply_{.role = "assistant"};
     bool saw_text_delta_ = false;
     bool stream_retry_vetoed_ = false;
     std::string in_progress_response_id_;

@@ -110,8 +110,9 @@ void MiniMaxProvider::cancel() {
 }
 
 std::size_t MiniMaxProvider::estimate_context_tokens(
-    const std::vector<Message>& messages) const noexcept {
-    return MiniMaxRequestBudget::estimate_history(messages);
+    const std::vector<Message>& messages, std::string_view model) const noexcept {
+    return MiniMaxRequestBudget::estimate_history(
+        messages, [&](const ContinuationItem& item) { return replays(item, model); });
 }
 
 int MiniMaxProvider::max_context_size_for(std::string_view model) const noexcept {

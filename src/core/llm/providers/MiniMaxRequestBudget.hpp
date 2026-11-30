@@ -1,6 +1,7 @@
 #pragma once
 #include "core/llm/Models.hpp"
 #include "core/llm/MiniMaxModelTraits.hpp"
+#include <functional>
 #include <span>
 
 namespace core::llm::providers {
@@ -12,7 +13,11 @@ struct MiniMaxRequestBudget {
     /// (larger ones are counted exactly), and code and JSON tokenize denser
     /// than prose.
     static std::size_t estimate_text(std::string_view utf8) noexcept;
-    static std::size_t estimate_history(std::span<const Message> messages) noexcept;
+    /// @p carried, when given, says which continuation items the request
+    /// carries; a request never carries another provider's opaque state.
+    static std::size_t estimate_history(
+        std::span<const Message> messages,
+        const std::function<bool(const ContinuationItem&)>& carried = {}) noexcept;
     static std::size_t estimate_request(const ChatRequest& request);
     static void prepare(ChatRequest& request, int context_window,
                         std::size_t counted_input = 0);

@@ -99,6 +99,9 @@ public:
         : OpenAIProtocol(/*stream_usage=*/true), cache_ttl_(cache_ttl) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "kimi"; }
+    /// Kimi's own ids (`functions.<name>:<index>`) can pass 40 characters and
+    /// the endpoint accepts any id, so nothing is rewritten.
+    [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override { return {}; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
 

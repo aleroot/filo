@@ -243,6 +243,12 @@ public:
 protected:
     // DashScope buffers tools until completion and owns their replay shape.
     [[nodiscard]] bool preserves_output_messages() const noexcept override { return false; }
+    // Qwen continues a stored response; serialize() then sends only the
+    // messages after it.
+    [[nodiscard]] ConversationContextStrategy conversation_context_strategy()
+        const noexcept override {
+        return ConversationContextStrategy::StatefulPreviousResponse;
+    }
 
 private:
     Options options_;
@@ -290,6 +296,9 @@ public:
     void prepare_request(ChatRequest& request) override;
     [[nodiscard]] bool requires_terminal_event() const noexcept override {
         return delegate_->requires_terminal_event();
+    }
+    [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
+        return delegate_->tool_id_format();
     }
     void on_response(const HttpResponse& response) override;
     [[nodiscard]] std::string format_error_message(

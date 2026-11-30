@@ -37,6 +37,10 @@ public:
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
     [[nodiscard]] std::string_view name() const noexcept override { return "mistral"; }
+    /// "Tool call id ... must be a-z, A-Z, 0-9, with a length of 9".
+    [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
+        return {.exact_length = 9, .alphanumeric = true};
+    }
     /// Mistral rejects a user message right after a tool message
     /// ("Unexpected role 'user' after role 'tool'").
     [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {

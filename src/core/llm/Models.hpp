@@ -533,6 +533,14 @@ struct ContinuationItem {
     std::string payload = {};  ///< Complete provider JSON item, replayed without interpretation.
     std::string origin_model = {}; ///< Canonical producer model; empty in legacy sessions.
     std::string origin_service = {}; ///< Configured provider and endpoint; never a credential.
+
+    /// Whether a request for @p model on @p service carries this item.
+    /// Items recorded before provenance existed go where @p legacy allows.
+    [[nodiscard]] bool replays_on(std::string_view model, std::string_view service,
+                                  bool legacy) const noexcept {
+        if (origin_model.empty() || origin_service.empty()) return legacy;
+        return origin_model == model && origin_service == service;
+    }
 };
 
 [[nodiscard]] inline bool has_valid_continuation_payload(

@@ -185,6 +185,24 @@ public:
         return max_context_size();
     }
 
+    /// Who measures a request for @p model: provider, endpoint and model.
+    /// A reported prompt size calibrates estimates for the same key only, so
+    /// a conversation that moves between providers keeps one per target.
+    [[nodiscard]] virtual std::string context_key(std::string_view model) const {
+        const auto meta = metadata();
+        return meta ? meta->provider_name + "|" + meta->base_url + "|" + std::string(model)
+                    : std::string(model);
+    }
+
+    /// Whether a request for @p model would carry @p item. Opaque state
+    /// another provider or model produced is dropped on the way out, so it
+    /// takes no room in this model's context.
+    [[nodiscard]] virtual bool replays(
+        [[maybe_unused]] const ContinuationItem& item,
+        [[maybe_unused]] std::string_view model) const noexcept {
+        return true;
+    }
+
     /// Optional provider catalog limit for automatic compaction of this model.
     [[nodiscard]] virtual std::optional<int> auto_compaction_limit(
         [[maybe_unused]] std::string_view model) const noexcept { return std::nullopt; }

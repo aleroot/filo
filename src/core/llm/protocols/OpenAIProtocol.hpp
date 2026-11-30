@@ -128,6 +128,12 @@ public:
     [[nodiscard]] std::string_view event_delimiter() const noexcept override { return "\n\n"; }
     [[nodiscard]] ParseResult      parse_event(std::string_view raw_event) override;
     [[nodiscard]] std::string_view name()  const noexcept override { return "openai"; }
+    /// Chat Completions refuses a `tool_calls[].id` longer than 40
+    /// characters (`string_above_max_length`), which Filo's own fallback ids
+    /// (`call_` + UUID, 41) and several providers' ids exceed.
+    [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
+        return {.max_length = 40};
+    }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override {
         return openai_reasoning_capabilities(model);

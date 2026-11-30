@@ -91,7 +91,8 @@ std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
                 }
                 state->model = request.model;
                 state->context_estimate = QwenRequestBudget::estimate_history(request.messages);
-                prompt_estimate = calibrated_estimate(*state, state->context_estimate);
+                state->anchor = conversation::Anchor::of(request.messages);
+                prompt_estimate = calibrated_estimate(*state, request.messages, state->context_estimate);
             }
             QwenRequestBudget::prepare(request, model ? &*model : nullptr, prompt_estimate);
         },
@@ -218,25 +219,38 @@ void QwenProvider::record_context_usage() {
     if (state_->prompt_tokens <= 0) return;
     state_->last_context_estimate = state_->context_estimate;
     state_->last_prompt_tokens = state_->prompt_tokens;
+    state_->last_anchor = state_->anchor;
 }
 
-std::size_t QwenProvider::calibrated_estimate(const State& state, std::size_t estimate) noexcept {
+std::size_t QwenProvider::calibrated_estimate(
+    const State& state, std::span<const Message> messages, std::size_t estimate) noexcept {
+    // The measurement only applies to a conversation that still begins with
+    // what it measured: another provider may have compacted or rewound it
+    // since, and this provider would never have heard.
     return state.last_prompt_tokens > 0 && estimate >= state.last_context_estimate
+            && state.last_anchor.extended_by(messages)
         ? std::max(estimate, static_cast<std::size_t>(state.last_prompt_tokens) + estimate - state.last_context_estimate)
         : estimate;
 }
 
-std::size_t QwenProvider::estimate_context_tokens(const std::vector<Message>& messages) const noexcept {
-    std::lock_guard lock(state_->mutex);
-    return calibrated_estimate(*state_, QwenRequestBudget::estimate_history(messages));
+std::size_t QwenProvider::estimate_context_tokens(
+    const std::vector<Message>& messages, std::string_view) const noexcept {
+    // Uncalibrated: the agent calibrates every provider's estimate against
+    // the prompt sizes it reported, per model.
+    return QwenRequestBudget::estimate_history(messages);
 }
 
 int QwenProvider::max_context_size() const noexcept {
-    const auto model = options_.model.empty() ? get_last_model() : options_.model;
+    return max_context_size_for({});
+}
+
+int QwenProvider::max_context_size_for(std::string_view requested) const noexcept {
+    const std::string model = !requested.empty() ? std::string(requested)
+        : !options_.model.empty() ? options_.model : get_last_model();
     const auto catalog = options_.service_id.empty() ? options_.provider_name : options_.service_id;
     if (const auto info = cached_model_info(catalog, model); info && info->context_window > 0) return info->context_window;
     const int fallback = qwen_endpoint_context_window(model);
-    return fallback > 0 ? fallback : HttpLLMProvider::max_context_size();
+    return fallback > 0 ? fallback : HttpLLMProvider::max_context_size_for(model);
 }
 
 ReasoningCapabilities QwenProvider::reasoning_capabilities(std::string_view model) const noexcept {
@@ -259,6 +273,7 @@ void QwenProvider::reset_conversation_state() {
     std::lock_guard lock(state_->mutex);
     state_->last_context_estimate = 0;
     state_->last_prompt_tokens = 0;
+    state_->last_anchor = {};
 }
 
 std::shared_ptr<LLMProvider> QwenProvider::fork_for_parallel_request() const {

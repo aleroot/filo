@@ -36,7 +36,8 @@ public:
     void stream_response(const ChatRequest& request,
                          std::function<void(const StreamChunk&)> callback) override;
     void cancel() override;
-    std::size_t estimate_context_tokens(const std::vector<Message>& messages) const noexcept override;
+    std::size_t estimate_context_tokens(
+        const std::vector<Message>& messages, std::string_view model) const noexcept override;
     int max_context_size() const noexcept override;
     int max_context_size_for(std::string_view model) const noexcept override;
     std::shared_ptr<LLMProvider> fork_for_parallel_request() const override;

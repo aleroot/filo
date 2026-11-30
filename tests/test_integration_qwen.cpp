@@ -143,9 +143,12 @@ TEST_CASE("Qwen HTTP preserves truncation and usage but rejects a premature EOF"
         }
     });
     CHECK(truncated);
-    CHECK(provider->estimate_context_tokens(request.messages) >= 15000);
+    // The context estimate is the provider's own, uncalibrated: the agent
+    // calibrates it per target with the reported prompt size.
+    const auto estimate = provider->estimate_context_tokens(request.messages, request.model);
+    CHECK(estimate < 15000);
     provider->reset_conversation_state();
-    CHECK(provider->estimate_context_tokens(request.messages) < 15000);
+    CHECK(provider->estimate_context_tokens(request.messages, request.model) == estimate);
     bool failed = false;
     provider->stream_response(request, [&](const auto& chunk) { failed = failed || chunk.is_error; });
     CHECK(failed);
@@ -613,8 +616,8 @@ TEST_CASE("Parallel Qwen forks retain policy and isolate request state",
     CHECK_FALSE(failed);
     CHECK(fork->reasoning_capabilities(request.model).supports(core::llm::ReasoningCapability::Required));
     CHECK_FALSE(parent->reasoning_capabilities(request.model).supports(core::llm::ReasoningCapability::Required));
-    CHECK(fork->estimate_context_tokens(request.messages) >= 15000);
-    CHECK(parent->estimate_context_tokens(request.messages) < 15000);
+    CHECK(fork->estimate_context_tokens(request.messages, request.model)
+          == parent->estimate_context_tokens(request.messages, request.model));
     const auto inherited = fork->fork_for_parallel_request();
     CHECK(inherited->reasoning_capabilities(request.model).supports(core::llm::ReasoningCapability::Required));
 }

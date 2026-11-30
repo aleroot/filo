@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace core::llm::providers {
 
@@ -34,6 +35,13 @@ public:
     /// because a replay is routed again.
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(
         std::string_view model) const noexcept override;
+    /// The window, measurement key and replay rules of the provider and model
+    /// that served the last request: a router names a policy, not a model,
+    /// and the conversation lives in whatever the last route reached.
+    [[nodiscard]] int max_context_size_for(std::string_view model) const noexcept override;
+    [[nodiscard]] std::string context_key(std::string_view model) const override;
+    [[nodiscard]] bool replays(
+        const ContinuationItem& item, std::string_view model) const noexcept override;
     void cancel() override;
     void reset_conversation_state() override;
 
@@ -59,6 +67,9 @@ public:
         const std::function<void(const StreamChunk&)>& callback);
 
 private:
+    /// The provider and model that served the last request.
+    [[nodiscard]] std::pair<std::shared_ptr<LLMProvider>, std::string> last_route() const;
+
     core::llm::ProviderManager& provider_manager_;
     std::shared_ptr<core::llm::routing::RouterEngine> router_engine_;
     std::unordered_map<std::string, std::string> provider_default_models_;
@@ -76,6 +87,8 @@ private:
     std::string last_guardrail_summary_;
     bool last_should_estimate_cost_ = true;
     PromptCacheProfile last_prompt_cache_profile_ = PromptCacheProfile::none();
+    /// The provider that served the last request (with last_model_).
+    std::shared_ptr<LLMProvider> last_provider_;
     bool isolate_target_requests_ = false;
     std::shared_ptr<LLMProvider> active_isolated_provider_;
 };

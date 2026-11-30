@@ -1664,12 +1664,44 @@ void OpenAIResponsesProtocol::prepare_request(ChatRequest& req) {
     if (req.prompt_cache_key.empty()) {
         req.prompt_cache_key = session.prompt_cache_key;
     }
-    if (conversation_context_strategy()
-        == ConversationContextStrategy::ReplayInput) {
+    const auto strategy = conversation_context_strategy();
+    if (strategy == ConversationContextStrategy::ReplayInput) {
         req.previous_response_id.clear();
-    } else if (req.previous_response_id.empty()
-               && !session.previous_response_id.empty()) {
-        req.previous_response_id = session.previous_response_id;
+    } else if (strategy == ConversationContextStrategy::StatefulPreviousResponse) {
+        request_model_ = req.model;
+        request_anchor_ = conversation::Anchor::of(req.messages);
+        // The stored response continues only the conversation it answered:
+        // same model, and this request carries exactly that conversation
+        // followed by that response's reply (the assistant messages after
+        // it) and then something new. Anything else (a turn another provider
+        // served, a compaction or rewind, a model switch) replays the input.
+        const auto chains = [&] {
+            if (session.previous_model != req.model) return false;
+            if (!session.previous_anchor.extended_by(req.messages)) return false;
+            std::size_t turn = 0;
+            std::size_t first = 0;
+            std::size_t end = 0;
+            for (std::size_t i = 0; i < req.messages.size(); ++i) {
+                const auto& role = req.messages[i].role;
+                if (role == "system") continue;
+                if (turn++ < session.previous_anchor.turns) continue;
+                if (role == "assistant") {
+                    if (end != 0 && end != i) return false;
+                    if (end == 0) first = i;
+                    end = i + 1;
+                } else if (end == 0) {
+                    return false;
+                }
+            }
+            if (end == 0 || end == req.messages.size()) return false;
+            const std::span reply(req.messages.data() + first, end - first);
+            return conversation::reply_digest(reply) == session.previous_reply;
+        };
+        if (req.previous_response_id.empty()
+            && !session.previous_response_id.empty()
+            && chains()) {
+            req.previous_response_id = session.previous_response_id;
+        }
     }
 
     // A Dynamic tail layer keeps the stable prefix cacheable when the user
@@ -1701,6 +1733,7 @@ void OpenAIResponsesProtocol::reset_state() {
 void OpenAIResponsesProtocol::reset_attempt_state() {
     in_progress_response_id_.clear();
     last_response_id_.clear();
+    reply_ = Message{.role = "assistant"};
     saw_text_delta_ = false;
     stream_retry_vetoed_ = false;
     last_rate_limit_ = {};
@@ -1765,8 +1798,8 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
     payload += R"({"model":")";
     payload += core::utils::escape_json_string(req.model);
     payload += '"';
-    const bool replay_input = conversation_context_strategy()
-        == ConversationContextStrategy::ReplayInput;
+    const auto strategy = conversation_context_strategy();
+    const bool replay_input = strategy != ConversationContextStrategy::StatefulPreviousResponse;
     if (!replay_input || !replay_system_messages_in_input()) {
         payload += R"(,"instructions":")";
         payload += core::utils::escape_json_string(collect_instructions(req));
@@ -1786,7 +1819,8 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         payload += R"(,"store":false)";
     }
 
-    if (!replay_input || previous_response_id_override.has_value()) {
+    if (strategy != ConversationContextStrategy::ReplayInput
+        || previous_response_id_override.has_value()) {
         const std::string_view previous_response_id = previous_response_id_override.has_value()
             ? *previous_response_id_override
             : std::string_view{req.previous_response_id};
@@ -1907,7 +1941,7 @@ std::string OpenAIResponsesProtocol::serialize_with_options(
         req,
         build_input_items(
             req.messages,
-            conversation_context_strategy() == ConversationContextStrategy::ReplayInput
+            conversation_context_strategy() != ConversationContextStrategy::StatefulPreviousResponse
                 && replay_system_messages_in_input(),
             /*namespaced=*/false,
             /*image_detail=*/{},
@@ -2704,6 +2738,19 @@ OpenAIResponsesProtocol::FailureVerdict CodexResponsesProtocol::classify_failure
 }
 
 ParseResult OpenAIResponsesProtocol::parse_event(std::string_view raw_event) {
+    auto result = decode(raw_event);
+    // A stateful chain later checks the reply it continues; nothing else
+    // needs a copy of the streamed answer.
+    if (conversation_context_strategy() == ConversationContextStrategy::StatefulPreviousResponse) {
+        for (const auto& chunk : result.chunks) {
+            reply_.content += chunk.content;
+            reply_.tool_calls.insert(reply_.tool_calls.end(), chunk.tools.begin(), chunk.tools.end());
+        }
+    }
+    return result;
+}
+
+ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
     sse::ParsedEventView parsed;
     if (!sse::parse_event_payload(raw_event, parsed)) return {};
 
@@ -2988,7 +3035,11 @@ void OpenAIResponsesProtocol::on_response(const HttpResponse& response) {
         && response.status_code == 200
         && !last_response_id_.empty()) {
         std::scoped_lock lock(shared_state_->mutex);
-        shared_state_->sessions[active_conversation_].previous_response_id = last_response_id_;
+        auto& session = shared_state_->sessions[active_conversation_];
+        session.previous_response_id = last_response_id_;
+        session.previous_model = request_model_;
+        session.previous_anchor = request_anchor_;
+        session.previous_reply = conversation::reply_digest(std::span(&reply_, 1));
     }
 }
 

@@ -26,6 +26,30 @@ std::filesystem::path make_temp_image_file(std::string_view filename = "filo-res
     return path;
 }
 
+/// A Responses API that keeps conversations on the server (as Qwen's does):
+/// the continuity bookkeeping the public OpenAI path no longer uses.
+class StatefulResponsesProtocol final : public OpenAIResponsesProtocol {
+public:
+    [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
+        auto cloned = std::make_unique<StatefulResponsesProtocol>();
+        share_continuity_state_with(*cloned);
+        return cloned;
+    }
+
+protected:
+    [[nodiscard]] ConversationContextStrategy conversation_context_strategy() const noexcept override {
+        return ConversationContextStrategy::StatefulPreviousResponse;
+    }
+};
+
+/// The endpoint answers "Reply." and completes as @p response_id.
+void stream_reply(ApiProtocolBase& stream, std::string_view response_id) {
+    (void)stream.parse_event(R"({"type":"response.output_text.delta","delta":"Reply."})");
+    (void)stream.parse_event(std::string(R"({"type":"response.completed","response":{"id":")")
+                             + std::string(response_id) + R"("}})");
+    stream.on_response(HttpResponse{200, "", {}});
+}
+
 } // namespace
 
 TEST_CASE("OpenAIResponsesProtocol - build_url uses /responses endpoint",
@@ -263,7 +287,7 @@ TEST_CASE("OpenAIResponsesProtocol - serializer emits input_image items",
                                            && !Catch::Matchers::ContainsSubstring(R"("detail")"));
 }
 
-TEST_CASE("OpenAIResponsesProtocol - serializer includes continuation/cache/tier fields",
+TEST_CASE("OpenAIResponsesProtocol - serializer replays input and chains only what the caller chained",
           "[openai][responses][serializer][continuation]") {
     OpenAIResponsesProtocol protocol(false, "priority");
 
@@ -282,7 +306,15 @@ TEST_CASE("OpenAIResponsesProtocol - serializer includes continuation/cache/tier
 
     const std::string payload = protocol.serialize(req);
 
+    // Filo's own responses are store:false and the input carries the
+    // conversation; an API gateway client may continue one it stored itself.
+    REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("store":false)"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("previous_response_id":"resp_prev_1")"));
+    auto stream = protocol.clone();
+    stream->prepare_request(req);
+    CHECK(req.previous_response_id == "resp_prev_1");
+    req.previous_response_id.clear();
+    CHECK_THAT(protocol.serialize(req), !Catch::Matchers::ContainsSubstring("previous_response_id"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
         R"("instructions":"Keep OpenAI instructions.")"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(
@@ -293,7 +325,7 @@ TEST_CASE("OpenAIResponsesProtocol - serializer includes continuation/cache/tier
 
 TEST_CASE("OpenAIResponsesProtocol - continuity state is shared across clones",
           "[openai][responses][continuity]") {
-    OpenAIResponsesProtocol owner;
+    StatefulResponsesProtocol owner;
 
     auto stream1 = owner.clone();
     ChatRequest req1;
@@ -306,18 +338,13 @@ TEST_CASE("OpenAIResponsesProtocol - continuity state is shared across clones",
     stream1->prepare_request(req1);
     REQUIRE_FALSE(req1.prompt_cache_key.empty());
     REQUIRE(req1.previous_response_id.empty());
-
-    const auto completed = stream1->parse_event(
-        "event: response.completed\n"
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_shared_1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}");
-    REQUIRE(completed.done);
-
-    cpr::Header headers;
-    stream1->on_response(HttpResponse{200, "", headers});
+    stream_reply(*stream1, "resp_shared_1");
 
     auto stream2 = owner.clone();
     ChatRequest req2;
     req2.model = "gpt-5";
+    req2.messages = req1.messages;
+    req2.messages.push_back(Message{.role = "assistant", .content = "Reply."});
     req2.messages.push_back(Message{
         .role = "user",
         .content = "Second turn."
@@ -326,6 +353,30 @@ TEST_CASE("OpenAIResponsesProtocol - continuity state is shared across clones",
     stream2->prepare_request(req2);
     REQUIRE(req2.prompt_cache_key == req1.prompt_cache_key);
     REQUIRE(req2.previous_response_id == "resp_shared_1");
+}
+
+TEST_CASE("A stored response is not continued under another provider's reply",
+          "[openai][responses][continuity][provider-switching]") {
+    // The user rewinds to the same question and another provider answers it:
+    // the conversation prefix matches the stored response, the reply does not.
+    StatefulResponsesProtocol owner;
+    auto first = owner.clone();
+    ChatRequest asked;
+    asked.model = "qwen3.8-max";
+    asked.messages = {Message{.role = "user", .content = "Question."}};
+    first->prepare_request(asked);
+    stream_reply(*first, "resp_qwen");
+
+    const auto next_after = [&](std::string reply) {
+        auto stream = owner.clone();
+        ChatRequest next = asked;
+        next.messages.push_back(Message{.role = "assistant", .content = std::move(reply)});
+        next.messages.push_back(Message{.role = "user", .content = "Follow-up."});
+        stream->prepare_request(next);
+        return next.previous_response_id;
+    };
+    CHECK(next_after("Another provider's answer.").empty());
+    CHECK(next_after("  Reply.\n") == "resp_qwen");
 }
 
 TEST_CASE("OpenAIResponsesProtocol - session id is used as prompt cache key",
@@ -348,7 +399,7 @@ TEST_CASE("OpenAIResponsesProtocol - session id is used as prompt cache key",
 
 TEST_CASE("OpenAIResponsesProtocol - continuity is isolated by session id",
           "[openai][responses][continuity]") {
-    OpenAIResponsesProtocol owner;
+    StatefulResponsesProtocol owner;
 
     auto session_a = owner.clone();
     ChatRequest req_a;
@@ -356,12 +407,7 @@ TEST_CASE("OpenAIResponsesProtocol - continuity is isolated by session id",
     req_a.session_id = "session-a";
     req_a.messages.push_back(Message{.role = "user", .content = "First session."});
     session_a->prepare_request(req_a);
-
-    const auto completed_a = session_a->parse_event(
-        "event: response.completed\n"
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_session_a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}");
-    REQUIRE(completed_a.done);
-    session_a->on_response(HttpResponse{200, "", {}});
+    stream_reply(*session_a, "resp_session_a");
 
     auto session_b = owner.clone();
     ChatRequest req_b;
@@ -377,6 +423,8 @@ TEST_CASE("OpenAIResponsesProtocol - continuity is isolated by session id",
     ChatRequest req_a_next;
     req_a_next.model = "gpt-5";
     req_a_next.session_id = "session-a";
+    req_a_next.messages = req_a.messages;
+    req_a_next.messages.push_back(Message{.role = "assistant", .content = "Reply."});
     req_a_next.messages.push_back(Message{.role = "user", .content = "Back to first session."});
     session_a_next->prepare_request(req_a_next);
 
@@ -2236,18 +2284,20 @@ TEST_CASE("Codex replays a durable effort update where the change happened",
 
 TEST_CASE("Responses retry reset preserves other session continuity and permanent quota failures",
           "[openai][responses][regression][retry][continuity]") {
-    OpenAIResponsesProtocol owner;
+    StatefulResponsesProtocol owner;
     auto stream = owner.clone();
     ChatRequest first;
     first.model = "gpt-5";
     first.session_id = "keep-session";
+    first.messages = {Message{.role = "user", .content = "One."}};
     stream->prepare_request(first);
-    (void)stream->parse_event(R"({"type":"response.completed","response":{"id":"keep-response"}})");
+    stream_reply(*stream, "keep-response");
     const cpr::Header headers;
-    stream->on_response({200, {}, headers});
     stream->reset_attempt_state();
     auto resumed = owner.clone();
     ChatRequest next = first;
+    next.messages.push_back(Message{.role = "assistant", .content = "Reply."});
+    next.messages.push_back(Message{.role = "user", .content = "Two."});
     resumed->prepare_request(next);
     CHECK(next.previous_response_id == "keep-response");
     CHECK_FALSE(stream->is_retryable({429, R"({"error":{"code":"insufficient_quota"}})", headers}));
