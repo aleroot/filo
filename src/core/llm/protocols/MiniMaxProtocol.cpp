@@ -230,12 +230,21 @@ std::string MiniMaxProtocol::serialize(const ChatRequest& req) const {
         if (info->wire.thinking_always_on) {
             const auto configured = core::utils::str::to_lower_ascii_copy(
                 core::utils::str::trim_ascii_copy(request.effort.empty() ? default_effort_ : request.effort));
-            const auto effort = resolve_reasoning_effort(configured, info->reasoning.effort);
-            const auto effective = budgeted_effort(
-                info->reasoning.supported_efforts, effort.effective, request.max_tokens);
-            payload += R"(,"thinking":{"type":"adaptive"},"output_config":{"effort":")";
-            payload += core::utils::escape_json_string(effective);
-            payload += R"("})";
+            // No selection leaves the effort to the server, as MiniMax Code
+            // does by default (`defaultEffort: 'default'` sends no
+            // output_config). A short output budget still caps it.
+            const bool server_default = configured.empty() || configured == "auto" || configured == "default";
+            const auto effective = server_default
+                ? std::string(request.max_tokens ? minimax_effort_ceiling(*request.max_tokens) : std::string_view{})
+                : budgeted_effort(info->reasoning.supported_efforts,
+                                  resolve_reasoning_effort(configured, info->reasoning.effort).effective,
+                                  request.max_tokens);
+            payload += R"(,"thinking":{"type":"adaptive"})";
+            if (!effective.empty()) {
+                payload += R"(,"output_config":{"effort":")";
+                payload += core::utils::escape_json_string(effective);
+                payload += R"("})";
+            }
         } else {
             // M3 has no effort levels. MiniMax Code starts it thinking; an
             // explicit off is the only selection that omits the field. A tiny
@@ -271,11 +280,13 @@ void MiniMaxProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& r
 }
 
 transport::RetryPolicy MiniMaxProtocol::stream_retry_policy() const noexcept {
-    // Plan rate limits (2062) and cluster load (2064) clear in seconds, not on
-    // the generic 0.5 s schedule.
+    // Plan rate limits (2062), cluster load (2064) and 529 overloads recover on
+    // the provider's clock: a 1 s base spends the whole budget inside the
+    // window that refused the request. MiniMax Code 0.8 waits 5 s doubling to
+    // 30 s, ten times (DEFAULT_LLM_RETRY_POLICY in llm-retry.ts).
     transport::RetryPolicy policy;
-    policy.max_retries = 5;
-    policy.initial_backoff = std::chrono::seconds(1);
+    policy.max_retries = 10;
+    policy.initial_backoff = std::chrono::seconds(5);
     policy.maximum_backoff = std::chrono::seconds(30);
     return policy;
 }

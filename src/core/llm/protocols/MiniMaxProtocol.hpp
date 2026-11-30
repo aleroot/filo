@@ -39,14 +39,16 @@ public:
     /// Code's Anthropic SDK uses Node fetch, which stays on HTTP/1.1.
     bool stream_over_http1() const noexcept override { return true; }
     transport::RetryPolicy stream_retry_policy() const noexcept override;
-    /// Matches the 600s timeout MiniMax Code's Anthropic SDK advertises
-    /// (`X-Stainless-Timeout`). The shared 120s/240s budgets cut off a
-    /// max-effort thinking stream and then report it as a missing
-    /// `message_stop`.
+    /// The shared 120s/240s budgets cut off a max-effort thinking stream and
+    /// then report it as a missing `message_stop`. MiniMax Code bounds only
+    /// the wait for headers and the silence between bytes, never a stream's
+    /// total length (`llm-stream-timeout.ts`): a 128k-token reply can outlast
+    /// the shared 15-minute lifetime, and cutting it discards the whole turn.
     transport::StreamTimeoutPolicy stream_timeouts() const noexcept override {
         return {
             .response_start = std::chrono::seconds(600),
             .inactivity = std::chrono::seconds(600),
+            .max_lifetime = std::chrono::milliseconds::zero(),
         };
     }
     ReasoningCapabilities reasoning_capabilities(std::string_view model) const noexcept override;

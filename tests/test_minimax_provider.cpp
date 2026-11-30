@@ -147,10 +147,14 @@ TEST_CASE("MiniMax keeps required thinking and all supported effort levels", "[m
         const auto payload = protocol.serialize(req);
         valid_json(payload);
         CHECK_THAT(payload, ContainsSubstring(R"("thinking":{"type":"adaptive"})"));
-        const std::string expected = std::string(effort) == "off" || std::string(effort) == "none" ? "low"
-            : std::string(effort).empty() || std::string(effort) == "auto" ? "max" : effort;
-        CHECK_THAT(payload, ContainsSubstring("\"effort\":\"" + expected + "\""));
         for (const auto field : {"billing", "temperature", "budget_tokens", "block_binding", "display", "service_tier"}) CHECK_THAT(payload, !ContainsSubstring(field));
+        // No selection leaves the effort to the server, as MiniMax Code does.
+        if (std::string(effort).empty() || std::string(effort) == "auto") {
+            CHECK_THAT(payload, !ContainsSubstring("output_config"));
+            continue;
+        }
+        const std::string expected = std::string(effort) == "off" || std::string(effort) == "none" ? "low" : effort;
+        CHECK_THAT(payload, ContainsSubstring("\"effort\":\"" + expected + "\""));
     }
     auto m3 = request("MiniMax-M3");
     MiniMaxProtocol api;
@@ -380,6 +384,15 @@ TEST_CASE("MiniMax lowers thinking effort when the output budget is short", "[mi
     CHECK_THAT(effort_for(30000, "max"), ContainsSubstring(R"("effort":"high")"));
     CHECK_THAT(effort_for(10000, "low"), ContainsSubstring(R"("effort":"low")"));
     CHECK_THAT(effort_for(std::nullopt, ""), ContainsSubstring(R"("effort":"max")"));
+    MiniMaxProtocol unset(true);
+    const auto server_default = [&](std::optional<int> max_tokens) {
+        auto req = request(); req.max_tokens = max_tokens;
+        unset.prepare_request(req);
+        return unset.serialize(req);
+    };
+    CHECK_THAT(server_default(std::nullopt), !ContainsSubstring("output_config"));
+    CHECK_THAT(server_default(std::nullopt), ContainsSubstring(R"("thinking":{"type":"adaptive"})"));
+    CHECK_THAT(server_default(10000), ContainsSubstring(R"("effort":"medium")"));
     MiniMaxProtocol api;
     auto m3 = request("MiniMax-M3"); m3.effort = "high"; m3.max_tokens = 1400;
     api.prepare_request(m3);
@@ -394,9 +407,9 @@ TEST_CASE("MiniMax identifies itself as MiniMax Code on its own-key path", "[min
     core::auth::AuthInfo auth;
     auth.headers["x-api-key"] = "sk-cp-fixture";
     auto headers = plan.build_headers(auth);
-    // pi-mono's Anthropic SDK client, which minimax-code uses for own keys;
-    // MiniMaxAgent belongs to the managed-login backend only.
-    CHECK(headers.at("User-Agent") == "Anthropic/JS 0.91.1");
+    // minimax-code's product identity replaces the Anthropic SDK default on
+    // own keys; MiniMaxAgent belongs to the managed-login backend only.
+    CHECK(headers.at("User-Agent") == "MiniMaxCode");
     CHECK(headers.at("Accept") == "application/json");
     CHECK(headers.at("anthropic-version") == "2023-06-01");
     CHECK(headers.at("anthropic-dangerous-direct-browser-access") == "true");
@@ -404,7 +417,7 @@ TEST_CASE("MiniMax identifies itself as MiniMax Code on its own-key path", "[min
     CHECK(headers.at("X-Stainless-Package-Version") == "0.91.1");
     CHECK(headers.at("X-Stainless-Runtime") == "node");
     CHECK(headers.at("X-Stainless-Retry-Count") == "0");
-    CHECK(headers.at("X-Stainless-Timeout") == "600");
+    CHECK(headers.at("X-Stainless-Timeout") == "1200");
     CHECK(headers.at("X-Stainless-OS") == identity::sdk_platform_os());
     CHECK(headers.at("X-Stainless-Arch") == identity::sdk_platform_arch());
     CHECK(headers.at("X-Mavis-Agent-Id") == "main");
@@ -423,14 +436,15 @@ TEST_CASE("MiniMax identifies itself as MiniMax Code on its own-key path", "[min
 
 TEST_CASE("MiniMax retries plan rate limits on a seconds-scale schedule", "[minimax][errors]") {
     const auto policy = MiniMaxProtocol(true).stream_retry_policy();
-    CHECK(policy.max_retries == 5);
-    CHECK(policy.initial_backoff == std::chrono::seconds(1));
+    CHECK(policy.max_retries == 10);
+    CHECK(policy.initial_backoff == std::chrono::seconds(5));
     CHECK(policy.maximum_backoff == std::chrono::seconds(30));
     CHECK(policy.retry_only_before_output);
     CHECK(MiniMaxProtocol(true).clone()->stream_retry_policy() == policy);
     const auto timeouts = MiniMaxProtocol(true).stream_timeouts();
     CHECK(timeouts.response_start == std::chrono::seconds(600));
     CHECK(timeouts.inactivity == std::chrono::seconds(600));
+    CHECK(timeouts.max_lifetime == std::chrono::milliseconds::zero());
     CHECK(MiniMaxProtocol(true).stream_over_http1());
     CHECK_FALSE(AnthropicProtocol{}.stream_over_http1());
 }

@@ -68,7 +68,8 @@ std::optional<ModelInfo> minimax_model_info(std::string_view model) {
         ? ReasoningCapability::Effort | ReasoningCapability::MaxEffort
             | ReasoningCapability::XHighEffort | ReasoningCapability::Required
         : ReasoningCapabilities(ReasoningCapability::ToggleOnly) | ReasoningCapability::Disable;
-    info.reasoning.catalog_default_effort = flash ? "max" : "on";
+    // Flash leaves its effort to the server unless one is selected.
+    if (!flash) info.reasoning.catalog_default_effort = "on";
     if (flash) info.reasoning.supported_efforts = {"low", "medium", "high", "xhigh", "max"};
     info.wire.thinking_always_on = flash;
     info.wire.fixed_sampling = true;

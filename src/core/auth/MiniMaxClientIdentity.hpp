@@ -9,12 +9,13 @@
  * `XaiGrokClientIdentity.hpp` and `KimiClientIdentity.hpp`.
  *
  * - Messages API (generation, token counting): MiniMax Code
- *   (MiniMax-AI/minimax-code, audited at da22f11). Its own-key provider is
- *   pi-mono's Anthropic SDK client (`createClient` in
+ *   (MiniMax-AI/minimax-code, audited at 009354d, release 0.8.0). Its own-key
+ *   provider is pi-mono's Anthropic SDK client (`createClient` in
  *   third_party/pi-mono/packages/ai/src/providers/anthropic.ts, SDK 0.91.1),
- *   plus the `X-Mavis-*` headers of `buildLocalProviderHeaders`
- *   (packages/local-runtime-v2/src/service/model-system/resolution/
- *   model-resolver-helpers.ts). `User-Agent: MiniMaxAgent` is reserved there
+ *   plus the `X-Mavis-*` headers and product `User-Agent: MiniMaxCode` of
+ *   `buildLocalProviderHeaders` (packages/local-runtime-v2/src/service/
+ *   model-system/resolution/model-resolver-helpers.ts, packages/shared/src/
+ *   minimax-code-user-agent.ts). `User-Agent: MiniMaxAgent` is reserved there
  *   for the managed MiniMax-login backend, so it is deliberately not sent.
  * - Plan endpoints (quota, web search): MiniMax Code never calls them; the
  *   official client that does is MiniMax-AI/cli (`mmx-cli`, `request` in
@@ -38,13 +39,15 @@ inline constexpr std::string_view kMainAgentId = "main";
 
 /// The Anthropic SDK minimax-code pins (pnpm-lock `@anthropic-ai/sdk@0.91.1`).
 inline constexpr std::string_view kAnthropicSdkVersion = "0.91.1";
-inline constexpr std::string_view kUserAgent = "Anthropic/JS 0.91.1";
-static_assert(kUserAgent.ends_with(kAnthropicSdkVersion));
+/// `MINIMAX_CODE_USER_AGENT`, which replaces the SDK's own User-Agent on every
+/// non-managed model request.
+inline constexpr std::string_view kUserAgent = "MiniMaxCode";
 /// minimax-code runs on the user's Node (engines ">=22.19 <23 || >=24.2 <27");
 /// the oldest supported release stands in for it.
 inline constexpr std::string_view kNodeRuntimeVersion = "v22.19.0";
-/// The SDK's streaming default (600000 ms) in the seconds it reports.
-inline constexpr std::string_view kRequestTimeoutSeconds = "600";
+/// The per-request timeout minimax-code hands the SDK (`LLM_REQUEST_TIMEOUT_MS`,
+/// 20 minutes, via `wrapStreamFnWithTimeout`) in the seconds it reports.
+inline constexpr std::string_view kRequestTimeoutSeconds = "1200";
 
 /// The SDK's `normalizePlatform(process.platform)`.
 [[nodiscard]] inline constexpr std::string_view sdk_platform_os() noexcept {

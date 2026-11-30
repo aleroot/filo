@@ -707,8 +707,8 @@ AppConfig make_default_config() {
     add_provider("qwen-token-plan", {}, "high");
     add_provider("zai",            "glm-5.1");
     add_provider("zai-coding",     "glm-5.3");
-    add_provider("minimax", "MiniMax-M3.1-Flash", "max");
-    add_provider("minimax-m-plan", "MiniMax-M3.1-Flash", "max");
+    add_provider("minimax", "MiniMax-M3.1-Flash");
+    add_provider("minimax-m-plan", "MiniMax-M3.1-Flash");
     add_provider("mimo",                "mimo-v2.6-pro");
     add_provider("mimo-token-plan",     "mimo-v2.6-pro");
     add_provider("mimo-token-plan-sgp", "mimo-v2.6-pro");
@@ -770,8 +770,8 @@ std::string default_config_json() {
         "qwen":           { "model": "qwen3-max", "reasoning_effort": "high" },
         "qwen-coding":    { "model": "qwen3-coder-plus", "reasoning_effort": "high" },
         "qwen-token-plan":{ "reasoning_effort": "high" },
-        "minimax":        { "model": "MiniMax-M3.1-Flash", "reasoning_effort": "max" },
-        "minimax-m-plan": { "model": "MiniMax-M3.1-Flash", "reasoning_effort": "max" },
+        "minimax":        { "model": "MiniMax-M3.1-Flash" },
+        "minimax-m-plan": { "model": "MiniMax-M3.1-Flash" },
         "zai":            { "model": "glm-5.1" },
         "zai-coding":     { "model": "glm-5.3" },
         "mimo":                { "model": "mimo-v2.6-pro" },

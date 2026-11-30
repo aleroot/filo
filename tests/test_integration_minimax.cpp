@@ -108,7 +108,7 @@ TEST_CASE("MiniMax HTTP tool turns preserve reasoning and account for cached tok
         CHECK_THAT(body, !ContainsSubstring("budget_tokens"));
     }
     CHECK(keys == std::vector<std::string>{"fixture-key", "fixture-key"});
-    CHECK(agents == std::vector<std::string>{"Anthropic/JS 0.91.1", "Anthropic/JS 0.91.1"});
+    CHECK(agents == std::vector<std::string>{"MiniMaxCode", "MiniMaxCode"});
     CHECK(sessions == std::vector<std::string>{"session-fixture", "session-fixture"});
 
     // The same model on a different commercial service must not inherit signatures.
