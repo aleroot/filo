@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -30,7 +31,7 @@ private:
 };
 
 ToolInvocationContext invocation_for(std::string base_url,
-                                     std::string provider_name = "mimo-token-plan-sgp") {
+                                     std::string provider_name = "mimo") {
     core::config::ProviderConfig config;
     config.base_url = std::move(base_url);
     config.api_key = "tp-test-mimo-key";
@@ -104,8 +105,7 @@ TEST_CASE("MiMo web search uses the active gateway, credentials and model throug
     std::lock_guard lock(mutex);
     REQUIRE(received.size() == 3);
     for (const auto& request : received) {
-        CHECK(request.get_header_value("api-key") == "tp-test-mimo-key");
-        CHECK_FALSE(request.has_header("Authorization"));
+        CHECK(request.get_header_value("Authorization") == "Bearer tp-test-mimo-key");
         CHECK(request.get_header_value("X-Mimo-Source") == "mimocode-cli");
         CHECK(request.get_header_value("Accept") == "text/event-stream");
         CHECK(request.get_header_value("Content-Type") == "application/json");
@@ -124,6 +124,22 @@ TEST_CASE("MiMo web search uses the active gateway, credentials and model throug
         CHECK(doc["temperature"].get_double().value() == 1.0);
         CHECK(doc["top_p"].get_double().value() == 0.95);
     }
+}
+
+TEST_CASE("MiMo web search is offered only on the pay-as-you-go gateway",
+          "[integration][mimo][web]") {
+    // Token Plan gateways reject the search plugin (webSearchEnabled is false),
+    // so a plan session must not be routed to it.
+    for (const auto& [provider, base_url] : std::vector<std::pair<std::string, std::string>>{
+             {"mimo-token-plan", "https://token-plan-ams.xiaomimimo.com/v1"},
+             {"mimo-token-plan-sgp", "https://token-plan-sgp.xiaomimimo.com/v1"},
+             {"mimo-token-plan-cn", "https://token-plan-cn.xiaomimimo.com/v1"},
+             {"mimo", "https://token-plan-ams.xiaomimimo.com/v1"}}) {
+        CAPTURE(provider, base_url);
+        CHECK_FALSE(web::make_mimo_web_search_backend()->supports(invocation_for(base_url, provider)));
+    }
+    CHECK(web::make_mimo_web_search_backend()->supports(
+        invocation_for("https://api.xiaomimimo.com/v1", "mimo")));
 }
 
 TEST_CASE("MiMo web search accepts JSON and final unterminated SSE source frames",

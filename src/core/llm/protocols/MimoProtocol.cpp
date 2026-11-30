@@ -93,16 +93,6 @@ struct MimoGatewayError {
     return base;
 }
 
-[[nodiscard]] ChatRequest apply_mimo_defaults(ChatRequest req) {
-    // MiMo's reference client pins every MiMo model to temperature 1; the
-    // family is tuned for it. An explicitly configured value still wins so a
-    // deliberate provider override is not silently discarded.
-    if (is_mimo_model(req.model) && !req.temperature.has_value()) {
-        req.temperature = 1.0F;
-    }
-    return req;
-}
-
 /**
  * Whether a MiMo request should think.
  *
@@ -123,11 +113,11 @@ struct MimoGatewayError {
 } // namespace
 
 std::string MimoProtocol::serialize(const ChatRequest& req) const {
-    const ChatRequest adjusted = apply_mimo_defaults(req);
-
+    // Sampling is sent only when configured, so the gateway's own defaults
+    // apply, as in MiMo Code since XiaomiMiMo/MiMo-Code#2799.
     Serializer::Options options;
     options.strict_tools = configured_strict_tool_dialect(
-        ToolSchemaWire::OpenAI, adjusted.model);
+        ToolSchemaWire::OpenAI, req.model);
     // Prefix caching is automatic and a hit costs 1/120 of a miss, so the
     // per-turn state (goal, todos, facts) trails the conversation instead of
     // invalidating it from the top. MiMo's chat template renders a system
@@ -143,16 +133,16 @@ std::string MimoProtocol::serialize(const ChatRequest& req) const {
         Serializer::ReasoningContentPolicy::EveryAssistant;
     options.reasoning_protocol = std::string(name());
 
-    std::string payload = Serializer::serialize(adjusted, options);
+    std::string payload = Serializer::serialize(req, options);
     if (payload.ends_with('}')) {
         payload.pop_back();
         // Thinking is on by default; only the opt-out goes on the wire.
-        if (is_mimo_model(adjusted.model)
-            && !thinking_enabled(adjusted, default_effort_)) {
+        if (is_mimo_model(req.model)
+            && !thinking_enabled(req, default_effort_)) {
             payload += R"(,"thinking":{"type":"disabled"})";
         }
-        append_extra_fields(payload, adjusted);
-        if ((stream_usage_ || adjusted.stream_include_usage) && adjusted.stream) {
+        append_extra_fields(payload, req);
+        if ((stream_usage_ || req.stream_include_usage) && req.stream) {
             payload += R"(,"stream_options":{"include_usage":true})";
         }
         payload += '}';

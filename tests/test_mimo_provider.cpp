@@ -35,7 +35,7 @@
 using namespace core::llm;
 using namespace core::llm::protocols;
 
-TEST_CASE("MiMo web search recognizes pay-as-you-go and regional Token Plan providers",
+TEST_CASE("MiMo web search serves pay-as-you-go but not the Token Plan gateways",
           "[mimo][web]") {
     const auto backend = core::tools::web::make_mimo_web_search_backend();
     for (const auto name : {"mimo", "mimo-token-plan", "mimo-token-plan-sgp", "mimo-token-plan-cn"}) {
@@ -45,8 +45,10 @@ TEST_CASE("MiMo web search recognizes pay-as-you-go and regional Token Plan prov
         config.model = "mimo-v2.6-pro";
         const auto provider = ProviderFactory::create_provider(name, config);
         REQUIRE(provider);
+        // The search plugin is not part of Token Plan.
         CHECK(backend->supports({.session_context = test_support::make_workspace_session_context(),
-                                 .provider = provider}));
+                                 .provider = provider})
+              == (std::string_view(name) == "mimo"));
     }
     CHECK_FALSE(backend->supports({.session_context = test_support::make_workspace_session_context()}));
     core::config::ProviderConfig config;
@@ -216,12 +218,12 @@ TEST_CASE("MiMo sends its client source header", "[mimo][headers]") {
     CHECK(headers.at("api-key") == "tp-test");
 }
 
-TEST_CASE("MiMo pins reasoning models to temperature 1", "[mimo][serializer]") {
+TEST_CASE("MiMo leaves temperature to the gateway default", "[mimo][serializer]") {
     const std::string payload = MimoProtocol().serialize(make_mimo_request());
-    REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("temperature":1)"));
+    REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("temperature")"));
 }
 
-TEST_CASE("An explicit temperature overrides the MiMo default",
+TEST_CASE("An explicit temperature reaches MiMo",
           "[mimo][serializer]") {
     ChatRequest req = make_mimo_request();
     req.temperature = 0.25F;

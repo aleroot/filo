@@ -339,7 +339,7 @@ TEST_CASE("MiMo Token Plan completes a streamed HTTP tool round trip",
         CHECK(body["reasoning_effort"].error() != simdjson::SUCCESS);
     }
     CHECK_THAT(received.front().body,
-               Catch::Matchers::ContainsSubstring(R"("temperature":1)"));
+               !Catch::Matchers::ContainsSubstring(R"("temperature")"));
     // The reference client replays assistant reasoning on follow-up turns,
     // present even when empty.
     CHECK_THAT(received.back().body, Catch::Matchers::ContainsSubstring(

@@ -6,7 +6,6 @@
  *
  * MiMo is OpenAI-compatible, but the MiMo model gateway adds vendor behavior
  * that must stay on this subclass:
- *   - every MiMo model runs at temperature 1 (the reference client pins it)
  *   - thinking is on by default and toggled with `thinking:{type}`; there is
  *     no effort scale, and reasoning tokens count against
  *     `max_completion_tokens`

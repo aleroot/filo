@@ -147,8 +147,12 @@ public:
 
     [[nodiscard]] bool supports(const ToolInvocationContext& context) const override {
         const auto metadata = detail::metadata_for(context);
+        // The search plugin is billed per call to a pay-as-you-go key; Token
+        // Plan gateways reject it ("webSearchEnabled is false"), which is why
+        // MiMo Code dropped gateway search (XiaomiMiMo/MiMo-Code#2744).
         return metadata && metadata->credential_source && !metadata->base_url.empty()
-            && is_mimo_provider(*metadata);
+            && is_mimo_provider(*metadata)
+            && !core::llm::is_mimo_token_plan_endpoint(metadata->base_url);
     }
 
     [[nodiscard]] std::expected<SearchResponse, std::string>
