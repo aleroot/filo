@@ -345,6 +345,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/ApiProtocol.cpp
     src/core/llm/protocols/ZaiProtocol.cpp
     src/core/llm/protocols/OpenAIUsage.cpp
+    src/core/llm/protocols/ReasoningEffortRejection.cpp
     src/core/llm/protocols/OpenAIResponsesProtocol.cpp
     src/core/llm/protocols/MistralProtocol.cpp
     src/core/llm/protocols/MimoProtocol.cpp

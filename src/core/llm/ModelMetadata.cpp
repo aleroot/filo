@@ -101,6 +101,10 @@ ModelInfo merge_model_metadata(ModelInfo baseline, ModelInfo discovered) {
     baseline.wire.disabled_thinking = baseline.wire.disabled_thinking || discovered.wire.disabled_thinking;
     baseline.wire.server_side_fallback =
         baseline.wire.server_side_fallback || discovered.wire.server_side_fallback;
+    baseline.wire.instructions_uncached =
+        baseline.wire.instructions_uncached || discovered.wire.instructions_uncached;
+    baseline.wire.prompt_cache_ttl_selectable =
+        baseline.wire.prompt_cache_ttl_selectable || discovered.wire.prompt_cache_ttl_selectable;
 
     // wire_protocol describes the endpoint that served this row, not the model.
     // Copying it onto the curated card would publish one deployment's wire

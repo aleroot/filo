@@ -2,6 +2,7 @@
 
 #include "ApiProtocol.hpp"
 #include "../ConversationDigest.hpp"
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,10 +36,15 @@ namespace core::llm::protocols {
  */
 class OpenAIResponsesProtocol : public ApiProtocolBase {
 public:
+    /// @p cache_lifetime is set for an endpoint that accepts
+    /// `prompt_cache_options` (the official OpenAI API): the lifetime to ask
+    /// for on the models that let the request choose one.
     explicit OpenAIResponsesProtocol(bool include_reasoning_encrypted = false,
-                                     std::string default_service_tier = {})
+                                     std::string default_service_tier = {},
+                                     std::optional<PromptCacheTtl> cache_lifetime = std::nullopt)
         : include_reasoning_encrypted_(include_reasoning_encrypted)
-        , default_service_tier_(std::move(default_service_tier)) {}
+        , default_service_tier_(std::move(default_service_tier))
+        , cache_lifetime_(cache_lifetime) {}
 
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
@@ -46,6 +52,9 @@ public:
                                         std::string_view model) const override;
 
     void prepare_request(ChatRequest& request) override;
+    /// Retries once per refused value with an effort the endpoint accepts,
+    /// and remembers the substitute for the model.
+    [[nodiscard]] bool rebuilds_after_rejection(const HttpResponse& response) override;
     void reset_state() override;
     void reset_attempt_state() override;
 
@@ -60,6 +69,9 @@ public:
     }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
+    /// Documented when the endpoint and @p model let the request choose the
+    /// lifetime: 30 minutes, or 12 hours when asked for.
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(std::string_view model) const noexcept override;
 
     void on_response(const HttpResponse& response) override;
     void observe_response_headers(const cpr::Header& headers,
@@ -71,7 +83,7 @@ public:
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         auto cloned = std::make_unique<OpenAIResponsesProtocol>(
-            include_reasoning_encrypted_, default_service_tier_);
+            include_reasoning_encrypted_, default_service_tier_, cache_lifetime_);
         share_continuity_state_with(*cloned);
         return cloned;
     }
@@ -127,6 +139,13 @@ protected:
         return false;
     }
 
+    /// Whether @p request's system prompt opens `input` as one developer
+    /// message instead of riding in `instructions`: a replayed request for a
+    /// model that never caches `instructions` (ModelWireConstraints::
+    /// instructions_uncached). A continued response keeps `instructions`,
+    /// which a stored response does not carry over.
+    [[nodiscard]] bool instructions_open_input(const ChatRequest& request) const;
+
     /// `service_tier` to send, empty to omit: the request's, else the
     /// endpoint's configured tier.
     [[nodiscard]] virtual std::string request_service_tier(const ChatRequest& request) const {
@@ -177,6 +196,14 @@ protected:
 
         std::mutex  mutex;
         std::unordered_map<std::string, SessionState> sessions;
+
+        /// Efforts this endpoint refused, per model, and what replaced them
+        /// (empty: no effort). A fact about the endpoint, so it outlives the
+        /// conversation state reset_state() clears.
+        struct EffortSubstitutes {
+            std::mutex mutex;
+            std::map<std::pair<std::string, std::string>, std::string, std::less<>> by_model_effort;
+        } effort_substitutes;
     };
 
     void share_continuity_state_with(OpenAIResponsesProtocol& cloned) const {
@@ -198,12 +225,19 @@ protected:
         const SerializationOptions& options) const;
     bool include_reasoning_encrypted_ = false;
     std::string default_service_tier_;
+    std::optional<PromptCacheTtl> cache_lifetime_;
     std::shared_ptr<SharedState> shared_state_ = std::make_shared<SharedState>();
 
 private:
     [[nodiscard]] ParseResult decode(std::string_view raw_event);
+    /// @p effort after the substitutes this endpoint asked for on @p model.
+    [[nodiscard]] std::string accepted_effort(std::string_view model, std::string effort) const;
 
     std::string active_conversation_;
+    /// The model and reasoning effort of the last body serialized: what a
+    /// rejection refers to. A record of the wire, so serializing writes it.
+    mutable std::string effort_model_;
+    mutable std::string effort_sent_;
     /// What this clone's request carried and what came back, committed with
     /// its response id.
     std::string request_model_;

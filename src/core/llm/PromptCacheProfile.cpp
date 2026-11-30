@@ -11,6 +11,7 @@ std::optional<PromptCacheTtl> parse_prompt_cache_ttl(std::string_view value) noe
         return PromptCacheTtl::Standard;
     }
     if (core::utils::ascii::iequals(value, "1h")
+        || core::utils::ascii::iequals(value, "12h")
         || core::utils::ascii::iequals(value, "extended")) {
         return PromptCacheTtl::Extended;
     }

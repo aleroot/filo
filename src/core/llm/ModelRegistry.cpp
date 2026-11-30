@@ -506,6 +506,11 @@ std::vector<ModelInfo> build_anthropic_catalog() {
     };
 }
 
+// GPT-5.6 and later accept `prompt_cache_options` on the Responses API: a
+// 30-minute default lifetime, or 12 hours on request.
+// https://developers.openai.com/api/docs/guides/prompt-caching
+constexpr ModelWireConstraints kSelectableCacheLifetime{.prompt_cache_ttl_selectable = true};
+
 [[nodiscard]] ModelInfo make_gpt56_model(
     std::string canonical_id,
     std::vector<std::string> aliases,
@@ -530,6 +535,7 @@ std::vector<ModelInfo> build_anthropic_catalog() {
             .effort = efforts,
             .complete = true,
         },
+        .wire = kSelectableCacheLifetime,
         .tier = ModelTier::Reasoning,
         .tool_mode = CatalogToolMode::CodeModeOnly,
         .pricing = pricing,
@@ -583,6 +589,7 @@ constexpr int32_t kCodexGpt6MaxContextWindow = 872'000;
             .catalog_default_effort = std::move(default_effort),
             .supported_efforts = std::move(supported_efforts),
         },
+        .wire = kSelectableCacheLifetime,
         .tier = ModelTier::Reasoning,
         .tool_mode = CatalogToolMode::CodeModeOnly,
         .constraints = kStandardConstraints,
@@ -658,6 +665,11 @@ constexpr int32_t kGpt62LongContextThreshold = 272'000;
     // codex-rs models.json gpt-6.2-sol / gpt-6.2-astra: the async user
     // messaging tools their instructions name.
     info.experimental_supported_tools = {"request_user_input_async", "send_message_to_user_async"};
+    // GPT-6.2 bills a top-level `instructions` field at the full input rate on
+    // every request, API key and ChatGPT sign-in alike, while the same text as
+    // a leading developer message caches; GPT-6.1 caches both
+    // (github.com/openai/codex/issues/62312).
+    info.wire.instructions_uncached = true;
     return info;
 }
 
@@ -2407,6 +2419,8 @@ int ModelRegistry::load_from_json(std::string_view json_data) {
             get_json_bool(wire_obj, "between_tools_thinking", info.wire.between_tools_thinking);
             get_json_bool(wire_obj, "disabled_thinking", info.wire.disabled_thinking);
             get_json_bool(wire_obj, "server_side_fallback", info.wire.server_side_fallback);
+            get_json_bool(wire_obj, "instructions_uncached", info.wire.instructions_uncached);
+            get_json_bool(wire_obj, "prompt_cache_ttl_selectable", info.wire.prompt_cache_ttl_selectable);
         }
 
         simdjson::dom::object pricing_obj;
@@ -2581,7 +2595,9 @@ std::string ModelRegistry::export_to_json() const {
                             info.wire.forced_tool_choice_rejected).comma();
                         writer.kv_bool("between_tools_thinking", info.wire.between_tools_thinking).comma();
                         writer.kv_bool("disabled_thinking", info.wire.disabled_thinking).comma();
-                        writer.kv_bool("server_side_fallback", info.wire.server_side_fallback);
+                        writer.kv_bool("server_side_fallback", info.wire.server_side_fallback).comma();
+                        writer.kv_bool("instructions_uncached", info.wire.instructions_uncached).comma();
+                        writer.kv_bool("prompt_cache_ttl_selectable", info.wire.prompt_cache_ttl_selectable);
                     }
                     writer.comma();
                 }

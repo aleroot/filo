@@ -1,5 +1,6 @@
 #include "OpenAIResponsesProtocol.hpp"
 #include "OpenAIUsage.hpp"
+#include "ReasoningEffortRejection.hpp"
 #include "SseUtils.hpp"
 #include "OpenAIProtocol.hpp"
 #include "../CodexUsageClient.hpp"
@@ -769,10 +770,32 @@ void collapse_adjacent_effort_updates(std::vector<std::string>& items) {
     return items;
 }
 
-void append_input_items(std::string& payload, const std::vector<std::string>& input_items) {
+/// Reasoning items the API removed because the context before them changed
+/// (`response.input_transformations`, reason `prefix_mismatch`).
+[[nodiscard]] std::size_t prefix_mismatch_drops(simdjson::dom::element doc) {
+    simdjson::dom::array transformations;
+    if (doc["response"]["input_transformations"].get(transformations) != simdjson::SUCCESS) return 0;
+    std::size_t dropped = 0;
+    for (const auto transformation : transformations) {
+        std::string_view reason;
+        if (transformation["reason"].get(reason) == simdjson::SUCCESS && reason == "prefix_mismatch") ++dropped;
+    }
+    return dropped;
+}
+
+/// Whether the request may choose @p model's prompt-cache lifetime.
+[[nodiscard]] bool cache_lifetime_selectable(std::string_view model) {
+    const auto info = ModelRegistry::instance().lookup(model);
+    return info && info->wire.prompt_cache_ttl_selectable;
+}
+
+/// `input`, opened by @p leading_item when it is not empty.
+void append_input_items(std::string& payload, const std::vector<std::string>& input_items,
+                        std::string_view leading_item = {}) {
     payload += R"(,"input":[)";
+    payload += leading_item;
     for (std::size_t i = 0; i < input_items.size(); ++i) {
-        if (i > 0) payload += ',';
+        if (i > 0 || !leading_item.empty()) payload += ',';
         payload += input_items[i];
     }
     payload += "]";
@@ -1723,6 +1746,47 @@ void OpenAIResponsesProtocol::prepare_request(ChatRequest& req) {
     }
 }
 
+bool OpenAIResponsesProtocol::rebuilds_after_rejection(const HttpResponse& response) {
+    const auto rejection = parse_reasoning_effort_rejection(response.status_code, response.body, effort_sent_);
+    if (!rejection) return false;
+    bool recorded = false;
+    {
+        auto& substitutes = shared_state_->effort_substitutes;
+        std::scoped_lock lock(substitutes.mutex);
+        // Never substitute a value this endpoint already refused for the
+        // model: the table stays free of cycles, and the effort is dropped.
+        auto replacement = rejection->replacement;
+        if (substitutes.by_model_effort.contains(std::pair{effort_model_, replacement})) replacement.clear();
+        recorded = substitutes.by_model_effort
+                       .try_emplace({effort_model_, rejection->rejected}, std::move(replacement))
+                       .second;
+    }
+    // Another request may have recorded the substitute while this one was in
+    // flight with the refused value: it rebuilds too. A request refused for
+    // the substitute it already sent is not this protocol's to fix.
+    if (!recorded && effort_sent_ != rejection->rejected) return false;
+    effort_sent_ = accepted_effort(effort_model_, rejection->rejected);
+    if (recorded) {
+        core::logging::warn("[OpenAI Responses] {} refused reasoning effort '{}'; sending {}", effort_model_,
+                            rejection->rejected,
+                            effort_sent_.empty() ? std::string("no effort") : std::format("'{}'", effort_sent_));
+    }
+    return true;
+}
+
+std::string OpenAIResponsesProtocol::accepted_effort(std::string_view model, std::string effort) const {
+    auto& substitutes = shared_state_->effort_substitutes;
+    std::scoped_lock lock(substitutes.mutex);
+    // A substitute may itself have been refused later. rebuilds_after_rejection
+    // never records a cycle; the hop limit only bounds a corrupted table.
+    for (std::size_t hop = 0; hop < 8 && !effort.empty(); ++hop) {
+        const auto it = substitutes.by_model_effort.find(std::pair{std::string(model), effort});
+        if (it == substitutes.by_model_effort.end()) break;
+        effort = it->second;
+    }
+    return effort;
+}
+
 void OpenAIResponsesProtocol::reset_state() {
     std::scoped_lock lock(shared_state_->mutex);
     shared_state_->sessions.clear();
@@ -1773,7 +1837,7 @@ OpenAIResponsesProtocol::resolve_request_reasoning(
             if (std::ranges::find(levels, effort) == levels.end()) effort.clear();
         }
     }
-    return {.capabilities = capabilities, .effort = std::move(effort)};
+    return {.capabilities = capabilities, .effort = accepted_effort(request.model, std::move(effort))};
 }
 
 std::string OpenAIResponsesProtocol::serialize_with_input_items(
@@ -1800,7 +1864,15 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
     payload += '"';
     const auto strategy = conversation_context_strategy();
     const bool replay_input = strategy != ConversationContextStrategy::StatefulPreviousResponse;
-    if (!replay_input || !replay_system_messages_in_input()) {
+    // The system prompt rides in `instructions`, or as a developer message
+    // that opens `input` for a model that only caches it there.
+    std::string leading_item;
+    const bool continues_response = previous_response_id_override && !previous_response_id_override->empty();
+    if (!continues_response && instructions_open_input(req)) {
+        if (auto instructions = collect_instructions(req); !instructions.empty()) {
+            append_message_item(leading_item, Message{.role = "developer", .content = std::move(instructions)});
+        }
+    } else if (!replay_input || !replay_system_messages_in_input()) {
         payload += R"(,"instructions":")";
         payload += core::utils::escape_json_string(collect_instructions(req));
         payload += '"';
@@ -1840,6 +1912,9 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         payload += std::to_string(*req.max_tokens);
     }
     const auto resolved = resolve_request_reasoning(req, options.reasoning_effort_override);
+    // What a rejection of this body refers to, whichever subclass chose it.
+    effort_model_ = req.model;
+    effort_sent_.clear();
     const auto& reasoning = resolved.capabilities;
     if (options.include_reasoning_summary
         || options.reasoning_effort_override.has_value()
@@ -1856,6 +1931,7 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
                 payload += core::utils::escape_json_string(effort);
                 payload += '"';
                 first = false;
+                effort_sent_ = effort;
             }
             if (options.include_reasoning_summary) {
                 if (!first) payload += ',';
@@ -1872,7 +1948,7 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         }
     }
 
-    append_input_items(payload, input_items);
+    append_input_items(payload, input_items, leading_item);
 
     const bool has_tools = !req.tools.empty() || !options.hosted_tool_types.empty();
     payload += R"(,"tool_choice":"auto","parallel_tool_calls":)";
@@ -1890,6 +1966,11 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         payload += R"(,"prompt_cache_key":")";
         payload += core::utils::escape_json_string(req.prompt_cache_key);
         payload += '"';
+    }
+    // The 30-minute default needs no field; implicit mode keeps the server's
+    // own breakpoint.
+    if (cache_lifetime_ == PromptCacheTtl::Extended && cache_lifetime_selectable(req.model)) {
+        payload += R"(,"prompt_cache_options":{"mode":"implicit","ttl":"12h"})";
     }
 
     if (options.include_response_include) {
@@ -1929,6 +2010,18 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
     return payload;
 }
 
+bool OpenAIResponsesProtocol::instructions_open_input(const ChatRequest& request) const {
+    // An endpoint that already replays system messages in `input` sends the
+    // prompt there; one continuing a stored response must keep `instructions`.
+    if (replay_system_messages_in_input()
+        || conversation_context_strategy() == ConversationContextStrategy::StatefulPreviousResponse
+        || !request.previous_response_id.empty()) {
+        return false;
+    }
+    const auto info = ModelRegistry::instance().lookup(request.model);
+    return info && info->wire.instructions_uncached;
+}
+
 std::string OpenAIResponsesProtocol::serialize(const ChatRequest& req) const {
     const SerializationOptions options;
     return serialize_with_options(req, options);
@@ -1966,6 +2059,28 @@ cpr::Header OpenAIResponsesProtocol::build_headers(const core::auth::AuthInfo& a
 ReasoningCapabilities OpenAIResponsesProtocol::reasoning_capabilities(
     std::string_view model) const noexcept {
     return openai_reasoning_capabilities(model);
+}
+
+PromptCacheProfile OpenAIResponsesProtocol::prompt_cache_profile(std::string_view model) const noexcept {
+    using namespace std::chrono_literals;
+    try {
+        const auto info = ModelRegistry::instance().lookup(model);
+        if (cache_lifetime_ && info && info->wire.prompt_cache_ttl_selectable) {
+            // Writes cost 1.25x input for 30 minutes and 2.5x for 12 hours;
+            // reads keep the model's cached-input price.
+            const bool extended = *cache_lifetime_ == PromptCacheTtl::Extended;
+            const auto& pricing = info->pricing;
+            const auto read_percent = pricing.has_cached_pricing() && pricing.input_per_mtok > 0
+                ? static_cast<std::uint16_t>(std::lround(100 * pricing.cached_input_per_mtok / pricing.input_per_mtok))
+                : std::uint16_t{0};
+            return PromptCacheProfile::documented(extended ? std::chrono::seconds{12h} : std::chrono::seconds{30min},
+                                                  /*replay_renews=*/false)
+                .with_costs(read_percent, extended ? 250 : 125);
+        }
+    } catch (...) {
+        // The estimate below is the safe answer without a card.
+    }
+    return ApiProtocolBase::prompt_cache_profile(model);
 }
 
 std::string OpenAIResponsesProtocol::build_url(std::string_view base_url,
@@ -2939,6 +3054,14 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
         if (item_type == "message") saw_text_delta_ = false;
 
         return result;
+    }
+
+    if (event_type == "response.completed" || event_type == "response.incomplete") {
+        // From GPT-6.2 the API drops a reasoning item whose earlier context
+        // was edited or extended, and says so on the terminal event.
+        if (const auto dropped = prefix_mismatch_drops(doc); dropped > 0) {
+            core::logging::debug("[OpenAI Responses] Dropped {} reasoning item(s) after context edits", dropped);
+        }
     }
 
     if (event_type == "response.completed") {

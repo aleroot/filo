@@ -8,7 +8,8 @@
 namespace core::llm {
 
 /// How long the provider is asked to keep the prompt cache. Only protocols
-/// that expose a choice on the wire honour Extended (Anthropic: `"ttl":"1h"`);
+/// that expose a choice on the wire honour Extended, as the provider's longer
+/// documented lifetime (Anthropic and Moonshot: 1 h; OpenAI Responses: 12 h);
 /// everywhere else the provider's own retention applies.
 enum class PromptCacheTtl : std::uint8_t {
     Standard,
@@ -16,7 +17,7 @@ enum class PromptCacheTtl : std::uint8_t {
 };
 
 /// Accepts the provider-config spellings: "" / "5m" / "standard" and
-/// "1h" / "extended". Anything else is nullopt so a typo is reported rather
+/// "1h" / "12h" / "extended". Anything else is nullopt so a typo is reported rather
 /// than silently paying for the wrong retention.
 [[nodiscard]] std::optional<PromptCacheTtl> parse_prompt_cache_ttl(
     std::string_view value) noexcept;

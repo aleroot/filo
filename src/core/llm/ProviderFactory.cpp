@@ -406,11 +406,14 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
                     config.service_tier,
                     client_identity_source);
             } else {
+                // Only the official API is known to accept the encrypted
+                // reasoning include and `prompt_cache_options`.
+                const bool official = canonical_type == "openai"
+                    && openai_endpoint::is_native_openai_responses_base_url(base_url);
                 protocol = std::make_unique<protocols::OpenAIResponsesProtocol>(
-                    /*include_reasoning_encrypted=*/
-                        canonical_type == "openai"
-                        && openai_endpoint::is_native_openai_responses_base_url(base_url),
-                    config.service_tier);
+                    /*include_reasoning_encrypted=*/official,
+                    config.service_tier,
+                    official ? std::optional{resolve_prompt_cache_ttl(config, name)} : std::nullopt);
             }
         } else {
             // Grok uses a thin OpenAI-compatible extension for xAI headers,

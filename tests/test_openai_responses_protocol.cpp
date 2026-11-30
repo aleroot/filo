@@ -3,6 +3,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
+#include "core/llm/protocols/ReasoningEffortRejection.hpp"
 #include "core/tools/AsyncUserMessages.hpp"
 #include "core/llm/CodexUsageClient.hpp"
 #include "core/llm/Models.hpp"
@@ -92,6 +93,218 @@ TEST_CASE("OpenAIResponsesProtocol - serializer emits responses request fields",
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("max_output_tokens":200)"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("tool_choice":"auto")"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("parallel_tool_calls":false)"));
+}
+
+TEST_CASE("GPT-6.2 opens the input with the system prompt instead of caching-blind instructions",
+          "[openai][responses][serializer][cache]") {
+    const auto request = [](std::string model) {
+        ChatRequest req;
+        req.model = std::move(model);
+        req.messages.push_back(Message{.role = "system", .content = "You are a coding assistant."});
+        req.messages.push_back(Message{.role = "user", .content = "Say hello."});
+        return req;
+    };
+    OpenAIResponsesProtocol protocol;
+    for (const auto* model : {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2"}) {
+        CAPTURE(model);
+        const auto payload = protocol.serialize(request(model));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("instructions")"));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+            R"("input":[{"type":"message","role":"developer","content":[{"type":"input_text",)"
+            R"("text":"You are a coding assistant."}]},{"type":"message","role":"user")"));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("role":"system")"));
+    }
+    // GPT-6.1 caches `instructions`, and a continued response keeps them:
+    // a stored response does not carry them over.
+    CHECK_THAT(protocol.serialize(request("gpt-6.1-sol")),
+               Catch::Matchers::ContainsSubstring(R"("instructions":"You are a coding assistant.")"));
+    auto chained = request("gpt-6.2-sol");
+    chained.previous_response_id = "resp_1";
+    const auto continued = protocol.serialize(chained);
+    CHECK_THAT(continued, Catch::Matchers::ContainsSubstring(R"("instructions":"You are a coding assistant.")"));
+    CHECK_THAT(continued, !Catch::Matchers::ContainsSubstring(R"("role":"developer")"));
+    // No system prompt, no empty developer message.
+    ChatRequest bare;
+    bare.model = "gpt-6.2-sol";
+    bare.messages.push_back(Message{.role = "user", .content = "Hi."});
+    CHECK_THAT(protocol.serialize(bare), Catch::Matchers::ContainsSubstring(R"("input":[{"type":"message","role":"user")"));
+}
+
+TEST_CASE("The official OpenAI API asks GPT-5.6+ for the 12-hour prompt cache when configured",
+          "[openai][responses][serializer][cache]") {
+    using namespace std::chrono_literals;
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+    req.messages.push_back(Message{.role = "user", .content = "Hi."});
+    constexpr std::string_view kTwelveHours = R"("prompt_cache_options":{"mode":"implicit","ttl":"12h"})";
+
+    const OpenAIResponsesProtocol extended(true, {}, PromptCacheTtl::Extended);
+    CHECK_THAT(extended.serialize(req), Catch::Matchers::ContainsSubstring(std::string(kTwelveHours)));
+    const auto profile = extended.prompt_cache_profile("gpt-6.2-sol");
+    CHECK(profile.basis == PromptCacheBasis::Documented);
+    CHECK(profile.ttl == 12h);
+    CHECK(profile.read_cost_percent == 5);
+    CHECK(profile.write_cost_percent == 250);
+    CHECK_FALSE(profile.replay_renews);
+
+    const OpenAIResponsesProtocol standard(true, {}, PromptCacheTtl::Standard);
+    CHECK_THAT(standard.serialize(req), !Catch::Matchers::ContainsSubstring("prompt_cache_options"));
+    CHECK(standard.prompt_cache_profile("gpt-5.6-sol").ttl == 30min);
+    CHECK(standard.prompt_cache_profile("gpt-5.6-sol").read_cost_percent == 10);
+    CHECK(standard.prompt_cache_profile("gpt-5.6-sol").write_cost_percent == 125);
+
+    // Older models, and endpoints that never said they accept the field,
+    // keep the estimate and send nothing.
+    req.model = "gpt-5.4";
+    CHECK_THAT(extended.serialize(req), !Catch::Matchers::ContainsSubstring("prompt_cache_options"));
+    CHECK(extended.prompt_cache_profile("gpt-5.4").basis == PromptCacheBasis::Estimated);
+    req.model = "gpt-6.2-sol";
+    const OpenAIResponsesProtocol proxy;
+    CHECK_THAT(proxy.serialize(req), !Catch::Matchers::ContainsSubstring("prompt_cache_options"));
+    CHECK(proxy.prompt_cache_profile("gpt-6.2-sol").basis == PromptCacheBasis::Estimated);
+    CHECK_THAT(CodexResponsesProtocol{}.serialize(req), !Catch::Matchers::ContainsSubstring("prompt_cache_options"));
+
+    CHECK(parse_prompt_cache_ttl("12h") == PromptCacheTtl::Extended);
+}
+
+TEST_CASE("A refused reasoning effort is read from OpenAI-style errors",
+          "[openai][responses][reasoning][rejection]") {
+    const auto error = [](std::string_view message, std::string_view param = "reasoning.effort") {
+        return std::format(R"({{"error":{{"message":"{}","type":"invalid_request_error","param":"{}",)"
+                           R"("code":"unsupported_value"}}}})",
+                           message, param);
+    };
+    const auto parse = [](std::string_view body, std::string_view sent = "high", int status = 400) {
+        return parse_reasoning_effort_rejection(status, body, sent);
+    };
+    const auto xhigh = parse(error("Unsupported value: 'xhigh' is not supported with this model. "
+                                   "Supported values are: 'low', 'medium', and 'high'."),
+                             "xhigh");
+    REQUIRE(xhigh);
+    CHECK(xhigh->rejected == "xhigh");
+    CHECK(xhigh->replacement == "high");
+    // A value below every listed one moves up to the weakest.
+    const auto none = parse(error("Unsupported value: 'none' is not supported with this model. "
+                                  "Supported values are: 'low', 'medium', 'high' and 'xhigh'."),
+                            "none");
+    REQUIRE(none);
+    CHECK(none->replacement == "low");
+    // Gateways that list levels without naming the param, and say nothing
+    // quoted: the sent value is the refused one.
+    const auto gateway = parse(error("reasoning_effort max not supported, valid levels: low, medium", ""), "max");
+    REQUIRE(gateway);
+    CHECK(gateway->rejected == "max");
+    CHECK(gateway->replacement == "medium");
+    // No list: the effort is omitted.
+    const auto bare = parse(error("Invalid reasoning.effort."), "medium");
+    REQUIRE(bare);
+    CHECK(bare->replacement.empty());
+
+    CHECK_FALSE(parse(error("Unsupported value: 'xhigh'.", "temperature")));
+    // Another field's error that mentions the effort as context is not about it.
+    CHECK_FALSE(parse(error("temperature is unsupported when reasoning.effort is high", "temperature")));
+    // Quoted supported values are not the refused one: the sent value is.
+    const auto listed = parse(error("Invalid reasoning.effort; supported values: 'low', 'medium', 'high'"), "max");
+    REQUIRE(listed);
+    CHECK(listed->rejected == "max");
+    CHECK(listed->replacement == "high");
+    CHECK_FALSE(parse(error("Unsupported value: 'xhigh' for reasoning.effort."), "high", 500));
+    CHECK_FALSE(parse("not json"));
+    // The field, but not its value: nothing to substitute.
+    CHECK_FALSE(parse(R"({"error":{"message":"reasoning.effort requires a different model",)"
+                      R"("param":"reasoning.effort","code":"invalid_request"}})",
+                      "high"));
+    // The sent value wins over another quoted effort, and the list ends with
+    // its clause.
+    const auto named = parse(error("default is 'low'; reasoning.effort 'high' is unsupported; supported values: "
+                                   "medium. Previously high was accepted"),
+                             "high");
+    REQUIRE(named);
+    CHECK(named->rejected == "high");
+    CHECK(named->replacement == "medium");
+    CHECK_FALSE(parse(error("Invalid reasoning.effort."), ""));
+    // Without a known sent value, the quoted one before the list is refused.
+    const auto unknown = parse(error("Unsupported value: 'xhigh'. Supported values are: 'low' and 'high'."), "");
+    REQUIRE(unknown);
+    CHECK(unknown->rejected == "xhigh");
+    CHECK(unknown->replacement == "high");
+}
+
+TEST_CASE("A refused reasoning effort is retried once and remembered for the model",
+          "[openai][responses][reasoning][rejection]") {
+    const cpr::Header no_headers;
+    const std::string refused = R"({"error":{"message":"Unsupported value: 'max' is not supported with this model. )"
+                                R"(Supported values are: 'low', 'medium', and 'high'.","param":"reasoning.effort"}})";
+    OpenAIResponsesProtocol protocol;
+    ChatRequest req;
+    req.model = "gpt-5.6-sol";
+    req.effort = "max";
+    req.messages.push_back(Message{.role = "user", .content = "Hi."});
+    protocol.prepare_request(req);
+    REQUIRE_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(R"("effort":"max")"));
+
+    REQUIRE(protocol.rebuilds_after_rejection(HttpResponse{400, refused, no_headers}));
+    protocol.reset_attempt_state();
+    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(R"("effort":"high")"));
+
+    // Later requests, on clones too, send the substitute from the start; other
+    // models are untouched.
+    auto clone = protocol.clone();
+    auto next = req;
+    clone->prepare_request(next);
+    CHECK_THAT(clone->serialize(next), Catch::Matchers::ContainsSubstring(R"("effort":"high")"));
+    next.model = "gpt-5.6-terra";
+    CHECK_THAT(clone->serialize(next), Catch::Matchers::ContainsSubstring(R"("effort":"max")"));
+    // A request that went out with the refused value before the substitute
+    // was recorded rebuilds with it too.
+    OpenAIResponsesProtocol concurrent;
+    auto other = req;
+    other.model = "gpt-5.6-luna";
+    const std::string luna_refused = R"({"error":{"message":"Unsupported value: 'max'. Supported values are: )"
+                                     R"('low' and 'medium'.","param":"reasoning.effort"}})";
+    auto first = concurrent.clone();
+    auto second = concurrent.clone();
+    first->prepare_request(other);
+    second->prepare_request(other);
+    (void)first->serialize(other);
+    (void)second->serialize(other);
+    REQUIRE(first->rebuilds_after_rejection(HttpResponse{400, luna_refused, no_headers}));
+    REQUIRE(second->rebuilds_after_rejection(HttpResponse{400, luna_refused, no_headers}));
+    CHECK_THAT(second->serialize(other), Catch::Matchers::ContainsSubstring(R"("effort":"medium")"));
+
+    // Conflicting answers cannot cycle: a substitute the endpoint already
+    // refused becomes no effort.
+    OpenAIResponsesProtocol conflicting;
+    auto cyc = req;
+    cyc.model = "gpt-6.1-sol";
+    cyc.effort = "high";
+    const auto refuse = [&](std::string_view value, std::string_view supported) {
+        return std::format(R"({{"error":{{"message":"Unsupported value: '{}'. Supported values are: '{}'.",)"
+                           R"("param":"reasoning.effort","code":"unsupported_value"}}}})",
+                           value, supported);
+    };
+    conflicting.prepare_request(cyc);
+    REQUIRE_THAT(conflicting.serialize(cyc), Catch::Matchers::ContainsSubstring(R"("effort":"high")"));
+    REQUIRE(conflicting.rebuilds_after_rejection(HttpResponse{400, refuse("high", "low"), no_headers}));
+    REQUIRE_THAT(conflicting.serialize(cyc), Catch::Matchers::ContainsSubstring(R"("effort":"low")"));
+    REQUIRE(conflicting.rebuilds_after_rejection(HttpResponse{400, refuse("low", "high"), no_headers}));
+    CHECK_THAT(conflicting.serialize(cyc), !Catch::Matchers::ContainsSubstring(R"("effort")"));
+    // With no effort on the wire there is nothing left to substitute.
+    CHECK_FALSE(conflicting.rebuilds_after_rejection(HttpResponse{400, refuse("low", "high"), no_headers}));
+
+    // A conversation reset keeps what the endpoint said about the model.
+    protocol.reset_state();
+    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(R"("effort":"high")"));
+}
+
+TEST_CASE("A response reporting dropped reasoning items still completes",
+          "[openai][responses][stream]") {
+    OpenAIResponsesProtocol protocol;
+    const auto result = protocol.parse_event(
+        R"({"type":"response.completed","response":{"id":"resp_1","input_transformations":[)"
+        R"({"type":"reasoning_removed","reason":"prefix_mismatch"},{"type":"other","reason":"x"}]}})");
+    CHECK(result.done);
+    CHECK(protocol.last_response_id() == "resp_1");
 }
 
 TEST_CASE("OpenAIResponsesProtocol omits reasoning.summary on the public API",

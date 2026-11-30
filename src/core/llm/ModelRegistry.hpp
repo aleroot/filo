@@ -239,12 +239,19 @@ struct ModelWireConstraints {
     /// The model accepts `fallbacks: "default"`: a refused turn is retried on
     /// Anthropic's recommended fallback model inside the same response.
     bool server_side_fallback = false;
+    /// A top-level system field (Responses `instructions`) is never read from
+    /// or written to the prompt cache, while the same text opening the input
+    /// is. The system prompt must open the input instead.
+    bool instructions_uncached = false;
+    /// The request may choose the prompt-cache lifetime (OpenAI
+    /// `prompt_cache_options.ttl`, GPT-5.6 and later).
+    bool prompt_cache_ttl_selectable = false;
 
     [[nodiscard]] constexpr bool empty() const noexcept {
         return !thinking_always_on && !reasoning_text_hidden
             && !reasoning_bound_to_prefix && !fixed_sampling
             && !forced_tool_choice_rejected && !between_tools_thinking && !disabled_thinking
-            && !server_side_fallback;
+            && !server_side_fallback && !instructions_uncached && !prompt_cache_ttl_selectable;
     }
 };
 
