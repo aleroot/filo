@@ -80,7 +80,10 @@ struct ThinkingPolicy {
     if (qwen_model_supports_tiered_effort(id)) {
         const bool native_high = id.starts_with("qwen4")
             || id.starts_with("qwen-latest-series-invite-");
-        ThinkingPolicy policy{ThinkingMode::QwenEffort, id.starts_with("qwen3.8-max"), true,
+        // Every tiered model can turn thinking off with reasoning_effort:"none".
+        // qwen3.8-max accepted it on Token Plan (live, 2026-11-30) and Qwen
+        // Code's presets do not mark it thinkingMandatory.
+        ThinkingPolicy policy{ThinkingMode::QwenEffort, false, true,
                               false, native_high, qwen_model_is_qwen4_max(id)};
         policy.full_ladder = full_ladder
             && (id.starts_with("qwen3.8-max") || id.starts_with("qwen3.8-flash"));

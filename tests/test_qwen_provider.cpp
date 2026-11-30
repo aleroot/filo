@@ -326,6 +326,23 @@ TEST_CASE("Qwen budgets include schemas and media and respect endpoint limits",
     static_assert(!std::is_base_of_v<core::llm::ContextTokenEstimator, core::llm::HttpLLMProvider>);
 }
 
+TEST_CASE("Qwen budgets count the prompt plan in place of the system message",
+          "[qwen][regression][context]") {
+    using core::llm::providers::QwenRequestBudget;
+    ChatRequest request;
+    request.model = "qwen4-max";
+    request.messages = {Message{.role = "system", .content = "short"},
+                        Message{.role = "user", .content = "hi"}};
+    const auto without_plan = QwenRequestBudget::estimate_request(request);
+    request.prompt_plan.append({.kind = core::context::ContextLayerKind::RuntimeInstructions,
+                                .content = std::string(300'000, 'x')});
+    const auto with_plan = QwenRequestBudget::estimate_request(request);
+    CHECK(with_plan >= without_plan + 99'000);
+    // The system message is replaced, not counted twice.
+    request.messages.front().content = std::string(300'000, 'x');
+    CHECK(QwenRequestBudget::estimate_request(request) == with_plan);
+}
+
 TEST_CASE("Qwen output budgets stay bounded at integer limits", "[qwen][regression][context]") {
     using core::llm::providers::QwenRequestBudget;
     ModelInfo model;
@@ -393,7 +410,7 @@ TEST_CASE("OpenAI-compatible Qwen plan configurations select the Qwen adapter",
     const auto provider = core::llm::ProviderFactory::create_provider("custom-qwen-plan", config);
     REQUIRE(provider != nullptr);
     CHECK(provider->metadata()->api_type == core::config::ApiType::DashScope);
-    CHECK(provider->reasoning_capabilities(config.model).supports(ReasoningCapability::Required));
+    CHECK(provider->reasoning_capabilities(config.model).supports(ReasoningCapability::XHighEffort));
     CHECK_FALSE(provider->should_estimate_cost());
 }
 
@@ -1014,7 +1031,7 @@ TEST_CASE("DashScopeProtocol - qwen3.8 sends the native effort tier alone",
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("thinking_budget"));
 }
 
-TEST_CASE("DashScopeProtocol - qwen3.8 mandatory thinking clamps disable to minimum effort",
+TEST_CASE("DashScopeProtocol - qwen3.8-max turns thinking off with reasoning_effort none",
           "[qwen][serializer][thinking][effort]") {
     auto req = make_simple_request("qwen3.8-max");
     req.effort = "none";
@@ -1022,7 +1039,7 @@ TEST_CASE("DashScopeProtocol - qwen3.8 mandatory thinking clamps disable to mini
     const auto payload = DashScopeProtocol(8192, "high").serialize(req);
     require_valid_json(payload);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
-        R"("reasoning_effort":"low")"));
+        R"("reasoning_effort":"none")"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("enable_thinking"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("thinking_budget"));
 }

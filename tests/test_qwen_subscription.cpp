@@ -288,6 +288,63 @@ TEST_CASE("Qwen Subscription replays Qwen reasoning and keeps empty tool-call co
     CHECK(replayed["reasoning_content"].get_string().value() == "Read the file first.");
 }
 
+TEST_CASE("Qwen Subscription relaxes tool schemas the way Qwen Code does",
+          "[qwen][subscription][serializer][tools]") {
+    auto request = request_for("qwen4-max");
+    core::tools::ToolDefinition def;
+    def.name = "read";
+    def.description = "Read a file";
+    def.input_schema = R"({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",)"
+        R"("properties":{"path":{"type":"string","maxLength":4096},"limit":{"type":"integer"},)"
+        R"("tags":{"type":"array","uniqueItems":true,"items":{"type":"string"}},)"
+        R"("range":{"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"}},)"
+        R"("required":["from","to"],"additionalProperties":false},)"
+        R"("options":{"type":"object","properties":{},"additionalProperties":false},)"
+        R"("additionalProperties":{"type":"string","enum":["a","b"]}},)"
+        R"("required":["path"],"additionalProperties":false})";
+    request.tools.push_back(Tool{.type = "function", .function = def});
+
+    simdjson::dom::parser parser;
+    const auto body = parse(parser, protocols::QwenSubscriptionProtocol{}.serialize(request));
+    const auto schema = body["tools"].at(0)["function"]["parameters"];
+    // Optional properties: the closed root would make every argument required.
+    CHECK(schema["additionalProperties"].error() == simdjson::NO_SUCH_FIELD);
+    CHECK(schema["$schema"].error() == simdjson::NO_SUCH_FIELD);
+    CHECK(schema["properties"]["path"]["maxLength"].error() == simdjson::NO_SUCH_FIELD);
+    CHECK(schema["properties"]["tags"]["uniqueItems"].error() == simdjson::NO_SUCH_FIELD);
+    // Every property required: nothing to promote, so the level stays closed.
+    CHECK_FALSE(schema["properties"]["range"]["additionalProperties"].get_bool().value());
+    // An empty argument object loses both the empty map and the closure.
+    CHECK(schema["properties"]["options"]["properties"].error() == simdjson::NO_SUCH_FIELD);
+    CHECK(schema["properties"]["options"]["additionalProperties"].error() == simdjson::NO_SUCH_FIELD);
+    // A property named like a keyword is a name, not a keyword.
+    CHECK(schema["properties"]["additionalProperties"]["enum"].at(1).get_string().value() == "b");
+    CHECK(schema["required"].at(0).get_string().value() == "path");
+}
+
+TEST_CASE("Qwen Subscription keeps prompt plus max_tokens inside the window",
+          "[qwen][subscription][budget][qwen4]") {
+    SECTION("A short prompt keeps qwen4-max's combined output cap") {
+        auto request = request_for("qwen4-max");
+        request.catalog_context_window = 1'000'000;
+        request.max_tokens = 262144;
+        protocols::QwenSubscriptionProtocol{}.prepare_request(request);
+        CHECK(request.max_tokens == 262144);
+    }
+    SECTION("A long prompt shrinks max_tokens to the room the window has left") {
+        auto request = request_for("qwen4-max");
+        request.catalog_context_window = 1'000'000;
+        request.max_tokens = 262144;
+        request.messages.push_back(Message{.role = "user", .content = std::string(2'400'000, 'x')});
+        protocols::QwenSubscriptionProtocol{}.prepare_request(request);
+        REQUIRE(request.max_tokens.has_value());
+        CHECK(*request.max_tokens < 262144);
+        CHECK(*request.max_tokens >= 1);
+        // chars/3 estimate: 800k prompt + 50k margin leaves under 150k.
+        CHECK(*request.max_tokens <= 150'000);
+    }
+}
+
 TEST_CASE("Qwen Subscription errors name the fix the user needs",
           "[qwen][subscription][errors]") {
     const protocols::QwenSubscriptionProtocol protocol;

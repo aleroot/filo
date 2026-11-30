@@ -10,7 +10,10 @@
  * does need is Qwen's thinking switch: `enable_thinking` plus a
  * `thinking_budget` of 4096 / 16384 / 32768 tokens for low / medium / high
  * (xhigh and max map to high, off sends `enable_thinking:false`, and an
- * unset effort is medium), with no competing `reasoning_effort`.
+ * unset effort is medium), with no competing `reasoning_effort`. Like Qwen
+ * Code it also keeps prompt + max_tokens inside the window and relaxes tool
+ * schemas so an `additionalProperties:false` level cannot make optional
+ * arguments required.
  */
 
 #include "OpenAIProtocol.hpp"
@@ -29,6 +32,7 @@ public:
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
+    void prepare_request(ChatRequest& request) override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
     [[nodiscard]] std::string format_error_message(const HttpResponse& response) const override;
     [[nodiscard]] std::unique_ptr<ModelCatalogProvider> model_catalog(

@@ -48,6 +48,18 @@ std::size_t QwenRequestBudget::estimate_history(std::span<const Message> message
 
 std::size_t QwenRequestBudget::estimate_request(const ChatRequest& request) {
     std::size_t tokens = estimate_history(request.messages);
+    // With a prompt plan the wire carries the system prompt from its layers,
+    // not from the system message, so count the layers in its place.
+    if (!request.prompt_plan.empty()) {
+        for (const auto& message : request.messages) {
+            if (message.role != "system") continue;
+            tokens -= std::min(tokens, estimate_history(std::span(&message, 1)) - 4096);
+        }
+        for (const auto& layer : request.prompt_plan.layers()) {
+            const Message system{.role = "system", .content = layer.content};
+            tokens += estimate_history(std::span(&system, 1)) - 4096;
+        }
+    }
     for (const auto& tool : request.tools) {
         // Include complete JSON schemas, nested properties and descriptions.
         tokens += (core::tools::schema::canonical_input_schema(tool.function).size()

@@ -107,8 +107,8 @@ TEST_CASE("DashScope protocols own endpoint-specific model reasoning policy", "[
     DashScopeResponsesProtocol responses;
     for (const auto* protocol : {static_cast<ApiProtocolBase*>(&chat), static_cast<ApiProtocolBase*>(&responses)}) {
         CHECK(supports(*protocol, "qwen3.8-max", ReasoningCapability::Effort));
-        CHECK(supports(*protocol, "qwen3.8-max", ReasoningCapability::Required));
-        CHECK_FALSE(supports(*protocol, "qwen3.8-max", ReasoningCapability::Disable));
+        CHECK_FALSE(supports(*protocol, "qwen3.8-max", ReasoningCapability::Required));
+        CHECK(supports(*protocol, "qwen3.8-max", ReasoningCapability::Disable));
         CHECK_FALSE(supports(*protocol, "qwen3.8-max", ReasoningCapability::MaxEffort));
         CHECK(supports(*protocol, "qwen3.8-flash", ReasoningCapability::Disable));
         for (const auto model : {"qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash"}) {
