@@ -16,6 +16,7 @@
 #include "../llm/ToolTranscript.hpp"
 #include "../llm/OneShotCompletion.hpp"
 #include "../llm/ReasoningEffortResolution.hpp"
+#include "../llm/ReplyLoopGuard.hpp"
 #include "../logging/Logger.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../scm/EphemeralWorktree.hpp"
@@ -4632,8 +4633,39 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
     }
 
+    // A reply stuck in a loop would run on to its output limit. It is ended
+    // with an error, and the looped output leaves the history so the next
+    // request does not show the model its own loop.
+    auto loop_guard = std::make_shared<core::llm::ReplyLoopGuard>();
+    auto loop_tripped = std::make_shared<bool>(false);
+    auto guarded_chunk =
+        [provider, on_stream_chunk, loop_guard, loop_tripped, assistant_response,
+         reasoning_accum, reasoning_protocol_accum, tool_calls_accum, continuation_accum](
+            const core::llm::StreamChunk& chunk) {
+        if (*loop_tripped) return;
+        if (chunk.reset_attempt) {
+            loop_guard->reset();
+        } else if (!chunk.is_error && !chunk.transport_cut) {
+            if (const auto trip = loop_guard->feed(chunk)) {
+                *loop_tripped = true;
+                core::logging::warn("[Agent] {} loop detected; stopping the reply",
+                                    trip->reasoning ? "Reasoning" : "Text");
+                provider->cancel();
+                assistant_response->clear();
+                reasoning_accum->clear();
+                reasoning_protocol_accum->clear();
+                tool_calls_accum->clear();
+                continuation_accum->clear();
+                on_stream_chunk(core::llm::StreamChunk::make_error(
+                    "\n[" + core::llm::reply_loop_message(*trip) + "]\n"));
+                return;
+            }
+        }
+        on_stream_chunk(chunk);
+    };
+
     try {
-        provider->stream_response(*shared_request, on_stream_chunk);
+        provider->stream_response(*shared_request, guarded_chunk);
     } catch (const std::exception& e) {
         core::logging::error("Provider threw before streaming started: {}", e.what());
         on_stream_chunk(core::llm::StreamChunk::make_error(

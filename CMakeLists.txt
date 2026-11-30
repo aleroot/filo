@@ -318,6 +318,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/CatalogToolMode.cpp
     src/core/llm/ModelMetadata.cpp
     src/core/llm/ReasoningEffortResolution.cpp
+    src/core/llm/ReplyLoopGuard.cpp
     src/core/llm/catalog/AnthropicModelCatalogProvider.cpp
     src/core/llm/catalog/MiniMaxModelCatalogProvider.cpp
     src/core/llm/catalog/CodeAssistModelCatalogProvider.cpp
@@ -861,6 +862,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_auto_mode.cpp
     tests/test_verification.cpp
     tests/test_reasoning_capabilities.cpp
+    tests/test_reply_loop_guard.cpp
     tests/test_goal_graph.cpp
     tests/test_issue_queue.cpp
     tests/test_tools.cpp

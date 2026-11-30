@@ -571,6 +571,24 @@ public:
     }
 };
 
+class LoopingReasoningProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(
+        const core::llm::ChatRequest&,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        callback(core::llm::StreamChunk::make_content("Let me look. "));
+        for (int i = 0; i < 1000 && !cancelled.load(); ++i) {
+            sent.fetch_add(1);
+            callback(core::llm::StreamChunk::make_reasoning("Now.\nWriting.\nGo.\n"));
+        }
+        callback(core::llm::StreamChunk::make_final("end_turn"));
+    }
+    void cancel() override { cancelled.store(true); }
+
+    std::atomic<bool> cancelled{false};
+    std::atomic<int> sent{0};
+};
+
 class RecoveringMaxOutputProvider final : public core::llm::LLMProvider {
 public:
     void stream_response(
@@ -2153,6 +2171,59 @@ TEST_CASE("Agent retracts in-progress output when the transport resets an attemp
     CHECK(history.back().tool_calls.empty());
     CHECK(history.back().continuation_items.empty());
     CHECK_FALSE(agent->last_turn_failed());
+}
+
+TEST_CASE("Agent stops a reply whose reasoning is stuck in a loop", "[agent][loop][loop-guard]") {
+    auto provider = std::make_shared<LoopingReasoningProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+
+    std::mutex capture_mutex;
+    std::string streamed_text;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+
+    agent->send_message(
+        "write the file",
+        [&](const std::string& chunk) {
+            std::lock_guard lock(capture_mutex);
+            streamed_text += chunk;
+        },
+        [](const std::string&, const std::string&) {},
+        [&]() {
+            {
+                std::lock_guard lock(done_mutex);
+                done = true;
+            }
+            done_cv.notify_one();
+        });
+
+    {
+        std::unique_lock lock(done_mutex);
+        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return done; }));
+    }
+
+    // Three units per chunk: the 256-unit window fills on the 86th chunk.
+    CHECK(provider->cancelled.load());
+    CHECK(provider->sent.load() == 86);
+    {
+        std::lock_guard lock(capture_mutex);
+        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("Let me look."));
+        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring(
+            "the model's reasoning was stuck in a loop"));
+    }
+    CHECK(agent->last_turn_failed());
+    const auto history = agent->get_history();
+    REQUIRE_FALSE(history.empty());
+    CHECK(history.back().role == "assistant");
+    // The looped reply leaves the history; only the notice remains.
+    CHECK(history.back().reasoning_content.empty());
+    CHECK_THAT(history.back().content, !Catch::Matchers::ContainsSubstring("Let me look."));
+    CHECK_THAT(history.back().content, Catch::Matchers::ContainsSubstring("stuck in a loop"));
 }
 
 TEST_CASE("Agent continues an answer the transport cut", "[agent][loop][qwen]") {

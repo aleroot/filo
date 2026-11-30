@@ -74,6 +74,15 @@ bool is_compaction_request(const core::llm::ChatRequest& request) {
             != std::string::npos;
 }
 
+/// A long answer that is not one character repeated, which the reply loop
+/// guard would stop as a run-on.
+std::string long_answer(std::size_t size) {
+    std::string text;
+    for (std::size_t i = 0; text.size() < size; ++i) text += "w" + std::to_string(i) + ' ';
+    text.resize(size);
+    return text;
+}
+
 } // namespace
 
 TEST_CASE("Agent compacts after tool results before continuing a turn", "[agent][session][compaction]") {
@@ -188,7 +197,7 @@ TEST_CASE("Agent auto-compaction default threshold follows known model context",
             return;
         }
 
-        callback(core::llm::StreamChunk::make_content(std::string(120000, 'x')));
+        callback(core::llm::StreamChunk::make_content(long_answer(120000)));
         callback(core::llm::StreamChunk::make_final());
     };
 
@@ -216,7 +225,7 @@ TEST_CASE("Agent context window snapshot follows live compacted history", "[agen
         test_support::make_workspace_session_context());
 
     provider->on_stream = [&](const core::llm::ChatRequest&, auto callback) {
-        callback(core::llm::StreamChunk::make_content(std::string(80000, 'x')));
+        callback(core::llm::StreamChunk::make_content(long_answer(80000)));
         callback(core::llm::StreamChunk::make_final());
     };
 
