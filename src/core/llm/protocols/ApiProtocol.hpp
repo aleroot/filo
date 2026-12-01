@@ -91,6 +91,7 @@
 #include "../PromptCacheProfile.hpp"
 #include "../ReasoningCapabilities.hpp"
 #include "../ToolCallIds.hpp"
+#include "../UsageResets.hpp"
 #include "../transport/StreamResilience.hpp"
 #include "../../auth/ICredentialSource.hpp"
 #include <cpr/cpr.h>
@@ -837,6 +838,20 @@ public:
     virtual void enrich_rate_limit([[maybe_unused]] std::string_view base_url,
                                    [[maybe_unused]] const cpr::Header& request_headers,
                                    [[maybe_unused]] const HttpResponse& response) {}
+
+    /**
+     * @brief The account's banked usage-limit resets, for protocols whose
+     *        provider has them; null otherwise (the default).
+     *
+     * @param base_url     Provider base URL configured for this protocol.
+     * @param credentials  Reads the provider's request headers when the
+     *                     returned object makes a request.
+     */
+    [[nodiscard]] virtual std::shared_ptr<IUsageResets> usage_resets(
+        [[maybe_unused]] std::string_view base_url,
+        [[maybe_unused]] UsageResetCredentialSource credentials) const {
+        return nullptr;
+    }
 
     /**
      * @brief Format a human-readable error string for a non-2xx HTTP response.

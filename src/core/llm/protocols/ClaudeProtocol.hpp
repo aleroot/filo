@@ -128,6 +128,9 @@ public:
     void on_response(const HttpResponse& response) override;
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
+    /// Claude Code's usage-limit reset grants, on the first-party API.
+    std::shared_ptr<IUsageResets> usage_resets(
+        std::string_view base_url, UsageResetCredentialSource credentials) const override;
     RateLimitInfo last_rate_limit() const noexcept override { return last_rate_limit_; }
     std::string format_error_message(const HttpResponse& response) const override;
     bool is_retryable(const HttpResponse& response) const noexcept override;

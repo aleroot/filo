@@ -1,5 +1,6 @@
 #pragma once
 
+#include "UsageResets.hpp"
 #include "protocols/ApiProtocol.hpp"
 
 #include <functional>
@@ -41,5 +42,30 @@ using UsageTransport = std::function<std::optional<std::string>(
 /// Defaults to one shared source over the network so protocol clones coalesce
 /// reads per account. An injected transport gets an isolated cache.
 [[nodiscard]] std::shared_ptr<IUsageSource> make_usage_source(UsageTransport transport = {});
+
+// ── Rate-limit reset credits (codex-rs backend-client rate_limit_resets.rs) ──
+
+/// The `rate_limit_reset_credits` summary of a `/wham/usage` body: nothing
+/// when the field is absent or null. `applicable_available_count`, when the
+/// backend sends it, is how many apply now; otherwise every one is offered
+/// and the backend decides.
+[[nodiscard]] std::optional<UsageResetOffer> parse_reset_credits(std::string_view usage_body);
+
+/// Narrows @p offer with `GET /wham/rate-limit-reset-credits`: the
+/// `available` credit that expires first becomes the one a claim spends.
+void apply_reset_credit_details(UsageResetOffer& offer, std::string_view details_body);
+
+/// The answer of `POST /wham/rate-limit-reset-credits/consume`.
+[[nodiscard]] UsageResetOutcome parse_reset_consume(long status, std::string_view body);
+
+/// The JSON body of a consume request; `credit_id` is omitted when empty.
+[[nodiscard]] std::string reset_consume_body(std::string_view redeem_request_id,
+                                             std::string_view credit_id);
+
+/// Reset credits of the ChatGPT account next to @p base_url; nothing for any
+/// host usage_url() refuses.
+[[nodiscard]] std::shared_ptr<IUsageResets> make_usage_resets(
+    std::string_view base_url, UsageResetCredentialSource credentials,
+    UsageResetTransport transport = {});
 
 } // namespace core::llm::codex

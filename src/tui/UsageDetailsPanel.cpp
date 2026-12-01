@@ -134,6 +134,105 @@ Element render_quota_progress_bar(float utilization, int width) {
     });
 }
 
+std::string describe_reset_outcome(const core::llm::UsageResetOutcome& outcome) {
+    using core::llm::UsageResetResult;
+    const auto because = [&](std::string_view text) {
+        return outcome.detail.empty() ? std::format("{}.", text)
+                                      : std::format("{} ({}).", text, outcome.detail);
+    };
+    switch (outcome.result) {
+        case UsageResetResult::Reset:
+            return "Usage limits reset. The bars update with your next request.";
+        case UsageResetResult::NothingToReset:
+            return because("Nothing needed resetting, so no reset was spent");
+        case UsageResetResult::NoCredit: return because("No reset is left on this account");
+        case UsageResetResult::Cooldown:
+            return outcome.retry_at > 0
+                ? std::format("Resets are cooling down; try again at {}.",
+                              format_quota_reset_display(outcome.retry_at))
+                : because("Resets are cooling down");
+        case UsageResetResult::Ineligible: return because("This account cannot use a reset now");
+        case UsageResetResult::Refused: return because("The provider refused the reset");
+        case UsageResetResult::Failed: break;
+    }
+    return because("No answer from the provider; the reset may or may not have been used");
+}
+
+Elements render_usage_resets_section(const UsageResetView& view,
+                                     const core::llm::protocols::RateLimitInfo& limits) {
+    using Phase = UsageResetView::Phase;
+    const bool has_offer = view.offer && view.offer->available > 0;
+    if (view.phase == Phase::Hidden || (!has_offer && !view.outcome && !view.retry_pending)) {
+        return {};
+    }
+
+    Elements rows;
+    rows.push_back(text("  Usage-Limit Resets:") | ftxui::bold | ftxui::color(ColorYellowDark));
+    if (has_offer) {
+        const auto& offer = *view.offer;
+        std::string summary = std::format("    • {} available", offer.available);
+        if (offer.usable_now != offer.available) {
+            summary += std::format(" ({} usable now)", offer.usable_now);
+        }
+        if (offer.next_expires_at > 0) {
+            summary += " · next expires " + format_quota_reset_display(offer.next_expires_at);
+        }
+        rows.push_back(text(std::move(summary)) | ftxui::color(ColorText));
+        std::string detail = offer.label;
+        if (!offer.clears.empty()) {
+            detail += (detail.empty() ? "Refills " : " · refills ") + offer.clears;
+        }
+        if (!detail.empty()) {
+            rows.push_back(text("      " + detail) | ftxui::color(ColorTextSecondary) | ftxui::dim);
+        }
+    }
+    const auto key = [](std::string_view label) {
+        return text(std::string(label)) | ftxui::bold | ftxui::color(ColorYellowBright);
+    };
+    const auto hint = [](std::string_view label) {
+        return text(std::string(label)) | ftxui::color(ColorTextSecondary);
+    };
+    switch (view.phase) {
+        case Phase::Confirming:
+            rows.push_back(hbox({
+                text(view.retry_pending ? "      Retry the last claim?  "
+                                        : "      Spend one reset now? It cannot be undone.  ")
+                    | ftxui::bold | ftxui::color(ColorWarn),
+                key("y"), hint(" confirm · "), key("n"), hint(" cancel"),
+            }));
+            // A reset spent on near-empty limits is mostly wasted.
+            if (!view.retry_pending && !limits.usage_windows.empty()) {
+                const float used = limits.max_window_utilization();
+                rows.push_back(text(std::format("      Your most-used limit is at {:.0f}% now.",
+                                                used * 100.0f))
+                               | ftxui::color(quota_utilization_color(used)));
+            }
+            break;
+        case Phase::Redeeming:
+            rows.push_back(text("      Resetting…") | ftxui::color(ColorYellowBright));
+            break;
+        default:
+            if (view.retry_pending) {
+                rows.push_back(hbox({hint("      Press "), key("r"),
+                                     hint(" to retry the last claim; it cannot spend a second reset")}));
+            } else if (has_offer && view.offer->usable_now > 0) {
+                rows.push_back(hbox({hint("      Press "), key("r"), hint(" to use one now")}));
+            } else if (has_offer && !view.offer->note.empty()) {
+                rows.push_back(text("      Not usable now: " + view.offer->note)
+                               | ftxui::color(ColorTextSecondary) | ftxui::dim);
+            }
+            break;
+    }
+    if (view.outcome) {
+        const bool ok = view.outcome->result == core::llm::UsageResetResult::Reset;
+        rows.push_back(text("    " + describe_reset_outcome(*view.outcome))
+                       | ftxui::color(ok ? ftxui::Color(ftxui::Color::Green)
+                                         : ftxui::Color(ColorWarn)));
+    }
+    rows.push_back(text(""));
+    return rows;
+}
+
 Element render_usage_details_panel(
     const core::llm::protocols::RateLimitInfo& rate_limit_info,
     std::string_view active_provider_name,
@@ -143,7 +242,8 @@ Element render_usage_details_panel(
     const core::llm::TokenUsage& session_tokens,
     double session_cost_usd,
     int context_pct,
-    double plan_credits) {
+    double plan_credits,
+    const UsageResetView* resets) {
     Elements rows;
 
     // ── Header & Active Model Badge ──────────────────────────────────────────
@@ -221,6 +321,12 @@ Element render_usage_details_panel(
             }
         }
         rows.push_back(text(""));
+    }
+
+    if (resets != nullptr) {
+        for (auto& row : render_usage_resets_section(*resets, rate_limit_info)) {
+            rows.push_back(std::move(row));
+        }
     }
 
     // ── Subscription End Date (only when the provider API reports it) ───────

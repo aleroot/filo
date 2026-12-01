@@ -787,6 +787,25 @@ TEST_CASE("OAuthCredentialSource — session key uses Cookie auth and org UUID h
     REQUIRE(auth.properties.at("auth_mode") == "session_cookie");
 }
 
+TEST_CASE("OAuthCredentialSource — bearer token names its organization without a header",
+          "[OAuthCredentialSource]") {
+    ScopedEnvVar clear_env_org("CLAUDE_CODE_ORGANIZATION_UUID", "");
+    auto flow  = std::make_shared<StubFlow>();
+    auto store = std::make_shared<StubStore>();
+    OAuthToken token = make_token(3600, "rt", "sk-ant-oat01-bearer");
+    token.organization_id = "org-from-token";
+    store->stored = token;
+
+    auto manager = std::make_shared<OAuthTokenManager>("claude", flow, store);
+    OAuthCredentialSource src(manager);
+
+    auto auth = src.get_auth();
+    REQUIRE(auth.headers.count("Authorization") == 1);
+    REQUIRE(auth.headers.count("X-Organization-Uuid") == 0);
+    REQUIRE(auth.properties.at("organization_id") == "org-from-token");
+    REQUIRE(auth.properties.at("auth_mode") == "bearer");
+}
+
 TEST_CASE("OAuthCredentialSource — session key uses token organization UUID fallback", "[OAuthCredentialSource]") {
     ScopedEnvVar clear_env_org("CLAUDE_CODE_ORGANIZATION_UUID", "");
     auto flow  = std::make_shared<StubFlow>();

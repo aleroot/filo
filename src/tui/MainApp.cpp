@@ -37,6 +37,7 @@
 #include "RemoteActivityPanel.hpp"
 #include "StatusFooterLayout.hpp"
 #include "UsageDetailsPanel.hpp"
+#include "UsageResetController.hpp"
 #include "WorkspaceDetailsPanel.hpp"
 #include "AnchoredPopover.hpp"
 #include "McpServersPanel.hpp"
@@ -1136,6 +1137,9 @@ RunResult run(RunOptions opts) {
         .with_terminal =
             [&screen](const std::function<void()>& body) { screen.WithRestoredIO(body)(); },
     });
+    // Reads and spends the account's banked usage-limit resets for the usage
+    // popover, on its own workers.
+    UsageResetController usage_resets({.wake_ui = [&wake_ui]() { wake_ui(); }});
     core::logging::Logger::get_instance().use_callback_sink(
         [&ui_mutex, &stderr_panel_state, &wake_ui](core::logging::Level level,
                                                   std::string line) {
@@ -9454,12 +9458,19 @@ RunResult run(RunOptions opts) {
                 return true;
             }
 
+            bool opened = false;
             {
                 std::lock_guard lock(ui_mutex);
                 usage_details_panel_active = !usage_details_panel_active;
+                opened = usage_details_panel_active;
                 mcp_servers_panel_state.active = false;
                 workspace_details_panel_state.active = false;
                 review_details_panel_active = false;
+            }
+            if (opened) {
+                usage_resets.open(llm_provider->usage_resets(), std::string(active_provider_name));
+            } else {
+                usage_resets.close();
             }
             wake_ui();
             return true;
@@ -9497,6 +9508,17 @@ RunResult run(RunOptions opts) {
             return true;
         }
 
+        bool usage_panel_open = false;
+        {
+            std::lock_guard lock(ui_mutex);
+            usage_panel_open = usage_details_panel_active;
+        }
+        // The resets section takes its keys first: Esc cancels a pending
+        // confirmation before it would close the popover.
+        if (usage_panel_open && usage_resets.handle_event(event)) {
+            wake_ui();
+            return true;
+        }
         bool usage_panel_was_active = false;
         {
             std::lock_guard lock(ui_mutex);
@@ -9508,6 +9530,7 @@ RunResult run(RunOptions opts) {
             }
         }
         if (usage_panel_was_active) {
+            usage_resets.close();
             wake_ui();
             return true;
         }
@@ -11805,6 +11828,7 @@ RunResult run(RunOptions opts) {
                 visible_session_id);
             double cost = core::budget::BudgetTracker::get_instance().session_cost_usd(
                 visible_session_id);
+            const auto reset_view = usage_resets.view();
             bottom_el = render_usage_details_panel(
                 rate_limit_info,
                 core::llm::provider_display_name(active_provider_name),
@@ -11814,7 +11838,8 @@ RunResult run(RunOptions opts) {
                 total,
                 cost,
                 ctx_pct,
-                plan_credits);
+                plan_credits,
+                &reset_view);
         } else if (review_details_panel_visible) {
             auto review_view = review_view_snapshot;
             if (review_view.elapsed.empty()

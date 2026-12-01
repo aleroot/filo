@@ -1,8 +1,11 @@
 #include "CodexUsageClient.hpp"
 
+#include "UsageResetWire.hpp"
 #include "UsageSnapshotCache.hpp"
 #include "transport/HttpHeaderUtils.hpp"
+#include "core/auth/CodexClientIdentity.hpp"
 #include "core/utils/Crypto.hpp"
+#include "core/utils/JsonUtils.hpp"
 #include "core/utils/StringUtils.hpp"
 
 #include <cpr/cpr.h>
@@ -222,6 +225,183 @@ std::shared_ptr<IUsageSource> make_usage_source(UsageTransport transport) {
     if (transport) return std::make_shared<UsageClient>(std::move(transport));
     static const auto source = std::make_shared<UsageClient>(get);
     return source;
+}
+
+namespace {
+
+namespace wire = usage_reset_wire;
+
+/// The error code of a refusal: `detail.code`, `error.code` or `code`.
+std::string refusal_code(std::string_view body) {
+    simdjson::dom::parser parser;
+    const auto doc = wire::parse_object(parser, body);
+    if (!doc) return {};
+    for (const auto key : {"detail", "error"}) {
+        simdjson::dom::element nested;
+        if ((*doc)[key].get(nested) == simdjson::SUCCESS && nested.is_object()) {
+            if (const auto code = text(nested, "code"); !code.empty()) return std::string(code);
+        }
+    }
+    return std::string(text(*doc, "code"));
+}
+
+class ResetCredits final : public IUsageResets {
+public:
+    ResetCredits(std::string backend_api, UsageResetCredentialSource credentials,
+                 UsageResetTransport transport)
+        : backend_api_(std::move(backend_api)),
+          credentials_(std::move(credentials)),
+          transport_(std::move(transport)) {}
+
+    std::optional<UsageResetOffer> read() override {
+        const auto headers = request_headers();
+        if (!headers) return std::nullopt;
+        const auto usage = transport_({.method = "GET", .url = backend_api_ + "/wham/usage",
+                                       .headers = *headers});
+        if (usage.status != 200) return std::nullopt;
+        auto offer = parse_reset_credits(usage.body);
+        if (!offer || offer->available <= 0) return offer;
+        // The detail read only adds expiry and which credit to spend; the
+        // summary stands when it fails, as it does in Codex.
+        const auto details = transport_({.method = "GET",
+                                         .url = backend_api_ + "/wham/rate-limit-reset-credits",
+                                         .headers = *headers});
+        if (details.status == 200) apply_reset_credit_details(*offer, details.body);
+        return offer;
+    }
+
+    UsageResetOutcome redeem(const UsageResetOffer& offer, std::string_view request_id) override {
+        auto headers = request_headers();
+        if (!headers) return {.detail = "not signed in with ChatGPT"};
+        (*headers)["Content-Type"] = "application/json";
+        const auto response = transport_({
+            .method = "POST",
+            .url = backend_api_ + "/wham/rate-limit-reset-credits/consume",
+            .headers = std::move(*headers),
+            .body = reset_consume_body(request_id, offer.claim_id),
+            .timeout = wire::kClaimTimeout,
+        });
+        if (response.status == 0) return {.detail = response.error};
+        return parse_reset_consume(response.status, response.body);
+    }
+
+private:
+    /// Codex's backend-client headers: the account's authorization plus the
+    /// CLI identity the usage endpoints are served to.
+    std::optional<cpr::Header> request_headers() const {
+        const auto credentials = credentials_ ? credentials_() : std::nullopt;
+        if (!credentials) return std::nullopt;
+        const auto authorization = transport::find_header(credentials->headers, "Authorization");
+        if (!authorization || authorization->empty()) return std::nullopt;
+        cpr::Header headers;
+        for (const auto name : kForwardedHeaders) {
+            if (auto value = transport::find_header(credentials->headers, name);
+                value && !value->empty()) {
+                headers[std::string(name)] = std::move(*value);
+            }
+        }
+        headers["User-Agent"] = core::auth::codex_cli::user_agent();
+        headers["originator"] = std::string(core::auth::codex_cli::kOriginator);
+        headers["Accept"] = "application/json";
+        return headers;
+    }
+
+    std::string backend_api_;
+    UsageResetCredentialSource credentials_;
+    UsageResetTransport transport_;
+};
+
+} // namespace
+
+std::optional<UsageResetOffer> parse_reset_credits(std::string_view usage_body) {
+    simdjson::dom::parser parser;
+    const auto doc = wire::parse_object(parser, usage_body);
+    if (!doc) return std::nullopt;
+    simdjson::dom::element credits;
+    if ((*doc)["rate_limit_reset_credits"].get(credits) != simdjson::SUCCESS
+        || !credits.is_object()) {
+        return std::nullopt;
+    }
+    UsageResetOffer offer;
+    offer.available = wire::count(credits, "available_count");
+    offer.usable_now = number(credits, "applicable_available_count")
+        ? std::min(offer.available, wire::count(credits, "applicable_available_count"))
+        : offer.available;
+    if (offer.available > 0 && offer.usable_now == 0) {
+        offer.note = "none applies to the current limits";
+    }
+    return offer;
+}
+
+void apply_reset_credit_details(UsageResetOffer& offer, std::string_view details_body) {
+    simdjson::dom::parser parser;
+    const auto doc = wire::parse_object(parser, details_body);
+    if (!doc) return;
+    simdjson::dom::array credits;
+    if ((*doc)["credits"].get(credits) != simdjson::SUCCESS) return;
+    // The first to expire is spent first; one without an expiry waits.
+    std::optional<simdjson::dom::element> next;
+    int64_t next_expiry = 0;
+    for (const auto credit : credits) {
+        if (!credit.is_object() || text(credit, "status") != "available"
+            || text(credit, "id").empty()) {
+            continue;
+        }
+        const int64_t expires = wire::instant(credit, "expires_at");
+        if (!next || (expires > 0 && (next_expiry == 0 || expires < next_expiry))) {
+            next = credit;
+            next_expiry = expires;
+        }
+    }
+    if (!next) return;
+    offer.claim_id = std::string(text(*next, "id"));
+    offer.next_expires_at = next_expiry;
+    offer.label = std::string(text(*next, "title"));
+}
+
+UsageResetOutcome parse_reset_consume(long status, std::string_view body) {
+    if (status == 200) {
+        simdjson::dom::parser parser;
+        const auto doc = wire::parse_object(parser, body);
+        const std::string_view code = doc ? text(*doc, "code") : std::string_view{};
+        if (code == "reset" || code == "already_redeemed") return {.result = UsageResetResult::Reset};
+        if (code == "nothing_to_reset") return {.result = UsageResetResult::NothingToReset};
+        if (code == "no_credit") return {.result = UsageResetResult::NoCredit};
+        // A body without a code may be a proxy's page: the claim is unknown.
+        if (code.empty()) return {.detail = "unrecognised answer"};
+        return {.result = UsageResetResult::Refused,
+                .detail = std::format("unrecognised answer \"{}\"", code)};
+    }
+    const std::string code = refusal_code(body);
+    if (code == "rate_limit_reset_ineligible") {
+        return {.result = UsageResetResult::Ineligible, .detail = code};
+    }
+    return wire::http_failure(status, code);
+}
+
+std::string reset_consume_body(std::string_view redeem_request_id, std::string_view credit_id) {
+    std::string body = "{\"redeem_request_id\":\"";
+    body += core::utils::escape_json_string(redeem_request_id);
+    body += '"';
+    if (!credit_id.empty()) {
+        body += ",\"credit_id\":\"";
+        body += core::utils::escape_json_string(credit_id);
+        body += '"';
+    }
+    body += '}';
+    return body;
+}
+
+std::shared_ptr<IUsageResets> make_usage_resets(std::string_view base_url,
+                                                UsageResetCredentialSource credentials,
+                                                UsageResetTransport transport) {
+    auto url = usage_url(base_url);
+    if (!url) return nullptr;
+    constexpr std::string_view kUsagePath = "/wham/usage";
+    url->resize(url->size() - kUsagePath.size());
+    return std::make_shared<ResetCredits>(
+        std::move(*url), std::move(credentials),
+        transport ? std::move(transport) : UsageResetTransport{send_usage_reset_request});
 }
 
 } // namespace core::llm::codex

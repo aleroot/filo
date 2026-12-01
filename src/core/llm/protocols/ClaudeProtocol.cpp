@@ -4,6 +4,7 @@
 #include "../ModelRegistry.hpp"
 #include "../ClaudeModelTraits.hpp"
 #include "../ClaudeBilling.hpp"
+#include "../ClaudeUsageResets.hpp"
 #include "../../logging/Logger.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/StringUtils.hpp"
@@ -1221,6 +1222,11 @@ void ClaudeProtocol::enrich_rate_limit(std::string_view base_url,
         store_cached_claude_usage_snapshot(cache_key, *usage);
         merge_claude_usage_snapshot(last_rate_limit_, *usage);
     }
+}
+
+std::shared_ptr<IUsageResets> ClaudeProtocol::usage_resets(
+    std::string_view base_url, UsageResetCredentialSource credentials) const {
+    return claude::make_usage_resets(base_url, std::move(credentials));
 }
 
 std::string ClaudeProtocol::format_error_message(const HttpResponse& response) const {

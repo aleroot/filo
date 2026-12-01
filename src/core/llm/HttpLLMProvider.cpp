@@ -682,6 +682,28 @@ std::shared_ptr<const IAdvisorSupport> HttpLLMProvider::advisor_support() const 
     return protocol_ ? protocol_->advisor_support() : nullptr;
 }
 
+std::shared_ptr<IUsageResets> HttpLLMProvider::usage_resets() const {
+    std::shared_ptr<const protocols::ApiProtocolBase> protocol;
+    std::shared_ptr<core::auth::ICredentialSource> credentials;
+    std::string base_url;
+    {
+        std::lock_guard lock(state_mutex_);
+        if (!protocol_ || !cred_source_) return {};
+        protocol = protocol_->clone();
+        credentials = cred_source_;
+        base_url = base_url_;
+    }
+    return protocol->usage_resets(
+        base_url,
+        [protocol, credentials]() -> std::optional<UsageResetCredentials> {
+            const auto auth = credentials->get_auth();
+            return UsageResetCredentials{
+                .headers = protocol->build_headers(auth),
+                .properties = auth.properties,
+            };
+        });
+}
+
 PromptCacheProfile HttpLLMProvider::prompt_cache_profile(
     std::string_view model) const noexcept {
     if (!protocol_ || looks_like_loopback_base_url(base_url_)) {

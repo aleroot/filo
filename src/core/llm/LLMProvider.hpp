@@ -162,6 +162,13 @@ public:
         return {};
     }
 
+    /// The signed-in account's banked usage-limit resets (Codex reset
+    /// credits, Claude reset grants); null when the provider has none.
+    /// Cheap: the returned object makes its requests only when asked.
+    [[nodiscard]] virtual std::shared_ptr<IUsageResets> usage_resets() const {
+        return {};
+    }
+
     /**
      * @brief Reset provider-managed conversation continuity state.
      *

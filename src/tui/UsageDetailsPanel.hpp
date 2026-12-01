@@ -2,6 +2,7 @@
 
 #include "core/llm/Models.hpp"
 #include "core/llm/protocols/ApiProtocol.hpp"
+#include "UsageResetView.hpp"
 #include <ftxui/dom/elements.hpp>
 #include <cstdint>
 #include <string>
@@ -41,10 +42,24 @@ namespace tui {
  */
 [[nodiscard]] ftxui::Element render_quota_progress_bar(float utilization, int width = 20);
 
+/// The user-facing sentence for a reset claim's answer.
+[[nodiscard]] std::string describe_reset_outcome(const core::llm::UsageResetOutcome& outcome);
+
+/**
+ * @brief Rows of the popover's banked-resets section: count, expiry, what one
+ *        refills, the `r` / confirm prompt and the last claim's answer. Empty
+ *        when there is nothing to show. @p limits feeds the confirmation's
+ *        reminder of how used the current limits are.
+ */
+[[nodiscard]] ftxui::Elements render_usage_resets_section(
+    const UsageResetView& view, const core::llm::protocols::RateLimitInfo& limits);
+
 /**
  * @brief Renders the complete usage details popover panel for active provider quotas and rate limits.
  * @param plan_credits Subscription credits the session consumed, for plans
  *                     that meter in credits rather than requests; 0 hides it.
+ * @param resets The account's banked usage-limit resets; null or Hidden
+ *               shows no section.
  */
 [[nodiscard]] ftxui::Element render_usage_details_panel(
     const core::llm::protocols::RateLimitInfo& rate_limit_info,
@@ -55,6 +70,7 @@ namespace tui {
     const core::llm::TokenUsage& session_tokens,
     double session_cost_usd,
     int context_pct,
-    double plan_credits = 0.0);
+    double plan_credits = 0.0,
+    const UsageResetView* resets = nullptr);
 
 } // namespace tui

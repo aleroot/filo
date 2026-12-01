@@ -125,6 +125,9 @@ public:
     /// The wire protocol's advisor capability, when it has one.
     [[nodiscard]] std::shared_ptr<const IAdvisorSupport>
     advisor_support() const override;
+    /// The wire protocol's usage-limit resets, reading this provider's
+    /// credentials when a request is made.
+    [[nodiscard]] std::shared_ptr<IUsageResets> usage_resets() const override;
     /// The protocol's profile, except that a loopback endpoint (Ollama,
     /// LM Studio, a llama.cpp server) bills no cache whatever it speaks.
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(

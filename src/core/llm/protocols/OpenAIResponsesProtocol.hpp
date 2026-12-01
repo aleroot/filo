@@ -302,6 +302,9 @@ public:
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
+    /// The ChatGPT account's rate-limit reset credits.
+    [[nodiscard]] std::shared_ptr<IUsageResets> usage_resets(
+        std::string_view base_url, UsageResetCredentialSource credentials) const override;
     [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override;
     /// ChatGPT plan limits (`error.type` usage_limit_reached /
     /// usage_not_included) in the official client's wording.

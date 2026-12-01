@@ -3207,6 +3207,11 @@ void CodexResponsesProtocol::enrich_rate_limit(std::string_view base_url,
     } catch (...) { /* Usage is best-effort and must not fail generation. */ }
 }
 
+std::shared_ptr<IUsageResets> CodexResponsesProtocol::usage_resets(
+    std::string_view base_url, UsageResetCredentialSource credentials) const {
+    return codex::make_usage_resets(base_url, std::move(credentials));
+}
+
 RateLimitInfo CodexResponsesProtocol::last_rate_limit() const noexcept {
     try {
         return rate_limit_state_->snapshot();

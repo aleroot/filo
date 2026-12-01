@@ -285,6 +285,7 @@ set(FILO_CORE_SOURCES
     src/tui/ReviewCard.cpp
     src/tui/ToolResultParsing.cpp
     src/tui/UsageDetailsPanel.cpp
+    src/tui/UsageResetController.cpp
     src/tui/WorkspaceDetailsPanel.cpp
     src/tui/AnchoredPopover.cpp
     src/tui/McpServersPanel.cpp
@@ -307,6 +308,8 @@ set(FILO_CORE_SOURCES
     src/core/llm/AntigravityModelTraits.cpp
     src/core/llm/AntigravityUsageClient.cpp
     src/core/llm/CodexUsageClient.cpp
+    src/core/llm/ClaudeUsageResets.cpp
+    src/core/llm/UsageResets.cpp
     src/core/llm/QwenModelTraits.cpp
     src/core/llm/QwenSubscription.cpp
     src/core/llm/ZaiModelTraits.cpp
@@ -981,6 +984,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_budget_tracker.cpp
     tests/test_token_ledger.cpp
     tests/test_usage_details_panel.cpp
+    tests/test_usage_resets.cpp
     tests/test_workspace_details_panel.cpp
     tests/test_mcp_servers_panel.cpp
     tests/test_agents_visualizer_panel.cpp
