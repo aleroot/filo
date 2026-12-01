@@ -82,14 +82,26 @@ inline constexpr int kPickerMaxDisplayRows = 12;
 /// smaller visible window to avoid the bottom panel taking over the screen.
 inline constexpr int kCommandPickerMaxDisplayRows = 6;
 
-/// Hard cap on the number of input rows visible inside the prompt box.  The
-/// PromptInput element reports its full (virtualized) line window as its
-/// minimum height requirement; without this cap a long paste enters a
-/// feedback loop (bigger box → bigger virtualization window → bigger
-/// requirement → bigger box) until the prompt swallows the whole screen and
-/// clips the banner/status bar.  When content exceeds this, the inner
-/// `frame` scrolls to keep the cursor visible.
+/// Cap on the number of input rows visible inside a PromptInput that is not
+/// given its own (see PromptInputMaxLines).  The PromptInput element reports
+/// its full (virtualized) line window as its minimum height requirement;
+/// without a cap a long paste enters a feedback loop (bigger box → bigger
+/// virtualization window → bigger requirement → bigger box) until the prompt
+/// swallows the whole screen and clips the banner/status bar.  When content
+/// exceeds the cap, the inner `frame` scrolls to keep the cursor visible.
 inline constexpr int kPromptInputMaxVisibleLines = 10;
+
+/// Rows the default prompt panel draws around the text: the separator above
+/// the prompt box and the box's top and bottom border.
+inline constexpr int kPromptBoxChromeRows = 3;
+
+/// Rows the main prompt never takes from the rest of the window however high
+/// `ui_input_height` is: the window frame (2), the footer (1) and at least
+/// three transcript rows.
+inline constexpr int kPromptInputReservedRows = 6;
+
+/// The prompt keeps at least this many text rows, terminal permitting.
+inline constexpr int kPromptInputMinVisibleLines = 3;
 
 // ── Animation ─────────────────────────────────────────────────────────────────
 

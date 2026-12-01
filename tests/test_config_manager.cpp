@@ -95,6 +95,8 @@ const std::optional<std::string>& managed_overlay_value(
             return settings.ui_reasoning;
         case core::config::ManagedSettingKey::UiTheme:
             return settings.ui_theme;
+        case core::config::ManagedSettingKey::UiInputHeight:
+            return settings.ui_input_height;
         case core::config::ManagedSettingKey::AutoCompactThreshold:
             return settings.auto_compact_threshold;
         case core::config::ManagedSettingKey::ContextCompression:
@@ -146,6 +148,8 @@ std::string effective_managed_value(const core::config::AppConfig& config,
             return config.ui_reasoning;
         case core::config::ManagedSettingKey::UiTheme:
             return config.ui_theme;
+        case core::config::ManagedSettingKey::UiInputHeight:
+            return core::config::input_height_setting_token(config);
         case core::config::ManagedSettingKey::AutoCompactThreshold:
             return std::to_string(config.auto_compact_threshold);
         case core::config::ManagedSettingKey::ContextCompression:
@@ -1545,6 +1549,11 @@ TEST_CASE("ConfigManager managed settings table covers every persisted setting",
             "light",
         },
         ManagedSettingCase{
+            core::config::ManagedSettingKey::UiInputHeight,
+            "ui_input_height",
+            "70%",
+        },
+        ManagedSettingCase{
             core::config::ManagedSettingKey::AutoCompactThreshold,
             "auto_compact_threshold",
             "12345",
@@ -1768,6 +1777,55 @@ TEST_CASE("A share of the window saved from /settings survives a reload and a wo
                                             std::nullopt, project_dir, &error));
     CHECK(core::config::auto_compact_setting_token(manager.get_config()) == "auto");
     manager.load(project_dir);
+    fs::remove_all(sandbox);
+}
+
+TEST_CASE("Prompt height values are normalised to a bounded share of the terminal",
+          "[config][managed-settings][input-height]") {
+    using core::config::normalize_input_height_setting;
+    CHECK(normalize_input_height_setting("50%") == "50%");
+    CHECK(normalize_input_height_setting("70") == "70%");
+    CHECK(normalize_input_height_setting(" 35 % ") == "35%");
+    CHECK(normalize_input_height_setting("Default") == "50%");
+    CHECK(normalize_input_height_setting("10%") == "10%");
+    CHECK(normalize_input_height_setting("90%") == "90%");
+    for (const std::string_view invalid :
+         {"", "%", "9%", "91%", "100%", "0", "-50", "4.5%", "50%%", "auto", "abc", "0050"}) {
+        CAPTURE(invalid);
+        CHECK_FALSE(normalize_input_height_setting(invalid).has_value());
+    }
+}
+
+TEST_CASE("Prompt height defaults to half the terminal and follows config.json and /settings",
+          "[config][managed-settings][input-height]") {
+    const fs::path sandbox = make_temp_dir("filo_managed_input_height");
+    const fs::path xdg_home = sandbox / "xdg";
+    const fs::path project_dir = sandbox / "project";
+    fs::create_directories(project_dir);
+    ScopedEnvVar xdg("XDG_CONFIG_HOME", xdg_home.string());
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.load(project_dir);
+    CHECK(manager.get_config().ui_input_height_percent == 50);
+
+    write_text(project_dir / ".filo" / "config.json", R"({"ui_input_height": 65})");
+    manager.load(project_dir);
+    CHECK(manager.get_config().ui_input_height_percent == 65);
+
+    std::string error;
+    REQUIRE(manager.persist_managed_setting(core::config::SettingsScope::Workspace,
+                                            core::config::ManagedSettingKey::UiInputHeight,
+                                            std::string("80%"), project_dir, &error));
+    REQUIRE(error.empty());
+    CHECK(manager.get_config().ui_input_height_percent == 80);
+
+    REQUIRE(manager.persist_managed_setting(core::config::SettingsScope::Workspace,
+                                            core::config::ManagedSettingKey::UiInputHeight,
+                                            std::nullopt, project_dir, &error));
+    CHECK(manager.get_config().ui_input_height_percent == 65);
+    fs::remove(project_dir / ".filo" / "config.json");
+    manager.load(project_dir);
+    CHECK(core::config::input_height_setting_token(manager.get_config()) == "50%");
     fs::remove_all(sandbox);
 }
 

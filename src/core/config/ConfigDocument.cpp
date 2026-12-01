@@ -4,6 +4,7 @@
 #include "core/utils/StringUtils.hpp"
 
 #include <algorithm>
+#include <format>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -83,6 +84,12 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
         return integer(v)
             || (v.is_string() && normalize_auto_compact_setting(v.as_string()).has_value());
     }, "an integer, a token count such as \"400k\", a share of the window such as \"40%\", or \"auto\"");
+    check(root, {"ui_input_height"}, [&](const JsonValue& v) {
+        const auto number = v.as_integer();
+        return (number && normalize_input_height_setting(std::to_string(*number)).has_value())
+            || (v.is_string() && normalize_input_height_setting(v.as_string()).has_value());
+    }, std::format("a share of the terminal height from {}% to {}%, such as \"50%\"",
+                   kMinInputHeightPercent, kMaxInputHeightPercent));
     check(root, {"prompt_cache_notice_seconds"}, [&](const JsonValue& v) {
         return managed_count(v) || (v.is_string() && v.as_string() == kPromptCacheNoticeAutomatic);
     }, "an integer, a numeric settings string or \"auto\"");

@@ -35,6 +35,7 @@ enum class ManagedSettingKey {
     UiSpinner,
     UiReasoning,
     UiTheme,
+    UiInputHeight,
     AutoCompactThreshold,
     ContextCompression,
     AdvisorModel,
@@ -73,6 +74,7 @@ struct ManagedSettings {
     std::optional<std::string> ui_spinner;
     std::optional<std::string> ui_reasoning;
     std::optional<std::string> ui_theme;
+    std::optional<std::string> ui_input_height;
     std::optional<std::string> auto_compact_threshold;
     std::optional<std::string> context_compression;
     /// The provider-side advisor the session asks for, empty for none.
@@ -298,6 +300,10 @@ struct AppConfig {
     std::string ui_reasoning;
     // auto | dark | light — see tui::theme_preference_options().
     std::string ui_theme;
+    // Share of the terminal's rows the prompt box may grow to while a
+    // multi-line prompt is typed, kMinInputHeightPercent-kMaxInputHeightPercent;
+    // 0 in an overlay means "not set here".
+    int         ui_input_height_percent = 0;
     int         auto_compact_threshold = 0;
     bool        auto_compact_threshold_explicit = false;
     // 1-100 when auto-compaction is a share of the model's context window
@@ -367,6 +373,21 @@ struct ProfileConfig {
 
 /// The canonical auto-compaction token @p config currently holds.
 [[nodiscard]] std::string auto_compact_setting_token(const AppConfig& config);
+
+/// Bounds and default of `ui_input_height`. Below the minimum a multi-line
+/// prompt barely grows; above the maximum the transcript would be squeezed
+/// out while typing.
+inline constexpr int kMinInputHeightPercent = 10;
+inline constexpr int kMaxInputHeightPercent = 90;
+inline constexpr int kDefaultInputHeightPercent = 50;
+
+/// Canonical form ("<10-90>%") of a `ui_input_height` value. Accepts the
+/// number with or without '%', stray spaces, and "default"; nullopt
+/// for anything else, out-of-range shares included.
+[[nodiscard]] std::optional<std::string> normalize_input_height_setting(std::string_view token);
+
+/// The canonical `ui_input_height` token for @p config ("50%").
+[[nodiscard]] std::string input_height_setting_token(const AppConfig& config);
 
 /// The config.json Filo writes on first start. Anything that creates
 /// config.json itself must start from this, or the file would shadow the

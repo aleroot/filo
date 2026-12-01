@@ -109,8 +109,10 @@ Element place_cursor_at_origin(Element child, Screen::Cursor::Shape shape) {
 
 class PromptInputBase : public ComponentBase, public InputOption {
 public:
-    PromptInputBase(InputOption option, PromptInputStyler styler)
-        : InputOption(std::move(option)), styler_(std::move(styler)) {}
+    PromptInputBase(InputOption option, PromptInputStyler styler, PromptInputMaxLines max_lines)
+        : InputOption(std::move(option)),
+          styler_(std::move(styler)),
+          max_lines_(std::move(max_lines)) {}
 
 private:
     static constexpr std::string_view kBracketedPasteStart = "\x1B[200~";
@@ -263,16 +265,19 @@ private:
         // why typing grows sluggish after pasting a large document.
         //
         // Build Element nodes only for the rows that can possibly be visible:
-        // a window centred on the cursor line. `box_` holds the geometry
-        // assigned on the *previous* frame (via reflect), a tight estimate of
-        // how many input rows are actually displayed. The per-frame cost then
-        // stays O(viewport) instead of O(document).
+        // a window centred on the cursor line, wider on each side than the
+        // most rows the input may show (`max_lines`, the height cap below),
+        // so the box reaches its full height on the frame that needs it
+        // instead of growing towards it one redraw at a time. `box_` holds
+        // the geometry assigned on the *previous* frame (via reflect) and
+        // only matters should the layout ever hand the input more rows than
+        // the cap. The per-frame cost then stays O(viewport) instead of
+        // O(document).
+        const int max_lines = max_lines_ ? std::max(1, max_lines_()) : kPromptInputMaxVisibleLines;
         const int total_lines = static_cast<int>(lines.size());
         constexpr int kMinWindowHalf = 24;  // sane floor; covers any terminal
-        const int viewport_height =
-            (box_.y_max > box_.y_min)
-                ? std::max(box_.y_max - box_.y_min + 1, kMinWindowHalf)
-                : kMinWindowHalf;
+        const int viewport_height = std::max(
+            {max_lines, kMinWindowHalf, box_.y_max > box_.y_min ? box_.y_max - box_.y_min + 1 : 0});
         const int half_window = viewport_height + 8;  // overshoot for smooth scroll
         const int first_line = std::max(0, cursor_line - half_window);
         const int last_line  = std::min(total_lines - 1, cursor_line + half_window);
@@ -307,10 +312,11 @@ private:
         // more rows than the terminal has and the top-level window — banner
         // and history included — is squeezed off screen.  With the cap in
         // place, `frame` scrolls the content to keep the focused cursor
-        // element visible instead of growing the box.
+        // element visible instead of growing the box.  The cap is asked for
+        // on every frame so it follows a resized terminal.
         auto element = vbox(std::move(elements))
             | frame
-            | size(HEIGHT, LESS_THAN, kPromptInputMaxVisibleLines);
+            | size(HEIGHT, LESS_THAN, max_lines);
         return transform_func({
                    std::move(element),
                    hovered_,
@@ -775,6 +781,7 @@ private:
     bool Focusable() const final { return true; }
 
     PromptInputStyler styler_;
+    PromptInputMaxLines max_lines_;
     bool hovered_ = false;
     Box  box_;
     Box  cursor_box_;
@@ -787,13 +794,20 @@ private:
 
 } // namespace
 
+int prompt_input_max_visible_lines(int terminal_rows, int height_percent) {
+    const int share = terminal_rows * height_percent / 100 - kPromptBoxChromeRows;
+    const int ceiling = terminal_rows - kPromptBoxChromeRows - kPromptInputReservedRows;
+    return std::max(1, std::min(std::max(share, kPromptInputMinVisibleLines), ceiling));
+}
+
 Component PromptInput(StringRef content,
                       StringRef placeholder,
                       InputOption option,
-                      PromptInputStyler styler) {
+                      PromptInputStyler styler,
+                      PromptInputMaxLines max_lines) {
     option.content = std::move(content);
     option.placeholder = std::move(placeholder);
-    return Make<PromptInputBase>(std::move(option), std::move(styler));
+    return Make<PromptInputBase>(std::move(option), std::move(styler), std::move(max_lines));
 }
 
 } // namespace tui

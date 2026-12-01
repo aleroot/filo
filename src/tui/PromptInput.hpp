@@ -26,9 +26,22 @@ struct PromptInputSpan {
 using PromptInputStyler =
     std::function<std::vector<PromptInputSpan>(std::string_view content, std::size_t cursor)>;
 
+/// The most text rows the input may show before it scrolls. Asked on every
+/// frame, so the cap can follow the terminal size and live settings.
+using PromptInputMaxLines = std::function<int()>;
+
+/// Text rows the main prompt may grow to on a terminal @p terminal_rows tall
+/// when the whole prompt box (text plus kPromptBoxChromeRows) may take
+/// @p height_percent of it. Never less than kPromptInputMinVisibleLines and
+/// never so many that kPromptInputReservedRows no longer fit, the latter
+/// winning on a terminal too short for both; always at least 1.
+[[nodiscard]] int prompt_input_max_visible_lines(int terminal_rows, int height_percent);
+
+/// @p max_lines unset caps the input at kPromptInputMaxVisibleLines rows.
 ftxui::Component PromptInput(ftxui::StringRef content,
                              ftxui::StringRef placeholder,
                              ftxui::InputOption option = {},
-                             PromptInputStyler styler = {});
+                             PromptInputStyler styler = {},
+                             PromptInputMaxLines max_lines = {});
 
 } // namespace tui

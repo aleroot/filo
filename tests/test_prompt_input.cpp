@@ -626,3 +626,142 @@ TEST_CASE("PromptInput - large paste never squeezes surrounding chrome off scree
     REQUIRE(rendered.find("pasted line " + std::to_string(kLines - 1))
             != std::string::npos);
 }
+
+// ── Height cap ───────────────────────────────────────────────────────────────
+
+TEST_CASE("PromptInput - the prompt may grow to a share of the terminal height",
+          "[prompt_input][layout][input-height]") {
+    using tui::prompt_input_max_visible_lines;
+    // The share covers the whole prompt box: text plus separator and border.
+    CHECK(prompt_input_max_visible_lines(24, 50) == 9);
+    CHECK(prompt_input_max_visible_lines(120, 50) == 57);
+    CHECK(prompt_input_max_visible_lines(120, 25) == 27);
+    CHECK(prompt_input_max_visible_lines(120, 90) == 105);
+    // The window frame, the footer and some transcript always stay visible.
+    CHECK(prompt_input_max_visible_lines(24, 90) == 15);
+    // A small share still leaves room to see a few lines...
+    CHECK(prompt_input_max_visible_lines(40, 10) == 3);
+    // ...unless the terminal is too short for that, and never less than one.
+    CHECK(prompt_input_max_visible_lines(11, 50) == 2);
+    CHECK(prompt_input_max_visible_lines(5, 50) == 1);
+    CHECK(prompt_input_max_visible_lines(0, 50) == 1);
+}
+
+namespace {
+
+// Rows of a rendered screen that show one of the input's "row N" lines.
+int visible_input_rows(const std::string& rendered) {
+    int rows = 0;
+    std::size_t start = 0;
+    while (start < rendered.size()) {
+        const auto end = std::min(rendered.find('\n', start), rendered.size());
+        if (rendered.substr(start, end - start).find("row ") != std::string::npos) ++rows;
+        start = end + 1;
+    }
+    return rows;
+}
+
+std::string render_in_window(ftxui::Component& input, int width, int height) {
+    auto renderer = Renderer(input, [&] {
+        return vbox({text("") | flex, input->Render(), text("STATUS_MARKER")});
+    });
+    Screen screen(width, height);
+    Render(screen, renderer->Render());
+    return screen.ToString();
+}
+
+} // namespace
+
+TEST_CASE("PromptInput - a tall terminal shows the whole capped height on the first frame",
+          "[prompt_input][layout][input-height]") {
+    // A vertical monitor: the cap is far above the old fixed ten rows and above
+    // the virtualized window's floor, so the window must be sized from the cap
+    // or the box would stop short of it until some later redraw.
+    constexpr int kTerminalRows = 120;
+    std::string content;
+    for (int i = 0; i < 100; ++i) content += "row " + std::to_string(i) + '\n';
+    content += "row last";
+    int cursor = static_cast<int>(content.size());
+
+    int max_lines = tui::prompt_input_max_visible_lines(kTerminalRows, 50);
+    InputOption option;
+    option.cursor_position = &cursor;
+    option.multiline = true;
+    auto input = tui::PromptInput(&content, "", option, {}, [&] { return max_lines; });
+    input->TakeFocus();
+
+    auto rendered = render_in_window(input, 90, kTerminalRows);
+    CHECK(visible_input_rows(rendered) == 57);
+    CHECK(rendered.find("row last") != std::string::npos);
+    CHECK(rendered.find("STATUS_MARKER") != std::string::npos);
+
+    // The cap is asked for on every frame, so a new setting or a resized
+    // terminal applies to the next frame without rebuilding the component.
+    max_lines = 20;
+    rendered = render_in_window(input, 90, kTerminalRows);
+    CHECK(visible_input_rows(rendered) == 20);
+    CHECK(rendered.find("row last") != std::string::npos);
+}
+
+TEST_CASE("PromptInput - grows with its lines up to the cap, then scrolls",
+          "[prompt_input][layout][input-height]") {
+    std::string content = "row 0\nrow 1\nrow 2";
+    int cursor = static_cast<int>(content.size());
+    InputOption option;
+    option.cursor_position = &cursor;
+    option.multiline = true;
+    auto input = tui::PromptInput(&content, "", option, {}, [] { return 6; });
+    input->TakeFocus();
+    CHECK(visible_input_rows(render_in_window(input, 60, 40)) == 3);
+
+    content += "\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7";
+    cursor = static_cast<int>(content.size());
+    const auto rendered = render_in_window(input, 60, 40);
+    CHECK(visible_input_rows(rendered) == 6);
+    CHECK(rendered.find("row 7") != std::string::npos);
+
+    // Without a cap of its own the input keeps the historical ten rows.
+    std::string long_content;
+    for (int i = 0; i < 30; ++i) long_content += "row " + std::to_string(i) + '\n';
+    long_content += "row last";
+    int long_cursor = static_cast<int>(long_content.size());
+    auto uncapped = make_input(long_content, long_cursor, true);
+    uncapped->TakeFocus();
+    CHECK(visible_input_rows(render_in_window(uncapped, 60, 40)) == 10);
+}
+
+TEST_CASE("PromptInput - a new line grows the prompt by exactly one row",
+          "[prompt_input][layout][input-height]") {
+    // Regression: split_lines() used to give a text ending in '\n' two
+    // trailing empty lines, so Shift+Enter grew the box by two rows and the
+    // frame scrolled one blank row past the cursor.
+    std::string content = "row 0\nrow 1";
+    int cursor = static_cast<int>(content.size());
+    InputOption option;
+    option.cursor_position = &cursor;
+    option.multiline = true;
+    auto input = tui::PromptInput(&content, "", option, {}, [] { return 20; });
+    input->TakeFocus();
+
+    const auto rows_above_status = [&] {
+        const auto rendered = render_in_window(input, 40, 30);
+        std::vector<std::string> lines;
+        std::size_t start = 0;
+        while (start < rendered.size()) {
+            const auto end = std::min(rendered.find('\n', start), rendered.size());
+            lines.push_back(rendered.substr(start, end - start));
+            start = end + 1;
+        }
+        int first_row = -1;
+        int status = -1;
+        for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+            if (first_row < 0 && lines[i].find("row 0") != std::string::npos) first_row = i;
+            if (lines[i].find("STATUS_MARKER") != std::string::npos) status = i;
+        }
+        return status - first_row;
+    };
+    CHECK(rows_above_status() == 2);
+    REQUIRE(input->OnEvent(Event::Special("\x1B[27;2;13~")));  // Shift+Enter
+    REQUIRE(content == "row 0\nrow 1\n");
+    CHECK(rows_above_status() == 3);
+}

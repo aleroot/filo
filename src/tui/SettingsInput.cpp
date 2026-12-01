@@ -70,4 +70,29 @@ SettingsCustomInput auto_compact_custom_input() {
     };
 }
 
+const std::vector<std::string_view>& input_height_presets() {
+    static const std::vector<std::string_view> presets{"25%", "40%", "50%", "60%", "75%", "90%"};
+    return presets;
+}
+
+std::string describe_input_height_setting(std::string_view value) {
+    const auto canonical = core::config::normalize_input_height_setting(value);
+    if (!canonical) return std::string(value);
+    const bool is_default = *canonical
+        == std::format("{}%", core::config::kDefaultInputHeightPercent);
+    return std::format("{} of terminal{}", *canonical, is_default ? " (Default)" : "");
+}
+
+SettingsCustomInput input_height_custom_input() {
+    return SettingsCustomInput{
+        .hint = std::format("70%, 35 or default; {}% to {}%",
+                            core::config::kMinInputHeightPercent,
+                            core::config::kMaxInputHeightPercent),
+        .parse = [](std::string_view text) {
+            return core::config::normalize_input_height_setting(text);
+        },
+        .describe = [](std::string_view value) { return describe_input_height_setting(value); },
+    };
+}
+
 } // namespace tui

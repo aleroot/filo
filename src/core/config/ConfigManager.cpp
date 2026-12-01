@@ -74,7 +74,7 @@ struct ManagedSettingDescriptor {
     std::optional<std::string> ManagedSettings::*slot;
 };
 
-static constexpr std::array<ManagedSettingDescriptor, 22> kManagedSettingDescriptors{{
+static constexpr std::array<ManagedSettingDescriptor, 23> kManagedSettingDescriptors{{
     { ManagedSettingKey::DefaultMode, "default_mode", &ManagedSettings::default_mode },
     { ManagedSettingKey::DefaultApprovalMode,
       "default_approval_mode",
@@ -94,6 +94,9 @@ static constexpr std::array<ManagedSettingDescriptor, 22> kManagedSettingDescrip
     { ManagedSettingKey::UiSpinner, "ui_spinner", &ManagedSettings::ui_spinner },
     { ManagedSettingKey::UiReasoning, "ui_reasoning", &ManagedSettings::ui_reasoning },
     { ManagedSettingKey::UiTheme, "ui_theme", &ManagedSettings::ui_theme },
+    { ManagedSettingKey::UiInputHeight,
+      "ui_input_height",
+      &ManagedSettings::ui_input_height },
     { ManagedSettingKey::AutoCompactThreshold,
       "auto_compact_threshold",
       &ManagedSettings::auto_compact_threshold },
@@ -159,6 +162,14 @@ void apply_auto_compact_setting(std::string_view value, AppConfig& config) {
     }
 }
 
+/// Applies a value normalize_input_height_setting accepts; anything else
+/// leaves @p config unchanged.
+void apply_input_height_setting(std::string_view value, AppConfig& config) {
+    if (const auto canonical = normalize_input_height_setting(value)) {
+        config.ui_input_height_percent = std::stoi(canonical->substr(0, canonical->size() - 1));
+    }
+}
+
 const ManagedSettingDescriptor* managed_setting_descriptor(ManagedSettingKey key) {
     for (const auto& descriptor : kManagedSettingDescriptors) {
         if (descriptor.key == key) {
@@ -218,6 +229,9 @@ void apply_managed_setting_value(ManagedSettingKey key,
             break;
         case ManagedSettingKey::UiTheme:
             config.ui_theme = value;
+            break;
+        case ManagedSettingKey::UiInputHeight:
+            apply_input_height_setting(value, config);
             break;
         case ManagedSettingKey::AutoCompactThreshold:
             apply_auto_compact_setting(value, config);
@@ -654,6 +668,7 @@ AppConfig make_default_config() {
     config.ui_spinner = "show";
     config.ui_reasoning = "show";
     config.ui_theme = "auto";
+    config.ui_input_height_percent = kDefaultInputHeightPercent;
     config.auto_compact_threshold = 25000;
     config.tool_output_token_limit = 3072;
     config.tool_recovery = true;
@@ -1305,6 +1320,11 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
     if (!doc["ui_theme"].get(value)) {
         parsed.ui_theme = std::string(value);
     }
+    if (int64_t percent = 0; !doc["ui_input_height"].get(percent)) {
+        apply_input_height_setting(std::to_string(percent), parsed);
+    } else if (!doc["ui_input_height"].get(value)) {
+        apply_input_height_setting(value, parsed);
+    }
     if (!doc["context_compression"].get(value)) {
         parsed.context_compression = std::string(value);
     }
@@ -1677,6 +1697,9 @@ void merge_into(AppConfig& base, const AppConfig& overlay) {
     }
     if (!overlay.ui_theme.empty()) {
         base.ui_theme = overlay.ui_theme;
+    }
+    if (overlay.ui_input_height_percent > 0) {
+        base.ui_input_height_percent = overlay.ui_input_height_percent;
     }
     if (overlay.auto_compact_threshold_explicit || overlay.auto_compact_threshold > 0) {
         base.auto_compact_threshold = overlay.auto_compact_threshold;
@@ -2355,6 +2378,30 @@ std::string auto_compact_setting_token(const AppConfig& config) {
     if (config.auto_compact_percent > 0) return std::format("{}%", config.auto_compact_percent);
     if (!config.auto_compact_threshold_explicit) return "auto";
     return std::to_string(config.auto_compact_threshold);
+}
+
+std::optional<std::string> normalize_input_height_setting(std::string_view token) {
+    std::string compact;
+    compact.reserve(token.size());
+    for (const char ch : token) {
+        if (std::isspace(static_cast<unsigned char>(ch))) continue;
+        compact.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (compact == "default") return std::format("{}%", kDefaultInputHeightPercent);
+    if (compact.ends_with('%')) compact.pop_back();
+    if (compact.empty() || compact.size() > 3
+        || compact.find_first_not_of("0123456789") != std::string::npos) {
+        return std::nullopt;
+    }
+    const int percent = std::stoi(compact);
+    if (percent < kMinInputHeightPercent || percent > kMaxInputHeightPercent) return std::nullopt;
+    return std::format("{}%", percent);
+}
+
+std::string input_height_setting_token(const AppConfig& config) {
+    return std::format("{}%", config.ui_input_height_percent > 0
+                                  ? config.ui_input_height_percent
+                                  : kDefaultInputHeightPercent);
 }
 
 bool persist_model_defaults_overlay(

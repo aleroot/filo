@@ -54,4 +54,14 @@ private:
 /// Typing a custom auto-compaction share or token count.
 [[nodiscard]] SettingsCustomInput auto_compact_custom_input();
 
+/// The prompt-height presets /settings cycles through, as stored values.
+[[nodiscard]] const std::vector<std::string_view>& input_height_presets();
+
+/// How /settings shows a stored `ui_input_height` value ("50% of terminal
+/// (Default)"). A value the setting does not accept is shown as is.
+[[nodiscard]] std::string describe_input_height_setting(std::string_view value);
+
+/// Typing a custom prompt-height share.
+[[nodiscard]] SettingsCustomInput input_height_custom_input();
+
 } // namespace tui

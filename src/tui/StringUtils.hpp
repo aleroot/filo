@@ -20,15 +20,12 @@ inline std::vector<std::string> split_lines(const std::string& input) {
     while (true) {
         const std::size_t end = input.find('\n', start);
         if (end == std::string::npos) {
+            // After a final '\n' this is the one trailing empty string.
             output.push_back(input.substr(start));
             break;
         }
         output.push_back(input.substr(start, end - start));
         start = end + 1;
-    }
-
-    if (!input.empty() && input.back() == '\n') {
-        output.emplace_back();
     }
 
     return output;

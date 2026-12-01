@@ -826,6 +826,11 @@ RunResult run(RunOptions opts) {
     std::atomic_bool ui_show_spinner{
         visibility_setting_enabled(config.ui_spinner, true)};
     bool ui_show_reasoning = visibility_setting_enabled(config.ui_reasoning, true);
+    const auto input_height_percent_of = [](const core::config::AppConfig& settings) {
+        return settings.ui_input_height_percent > 0 ? settings.ui_input_height_percent
+                                                    : core::config::kDefaultInputHeightPercent;
+    };
+    int ui_input_height_percent = input_height_percent_of(config);
     bool tool_output_expanded = false;
 
     // The terminal can only be asked for its background here, before FTXUI
@@ -1647,6 +1652,22 @@ RunResult run(RunOptions opts) {
             .label = "Theme",
             .description = "Colours for a dark or light terminal. Auto asks the terminal at startup.",
             .choices = std::move(theme_choices),
+        });
+        std::vector<SettingsChoice> input_height_choices;
+        for (const auto preset : input_height_presets()) {
+            input_height_choices.push_back(SettingsChoice{
+                .value = std::string(preset),
+                .label = describe_input_height_setting(preset),
+            });
+        }
+        settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::UiInputHeight,
+            .category = "UI",
+            .label = "Prompt Height",
+            .description = "How much of the terminal height the prompt box may grow to "
+                           "for a multi-line prompt before it scrolls. E types a custom share.",
+            .choices = std::move(input_height_choices),
+            .custom = input_height_custom_input(),
         });
         std::vector<SettingsChoice> auto_compact_choices;
         for (const auto preset : auto_compact_presets()) {
@@ -3805,6 +3826,7 @@ RunResult run(RunOptions opts) {
         ui_show_spinner = visibility_setting_enabled(config.ui_spinner, true);
         ui_show_reasoning = visibility_setting_enabled(config.ui_reasoning, true);
         apply_theme_setting(config.ui_theme);
+        ui_input_height_percent = input_height_percent_of(config);
         agent->apply_auto_compact_setting(config);
         prompt_cache_settings.store(core::agent::prompt_cache_guard_settings(config));
         agent->reload_subagent_profiles(config);
@@ -5367,6 +5389,8 @@ RunResult run(RunOptions opts) {
                 return settings.ui_reasoning;
             case core::config::ManagedSettingKey::UiTheme:
                 return settings.ui_theme;
+            case core::config::ManagedSettingKey::UiInputHeight:
+                return settings.ui_input_height;
             case core::config::ManagedSettingKey::AutoCompactThreshold:
                 return settings.auto_compact_threshold;
             case core::config::ManagedSettingKey::ContextCompression:
@@ -5424,6 +5448,8 @@ RunResult run(RunOptions opts) {
                 return effective.ui_reasoning;
             case core::config::ManagedSettingKey::UiTheme:
                 return effective.ui_theme;
+            case core::config::ManagedSettingKey::UiInputHeight:
+                return core::config::input_height_setting_token(effective);
             case core::config::ManagedSettingKey::AutoCompactThreshold:
                 return core::config::auto_compact_setting_token(effective);
             case core::config::ManagedSettingKey::ContextCompression:
@@ -5495,6 +5521,7 @@ RunResult run(RunOptions opts) {
         config.ui_spinner = after.ui_spinner;
         config.ui_reasoning = after.ui_reasoning;
         config.ui_theme = after.ui_theme;
+        config.ui_input_height_percent = after.ui_input_height_percent;
         config.context_compression = after.context_compression;
         config.steering_mode = after.steering_mode;
         config.prompt_cache_guard_tokens = after.prompt_cache_guard_tokens;
@@ -5554,6 +5581,7 @@ RunResult run(RunOptions opts) {
         ui_show_spinner = visibility_setting_enabled(after.ui_spinner, true);
         ui_show_reasoning = visibility_setting_enabled(after.ui_reasoning, true);
         apply_theme_setting(after.ui_theme);
+        ui_input_height_percent = input_height_percent_of(after);
         animation_cv.notify_one();
 
         return std::nullopt;
@@ -9137,6 +9165,12 @@ RunResult run(RunOptions opts) {
         &input_text, "Ask anything", input_option,
         [&](std::string_view content, std::size_t cursor) {
             return tui::prompt_input_spans(prompt_tokens(content, cursor));
+        },
+        // Fullscreen: FTXUI sizes the frame from Terminal::Size() right after
+        // this render, so the cap always matches the frame it is drawn in.
+        [&]() {
+            return prompt_input_max_visible_lines(
+                Terminal::Size().dimy, ui_input_height_percent);
         });
     // One visible PromptInput, bound to the visible thread's composer. Drafts
     // for hidden threads live on ThreadRuntime and are exchanged on tab switch.

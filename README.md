@@ -591,6 +591,7 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Activity Spinner | `ui_spinner` | `show`, `hide` |
 | Reasoning | `ui_reasoning` | `show`, `hide` |
 | Theme | `ui_theme` | `auto` (asks the terminal for its background at startup), `dark`, `light` |
+| Prompt Height | `ui_input_height` | How much of the terminal height the prompt box may grow to for a multi-line prompt before it scrolls: `50%` (default), presets `25%`, `40%`, `60%`, `75%`, `90%`, or any `10%`–`90%`. Follows the terminal when it is resized. In `/settings`, press `E` to type a custom value |
 | Auto-Compaction | `auto_compact_threshold` | `auto` (default: 75% of the model's context window), a share of the window `25%`, `40%`, `50%`, `60%`, `90%` or any `1%`–`100%`, `0` (off), or a fixed token count such as `400000` / `400k` (capped at 75% of the window). In `/settings`, press `E` to type a custom value |
 | Tool Compression | `context_compression` | `off`, `light`, `full`, `ultra` |
 | Steering Mode | `steering_mode` | `default`, `fallback`, `none` |
