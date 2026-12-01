@@ -122,6 +122,8 @@ DocumentPaneAction handle_mouse(DocumentPaneState& state, Event event) {
                                    state.metrics.content_rows)) {
         return {.kind = Kind::handled};
     }
+    // A drag that selects text: claiming it would cancel the selection.
+    if (mouse.button == Mouse::Left && !press) return {.kind = Kind::select};
     if (!press) return {.kind = Kind::handled};
     state.focused = true;
     for (std::size_t i = 0; i < state.close_boxes.size(); ++i) {
@@ -149,7 +151,7 @@ DocumentPaneAction handle_mouse(DocumentPaneState& state, Event event) {
             }
         }
     }
-    return {.kind = Kind::handled};
+    return {.kind = Kind::select};
 }
 
 DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
@@ -161,6 +163,7 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
     }
     // Ctrl+C keeps its meaning everywhere, the find prompt included.
     if (is_ctrl_c_event(event)) return {};
+    state.notice.clear();
     sync_from_frame(state, *tab);
     if (state.find.editing) return handle_find_typing(state, *tab, event);
 
@@ -203,6 +206,12 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
         step_document_find(state.find, *tab, 1);
     } else if (event == Event::Character('N')) {
         step_document_find(state.find, *tab, -1);
+    } else if (event == Event::Character('c')) {
+        if (tab->content.empty()) {
+            state.notice = tab->image ? "An image has no text to copy" : "Nothing to copy";
+        } else {
+            return {.kind = Kind::copy, .text = tab->content};
+        }
     } else if (event == Event::Character('x')) {
         state.reader.close_selected();
         state.find = {};
@@ -258,12 +267,13 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
         });
     }
     // Most useful first: a narrow pane cuts the tail.
-    std::string hints = "F6 read · Esc hide";
+    std::string hints = "F6 focus pane · Esc hide";
     if (state.focused) {
-        hints = "↑↓ read · / find · Tab link · Esc hide · F6 prompt";
+        hints = "↑↓ read · / find · c copy · Tab link · Esc hide · F6 back to prompt";
         if (state.reader.tabs().size() > 1) hints += " · ←/→ tab";
         hints += " · x close tab";
     }
+    if (!state.notice.empty()) hints = state.notice;
     return hbox({
         scroll_status(state.metrics) | size(WIDTH, EQUAL, kScrollStatusColumns),
         elided_text(hints) | color(ColorTextMuted) | xflex_shrink,

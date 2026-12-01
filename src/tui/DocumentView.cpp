@@ -129,6 +129,12 @@ public:
         }
     }
 
+    // The visible rows are built here, not held as children, so a mouse
+    // selection has to be handed to them explicitly.
+    void Select(Selection& selection) override {
+        if (visible_) visible_->Select(selection);
+    }
+
 private:
     void render_content(Screen& screen) override {
         if (visible_) visible_->Render(screen);
@@ -169,6 +175,20 @@ private:
     const ScrollMetrics& metrics_;
 };
 
+/// Drawn like its child, but left out of a mouse selection: what is copied
+/// is the file, not the line numbers beside it.
+class Unselectable final : public Node {
+public:
+    explicit Unselectable(Element child) : Node({std::move(child)}) {}
+
+    void SetBox(Box box) override {
+        Node::SetBox(box);
+        children_[0]->SetBox(box);
+    }
+
+    void Select(Selection& /*selection*/) override {}
+};
+
 [[nodiscard]] std::string expand_tabs(std::string_view line) {
     std::string out;
     out.reserve(line.size());
@@ -193,8 +213,9 @@ private:
     for (int i = first; i < first + count; ++i) {
         const bool marked = marked_line == i + 1;
         auto row = hbox({
-            text(std::format("{:>{}} ", i + 1, gutter))
-                | color(marked ? Color(ColorYellowBright) : Color(ColorTextMuted)),
+            std::make_shared<Unselectable>(
+                text(std::format("{:>{}} ", i + 1, gutter))
+                | color(marked ? Color(ColorYellowBright) : Color(ColorTextMuted))),
             text(expand_tabs(lines[static_cast<std::size_t>(i)])) | color(ColorText),
             filler(),
         });

@@ -23,6 +23,9 @@ struct DocumentPaneState {
     bool open = false;
     /// The pane holds the keyboard; otherwise the prompt does.
     bool focused = false;
+    /// One line for the footer about what the last key did ("Copied"),
+    /// gone at the next key.
+    std::string notice;
 
     // Written by render_document_pane, read by handle_document_pane_event.
     ScrollMetrics metrics;
@@ -66,16 +69,25 @@ struct DocumentPaneAction {
         handled,
         /// Handled; open @c url in the browser.
         open_url,
+        /// Handled; put @c text on the clipboard.
+        copy,
+        /// A press or drag over the document's text: the pane took the
+        /// keyboard, but the event must stay unclaimed so the terminal-style
+        /// mouse selection, which Filo copies to the clipboard, can start and
+        /// follow it.
+        select,
     };
     Kind kind = Kind::ignored;
     std::string url;
+    std::string text;
 };
 
 /// Keys while the pane is focused, and the mouse over it:
 /// ↑/↓ j/k PgUp/PgDn Space Home/End scroll · ←/→ or [ ] tab · Tab/Shift+Tab
-/// link · Enter open link · / find, n/N next/previous match · x close tab ·
-/// Esc lets go of the selected link, then the find matches, then hides the
-/// pane (as q does) · F6 back to the prompt with the pane still shown. F6
+/// link · Enter open link · / find, n/N next/previous match · c copy the
+/// whole document · x close tab · drag over the text to select and copy part
+/// of it · Esc lets go of the selected link, then the find matches, then
+/// hides the pane (as q does) · F6 back to the prompt with the pane still shown. F6
 /// from the prompt focuses the pane, opening it again when it was hidden with
 /// tabs left; Esc from the prompt is the host's to map (it hides the pane
 /// once nothing nearer claims it). A link to a

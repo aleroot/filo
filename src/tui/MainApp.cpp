@@ -9484,6 +9484,17 @@ RunResult run(RunOptions opts) {
             if (action.kind == DocumentPaneAction::Kind::open_url) {
                 core::auth::open_browser(action.url);
             }
+            if (action.kind == DocumentPaneAction::Kind::copy) {
+                const auto error = core::commands::copy_text_to_clipboard(action.text);
+                document_pane.notice = error
+                    ? std::format("\xe2\x9c\x97 Copy failed: {}", *error)
+                    : std::string("\xe2\x9c\x93 Copied the document to the clipboard");
+            }
+            if (action.kind == DocumentPaneAction::Kind::select) {
+                // Unclaimed, so FTXUI's mouse selection runs over the pane.
+                wake_ui();
+                return false;
+            }
             if (action.kind != DocumentPaneAction::Kind::ignored) {
                 wake_ui();
                 return true;

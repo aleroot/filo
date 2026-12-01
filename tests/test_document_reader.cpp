@@ -8,6 +8,8 @@
 #include "tui/MarkdownRenderer.hpp"
 
 #include <ftxui/dom/elements.hpp>
+#include <ftxui/dom/node.hpp>
+#include <ftxui/dom/selection.hpp>
 #include <ftxui/screen/screen.hpp>
 
 #include <zlib.h>
@@ -352,7 +354,7 @@ TEST_CASE("The pane hands web links to its host and owns keys only while focused
           == tui::DocumentPaneAction::Kind::ignored);
     CHECK(tui::handle_document_pane_event(pane, ftxui::Event::Escape).kind
           == tui::DocumentPaneAction::Kind::ignored);
-    CHECK_THAT(draw(tui::render_document_pane(pane), 70, 10), ContainsSubstring("F6 read"));
+    CHECK_THAT(draw(tui::render_document_pane(pane), 70, 10), ContainsSubstring("F6 focus pane"));
     CHECK(tui::handle_document_pane_event(pane, ftxui::Event::F6).kind
           == tui::DocumentPaneAction::Kind::handled);
     CHECK(pane.focused);
@@ -392,6 +394,70 @@ TEST_CASE("Clicking a tab's × closes it, and the last one closes the pane", "[d
     std::ignore = tui::handle_document_pane_event(pane, click(close_a.x_min, close_a.y_min));
     CHECK(pane.reader.empty());
     CHECK_FALSE(pane.open);
+}
+
+TEST_CASE("A drag over the pane's text is left to the mouse selection",
+          "[document][pane][selection]") {
+    using Kind = tui::DocumentPaneAction::Kind;
+    TempDir dir;
+    tui::DocumentPaneState pane;
+    pane.show({dir.write("a.txt", "alpha\nbeta\n"), {}});
+    pane.show({dir.write("b.txt", "gamma\n"), {}});
+    pane.focused = false;
+    std::ignore = draw(tui::render_document_pane(pane), 60, 10);
+    const auto body = pane.metrics.box;
+    REQUIRE(body.y_max >= body.y_min);
+
+    // FTXUI cancels a selection whenever the event that would move it is
+    // claimed, so press, drag and release must all stay unclaimed.
+    CHECK(tui::handle_document_pane_event(pane, click(body.x_min + 3, body.y_min)).kind
+          == Kind::select);
+    CHECK(pane.focused);
+    CHECK(tui::handle_document_pane_event(
+              pane, click(body.x_min + 6, body.y_min + 1, ftxui::Mouse::Moved)).kind
+          == Kind::select);
+    CHECK(tui::handle_document_pane_event(
+              pane, click(body.x_min + 6, body.y_min + 1, ftxui::Mouse::Released)).kind
+          == Kind::select);
+
+    // The controls still claim their clicks.
+    const auto tab_a = pane.tab_boxes[0];
+    CHECK(tui::handle_document_pane_event(pane, click(tab_a.x_min, tab_a.y_min)).kind
+          == Kind::handled);
+    CHECK(pane.reader.selected()->path.filename() == "a.txt");
+}
+
+TEST_CASE("A selection over a text document copies the lines, not the line numbers",
+          "[document][selection]") {
+    const std::string content = numbered(30);
+    auto window = tui::render_document_content(content, tui::DocumentFormat::Text, {}, 4,
+                                               nullptr, std::nullopt);
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(40),
+                                        ftxui::Dimension::Fixed(6));
+    ftxui::Selection selection(0, 0, 39, 1);
+    ftxui::Render(screen, window.get(), selection);
+    CHECK(selection.GetParts() == "Line 5\nLine 6");
+}
+
+TEST_CASE("c puts the whole document on the clipboard", "[document][pane]") {
+    TempDir dir;
+    tui::DocumentPaneState pane;
+    pane.show({dir.write("notes.md", "# Notes\n\nSome text.\n"), {}});
+    const auto action = tui::handle_document_pane_event(pane, ftxui::Event::Character('c'));
+    CHECK(action.kind == tui::DocumentPaneAction::Kind::copy);
+    CHECK(action.text == "# Notes\n\nSome text.\n");
+
+    // The host reports how it went in the footer, until the next key.
+    pane.notice = "Copied";
+    CHECK_THAT(draw(tui::render_document_pane(pane), 60, 8), ContainsSubstring("Copied"));
+    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::ArrowDown);
+    CHECK(pane.notice.empty());
+
+    // While typing a search, c is a letter of the query.
+    std::ignore = tui::handle_document_pane_event(pane, ftxui::Event::Character('/'));
+    CHECK(tui::handle_document_pane_event(pane, ftxui::Event::Character('c')).kind
+          == tui::DocumentPaneAction::Kind::handled);
+    CHECK(pane.find.query == "c");
 }
 
 TEST_CASE("Ctrl+C reaches the app while the find prompt is open", "[document][pane]") {
