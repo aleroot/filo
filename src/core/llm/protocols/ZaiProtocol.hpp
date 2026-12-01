@@ -122,6 +122,9 @@ public:
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
+    /// The Coding Plan's 5-hour and weekly reset cards.
+    [[nodiscard]] std::shared_ptr<IUsageResets> usage_resets(
+        std::string_view base_url, UsageResetCredentialSource credentials) const override;
     [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override {
         return last_rate_limit_;
     }

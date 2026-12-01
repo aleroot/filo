@@ -10,16 +10,18 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 /// Banked usage-limit resets of a subscription account: ChatGPT/Codex
-/// "rate-limit reset credits" and Claude "usage-limit reset grants". A reset
-/// refills the plan's rolling windows on demand. Neither provider documents
-/// these endpoints; their own clients (Codex `/usage`, Claude Code
-/// `/limit-reset`) are the reference.
+/// "rate-limit reset credits", Claude "usage-limit reset grants" and Z.ai
+/// "reset cards". A reset refills the plan's rolling windows on demand. No
+/// provider documents these endpoints; their own clients (Codex `/usage`,
+/// Claude Code `/limit-reset`, ZCode) are the reference.
 namespace core::llm {
 
-/// What the account holds, as the provider reported it.
+/// One kind of reset the account holds, as the provider reported it.
 struct UsageResetOffer {
+    std::string kind;            ///< The provider's name for this kind; empty when it has one.
     int available = 0;           ///< Resets the account holds.
     int usable_now = 0;          ///< Of those, how many the provider would apply now.
     int64_t next_expires_at = 0; ///< Unix seconds the next reset expires; 0 = unknown or never.
@@ -75,9 +77,9 @@ using UsageResetTransport = std::function<UsageResetResponse(const UsageResetReq
 class IUsageResets {
 public:
     virtual ~IUsageResets() = default;
-    /// The account's resets; nothing when the provider reports none or the
-    /// read fails. Blocks on the network.
-    [[nodiscard]] virtual std::optional<UsageResetOffer> read() = 0;
+    /// Every kind of reset the account holds, in the order to show them;
+    /// empty when it holds none or the read fails. Blocks on the network.
+    [[nodiscard]] virtual std::vector<UsageResetOffer> read() = 0;
     /// Spends one reset of @p offer. @p request_id is the idempotency key:
     /// a retry of the same claim must reuse it so it cannot spend twice.
     [[nodiscard]] virtual UsageResetOutcome redeem(const UsageResetOffer& offer,

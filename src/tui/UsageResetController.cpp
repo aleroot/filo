@@ -2,6 +2,7 @@
 
 #include "core/utils/Uuid.hpp"
 
+#include <cctype>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -19,6 +20,21 @@ namespace {
 // Claude's usage endpoint rate-limits aggressively; reopening the popover
 // within this window shows the last answer.
 constexpr auto kReadFreshness = std::chrono::minutes(1);
+
+bool is_key(const ftxui::Event& event, char key) {
+    return event == ftxui::Event::Character(key)
+        || event == ftxui::Event::Character(static_cast<char>(std::toupper(key)));
+}
+
+/// The offer whose key @p event is, when that offer can be spent now.
+std::optional<std::size_t> spendable_offer(const UsageResetView& view,
+                                           const ftxui::Event& event) {
+    for (std::size_t i = 0; i < view.offers.size(); ++i) {
+        const auto key = usage_reset_key(i, view.offers.size());
+        if (key && is_key(event, *key) && view.offers[i].usable_now > 0) return i;
+    }
+    return std::nullopt;
+}
 } // namespace
 
 struct UsageResetController::State {
@@ -46,10 +62,15 @@ struct UsageResetController::State {
     /// else a new claim of the offered reset.
     Claim& claim_to_send() {
         if (auto it = unanswered.find(account); it != unanswered.end()) return it->second;
-        return unanswered[account] = {*view.offer, core::utils::random_uuid_v4()};
+        return unanswered[account] = {view.offers.at(view.selected),
+                                      core::utils::random_uuid_v4()};
     }
 
-    void publish_retry() { view.retry_pending = unanswered.contains(account); }
+    void publish_retry() {
+        const auto it = unanswered.find(account);
+        view.retry_pending = it != unanswered.end();
+        view.retry_label = view.retry_pending ? it->second.offer.label : std::string{};
+    }
 
     void notify() {
         std::lock_guard lock(wake_mutex);
@@ -97,18 +118,24 @@ void UsageResetController::close() {
     if (state_->view.phase == Phase::Redeeming) return;
     if (state_->view.phase == Phase::Confirming) state_->view.phase = Phase::Ready;
     state_->view.outcome.reset();
-    if (!state_->view.offer && !state_->view.retry_pending) state_->view.phase = Phase::Hidden;
+    if (state_->view.offers.empty() && !state_->view.retry_pending) {
+        state_->view.phase = Phase::Hidden;
+    }
 }
 
 bool UsageResetController::handle_event(const ftxui::Event& event) {
     {
         std::lock_guard lock(state_->mutex);
         auto& view = state_->view;
-        if (view.phase == Phase::Ready
-            && (event == ftxui::Event::Character('r') || event == ftxui::Event::Character('R'))) {
-            if (!view.retry_pending && (!view.offer || view.offer->usable_now <= 0)) return false;
+        if (view.phase == Phase::Ready) {
+            // While a claim is unanswered only its retry is offered, under `r`.
+            const auto chosen = view.retry_pending
+                ? (is_key(event, 'r') ? std::optional<std::size_t>{0} : std::nullopt)
+                : spendable_offer(view, event);
+            if (!chosen) return false;
             // The count is being refreshed; the answer is moments away.
             if (state_->busy) return true;
+            view.selected = *chosen;
             view.phase = Phase::Confirming;
             view.outcome.reset();
             return true;
@@ -141,13 +168,13 @@ void UsageResetController::launch_read(const std::shared_ptr<State>& state) {
         state->busy = true;
         state->read_pending = false;
         resets = state->resets;
-        if (!state->view.offer) state->view.phase = Phase::Loading;
+        if (state->view.offers.empty()) state->view.phase = Phase::Loading;
     }
     std::thread([state, resets = std::move(resets)] {
-        std::optional<UsageResetOffer> offer;
+        std::vector<UsageResetOffer> offers;
         bool threw = false;
         try {
-            offer = resets->read();
+            offers = resets->read();
         } catch (...) {
             // A failed read (expired sign-in) hides the section until the
             // next look, which tries again.
@@ -161,9 +188,10 @@ void UsageResetController::launch_read(const std::shared_ptr<State>& state) {
             if (!again && state->resets == resets) {
                 state->read_at = threw ? std::chrono::steady_clock::time_point{}
                                        : std::chrono::steady_clock::now();
-                state->view.offer = std::move(offer);
-                state->view.phase =
-                    state->view.offer || state->view.outcome || state->view.retry_pending
+                std::erase_if(offers, [](const auto& offer) { return offer.available <= 0; });
+                state->view.offers = std::move(offers);
+                state->view.phase = !state->view.offers.empty() || state->view.outcome
+                        || state->view.retry_pending
                     ? Phase::Ready : Phase::Hidden;
             }
         }
@@ -179,7 +207,8 @@ void UsageResetController::start_redeem() {
     {
         std::lock_guard lock(state_->mutex);
         if (state_->busy || !state_->resets || state_->view.phase != Phase::Confirming
-            || (!state_->view.offer && !state_->view.retry_pending)) {
+            || (state_->view.selected >= state_->view.offers.size()
+                && !state_->view.retry_pending)) {
             return;
         }
         state_->busy = true;

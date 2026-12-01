@@ -161,15 +161,31 @@ std::string describe_reset_outcome(const core::llm::UsageResetOutcome& outcome) 
 Elements render_usage_resets_section(const UsageResetView& view,
                                      const core::llm::protocols::RateLimitInfo& limits) {
     using Phase = UsageResetView::Phase;
-    const bool has_offer = view.offer && view.offer->available > 0;
-    if (view.phase == Phase::Hidden || (!has_offer && !view.outcome && !view.retry_pending)) {
+    if (view.phase == Phase::Hidden
+        || (view.offers.empty() && !view.outcome && !view.retry_pending)) {
         return {};
     }
 
+    const auto key = [](char label) {
+        return text(std::string(1, label)) | ftxui::bold | ftxui::color(ColorYellowBright);
+    };
+    const auto hint = [](std::string_view label) {
+        return text(std::string(label)) | ftxui::color(ColorTextSecondary);
+    };
     Elements rows;
+    const auto confirm = [&](std::string_view question) {
+        rows.push_back(hbox({
+            text("      " + std::string(question) + "  ") | ftxui::bold | ftxui::color(ColorWarn),
+            key('y'), hint(" confirm · "), key('n'), hint(" cancel"),
+        }));
+    };
+    const auto resetting = [&] {
+        rows.push_back(text("      Resetting…") | ftxui::color(ColorYellowBright));
+    };
+
     rows.push_back(text("  Usage-Limit Resets:") | ftxui::bold | ftxui::color(ColorYellowDark));
-    if (has_offer) {
-        const auto& offer = *view.offer;
+    for (std::size_t i = 0; i < view.offers.size(); ++i) {
+        const auto& offer = view.offers[i];
         std::string summary = std::format("    • {} available", offer.available);
         if (offer.usable_now != offer.available) {
             summary += std::format(" ({} usable now)", offer.usable_now);
@@ -185,43 +201,44 @@ Elements render_usage_resets_section(const UsageResetView& view,
         if (!detail.empty()) {
             rows.push_back(text("      " + detail) | ftxui::color(ColorTextSecondary) | ftxui::dim);
         }
-    }
-    const auto key = [](std::string_view label) {
-        return text(std::string(label)) | ftxui::bold | ftxui::color(ColorYellowBright);
-    };
-    const auto hint = [](std::string_view label) {
-        return text(std::string(label)) | ftxui::color(ColorTextSecondary);
-    };
-    switch (view.phase) {
-        case Phase::Confirming:
-            rows.push_back(hbox({
-                text(view.retry_pending ? "      Retry the last claim?  "
-                                        : "      Spend one reset now? It cannot be undone.  ")
-                    | ftxui::bold | ftxui::color(ColorWarn),
-                key("y"), hint(" confirm · "), key("n"), hint(" cancel"),
-            }));
+
+        // An unanswered claim is shown once, below every offer.
+        if (view.retry_pending) continue;
+        if (i == view.selected && view.phase == Phase::Confirming) {
+            confirm("Spend one now? It cannot be undone.");
             // A reset spent on near-empty limits is mostly wasted.
-            if (!view.retry_pending && !limits.usage_windows.empty()) {
+            if (!limits.usage_windows.empty()) {
                 const float used = limits.max_window_utilization();
                 rows.push_back(text(std::format("      Your most-used limit is at {:.0f}% now.",
                                                 used * 100.0f))
                                | ftxui::color(quota_utilization_color(used)));
             }
-            break;
-        case Phase::Redeeming:
-            rows.push_back(text("      Resetting…") | ftxui::color(ColorYellowBright));
-            break;
-        default:
-            if (view.retry_pending) {
-                rows.push_back(hbox({hint("      Press "), key("r"),
-                                     hint(" to retry the last claim; it cannot spend a second reset")}));
-            } else if (has_offer && view.offer->usable_now > 0) {
-                rows.push_back(hbox({hint("      Press "), key("r"), hint(" to use one now")}));
-            } else if (has_offer && !view.offer->note.empty()) {
-                rows.push_back(text("      Not usable now: " + view.offer->note)
+        } else if (i == view.selected && view.phase == Phase::Redeeming) {
+            resetting();
+        } else if (view.phase == Phase::Ready) {
+            const auto spend = usage_reset_key(i, view.offers.size());
+            if (spend && offer.usable_now > 0) {
+                rows.push_back(hbox({hint("      Press "), key(*spend), hint(" to use one now")}));
+            } else if (!offer.note.empty()) {
+                rows.push_back(text("      Not usable now: " + offer.note)
                                | ftxui::color(ColorTextSecondary) | ftxui::dim);
             }
-            break;
+        }
+    }
+    if (view.retry_pending) {
+        // Name what the retry spends: the offers may have changed since.
+        const std::string claim = view.retry_label.empty()
+            ? std::string("the last claim")
+            : std::format("the last claim ({})", view.retry_label);
+        switch (view.phase) {
+            case Phase::Confirming: confirm(std::format("Retry {}?", claim)); break;
+            case Phase::Redeeming: resetting(); break;
+            default:
+                rows.push_back(hbox({hint("      Press "), key('r'),
+                                     hint(std::format(" to retry {}; it cannot spend a second reset",
+                                                      claim))}));
+                break;
+        }
     }
     if (view.outcome) {
         const bool ok = view.outcome->result == core::llm::UsageResetResult::Reset;

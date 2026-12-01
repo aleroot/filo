@@ -253,21 +253,21 @@ public:
           credentials_(std::move(credentials)),
           transport_(std::move(transport)) {}
 
-    std::optional<UsageResetOffer> read() override {
+    std::vector<UsageResetOffer> read() override {
         const auto headers = request_headers();
-        if (!headers) return std::nullopt;
+        if (!headers) return {};
         const auto usage = transport_({.method = "GET", .url = backend_api_ + "/wham/usage",
                                        .headers = *headers});
-        if (usage.status != 200) return std::nullopt;
+        if (usage.status != 200) return {};
         auto offer = parse_reset_credits(usage.body);
-        if (!offer || offer->available <= 0) return offer;
+        if (!offer || offer->available <= 0) return {};
         // The detail read only adds expiry and which credit to spend; the
         // summary stands when it fails, as it does in Codex.
         const auto details = transport_({.method = "GET",
                                          .url = backend_api_ + "/wham/rate-limit-reset-credits",
                                          .headers = *headers});
         if (details.status == 200) apply_reset_credit_details(*offer, details.body);
-        return offer;
+        return {std::move(*offer)};
     }
 
     UsageResetOutcome redeem(const UsageResetOffer& offer, std::string_view request_id) override {

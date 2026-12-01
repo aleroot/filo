@@ -4,6 +4,7 @@
 #include "OpenAIUsage.hpp"
 #include "SseUtils.hpp"
 #include "../ZaiModelTraits.hpp"
+#include "../ZaiUsageResets.hpp"
 #include "../transport/HttpHeaderUtils.hpp"
 #include "../../utils/AsciiUtils.hpp"
 #include "../../utils/JsonUtils.hpp"
@@ -1306,6 +1307,11 @@ void ZaiCodingProtocol::enrich_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           const HttpResponse& response) {
     enrich_zai_quota(last_rate_limit_, base_url, request_headers, response);
+}
+
+std::shared_ptr<IUsageResets> ZaiCodingProtocol::usage_resets(
+    std::string_view base_url, UsageResetCredentialSource credentials) const {
+    return zai::make_usage_resets(base_url, std::move(credentials));
 }
 
 void ZaiCodingProtocol::reset_state() {

@@ -1,6 +1,7 @@
 #include "core/llm/ClaudeUsageResets.hpp"
 #include "core/llm/CodexUsageClient.hpp"
 #include "core/llm/UsageResets.hpp"
+#include "core/llm/ZaiUsageResets.hpp"
 #include "core/utils/TimeUtils.hpp"
 #include "tui/UsageDetailsPanel.hpp"
 #include "tui/UsageResetController.hpp"
@@ -167,8 +168,9 @@ TEST_CASE("Codex reset credits talk only to the ChatGPT backend", "[usage_resets
         {.status = 200, .body = R"({"rate_limit_reset_credits":{"available_count":3}})"},
         {.status = 200, .body = std::string(kCodexDetails)},
     };
-    const auto offer = resets->read();
-    REQUIRE(offer.has_value());
+    const auto offers = resets->read();
+    REQUIRE(offers.size() == 1);
+    const auto* offer = &offers.front();
     CHECK(offer->claim_id == "credit-1");
     REQUIRE(transport.requests.size() == 2);
     CHECK(transport.requests[0].url == "https://chatgpt.com/backend-api/wham/usage");
@@ -191,7 +193,7 @@ TEST_CASE("Codex reset credits talk only to the ChatGPT backend", "[usage_resets
     // A failed summary read is no offer, and the details are never asked for.
     transport.requests.clear();
     transport.answers = {{.status = 401}};
-    CHECK_FALSE(resets->read().has_value());
+    CHECK(resets->read().empty());
     CHECK(transport.requests.size() == 1);
 }
 
@@ -289,7 +291,7 @@ TEST_CASE("Claude reset grants need a subscription sign-in on the first-party AP
     auto keyed = core::llm::claude::make_usage_resets(
         "https://api.anthropic.com", credentials({{"x-api-key", "sk-ant-api"}}), transport.bind());
     REQUIRE(keyed);
-    CHECK_FALSE(keyed->read().has_value());
+    CHECK(keyed->read().empty());
     CHECK(transport.requests.empty());
 
     auto resets = core::llm::claude::make_usage_resets(
@@ -297,8 +299,9 @@ TEST_CASE("Claude reset grants need a subscription sign-in on the first-party AP
         transport.bind());
     REQUIRE(resets);
     transport.answers = {{.status = 200, .body = std::string(kClaudeUsage)}};
-    const auto offer = resets->read();
-    REQUIRE(offer.has_value());
+    const auto offers = resets->read();
+    REQUIRE(offers.size() == 1);
+    const auto* offer = &offers.front();
     REQUIRE(transport.requests.size() == 1);
     CHECK(transport.requests[0].url == "https://api.anthropic.com/api/oauth/usage?cedar_ember=1");
     CHECK(header(transport.requests[0].headers, "User-Agent").starts_with("claude-cli/"));
@@ -342,9 +345,10 @@ namespace {
 
 class FakeResets final : public IUsageResets {
 public:
-    std::optional<UsageResetOffer> read() override {
+    std::vector<UsageResetOffer> read() override {
         reads.fetch_add(1);
-        return offer;
+        std::lock_guard lock(mutex);
+        return offers;
     }
     UsageResetOutcome redeem(const UsageResetOffer& claimed, std::string_view request_id) override {
         std::lock_guard lock(mutex);
@@ -352,7 +356,7 @@ public:
         claim_ids.push_back(claimed.claim_id);
         return next;
     }
-    std::optional<UsageResetOffer> offer;
+    std::vector<UsageResetOffer> offers;
     UsageResetOutcome next;
     std::atomic<int> reads{0};
     std::mutex mutex;
@@ -382,7 +386,7 @@ TEST_CASE("The reset controller confirms before spending and reuses the key of a
           "[usage_resets][controller]") {
     using Phase = tui::UsageResetView::Phase;
     auto resets = std::make_shared<FakeResets>();
-    resets->offer = UsageResetOffer{.available = 1, .usable_now = 1, .claim_id = "g1"};
+    resets->offers = {UsageResetOffer{.available = 1, .usable_now = 1, .claim_id = "g1"}};
     Waker waker;
     tui::UsageResetController controller({.wake_ui = [&] { waker.wake(); }});
 
@@ -415,7 +419,7 @@ TEST_CASE("The reset controller confirms before spending and reuses the key of a
 
     // The unanswered claim survives an account switch and a re-read that
     // offers another reset: the retry resends the same one, same key.
-    resets->offer->claim_id = "g2";
+    resets->offers.front().claim_id = "g2";
     controller.open(nullptr, "openai");
     CHECK_FALSE(controller.view().retry_pending);
     controller.open(resets, "claude");
@@ -461,8 +465,8 @@ TEST_CASE("Reset outcomes read as one sentence for the user", "[usage_resets][pa
 TEST_CASE("The usage popover lists banked resets and how to use one", "[usage_resets][panel]") {
     tui::UsageResetView view{
         .phase = tui::UsageResetView::Phase::Ready,
-        .offer = UsageResetOffer{.available = 2, .usable_now = 2,
-                                 .label = "Launch reset", .clears = "5h, 7d"},
+        .offers = {UsageResetOffer{.available = 2, .usable_now = 2,
+                                   .label = "Launch reset", .clears = "5h, 7d"}},
     };
     const auto render = [](const tui::UsageResetView* resets) {
         core::llm::protocols::RateLimitInfo info;
@@ -490,11 +494,170 @@ TEST_CASE("The usage popover lists banked resets and how to use one", "[usage_re
     view.outcome.reset();
 
     view.retry_pending = true;
-    CHECK(render(&view).find("to retry the last claim") != std::string::npos);
+    view.retry_label = "Launch reset";
+    CHECK(render(&view).find("to retry the last claim (Launch reset)") != std::string::npos);
     view.retry_pending = false;
 
-    view.offer->available = 0;
+    view.offers.clear();
     view.phase = tui::UsageResetView::Phase::Ready;
     CHECK(render(&view).find("Usage-Limit Resets") == std::string::npos);
     CHECK(render(nullptr).find("Usage-Limit Resets") == std::string::npos);
+}
+
+namespace {
+
+/// A list answer with cards in China Standard Time, as Z.ai sends them.
+constexpr std::string_view kZaiCards = R"json({
+    "code": 200, "msg": "Operation successful", "success": true,
+    "data": {
+        "fiveHourResets": [
+            {"recordId": 12, "available": true, "expireTime": "2099-03-01 10:00:00"},
+            {"recordId": 11, "available": true, "expireTime": "2099-02-01 08:00:00"},
+            {"recordId": 13, "available": false, "expireTime": "2099-01-01 00:00:00"},
+            {"recordId": 14, "available": true, "expireTime": "2020-01-01 00:00:00"},
+            {"recordId": "0x15", "available": true, "expireTime": "2099-01-01 00:00:00"},
+            {"recordId": 9007199254740993, "available": true, "expireTime": "2099-01-01 00:00:00"}
+        ],
+        "weekResets": [
+            {"recordId": "22", "available": true, "expireTime": "2099-04-01 00:00:00"},
+            {"recordId": 1000000000000000, "available": true, "expireTime": "2099-05-01 00:00:00"}
+        ]
+    }
+})json";
+
+} // namespace
+
+TEST_CASE("Z.ai reset cards: one offer per kind, earliest live card first",
+          "[usage_resets][zai]") {
+    using core::llm::zai::parse_reset_cards;
+    const auto offers = parse_reset_cards(kZaiCards);
+    REQUIRE(offers.size() == 2);
+
+    CHECK(offers[0].kind == "FIVE_HOUR");
+    CHECK(offers[0].available == 2); // Unavailable, expired and malformed cards drop out.
+    CHECK(offers[0].usable_now == 2);
+    CHECK(offers[0].claim_id == "11");
+    CHECK(offers[0].next_expires_at
+          == core::utils::time::parse_timestamp_or_duration("2099-02-01T00:00:00Z"));
+    CHECK(offers[0].clears == "5h");
+
+    CHECK(offers[1].kind == "WEEK");
+    CHECK(offers[1].available == 2);
+    CHECK(offers[1].claim_id == "22");
+    CHECK(offers[1].clears == "5h, 7d");
+
+    CHECK(parse_reset_cards(R"({"code":200,"success":true,"data":{"fiveHourResets":[],"weekResets":[]}})")
+              .empty());
+    CHECK(parse_reset_cards(R"({"code":401,"success":false,"msg":"Invalid key"})").empty());
+    CHECK(parse_reset_cards("not json").empty());
+}
+
+TEST_CASE("Z.ai card use answers map to outcomes", "[usage_resets][zai]") {
+    using core::llm::zai::parse_reset_card_use;
+    CHECK(parse_reset_card_use(200, R"({"code":200,"success":true})").result
+          == UsageResetResult::Reset);
+    const auto refused = parse_reset_card_use(200, R"({"code":500,"success":false,"msg":"Card expired"})");
+    CHECK(refused.result == UsageResetResult::Refused);
+    CHECK(refused.detail == "Card expired");
+    CHECK(parse_reset_card_use(200, "<html>").result == UsageResetResult::Failed);
+    CHECK(parse_reset_card_use(200, "{}").result == UsageResetResult::Failed);
+    CHECK(parse_reset_card_use(401, "").result == UsageResetResult::Refused);
+    CHECK(parse_reset_card_use(502, "").result == UsageResetResult::Failed);
+
+    CHECK(core::llm::zai::reset_card_use_body("WEEK", "22", "req-1")
+          == R"({"targetType":"PERSONAL","resetType":"WEEK","recordId":22,"requestId":"req-1"})");
+}
+
+TEST_CASE("Z.ai reset cards go only to Z.ai's hosts, with the plan key alone",
+          "[usage_resets][zai]") {
+    FakeTransport transport;
+    const cpr::Header auth{{"Authorization", "Bearer zai-plan-key"},
+                           {"x-api-key", "zai-plan-key"},
+                           {"anthropic-version", "2023-06-01"}};
+    CHECK(core::llm::zai::make_usage_resets("https://api.z.ai.evil.example/api/anthropic",
+                                            credentials(auth), transport.bind())
+          == nullptr);
+    CHECK(core::llm::zai::make_usage_resets("https://example.com/api/anthropic",
+                                            credentials(auth), transport.bind())
+          == nullptr);
+    CHECK(core::llm::zai::make_usage_resets("https://open.bigmodel.cn/api/anthropic",
+                                            credentials(auth), transport.bind())
+          != nullptr);
+
+    auto resets = core::llm::zai::make_usage_resets("https://api.z.ai/api/anthropic",
+                                                    credentials(auth), transport.bind());
+    REQUIRE(resets);
+    transport.answers = {{.status = 200, .body = std::string(kZaiCards)}};
+    const auto offers = resets->read();
+    REQUIRE(offers.size() == 2);
+    CHECK(offers[1].claim_id == "22");
+    REQUIRE(transport.requests.size() == 1);
+    CHECK(transport.requests[0].url
+          == "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL");
+    CHECK(header(transport.requests[0].headers, "Authorization") == "Bearer zai-plan-key");
+    CHECK(header(transport.requests[0].headers, "x-api-key").empty());
+
+    transport.answers = {{.status = 200, .body = R"({"code":200,"success":true})"}};
+    CHECK(resets->redeem(offers[1], "req-1").result == UsageResetResult::Reset);
+    REQUIRE(transport.requests.size() == 2);
+    CHECK(transport.requests[1].method == "POST");
+    CHECK(transport.requests[1].url == "https://api.z.ai/api/biz/customer-package-reset/use");
+    CHECK(transport.requests[1].body
+          == R"({"targetType":"PERSONAL","resetType":"WEEK","recordId":22,"requestId":"req-1"})");
+
+    // A card the server could not have named is never sent.
+    auto forged = offers[0];
+    forged.claim_id = "11,\"x\":1";
+    CHECK(resets->redeem(forged, "req-2").result == UsageResetResult::Failed);
+    CHECK(transport.requests.size() == 2);
+}
+
+TEST_CASE("Several kinds of reset are spent with their own number key",
+          "[usage_resets][controller][panel]") {
+    using Phase = tui::UsageResetView::Phase;
+    auto resets = std::make_shared<FakeResets>();
+    resets->offers = {
+        UsageResetOffer{.kind = "FIVE_HOUR", .available = 2, .usable_now = 2,
+                        .label = "5-hour reset card", .claim_id = "11", .clears = "5h"},
+        UsageResetOffer{.kind = "WEEK", .available = 1, .usable_now = 1,
+                        .label = "Weekly reset card", .claim_id = "22", .clears = "5h, 7d"},
+    };
+    resets->next = UsageResetOutcome{.result = UsageResetResult::Reset};
+    Waker waker;
+    tui::UsageResetController controller({.wake_ui = [&] { waker.wake(); }});
+    controller.open(resets, "zai-coding");
+    REQUIRE(waker.wait_for(1));
+
+    const auto render = [](const tui::UsageResetView& view) {
+        auto rows = tui::render_usage_resets_section(view, {});
+        auto element = ftxui::vbox(std::move(rows));
+        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(120),
+                                            ftxui::Dimension::Fit(element));
+        ftxui::Render(screen, element);
+        // Styled segments are separated by escape sequences; compare the text.
+        std::string plain;
+        const std::string styled = screen.ToString();
+        for (std::size_t i = 0; i < styled.size(); ++i) {
+            if (styled[i] == '\x1b') {
+                while (i < styled.size() && styled[i] != 'm') ++i;
+            } else {
+                plain += styled[i];
+            }
+        }
+        return plain;
+    };
+    const auto ready = render(controller.view());
+    CHECK(ready.find("Press 1 to use one now") != std::string::npos);
+    CHECK(ready.find("Press 2 to use one now") != std::string::npos);
+    CHECK(ready.find("Weekly reset card · refills 5h, 7d") != std::string::npos);
+
+    // With several kinds, `r` names none of them.
+    CHECK_FALSE(controller.handle_event(ftxui::Event::Character('r')));
+    CHECK(controller.handle_event(ftxui::Event::Character('2')));
+    CHECK(controller.view().phase == Phase::Confirming);
+    CHECK(controller.view().selected == 1);
+    CHECK(controller.handle_event(ftxui::Event::Character('y')));
+    REQUIRE(waker.wait_for(4)); // Redeeming, finished, then the re-read.
+    REQUIRE(resets->claim_ids.size() == 1);
+    CHECK(resets->claim_ids.front() == "22");
 }

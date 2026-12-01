@@ -37,7 +37,8 @@ public:
     /// dropped; a claim in flight keeps its outcome for the next look.
     void close();
 
-    /// `r` asks to spend one, then `y`/Enter confirms and `n`/Esc cancels.
+    /// An offer's key (`r`, or `1`..`9` when there are several kinds) asks
+    /// to spend one, then `y`/Enter confirms and `n`/Esc cancels.
     /// True when the event was consumed.
     bool handle_event(const ftxui::Event& event);
 

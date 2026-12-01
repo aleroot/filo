@@ -45,16 +45,18 @@ public:
     ResetGrants(UsageResetCredentialSource credentials, UsageResetTransport transport)
         : credentials_(std::move(credentials)), transport_(std::move(transport)) {}
 
-    std::optional<UsageResetOffer> read() override {
+    std::vector<UsageResetOffer> read() override {
         const auto credentials = read_credentials();
-        if (!credentials) return std::nullopt;
+        if (!credentials) return {};
         const auto response = transport_({
             .method = "GET",
             .url = std::format("{}/api/oauth/usage?{}=1", kApi, kProgram),
             .headers = headers(*credentials),
         });
-        if (response.status != 200) return std::nullopt;
-        return parse_reset_grants(response.body);
+        if (response.status != 200) return {};
+        auto offer = parse_reset_grants(response.body);
+        if (!offer || offer->available <= 0) return {};
+        return {std::move(*offer)};
     }
 
     UsageResetOutcome redeem(const UsageResetOffer& offer, std::string_view request_id) override {
