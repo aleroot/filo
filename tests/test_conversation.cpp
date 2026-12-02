@@ -1177,6 +1177,20 @@ TEST_CASE("tool presentation renders a review as findings rather than JSON",
         CHECK_THAT(compact, ContainsSubstring("gpt-6.1-terra · no issues"));
     }
 
+    SECTION("a fallback reviewer and a scoped review are stated, with relative paths") {
+        const auto [compact, expanded] = render_review(
+            R"({"ok":true,"repository":"/repo","reviewer":"openai · gpt-6.1-terra",)"
+            R"("fallback":{"files":2,"reviewer":"claude · claude-opus-5-5","reason":"usage limit"},)"
+            R"("empty":false,"incomplete":false,"files_changed":2,"files_reviewed":2,)"
+            R"("files_outside_paths":3,"blocking_count":0,"follow_up_count":1,"blocking":[],)"
+            R"("follow_ups":[{"title":"Guard it","severity":"medium","category":"bug",)"
+            R"("path":"src/a.cpp","line_start":4,"line_end":4,"body":"Check first."}]})");
+        CHECK_THAT(expanded, ContainsSubstring(
+            "2 files reviewed by claude · claude-opus-5-5 instead — usage limit"));
+        CHECK_THAT(expanded, ContainsSubstring("3 other changed files not included"));
+        CHECK_THAT(expanded, ContainsSubstring("medium · bug · src/a.cpp:4"));
+    }
+
     SECTION("an empty checkout has nothing to review") {
         const auto [compact, expanded] = render_review(
             R"({"ok":true,"empty":true,"incomplete":false,"blocking_count":0,)"

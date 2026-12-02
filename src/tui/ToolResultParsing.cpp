@@ -155,6 +155,16 @@ bool parse_review_result(std::string_view payload, ReviewResult& out) {
         core::utils::json::ignore_error(object["incomplete"].get(out.incomplete));
         out.reviewer = core::utils::json::first_string_field(object, {"reviewer"})
                            .value_or(std::string{});
+        simdjson::dom::object fallback;
+        if (object["fallback"].get_object().get(fallback) == simdjson::SUCCESS) {
+            core::utils::json::ignore_error(fallback["files"].get(out.fallback_files));
+            out.fallback_reviewer = core::utils::json::first_string_field(fallback, {"reviewer"})
+                                        .value_or(std::string{});
+            out.fallback_reason = core::utils::json::first_string_field(fallback, {"reason"})
+                                      .value_or(std::string{});
+        }
+        core::utils::json::ignore_error(
+            object["files_outside_paths"].get(out.files_outside_paths));
         const std::string repository =
             core::utils::json::first_string_field(object, {"repository"})
                 .value_or(std::string{});

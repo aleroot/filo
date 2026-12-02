@@ -89,13 +89,38 @@ std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& 
     return reviewer;
 }
 
+Reviewer conversation_reviewer(const core::agent::Agent& session_agent) {
+    return Reviewer{
+        .provider = session_agent.get_provider(),
+        .selection = ReviewerSelection{
+            .provider = session_agent.get_active_provider_name(),
+            .model = session_agent.get_active_model_name(),
+        },
+        .label = {},
+    };
+}
+
 std::shared_ptr<core::agent::Agent>
 make_review_agent(const core::agent::Agent& session_agent, const Reviewer& reviewer) {
     auto agent = session_agent.make_isolated_agent(reviewer.provider);
-    if (agent && !reviewer.label.empty()) {
+    if (!agent) return agent;
+    if (!reviewer.label.empty()) {
         agent->set_active_provider_name(reviewer.selection.provider);
         agent->set_active_model(reviewer.selection.model);
     }
+    // Every review unit is handed its exact input: the patch, the rubric and
+    // the project's steering. The conversation's recalled memories (~24k
+    // chars), the memory-capture rules (the reviewer has no memory tool) and
+    // the repository snapshot (git status + tree, ~9k chars) made up most of
+    // the ~14k tokens of fixed input measured on every reviewer turn.
+    agent->update_session_context([](core::context::SessionContext& context) {
+        context.memory_policy = core::memory::MemoryThreadPolicy{
+            .use_memories = false,
+            .generate_memories = false,
+            .curate_skills = false,
+        };
+        context.include_project_facts = false;
+    });
     return agent;
 }
 

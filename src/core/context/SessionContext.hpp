@@ -51,6 +51,10 @@ struct SessionContext {
     /// project steering or skill catalog. Steering *policy* is unaffected, so
     /// nothing becomes unreadable.
     bool include_project_context = true;
+    /// False for single-purpose turns handed their exact input (the review
+    /// engine): no repository snapshot (git status + file tree) is added to
+    /// the conversation before each turn.
+    bool include_project_facts = true;
     /// Subagent nesting level: 0 for a top-level session, +1 per delegation.
     int delegation_depth = 0;
     /// Empty means session_id.

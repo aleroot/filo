@@ -4,6 +4,7 @@
 #include "MergePolicy.hpp"
 #include "Prompt.hpp"
 #include "ReviewSteering.hpp"
+#include "Scope.hpp"
 #include "SummaryPrompt.hpp"
 
 #include "../tools/ToolNames.hpp"
@@ -52,9 +53,33 @@ struct GroupOutcome {
     bool failed = false;
     bool interrupted = false;
     bool plan_passed = false;
+    /// The runner abandoned a turn that may still finish later, so it must
+    /// not be handed another unit.
+    bool retire_runner = false;
+    UnitFailure failure_kind = UnitFailure::Provider;
     std::string label;
     std::string failure;
 };
+
+[[nodiscard]] std::vector<std::string> group_paths(const ReviewGroup& group) {
+    std::vector<std::string> paths;
+    paths.reserve(group.files.size());
+    for (const auto& file : group.files) paths.push_back(file.path);
+    return paths;
+}
+
+inline constexpr std::string_view kStoppedBeforeUnit = "the review was stopped before this unit";
+
+[[nodiscard]] FailedGroup unit_failure(const ReviewGroup& group,
+                                       std::string reason,
+                                       UnitFailure kind) {
+    return FailedGroup{
+        .label = group_label(group),
+        .reason = std::move(reason),
+        .paths = group_paths(group),
+        .kind = kind,
+    };
+}
 
 } // namespace
 
@@ -92,11 +117,27 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         return finish(std::move(result));
     }
 
-    const auto files = parse_unified_diff(input.snapshot.patch);
+    const auto scoped = apply_scope(parse_unified_diff(input.snapshot.patch),
+                                    input.scope_paths,
+                                    input.snapshot.worktree_root,
+                                    input.scope_exact_files);
+    const auto& files = scoped.files;
     const auto plan = plan_review(files, options_.grouper);
+    result.files_outside_scope = scoped.outside;
+    result.unmatched_scope_paths = scoped.unmatched;
+    result.files_in_scope = static_cast<int>(plan.skipped_paths.size());
+    for (const auto& group : plan.groups) {
+        result.files_in_scope += static_cast<int>(group.files.size());
+    }
 
     if (cancelled(options_.cancellation_requested)) {
+        // Every planned unit is unreviewed; say which, so a caller that
+        // reruns or reports them is not told the review covered nothing.
         result.interrupted = true;
+        for (const auto& group : plan.groups) {
+            result.unreached.push_back(
+                unit_failure(group, std::string(kStoppedBeforeUnit), UnitFailure::NotReached));
+        }
         return finish(std::move(result));
     }
 
@@ -108,7 +149,12 @@ CampaignResult Engine::run(const CampaignInput& input) const {
     std::vector<Report> group_reports;
     group_reports.reserve(plan.groups.size());
     std::vector<FailedGroup> failed_groups;
+    std::vector<FailedGroup> unreached;
     int plan_passes = 0;
+    int files_reviewed = 0;
+    // The summary turn runs on options_.runner; once that runner abandoned a
+    // turn it must not be given another.
+    std::atomic_bool main_runner_retired{false};
 
     // Stop/Esc used to return an empty CampaignResult, throwing away every
     // group that had already finished. Seal whatever we have so the caller can
@@ -116,6 +162,11 @@ CampaignResult Engine::run(const CampaignInput& input) const {
     const auto seal = [&](bool interrupted) {
         CampaignResult out;
         out.interrupted = interrupted;
+        out.unreached = unreached;
+        out.files_in_scope = result.files_in_scope;
+        out.files_reviewed = files_reviewed;
+        out.files_outside_scope = result.files_outside_scope;
+        out.unmatched_scope_paths = result.unmatched_scope_paths;
 
         auto warnings = plan.warnings;
         for (const auto& failure : failed_groups) {
@@ -159,6 +210,8 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         // summary, and never relabel a completed findings pass as interrupted
         // just because the synthesizer was cancelled or returned junk.
         if (!interrupted
+            && options_.summarize
+            && !main_runner_retired.load(std::memory_order_acquire)
             && campaign_needs_summary(out.report)
             && !cancelled(options_.cancellation_requested)) {
             Progress summarizing{.phase = ProgressPhase::Summarizing};
@@ -223,6 +276,20 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         }
         report_progress(base_progress(ProgressPhase::GroupStarted));
 
+        // A timed-out turn may still be running on this runner, so the unit
+        // fails here (the campaign goes on) and the runner is retired.
+        const auto time_out = [&](const TurnRunner::Response& response) {
+            outcome.failed = true;
+            outcome.retire_runner = true;
+            outcome.failure_kind = UnitFailure::Timeout;
+            outcome.failure = response.error.empty()
+                ? std::string("the reviewer stopped responding")
+                : response.error;
+            auto failure = base_progress(ProgressPhase::GroupFailed);
+            failure.failure = outcome.failure;
+            report_progress(failure);
+        };
+
         std::vector<RiskItem> risks;
         if (group.needs_plan) {
             report_progress(base_progress(ProgressPhase::RiskPass));
@@ -232,6 +299,10 @@ CampaignResult Engine::run(const CampaignInput& input) const {
             });
             if (plan_response.interrupted) {
                 outcome.interrupted = true;
+                return;
+            }
+            if (plan_response.timed_out) {
+                time_out(plan_response);
                 return;
             }
             if (plan_response.error.empty()) {
@@ -270,6 +341,10 @@ CampaignResult Engine::run(const CampaignInput& input) const {
             outcome.interrupted = true;
             return;
         }
+        if (review_response.timed_out) {
+            time_out(review_response);
+            return;
+        }
 
         std::optional<Report> parsed_json;
         if (review_response.error.empty()) {
@@ -281,16 +356,28 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                 outcome.interrupted = true;
                 return;
             }
+            if (retry.timed_out) {
+                time_out(retry);
+                return;
+            }
             if (retry.error.empty()) {
                 parsed_json = parse_review_json(retry.text);
             }
-            if (parsed_json.has_value() || !review_response.error.empty()) {
+            // Keep the retry's outcome when it parsed, when the first turn had
+            // failed anyway, or when the retry failed at the provider: that
+            // failure, not the earlier prose, is what decides how the unit is
+            // classified (and whether another model should take it).
+            if (parsed_json.has_value() || !review_response.error.empty()
+                || !retry.error.empty()) {
                 review_response = std::move(retry);
             }
         }
 
         if (!parsed_json.has_value()) {
             outcome.failed = true;
+            outcome.failure_kind = review_response.error.empty()
+                ? UnitFailure::InvalidAnswer
+                : UnitFailure::Provider;
             outcome.failure = review_response.error.empty()
                 ? std::string("the model did not return a JSON review")
                 : review_response.error;
@@ -353,10 +440,14 @@ CampaignResult Engine::run(const CampaignInput& input) const {
 
     std::atomic_size_t next_group{0};
     std::atomic_bool stop_dispatching{false};
+    std::atomic_bool stopped_after_provider_failure{false};
+    std::mutex fork_mutex;
     std::vector<std::jthread> workers;
     workers.reserve(runners.size());
-    for (TurnRunner* runner : runners) {
-        workers.emplace_back([&, runner](std::stop_token) {
+    for (TurnRunner* lane_runner : runners) {
+        workers.emplace_back([&, lane_runner](std::stop_token) {
+            TurnRunner* runner = lane_runner;
+            std::unique_ptr<TurnRunner> replacement;
             for (;;) {
                 if (stop_dispatching.load(std::memory_order_acquire)
                     || cancelled(options_.cancellation_requested)) {
@@ -366,11 +457,34 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                 if (i >= plan.groups.size()) return;
                 run_group(i, *runner);
                 if (outcomes[i].interrupted) {
-                    // A timed-out/cancelled runner may still have a late
-                    // provider callback. Never reuse that runner for another
-                    // group, and stop handing out new work to sibling lanes.
+                    // A cancelled runner may still have a late provider
+                    // callback. Never reuse that runner for another group,
+                    // and stop handing out new work to sibling lanes.
                     stop_dispatching.store(true, std::memory_order_release);
                     return;
+                }
+                if (options_.stop_after_provider_failure
+                    && outcomes[i].failed
+                    && outcomes[i].failure_kind == UnitFailure::Provider) {
+                    stopped_after_provider_failure.store(true, std::memory_order_release);
+                    stop_dispatching.store(true, std::memory_order_release);
+                    return;
+                }
+                if (outcomes[i].retire_runner) {
+                    // The abandoned turn may still call back into this
+                    // runner, so the lane continues on a fresh fork, or ends
+                    // when the provider cannot run requests side by side.
+                    if (runner == options_.runner.get()) {
+                        main_runner_retired.store(true, std::memory_order_release);
+                    }
+                    std::unique_ptr<TurnRunner> fork;
+                    {
+                        std::lock_guard lock(fork_mutex);
+                        fork = options_.runner->fork_for_parallel_request();
+                    }
+                    if (!fork) return;
+                    replacement = std::move(fork);
+                    runner = replacement.get();
                 }
             }
         });
@@ -381,23 +495,31 @@ CampaignResult Engine::run(const CampaignInput& input) const {
 
     bool interrupted_group = false;
     for (const auto& outcome : outcomes) {
-        if (outcome.plan_passed) ++plan_passes;
         interrupted_group = interrupted_group || outcome.interrupted;
+    }
+    const bool interrupted = interrupted_group || cancelled(options_.cancellation_requested);
+    const std::string not_reached_reason = interrupted
+        ? std::string(kStoppedBeforeUnit)
+        : stopped_after_provider_failure.load(std::memory_order_acquire)
+            ? std::string("not started after another unit failed at the provider")
+            : std::string("no reviewer was left to run it after earlier units timed out");
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        const auto& outcome = outcomes[i];
+        if (outcome.plan_passed) ++plan_passes;
         if (outcome.reviewed) {
             group_reports.push_back(outcome.report);
+            files_reviewed += static_cast<int>(plan.groups[i].files.size());
         } else if (outcome.failed) {
-            failed_groups.push_back(FailedGroup{
-                .label = outcome.label,
-                .reason = outcome.failure,
-            });
+            failed_groups.push_back(
+                unit_failure(plan.groups[i], outcome.failure, outcome.failure_kind));
+        } else {
+            // Never started, or started and then stopped by the user.
+            unreached.push_back(
+                unit_failure(plan.groups[i], not_reached_reason, UnitFailure::NotReached));
         }
     }
 
-    if (interrupted_group || cancelled(options_.cancellation_requested)) {
-        return seal(true);
-    }
-
-    return seal(false);
+    return seal(interrupted);
 }
 
 } // namespace core::review

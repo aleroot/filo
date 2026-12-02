@@ -909,6 +909,28 @@ TEST_CASE("parse_openai_sse_chunk - handles unicode in content", "[grok][parser]
 
 // ── Gap #1/#3/#4: GrokResponsesProtocol (Responses API) behaviour ────────────
 
+TEST_CASE("GrokResponsesProtocol sends tool_choice only alongside tools",
+          "[grok][responses][tools]") {
+    // xAI answers 400 "A tool_choice was set on the request but no tools were
+    // specified" — observed on tool-less review turns with grok-4.7, which has
+    // no hosted search tools to fill the list.
+    ChatRequest req;
+    req.model = "grok-4.7";
+    req.messages = {Message{.role = "user", .content = "Review this."}};
+    const std::string bare = GrokResponsesProtocol{}.serialize(req);
+    CHECK_THAT(bare, !Catch::Matchers::ContainsSubstring("tool_choice"));
+    CHECK_THAT(bare, !Catch::Matchers::ContainsSubstring("parallel_tool_calls"));
+
+    Tool tool;
+    tool.function.name = "read";
+    tool.function.description = "Read a file.";
+    tool.function.input_schema = R"({"type":"object","properties":{}})";
+    req.tools.push_back(tool);
+    const std::string with_tools = GrokResponsesProtocol{}.serialize(req);
+    CHECK_THAT(with_tools, Catch::Matchers::ContainsSubstring(R"("tool_choice":"auto")"));
+    CHECK_THAT(with_tools, Catch::Matchers::ContainsSubstring(R"("parallel_tool_calls":true)"));
+}
+
 TEST_CASE("grok_responses_supports_effort flags current reasoning families",
           "[grok][reasoning]") {
     CHECK(grok_responses_supports_effort("grok-4.7"));

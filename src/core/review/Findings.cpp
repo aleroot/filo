@@ -96,16 +96,35 @@ object_double_field(const simdjson::dom::object& object, const char* key) {
     return element_to_double(element);
 }
 
-void apply_defaults(Finding& finding) {
+// "[P1] Keep the scope alive" -> priority 1, "Keep the scope alive". Reviewers
+// trained on Codex's rubric tag titles even when asked not to; the severity
+// field already carries the rank, and a second copy in the title only gives
+// the two a chance to disagree.
+[[nodiscard]] std::optional<int> take_title_priority(std::string& title) {
+    const auto trimmed = trim_ascii_copy(title);
+    if (trimmed.size() < 4 || trimmed[0] != '[' || (trimmed[1] != 'P' && trimmed[1] != 'p')
+        || trimmed[2] < '0' || trimmed[2] > '3' || trimmed[3] != ']') {
+        return std::nullopt;
+    }
+    const int priority = trimmed[2] - '0';
+    title = trim_ascii_copy(std::string_view(trimmed).substr(4));
+    return priority;
+}
+
+void apply_defaults(Finding& finding, std::optional<int> title_priority) {
+    if (!finding.priority.has_value() && !finding.severity.has_value()) {
+        finding.priority = title_priority;
+    }
     if (!finding.severity.has_value() && finding.priority.has_value()) {
         finding.severity = severity_from_priority(*finding.priority);
     }
     if (!finding.priority.has_value() && finding.severity.has_value()) {
         finding.priority = severity_rank(*finding.severity);
     }
-    if (!finding.category.has_value()) {
-        finding.category = Category::Other;
-    }
+    // A missing or unrecognised category stays unset on purpose: merge policy
+    // treats an unset category at critical/high as blocking, so a reviewer
+    // that says "correctness" instead of "bug" cannot demote a real defect to
+    // a follow-up. Only an explicit "other" is a non-blocking catch-all.
 }
 
 [[nodiscard]] bool confidence_too_low(const Finding& finding) noexcept {
@@ -206,7 +225,7 @@ void apply_defaults(Finding& finding) {
                 }
             }
 
-            apply_defaults(finding);
+            apply_defaults(finding, take_title_priority(finding.title));
             if (confidence_too_low(finding)) {
                 continue;
             }

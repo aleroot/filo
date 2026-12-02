@@ -54,8 +54,14 @@ struct Reviewer {
 [[nodiscard]] std::expected<Reviewer, std::string>
 resolve_reviewer(const core::agent::Agent& session_agent);
 
+/// The conversation's own provider and model as the reviewer (empty label).
+/// The fallback when the configured reviewer cannot be reached.
+[[nodiscard]] Reviewer conversation_reviewer(const core::agent::Agent& session_agent);
+
 /// An isolated agent of `session_agent` that runs on the reviewer's
-/// provider and model. Null when the reviewer has no provider.
+/// provider and model, without the conversation's memories or repository
+/// snapshot (a review unit is given its exact input). Null when the reviewer
+/// has no provider.
 [[nodiscard]] std::shared_ptr<core::agent::Agent>
 make_review_agent(const core::agent::Agent& session_agent, const Reviewer& reviewer);
 

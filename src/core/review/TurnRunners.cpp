@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <format>
 #include <mutex>
 #include <ranges>
 #include <thread>
@@ -56,17 +57,63 @@ struct TurnSink {
     std::string status;
     bool interrupted = false;
     int tools_run = 0;
+    bool thread_exited = false;
+    /// Set when the turn threw instead of completing.
+    std::string exception;
+    /// Last sign of life (answer or reasoning text, a step, a tool call). The
+    /// review only gives up on a turn that has gone quiet: a unit that is
+    /// still reading code is working, not hung.
+    std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
+
+    void touch() {
+        std::lock_guard lock(mutex);
+        last_activity = std::chrono::steady_clock::now();
+    }
+
+    [[nodiscard]] std::chrono::steady_clock::time_point last_active() {
+        std::lock_guard lock(mutex);
+        return last_activity;
+    }
 
     void append_text(const std::string& chunk) {
         std::lock_guard lock(mutex);
+        last_activity = std::chrono::steady_clock::now();
         text += chunk;
         if (chunk.find(kStopMarker) != std::string_view::npos) {
             interrupted = true;
         }
     }
 
+    /// The turn threw before it could report completion.
+    template <typename Restore>
+    void fail(std::string message, Restore& restore) {
+        bool already_done = false;
+        {
+            std::lock_guard lock(mutex);
+            already_done = done;
+            if (!already_done) exception = std::move(message);
+        }
+        if (already_done) return;
+        restore();
+        finish();
+    }
+
+    void mark_thread_exited() {
+        {
+            std::lock_guard lock(mutex);
+            thread_exited = true;
+        }
+        cv.notify_all();
+    }
+
+    bool wait_for_thread_exit(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, timeout, [this] { return thread_exited; });
+    }
+
     void append_status(const std::string& chunk) {
         std::lock_guard lock(mutex);
+        last_activity = std::chrono::steady_clock::now();
         status += chunk;
     }
 
@@ -93,9 +140,11 @@ struct TurnSink {
 
 AgentTurnRunner::AgentTurnRunner(
     std::shared_ptr<core::agent::Agent> agent,
-    std::function<bool()> cancellation_requested)
+    std::function<bool()> cancellation_requested,
+    TurnTimeouts timeouts)
     : agent_(std::move(agent)),
-      cancellation_requested_(std::move(cancellation_requested)) {}
+      cancellation_requested_(std::move(cancellation_requested)),
+      timeouts_(timeouts) {}
 
 std::unique_ptr<TurnRunner> AgentTurnRunner::fork_for_parallel_request() const {
     if (!agent_) {
@@ -118,7 +167,8 @@ std::unique_ptr<TurnRunner> AgentTurnRunner::fork_for_parallel_request() const {
     }
     return std::make_unique<AgentTurnRunner>(
         std::move(isolated_agent),
-        cancellation_requested_);
+        cancellation_requested_,
+        timeouts_);
 }
 
 TurnRunner::Response AgentTurnRunner::run(const Request& request) {
@@ -126,6 +176,15 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     if (!agent_) {
         response.error = "Review requires an active agent session.";
         return response;
+    }
+
+    if (previous_turn_exited_) {
+        if (!previous_turn_exited_(timeouts_.idle)) {
+            response.timed_out = true;
+            response.error = "the reviewer's previous turn never returned";
+            return response;
+        }
+        previous_turn_exited_ = {};
     }
 
     const auto history = agent_->get_history();
@@ -146,8 +205,12 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     };
     callbacks.on_tool_finish = [sink](const core::llm::ToolCall&, const core::llm::Message&) {
         std::lock_guard lock(sink->mutex);
+        sink->last_activity = std::chrono::steady_clock::now();
         ++sink->tools_run;
     };
+    callbacks.on_tool_start = [sink](const core::llm::ToolCall&) { sink->touch(); };
+    callbacks.on_step_begin = [sink] { sink->touch(); };
+    callbacks.on_reasoning = [sink](const std::string&) { sink->touch(); };
     callbacks.effort_override = request.effort;
     callbacks.max_tokens_override = request.max_tokens;
     callbacks.max_steps_override = request.max_steps;
@@ -177,23 +240,48 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         agent->load_history(std::move(history), summary, mode,
                             core::agent::Agent::HistoryLoad::Reattach);
     };
-    agent_->send_message(
-        request.prompt,
-        [sink](const std::string& chunk) { sink->append_text(chunk); },
-        [](const std::string&, const std::string&) {},
-        [sink, restore_history]() mutable {
-            restore_history();
-            sink->finish();
-        },
-        std::move(callbacks));
+    // The turn runs on its own thread. Agent::send_message streams the first
+    // model step on the calling thread, so calling it here would leave a
+    // transport that never answers out of reach of both the timeout and the
+    // user's stop below until the step ended on its own.
+    std::thread turn([agent = agent_,
+                      prompt = request.prompt,
+                      sink,
+                      restore_history = std::move(restore_history),
+                      callbacks = std::move(callbacks)]() mutable {
+        try {
+            agent->send_message(
+                prompt,
+                [sink](const std::string& chunk) { sink->append_text(chunk); },
+                [](const std::string&, const std::string&) {},
+                [sink, restore_history]() mutable {
+                    restore_history();
+                    sink->finish();
+                },
+                std::move(callbacks));
+        } catch (const std::exception& error) {
+            // An exception must not leave this thread: it would terminate
+            // the process. It fails this unit instead.
+            sink->fail(error.what(), restore_history);
+        } catch (...) {
+            sink->fail("the review turn failed", restore_history);
+        }
+        sink->mark_thread_exited();
+    });
 
     // Blocks until the agent reports the turn finished, including turns that
     // continue on the agent's own tool thread. A provider that never emits a
     // final callback must still be given a cancellation path; otherwise this
     // review worker can spin forever with a live footer pill.
-    constexpr auto kReviewTurnTimeout = std::chrono::seconds(90);
-    const auto deadline = std::chrono::steady_clock::now() + kReviewTurnTimeout;
+    //
+    // The limit is on silence, not on length. A flat 90 s once abandoned a
+    // unit that was still reading code and had its JSON (with a P1 finding)
+    // ready at 96 s, and that one timeout used to end the whole campaign. A
+    // unit that keeps streaming, stepping or calling tools is working; only
+    // the hard cap bounds it.
+    const auto started = std::chrono::steady_clock::now();
     bool timed_out = false;
+    bool timed_out_quiet = false;
     const auto wait_for_cancellation_grace = [&] {
         static constexpr auto kCancellationGrace = std::chrono::seconds(2);
         static_cast<void>(sink->wait_for(
@@ -213,9 +301,12 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
             wait_for_cancellation_grace();
             break;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool went_quiet = now - sink->last_active() >= timeouts_.idle;
+        if (went_quiet || now - started >= timeouts_.hard_cap) {
             agent_->request_stop();
             timed_out = true;
+            timed_out_quiet = went_quiet;
             // A broken transport must not hold the review worker forever. The
             // completion callback owns the restoration and keeps its state on
             // the heap if the provider eventually returns.
@@ -224,15 +315,54 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         }
     }
 
+    // Join a finished turn once it has left send_message; a provider may
+    // report completion and still be returning from its stream call, so the
+    // wait is bounded. Otherwise the thread keeps running on its own (it owns
+    // its agent reference) and the next run() waits for it first.
+    bool turn_done = false;
+    {
+        std::lock_guard lock(sink->mutex);
+        turn_done = sink->done;
+    }
+    if (turn_done && sink->wait_for_thread_exit(std::chrono::seconds(2))) {
+        turn.join();
+    } else {
+        turn.detach();
+        // The next turn on this agent must not start until this one has left
+        // send_message; run() checks before it begins.
+        previous_turn_exited_ = [sink](std::chrono::milliseconds timeout) {
+            return sink->wait_for_thread_exit(timeout);
+        };
+    }
+
     std::string collected;
     std::string status;
+    std::string exception;
     bool interrupted = false;
     {
         std::lock_guard lock(sink->mutex);
         collected = sink->text;
         status = sink->status;
+        exception = sink->exception;
         interrupted = sink->interrupted;
         response.tools_run = sink->tools_run;
+    }
+    if (!exception.empty()) {
+        response.error = std::move(exception);
+        return response;
+    }
+
+    const bool user_stopped = cancellation_requested_ && cancellation_requested_();
+    if (timed_out && !user_stopped) {
+        // The stop this runner requested is not the user's: report the unit
+        // as failed so the campaign carries on with the others.
+        response.timed_out = true;
+        response.error = timed_out_quiet
+            ? std::format("the reviewer stopped responding for {} s",
+                          std::chrono::duration_cast<std::chrono::seconds>(timeouts_.idle).count())
+            : std::format("the reviewer was still working after {} minutes",
+                          std::chrono::duration_cast<std::chrono::minutes>(timeouts_.hard_cap).count());
+        return response;
     }
 
     response.text = trim_ascii_copy(collected);

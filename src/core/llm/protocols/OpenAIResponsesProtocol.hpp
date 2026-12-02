@@ -178,6 +178,9 @@ protected:
         bool include_catalog_verbosity = false;
         bool include_sampling_controls = true;
         bool tools_in_input = false;
+        // xAI rejects `tool_choice` on a request that declares no tools (400
+        // "A tool_choice was set on the request but no tools were specified").
+        bool tool_choice_requires_tools = false;
         std::optional<std::string_view> reasoning_effort_override;
         std::span<const std::string_view> hosted_tool_types;
     };

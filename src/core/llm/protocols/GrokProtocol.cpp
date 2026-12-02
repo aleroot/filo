@@ -368,6 +368,7 @@ std::string GrokProtocol::serialize(const ChatRequest& request) const {
 
 std::string GrokResponsesProtocol::serialize(const ChatRequest& request) const {
     SerializationOptions options;
+    options.tool_choice_requires_tools = true;
     ChatRequest effective = request;
     prepare_grok_images(effective);
     if (enable_hosted_tools_

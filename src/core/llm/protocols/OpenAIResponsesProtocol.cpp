@@ -1951,8 +1951,10 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
     append_input_items(payload, input_items, leading_item);
 
     const bool has_tools = !req.tools.empty() || !options.hosted_tool_types.empty();
-    payload += R"(,"tool_choice":"auto","parallel_tool_calls":)";
-    payload += has_tools && !options.tools_in_input ? "true" : "false";
+    if (has_tools || !options.tool_choice_requires_tools) {
+        payload += R"(,"tool_choice":"auto","parallel_tool_calls":)";
+        payload += has_tools && !options.tools_in_input ? "true" : "false";
+    }
 
     if (has_tools && !options.tools_in_input) {
         append_tool_schema(

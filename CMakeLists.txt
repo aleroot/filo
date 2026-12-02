@@ -624,6 +624,7 @@ set(FILO_CORE_SOURCES
     src/core/review/TurnRunners.cpp
     src/core/review/Engine.cpp
     src/core/review/RunReview.cpp
+    src/core/review/Scope.cpp
     src/core/review/Reviewer.cpp
     src/core/review/ReviewSteering.cpp
     src/core/review/SummaryPrompt.cpp
@@ -900,6 +901,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_commands.cpp
     tests/test_review.cpp
     tests/test_review_annotations.cpp
+    tests/test_review_tool.cpp
     tests/test_review_card.cpp
     tests/test_history.cpp
     tests/test_history_compaction_planner.cpp
@@ -1220,6 +1222,7 @@ source_group(
         tests/test_commands.cpp
         tests/test_review.cpp
         tests/test_review_annotations.cpp
+        tests/test_review_tool.cpp
         tests/test_review_card.cpp
         tests/test_history.cpp
         tests/test_config_manager.cpp

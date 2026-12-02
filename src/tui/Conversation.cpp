@@ -1333,6 +1333,21 @@ Element render_review_result(const ReviewResult& review) {
                             : "✓ No issues found.")
             | ftxui::color(ColorToolDone));
     }
+    if (review.fallback_files > 0) {
+        std::string note = std::format(
+            "{} reviewed by {} instead",
+            count_label(static_cast<std::size_t>(review.fallback_files), "file", "files"),
+            review.fallback_reviewer.empty() ? std::string("the conversation's model")
+                                             : review.fallback_reviewer);
+        if (!review.fallback_reason.empty()) note += " — " + review.fallback_reason;
+        rows.push_back(paragraph(note) | ftxui::color(ColorWarn) | xflex);
+    }
+    if (review.files_outside_paths > 0) {
+        rows.push_back(placeholder_text(std::format(
+            "Limited to the requested paths; {} not included.",
+            count_label(static_cast<std::size_t>(review.files_outside_paths),
+                        "other changed file", "other changed files"))));
+    }
     append_review_findings(rows, "Blocking", ColorToolFail, review.blocking);
     append_review_findings(rows, "Follow-ups", ColorYellowDark, review.follow_ups);
     if (!review.unreviewed.empty()) {

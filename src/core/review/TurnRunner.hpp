@@ -5,6 +5,7 @@
 #include "../agent/Agent.hpp"
 #include "../llm/LLMProvider.hpp"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -29,6 +30,11 @@ public:
     struct Response {
         std::string text;
         bool interrupted = false;
+        /// The turn stopped making progress (or ran past the hard cap) and
+        /// was abandoned. Distinct from `interrupted`, which is the user's
+        /// stop: a timeout fails this unit, not the campaign. The runner may
+        /// still be finishing that turn, so it must not be given another.
+        bool timed_out = false;
         std::string error;
         /// Tool calls the turn completed. Zero means the answer could only
         /// have come from the prompt, so nothing in it was checked in code.
@@ -47,6 +53,13 @@ public:
     }
 };
 
+// When AgentTurnRunner gives up on a turn. The limit is on silence, not on
+// length: a turn that keeps streaming, stepping or calling tools is working.
+struct TurnTimeouts {
+    std::chrono::milliseconds idle = std::chrono::seconds(120);
+    std::chrono::milliseconds hard_cap = std::chrono::minutes(15);
+};
+
 // Occupies the session Agent (turn_in_progress, Esc/stop, auth) and restores
 // conversation history after each group so later files do not inherit the
 // previous group's patch or JSON.
@@ -54,7 +67,8 @@ class AgentTurnRunner final : public TurnRunner {
 public:
     explicit AgentTurnRunner(
         std::shared_ptr<core::agent::Agent> agent,
-        std::function<bool()> cancellation_requested = {});
+        std::function<bool()> cancellation_requested = {},
+        TurnTimeouts timeouts = {});
 
     [[nodiscard]] Response run(const Request& request) override;
     [[nodiscard]] std::unique_ptr<TurnRunner>
@@ -63,6 +77,10 @@ public:
 private:
     std::shared_ptr<core::agent::Agent> agent_;
     std::function<bool()> cancellation_requested_;
+    TurnTimeouts timeouts_;
+    /// Set while a turn this runner handed back is still leaving
+    /// send_message on its thread; waits up to the given time for it.
+    std::function<bool(std::chrono::milliseconds)> previous_turn_exited_;
 };
 
 // History-free completion used by unit tests and any caller that already owns

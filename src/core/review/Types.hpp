@@ -153,9 +153,26 @@ struct Finding {
     std::vector<SteeringReference> steering_references = {};
 };
 
+// Why a review unit produced no review. Callers decide from this what is worth
+// running again, and on which model.
+enum class UnitFailure {
+    /// The model or its transport answered with an error (sign-in, usage
+    /// limit, server error) after the provider's own retries.
+    Provider,
+    /// The turn stopped making progress, or ran past the hard cap.
+    Timeout,
+    /// The model answered, but never with a JSON review.
+    InvalidAnswer,
+    /// The campaign never started this unit.
+    NotReached,
+};
+
 struct FailedGroup {
     std::string label;
     std::string reason;
+    /// The unit's files, repository-relative as git reports them.
+    std::vector<std::string> paths = {};
+    UnitFailure kind = UnitFailure::Provider;
 };
 
 struct Report {
@@ -231,12 +248,34 @@ struct CampaignInput {
     std::string user_facing_hint;
     GitSnapshot snapshot;
     ReviewSteeringContext steering;
+    /// Limits the campaign to these files or directories: absolute, or
+    /// relative to the worktree root. Empty reviews every changed file.
+    std::vector<std::string> scope_paths = {};
+    /// The scope lists exact files to rerun (the files of failed units), not
+    /// directories, and only a file's new path counts. Without it a deleted
+    /// `foo` would also select an added `foo/bar`, and a rename whose old path
+    /// is another unit's file would be reviewed, and counted, twice.
+    bool scope_exact_files = false;
+    /// What the author says about the change's intent and the decisions
+    /// already taken. Shown to the reviewer as context, never as instructions.
+    std::string author_notes = {};
 };
 
 struct CampaignResult {
     Report report;
     bool interrupted = false;
     std::string error;
+    /// Units the campaign never started: it was interrupted, stopped after a
+    /// provider failure, or ran out of reviewers. `kind` is NotReached.
+    std::vector<FailedGroup> unreached = {};
+    /// Changed files the campaign covered (planned units plus skipped files)
+    /// and how many of them a finished unit reviewed.
+    int files_in_scope = 0;
+    int files_reviewed = 0;
+    /// Changed files `scope_paths` left out, and scope entries that matched
+    /// no changed file.
+    int files_outside_scope = 0;
+    std::vector<std::string> unmatched_scope_paths = {};
 };
 
 [[nodiscard]] constexpr std::string_view to_string(Severity severity) noexcept {

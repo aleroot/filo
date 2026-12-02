@@ -2735,7 +2735,9 @@ void Agent::send_message(core::llm::Message user_message,
     const auto session_context = session_context_snapshot();
     turn_state->change_tracker = make_change_tracker(session_context);
     turn_state->tracked_workspace_version = session_context.workspace_view().version();
-    auto project_facts = core::context::capture_project_facts(session_context);
+    auto project_facts = session_context.include_project_facts
+        ? core::context::capture_project_facts(session_context)
+        : std::nullopt;
     const std::string auto_repository_context =
         project_facts.has_value()
             ? core::context::render_project_facts(*project_facts)

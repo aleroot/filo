@@ -81,6 +81,13 @@ struct ReviewResult {
     std::vector<UnreviewedUnit>   unreviewed;
     /// The reviewing model, set only when it was not the conversation's own.
     std::string                   reviewer;
+    /// Files the configured reviewer could not take, reviewed by the
+    /// conversation's model instead (`fallback_reviewer`), and why.
+    std::int64_t                  fallback_files = 0;
+    std::string                   fallback_reviewer;
+    std::string                   fallback_reason;
+    /// Changed files the call's `paths` left out of the review.
+    std::int64_t                  files_outside_paths = 0;
     std::string                   error;
     bool                          empty = false;
     bool                          incomplete = false;
