@@ -33,6 +33,17 @@ constexpr std::string_view kReviewBaseBranchPromptBackup =
     "then run `git diff` against that SHA to see what changes we would merge into "
     "the {branch} branch. Provide prioritized, actionable findings.";
 
+constexpr std::string_view kReviewAgainstRefPrompt =
+    "Review the code changes in the working tree relative to {ref}. The diff below "
+    "compares {ref} directly with the working tree. Provide prioritized, actionable "
+    "findings.";
+
+constexpr std::string_view kReviewCommittedRangePrompt =
+    "Review the changes committed on HEAD since '{base}': {commits} from the merge "
+    "base {from} to {to}. The diff below is the whole change under review; the "
+    "working tree may hold later, uncommitted edits that are not part of it. "
+    "Provide prioritized, actionable findings.";
+
 constexpr std::string_view kReviewCommitPromptWithTitle =
     "Review the code changes introduced by commit {sha} (\"{title}\"). "
     "Provide prioritized, actionable findings.";
@@ -325,6 +336,23 @@ std::string base_branch_task(std::string_view branch, std::string_view merge_bas
 
 std::string base_branch_backup_task(std::string_view branch) {
     return render_named(kReviewBaseBranchPromptBackup, {{"branch", branch}});
+}
+
+std::string against_ref_task(std::string_view ref) {
+    return render_named(kReviewAgainstRefPrompt, {{"ref", ref}});
+}
+
+std::string committed_range_task(const CommittedRange& range) {
+    const std::string commits =
+        std::format("{} commit{}", range.commits, range.commits == 1 ? "" : "s");
+    return render_named(
+        kReviewCommittedRangePrompt,
+        {
+            {"base", range.base},
+            {"commits", commits},
+            {"from", range.from},
+            {"to", range.to},
+        });
 }
 
 std::string commit_task(std::string_view sha, std::string_view title) {

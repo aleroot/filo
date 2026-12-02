@@ -165,6 +165,16 @@ bool parse_review_result(std::string_view payload, ReviewResult& out) {
         }
         core::utils::json::ignore_error(
             object["files_outside_paths"].get(out.files_outside_paths));
+        simdjson::dom::object commits;
+        if (object["commits"].get_object().get(commits) == simdjson::SUCCESS) {
+            core::utils::json::ignore_error(commits["count"].get(out.commits));
+            out.commits_base = core::utils::json::first_string_field(commits, {"base"})
+                                   .value_or(std::string{});
+            out.commits_from = core::utils::json::first_string_field(commits, {"from"})
+                                   .value_or(std::string{});
+            out.commits_to = core::utils::json::first_string_field(commits, {"to"})
+                                 .value_or(std::string{});
+        }
         const std::string repository =
             core::utils::json::first_string_field(object, {"repository"})
                 .value_or(std::string{});

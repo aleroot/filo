@@ -1,10 +1,9 @@
 #include "RunReview.hpp"
 
-#include "Engine.hpp"
+#include "Fallback.hpp"
+#include "Findings.hpp"
 #include "Git.hpp"
 #include "Prompt.hpp"
-#include "Reviewer.hpp"
-#include "TurnRunner.hpp"
 
 #include "../agent/Agent.hpp"
 #include "../utils/JsonWriter.hpp"
@@ -32,23 +31,9 @@ using core::utils::str::trim_ascii_copy;
 }
 
 // A finding's body carries the suggested fix in its last sentences, so the
-// limit is generous; past it the cut lands on a word boundary and never inside
-// a UTF-8 sequence.
+// limit is generous.
 inline constexpr std::size_t kMaxBodyBytes = 1500;
 inline constexpr std::size_t kMaxRationaleBytes = 800;
-
-[[nodiscard]] std::string clamp_text(std::string_view text, std::size_t limit) {
-    if (text.size() <= limit) return std::string(text);
-    std::size_t cut = limit;
-    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
-    if (const auto space = text.find_last_of(" \n\t", cut); space != std::string_view::npos
-        && space > limit / 2) {
-        cut = space;
-    }
-    std::string out(trim_ascii_copy(text.substr(0, cut)));
-    out += "...";
-    return out;
-}
 
 // A finding path relative to the repository the caller works in: the
 // model's own read/edit tools resolve relative paths against that root, and
@@ -132,9 +117,24 @@ struct UnreviewedEntry {
     return entries;
 }
 
+[[nodiscard]] std::string_view short_sha(std::string_view sha) noexcept {
+    return sha.substr(0, std::min<std::size_t>(sha.size(), 12));
+}
+
 void write_review_body(core::utils::JsonWriter& writer, const WorkspaceReview& review) {
     if (!review.repository.empty()) {
         writer.kv_str("repository", review.repository).comma();
+    }
+    if (review.range.has_value()) {
+        writer.key("commits");
+        {
+            auto object = writer.object();
+            writer.kv_str("base", review.range->base).comma();
+            writer.kv_num("count", review.range->commits).comma();
+            writer.kv_str("from", short_sha(review.range->from)).comma();
+            writer.kv_str("to", short_sha(review.range->to));
+        }
+        writer.comma();
     }
     if (!review.reviewer.empty()) {
         writer.kv_str("reviewer", review.reviewer).comma();
@@ -179,18 +179,14 @@ void write_review_body(core::utils::JsonWriter& writer, const WorkspaceReview& r
     }
 }
 
-[[nodiscard]] bool retry_elsewhere(const FailedGroup& group) noexcept {
-    return group.kind == UnitFailure::Provider
-        || group.kind == UnitFailure::Timeout
-        || group.kind == UnitFailure::NotReached;
-}
-
-// Fills the review task and the git snapshot for `target`; an error message
-// when the target is unknown or git cannot produce it.
+// Fills the review task and the git snapshot for `target`, and `range` for a
+// committed range; an error message when the target is unknown or git cannot
+// produce it.
 [[nodiscard]] std::optional<std::string> collect_target(const GitClient& git,
                                                         std::string_view target,
                                                         std::string_view against_ref,
-                                                        CampaignInput& input) {
+                                                        CampaignInput& input,
+                                                        std::optional<CommittedRange>& range) {
     std::expected<GitSnapshot, std::string> snapshot;
     if (target == "uncommitted" || target.empty()) {
         snapshot = git.collect_uncommitted();
@@ -205,10 +201,19 @@ void write_review_body(core::utils::JsonWriter& writer, const WorkspaceReview& r
             return "review target 'against' requires a ref";
         }
         snapshot = git.collect_against_ref(against_ref);
-        input.task = base_branch_backup_task(against_ref);
+        // The diff is collected here; the backup task would have the
+        // reviewer look for a merge base and run git itself.
+        input.task = against_ref_task(against_ref);
         input.user_facing_hint = std::string(against_ref);
+    } else if (target == "commits") {
+        auto resolved = git.resolve_committed_range(against_ref);
+        if (!resolved.has_value()) return resolved.error();
+        snapshot = git.collect_range(*resolved);
+        input.task = committed_range_task(*resolved);
+        input.user_facing_hint = std::format("commits since {}", resolved->base);
+        range = std::move(*resolved);
     } else {
-        return "review target must be uncommitted, staged, or against";
+        return "review target must be uncommitted, staged, against, or commits";
     }
     if (!snapshot.has_value()) return snapshot.error();
     input.snapshot = std::move(*snapshot);
@@ -255,167 +260,32 @@ private:
     std::vector<Entry> entries_;
 };
 
-[[nodiscard]] CampaignResult run_campaign(
-    const std::shared_ptr<core::agent::Agent>& review_agent,
-    const CampaignInput& input,
-    bool stop_after_provider_failure,
-    const std::function<void(const Progress&)>& on_progress,
-    const std::function<bool()>& cancellation_requested) {
-    Engine engine({
-        .runner = std::make_unique<AgentTurnRunner>(review_agent, cancellation_requested),
-        .cancellation_requested = cancellation_requested,
-        .on_progress = on_progress,
-        // Nothing here shows overall_explanation, so the campaign summary
-        // would be a serial model turn whose answer is thrown away.
-        .summarize = false,
-        .stop_after_provider_failure = stop_after_provider_failure,
-    });
-    return engine.run(input);
-}
-
-[[nodiscard]] std::shared_ptr<core::agent::Agent> pointed_at(
-    std::shared_ptr<core::agent::Agent> agent,
-    const std::filesystem::path& repository) {
-    if (!agent) return agent;
-    agent->update_session_context([&](core::context::SessionContext& context) {
-        (void)context.set_workspace_primary(repository);
-    });
-    return agent;
-}
-
-// The campaigns one review ran: the configured reviewer's and, when that
-// reviewer could not do its part, the conversation model's rerun.
-struct ReviewRuns {
-    std::optional<CampaignResult> primary;
-    std::optional<CampaignResult> fallback;
-    /// The configured reviewer when it is not the conversation's own model.
-    std::string reviewer;
-    std::string fallback_reason;
-    std::string error;
-};
-
-// The units the configured reviewer left for another model: the files of
-// every unit it failed at the provider, timed out on, or never reached.
-[[nodiscard]] std::vector<std::string> files_to_rerun(const CampaignResult& primary,
-                                                      std::string_view reviewer,
-                                                      std::string& reason) {
-    std::vector<std::string> paths;
-    for (const auto* groups : {&primary.report.failed_groups, &primary.unreached}) {
-        for (const auto& group : *groups) {
-            if (!retry_elsewhere(group)) continue;
-            if (reason.empty() && group.kind != UnitFailure::NotReached) {
-                reason = std::format("{}: {}", reviewer, group.reason);
-            }
-            paths.insert(paths.end(), group.paths.begin(), group.paths.end());
-        }
-    }
-    return paths;
-}
-
-// The configured reviewer first. When it is a different model and fails at
-// its provider (signed out, out of quota), times out, or cannot be reached at
-// all, the units it left go to the conversation's own model: the conversation
-// is demonstrably working, and a review that cannot run is the one outcome
-// the caller cannot act on.
-[[nodiscard]] ReviewRuns run_with_fallback(
-    const std::shared_ptr<core::agent::Agent>& session_agent,
-    const std::filesystem::path& root,
-    const CampaignInput& input,
-    const std::function<void(const Progress&)>& on_progress,
-    const std::function<bool()>& cancellation_requested) {
-    ReviewRuns runs;
-    auto configured = resolve_reviewer(*session_agent);
-    if (configured && configured->label.empty()) {
-        auto agent = pointed_at(make_review_agent(*session_agent, *configured), root);
-        if (!agent) {
-            runs.error = "review requires an active provider";
-            return runs;
-        }
-        runs.primary = run_campaign(agent, input, false, on_progress, cancellation_requested);
-        return runs;
-    }
-    if (configured) {
-        runs.reviewer = configured->label;
-        if (auto agent = pointed_at(make_review_agent(*session_agent, *configured), root)) {
-            runs.primary = run_campaign(agent, input, true, on_progress, cancellation_requested);
-        } else {
-            runs.fallback_reason = std::format("{} has no provider", configured->label);
-        }
-    } else {
-        runs.fallback_reason = configured.error();
-    }
-
-    CampaignInput rerun = input;
-    if (runs.primary.has_value()) {
-        if (runs.primary->interrupted) return runs;
-        auto paths = files_to_rerun(*runs.primary, runs.reviewer, runs.fallback_reason);
-        if (paths.empty()) return runs;
-        // Worktree-relative, as git reported them, and exact files: the
-        // rerun must not pick up anything another unit covered.
-        rerun.scope_paths = std::move(paths);
-        rerun.scope_exact_files = true;
-    }
-    if (cancellation_requested && cancellation_requested()) return runs;
-    auto agent = pointed_at(
-        make_review_agent(*session_agent, conversation_reviewer(*session_agent)), root);
-    if (!agent) {
-        runs.error = runs.fallback_reason.empty()
-            ? std::string("review requires an active provider")
-            : runs.fallback_reason;
-        return runs;
-    }
-    runs.fallback = run_campaign(agent, rerun, false, on_progress, cancellation_requested);
-    return runs;
-}
-
-// One result from the campaigns: the rerun covered exactly the units it was
-// handed, so the configured reviewer's entries for them give way to its
-// outcome.
+// One result from the campaigns: coverage and scope from the campaign that
+// saw every changed file, outcomes from both.
 void merge_runs(const ReviewRuns& runs,
                 const RequestedPaths& requested,
                 WorkspaceReview& review) {
-    // Coverage and scope come from the campaign that saw every changed file.
     const CampaignResult& whole = runs.primary.has_value() ? *runs.primary : *runs.fallback;
     review.skipped_paths = whole.report.skipped_paths;
     review.files_in_scope = whole.files_in_scope;
     review.files_outside_scope = whole.files_outside_scope;
     review.unmatched_paths = requested.as_written(whole.unmatched_scope_paths);
 
-    Report merged;
-    bool interrupted = false;
-    if (runs.primary.has_value()) {
-        merged.findings = runs.primary->report.findings;
-        for (const auto* groups : {&runs.primary->report.failed_groups, &runs.primary->unreached}) {
-            for (const auto& group : *groups) {
-                if (runs.fallback.has_value() && retry_elsewhere(group)) continue;
-                merged.failed_groups.push_back(group);
-            }
-        }
-        review.files_reviewed = runs.primary->files_reviewed;
-        interrupted = runs.primary->interrupted;
+    for (const auto* run : {&runs.primary, &runs.fallback}) {
+        if (run->has_value()) review.files_reviewed += (*run)->files_reviewed;
     }
     if (runs.fallback.has_value()) {
-        const auto& fallback = *runs.fallback;
-        merged.findings.insert(merged.findings.end(),
-                               fallback.report.findings.begin(),
-                               fallback.report.findings.end());
-        merged.failed_groups.insert(merged.failed_groups.end(),
-                                    fallback.report.failed_groups.begin(),
-                                    fallback.report.failed_groups.end());
-        merged.failed_groups.insert(merged.failed_groups.end(),
-                                    fallback.unreached.begin(),
-                                    fallback.unreached.end());
-        review.files_reviewed += fallback.files_reviewed;
-        review.fallback_files = fallback.files_in_scope;
+        review.fallback_files = runs.fallback->files_in_scope;
+        review.fallback_reviewer = runs.fallback_reviewer;
         review.fallback_reason = runs.fallback_reason;
-        interrupted = interrupted || fallback.interrupted;
     }
 
+    Report merged = merged_report(runs);
     review.findings = classify_findings(merged);
     review.findings.incomplete = !merged.failed_groups.empty() || !review.skipped_paths.empty();
     review.failed_groups = std::move(merged.failed_groups);
 
-    if (interrupted) {
+    if (runs.interrupted()) {
         review.error = "review was interrupted";
     } else if (review.files_reviewed == 0 && !review.failed_groups.empty()) {
         review.error = review.failed_groups.front().reason;
@@ -456,7 +326,7 @@ WorkspaceReview review_workspace(
     }
 
     CampaignInput input;
-    if (auto error = collect_target(git, target, against_ref, input)) {
+    if (auto error = collect_target(git, target, against_ref, input, review.range)) {
         review.error = std::move(*error);
         return review;
     }
@@ -477,13 +347,14 @@ WorkspaceReview review_workspace(
     input.scope_paths = requested.absolute();
     input.author_notes = request.notes;
 
-    auto runs = run_with_fallback(session_agent, root, input, on_progress, cancellation_requested);
+    const auto runs = run_with_fallback(session_agent, root, input, {
+        .on_progress = on_progress,
+        .cancellation_requested = cancellation_requested,
+        // Nothing here shows overall_explanation, so the campaign summary
+        // would be a serial model turn whose answer is thrown away.
+        .summarize = false,
+    });
     review.reviewer = runs.reviewer;
-    if (runs.fallback.has_value()) {
-        review.fallback_reviewer = std::format("{} · {}",
-                                               session_agent->get_active_provider_name(),
-                                               session_agent->get_active_model_name());
-    }
     if (!runs.primary.has_value() && !runs.fallback.has_value()) {
         review.error = runs.error.empty() ? std::string("review was interrupted") : runs.error;
         return review;

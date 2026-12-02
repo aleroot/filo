@@ -153,6 +153,12 @@ TEST_CASE("the inline picker offers names mid-prompt and values anywhere",
     CHECK_FALSE(suggestions[1].current);
 
     CHECK_FALSE(active("fix /effort high ").has_value());
+
+    // A cursor just before a slash (Home, or arrowing left onto it) used to
+    // abort the TUI: the empty query's substr(1) threw out_of_range.
+    CHECK_FALSE(find_active_inline_command("fix this /ef", 9, catalog).has_value());
+    CHECK_FALSE(find_active_inline_command("/ef", 0, catalog).has_value());
+    CHECK_FALSE(find_active_inline_command("/", 0, catalog).has_value());
 }
 
 TEST_CASE("accepting an inline suggestion leaves the cursor ready for what follows",

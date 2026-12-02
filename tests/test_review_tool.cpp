@@ -8,10 +8,13 @@
 
 #include "TestSessionContext.hpp"
 #include "core/agent/Agent.hpp"
+#include "core/commands/CommandExecutor.hpp"
+#include "core/commands/ReviewExecutor.hpp"
 #include "core/config/ConfigManager.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/ProviderManager.hpp"
 #include "core/review/Engine.hpp"
+#include "core/review/Fallback.hpp"
 #include "core/review/Findings.hpp"
 #include "core/review/MergePolicy.hpp"
 #include "core/review/Plan.hpp"
@@ -23,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -295,10 +299,29 @@ public:
     [[nodiscard]] bool ok() const noexcept { return ok_; }
     [[nodiscard]] const std::filesystem::path& root() const noexcept { return root_; }
 
-private:
     void write(const std::string& name, const std::string& text) {
         std::ofstream(root_ / name, std::ios::trunc) << text;
     }
+
+    // Runs `git <args>` in the checkout; true when it exits 0.
+    bool git(const std::string& args) const {
+        return std::system(("cd '" + root_.string() + "' && git -c user.email=t@filo.test"
+                            " -c user.name=Test -c commit.gpgsign=false " + args
+                            + " >/dev/null 2>&1").c_str()) == 0;
+    }
+
+    [[nodiscard]] std::string sha(const std::string& rev = "HEAD") const {
+        std::string out;
+        if (FILE* pipe = ::popen(("git -C '" + root_.string() + "' rev-parse " + rev).c_str(), "r")) {
+            char buffer[128];
+            while (std::fgets(buffer, sizeof buffer, pipe) != nullptr) out += buffer;
+            ::pclose(pipe);
+        }
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        return out;
+    }
+
+private:
 
     std::filesystem::path root_;
     bool ok_ = false;
@@ -313,6 +336,25 @@ private:
     agent->set_active_provider_name("conversation-test");
     agent->set_active_model("conversation-model");
     return agent;
+}
+
+// Runs a plain `/review` in @p repository and returns what it wrote to the
+// transcript.
+[[nodiscard]] std::string run_review_command(const std::shared_ptr<core::agent::Agent>& agent,
+                                             const std::filesystem::path& repository) {
+    agent->update_session_context([&](core::context::SessionContext& context) {
+        (void)context.set_workspace_primary(repository);
+    });
+    std::mutex mutex;
+    std::string history;
+    core::commands::CommandContext ctx;
+    ctx.agent = agent;
+    ctx.append_history_fn = [&](const std::string& text) {
+        std::lock_guard lock(mutex);
+        history += text;
+    };
+    core::commands::ReviewExecutor::execute(ctx, "");
+    return history;
 }
 
 } // namespace
@@ -794,6 +836,220 @@ TEST_CASE("The review tool path scopes, carries notes, and sends a lean prompt",
 
     const auto json = render_review_json(review);
     CHECK_THAT(json, ContainsSubstring(R"("files_outside_paths":1,"unmatched_paths":["missing.cpp"],)"));
+}
+
+TEST_CASE("A review of committed work covers only what HEAD committed since its merge base",
+          "[review][tool][commits]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config("{}");
+    // seed ── work (HEAD: alpha.cpp, beta.cpp)
+    //    └─── side (side.cpp, not on HEAD)
+    REQUIRE(repo.git("commit -q -am work"));
+    const std::string seed = repo.sha("HEAD~1");
+    REQUIRE(repo.git("branch side HEAD~1"));
+    REQUIRE(repo.git("checkout -q side"));
+    repo.write("side.cpp", "int side_only = 1;\n");
+    REQUIRE(repo.git("add side.cpp"));
+    REQUIRE(repo.git("commit -q -m side"));
+    REQUIRE(repo.git("checkout -q -"));
+    // Uncommitted work is not part of the range.
+    repo.write("alpha.cpp", "int uncommitted_marker = 1;\n");
+
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+    const auto review = review_workspace(agent, repo.root(), "commits", "side");
+
+    REQUIRE(review.ok);
+    CHECK_FALSE(review.empty);
+    REQUIRE(review.range.has_value());
+    CHECK(review.range->base == "side");
+    // The merge base, not side's tip: a plain `git diff side` would also
+    // show side.cpp as removed.
+    CHECK(review.range->from == seed);
+    CHECK(review.range->to == repo.sha());
+    CHECK(review.range->commits == 1);
+    CHECK(review.files_in_scope == 2);
+    CHECK(review.files_reviewed == 2);
+
+    const auto prompts = conversation->prompts();
+    REQUIRE_FALSE(prompts.empty());
+    std::string all;
+    for (const auto& prompt : prompts) all += prompt;
+    CHECK_THAT(all, ContainsSubstring("committed on HEAD since 'side': 1 commit from the merge base"));
+    CHECK(all.find("side_only") == std::string::npos);
+    CHECK(all.find("uncommitted_marker") == std::string::npos);
+    CHECK(all.find("int alpha_25 = 25;") != std::string::npos);
+
+    const auto json = render_review_json(review);
+    CHECK_THAT(json, ContainsSubstring(std::format(
+        R"("commits":{{"base":"side","count":1,"from":"{}","to":"{}"}},)",
+        seed.substr(0, 12), repo.sha().substr(0, 12))));
+}
+
+TEST_CASE("A committed range with nothing new is empty, and a bad base is refused",
+          "[review][tool][commits]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config("{}");
+    REQUIRE(repo.git("commit -q -am work"));
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const auto none = review_workspace(agent, repo.root(), "commits", "HEAD");
+    CHECK(none.ok);
+    CHECK(none.empty);
+    REQUIRE(none.range.has_value());
+    CHECK(none.range->commits == 0);
+    CHECK_THAT(render_review_json(none), ContainsSubstring(R"("count":0)"));
+
+    const auto unknown = review_workspace(agent, repo.root(), "commits", "no-such-ref");
+    CHECK_FALSE(unknown.ok);
+    CHECK_THAT(unknown.error, ContainsSubstring("'no-such-ref' is not a commit"));
+
+    // Quoted for the shell, but git would still read it as an option.
+    const auto option = review_workspace(agent, repo.root(), "commits", "--output=/tmp/x");
+    CHECK_FALSE(option.ok);
+    CHECK_THAT(option.error, ContainsSubstring("is not a git ref"));
+    CHECK(conversation->prompts().empty());
+
+    // `against` hands the reviewer the diff it collected; it must not be told
+    // to go and find a merge base itself.
+    repo.write("alpha.cpp", "int changed = 1;\n");
+    const auto against = review_workspace(agent, repo.root(), "against", repo.sha());
+    CHECK(against.ok);
+    for (const auto& prompt : conversation->prompts()) {
+        CHECK(prompt.find("Start by finding the merge diff") == std::string::npos);
+    }
+}
+
+TEST_CASE("The review tool takes a base for committed work and refuses a muddled one",
+          "[review][tool][commits]") {
+    auto agent = conversation_agent(std::make_shared<ConversationProvider>());
+    const auto both = core::tools::execute_review_tool(
+        *agent, R"({"target":"uncommitted","base":"HEAD~2"})", {});
+    CHECK_THAT(both, ContainsSubstring("not both"));
+    // Strict schemas send null for every field left out.
+    const auto null_base = core::tools::execute_review_tool(
+        *agent, R"({"target":"staged","base":null})", {});
+    CHECK(null_base.find("not both") == std::string::npos);
+    CHECK(null_base.find("base must be") == std::string::npos);
+    const auto number = core::tools::execute_review_tool(*agent, R"({"base":2})", {});
+    CHECK_THAT(number, ContainsSubstring("base must be a string"));
+    const auto blank = core::tools::execute_review_tool(*agent, R"({"base":"  "})", {});
+    CHECK_THAT(blank, ContainsSubstring("base is empty"));
+    const auto huge = core::tools::execute_review_tool(
+        *agent, std::format(R"({{"base":"{}"}})", std::string(300, 'a')), {});
+    CHECK_THAT(huge, ContainsSubstring("at most 256 bytes"));
+
+    const auto definition = core::tools::review_tool_definition();
+    CHECK_THAT(definition.input_schema, ContainsSubstring(R"("base")"));
+    CHECK_THAT(definition.description, ContainsSubstring("pass `base`"));
+}
+
+TEST_CASE("/review hands what its reviewer cannot review to the conversation's model",
+          "[review][commands][fallback]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(
+        R"({"subagents":{"code-review":{"provider":"review-command-test-broken","model":"broken-model"}}})");
+    auto broken = std::make_shared<BrokenProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-command-test-broken", broken);
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const std::string history = run_review_command(agent, repo.root());
+
+    CHECK(broken->calls.load() >= 1);
+    CHECK_THAT(history, ContainsSubstring(
+        "ℹ  review-command-test-broken · broken-model: [Authentication required.]. "
+        "Reviewing the 2 files it could not take with conversation-test · conversation-model instead."));
+    CHECK_THAT(history, ContainsSubstring(
+        "**Reviewed by:** review-command-test-broken · broken-model; "
+        "conversation-test · conversation-model for the 2 files it could not review"));
+    CHECK_THAT(history, ContainsSubstring("Guard the new value"));
+    // The units the conversation's model went on to review are not failures.
+    CHECK(history.find("Could not review") == std::string::npos);
+    CHECK(history.find("Review failed") == std::string::npos);
+}
+
+TEST_CASE("A merged report no longer calls the units the rerun reviewed failures",
+          "[review][fallback]") {
+    const FailedGroup quota{.label = "beta.cpp", .reason = "out of quota",
+                            .paths = {"beta.cpp"}, .kind = UnitFailure::Provider};
+    const FailedGroup bad_answer{.label = "gamma.cpp", .reason = "invalid JSON",
+                                 .paths = {"gamma.cpp"}, .kind = UnitFailure::InvalidAnswer};
+    const FailedGroup never{.label = "delta.cpp", .reason = "not reached",
+                            .paths = {"delta.cpp"}, .kind = UnitFailure::NotReached};
+    ReviewRuns runs;
+    runs.primary = CampaignResult{};
+    runs.primary->report.groups_reviewed = 1;
+    runs.primary->report.overall_explanation = "alpha is fine." + failed_groups_sentence(2);
+    runs.primary->report.failed_groups = {quota, bad_answer};
+    runs.primary->report.warnings = {failure_warning(quota), failure_warning(bad_answer)};
+    runs.primary->unreached = {never};
+
+    // Without a rerun every failure stands, the unreached unit included.
+    const auto alone = merged_report(runs);
+    CHECK(alone.failed_groups.size() == 3);
+    CHECK(alone.warnings.size() == 3);
+    CHECK(alone.overall_explanation == runs.primary->report.overall_explanation);
+
+    runs.fallback = CampaignResult{};
+    runs.fallback->report.groups_reviewed = 2;
+    runs.fallback->report.overall_explanation = "beta and delta are fine.";
+    const auto merged = merged_report(runs);
+    // Only the answer the reviewer got wrong is still a failure.
+    REQUIRE(merged.failed_groups.size() == 1);
+    CHECK(merged.failed_groups.front().label == "gamma.cpp");
+    CHECK(merged.warnings == std::vector<std::string>{failure_warning(bad_answer)});
+    CHECK(merged.groups_reviewed == 3);
+    CHECK(merged.overall_explanation
+          == "alpha is fine." + failed_groups_sentence(1) + " beta and delta are fine.");
+}
+
+TEST_CASE("A stop between the reviewer and its fallback is an interruption",
+          "[review][tool][fallback]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(
+        R"({"subagents":{"code-review":{"provider":"review-stop-test-broken","model":"broken-model"}}})");
+    core::llm::ProviderManager::get_instance().register_provider(
+        "review-stop-test-broken", std::make_shared<BrokenProvider>());
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    // Esc lands just as the configured reviewer's campaign ends.
+    std::atomic_bool stop{false};
+    const auto review = review_workspace(
+        agent, repo.root(), "uncommitted", {},
+        [&](const Progress& progress) {
+            if (progress.phase == ProgressPhase::Finished) stop.store(true);
+        },
+        [&] { return stop.load(); });
+
+    CHECK_FALSE(review.ok);
+    CHECK(review.error == "review was interrupted");
+    CHECK(conversation->prompts().empty());
+    CHECK_FALSE(review.failed_groups.empty());
+    CHECK(review.findings.incomplete);
+}
+
+TEST_CASE("/review lists every reason when neither reviewer could review anything",
+          "[review][commands][fallback]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(
+        R"({"subagents":{"code-review":{"provider":"review-both-test-broken","model":"broken-model"}}})");
+    core::llm::ProviderManager::get_instance().register_provider(
+        "review-both-test-broken", std::make_shared<BrokenProvider>());
+    auto agent = conversation_agent(std::make_shared<BrokenProvider>());
+
+    const std::string history = run_review_command(agent, repo.root());
+
+    CHECK_THAT(history, ContainsSubstring("✗  Review failed: "));
+    CHECK_THAT(history, ContainsSubstring("   - Could not review alpha.cpp: "));
+    CHECK_THAT(history, ContainsSubstring("   - Could not review beta.cpp: "));
 }
 
 // ── AgentTurnRunner ────────────────────────────────────────────────────────

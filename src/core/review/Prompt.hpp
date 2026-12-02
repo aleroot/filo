@@ -14,6 +14,8 @@ namespace core::review {
 [[nodiscard]] std::string base_branch_task(std::string_view branch,
                                            std::string_view merge_base_sha);
 [[nodiscard]] std::string base_branch_backup_task(std::string_view branch);
+[[nodiscard]] std::string against_ref_task(std::string_view ref);
+[[nodiscard]] std::string committed_range_task(const CommittedRange& range);
 [[nodiscard]] std::string commit_task(std::string_view sha, std::string_view title);
 
 [[nodiscard]] std::string build_plan_prompt(const CampaignInput& input,

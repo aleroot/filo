@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,6 +36,8 @@ struct WorkspaceReview {
     int files_outside_scope = 0;
     std::vector<std::string> unmatched_paths;
     std::string repository;
+    /// The commits reviewed, for the `commits` target.
+    std::optional<CommittedRange> range;
     /// The reviewing model when it is not the conversation's own; empty otherwise.
     std::string reviewer;
     /// Changed files the configured reviewer could not review (it failed at
@@ -56,7 +59,9 @@ struct ReviewRequest {
     std::string notes = {};
 };
 
-// `target` is "uncommitted", "staged", or "against" (`against_ref` required).
+// `target` is "uncommitted", "staged", "against" (`against_ref` against the
+// working tree), or "commits" (what HEAD committed since its merge base with
+// `against_ref`). The last two require `against_ref`.
 // The isolated reviewer is pointed at `repository`, so its read tools open
 // that tree rather than whichever checkout the session was using.
 [[nodiscard]] WorkspaceReview review_workspace(

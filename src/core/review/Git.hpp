@@ -41,6 +41,16 @@ public:
     [[nodiscard]] std::expected<GitSnapshot, std::string>
     collect_commit(std::string_view sha) const;
 
+    /// The commits HEAD has since its merge base with @p base (a branch,
+    /// tag, SHA or `HEAD~2`); an error naming the problem otherwise.
+    [[nodiscard]] std::expected<CommittedRange, std::string>
+    resolve_committed_range(std::string_view base) const;
+
+    /// The committed change from @p range.from to @p range.to. Worktree
+    /// status is left out: uncommitted edits are not part of the range.
+    [[nodiscard]] std::expected<GitSnapshot, std::string>
+    collect_range(const CommittedRange& range) const;
+
 private:
     [[nodiscard]] std::optional<std::string>
     resolve_upstream_ref(std::string_view branch) const;

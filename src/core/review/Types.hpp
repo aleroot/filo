@@ -121,6 +121,15 @@ struct GitSnapshot {
     std::string commit_header;
 };
 
+/// The commits HEAD has that `base` does not: everything from their merge
+/// base (`from`, exclusive) to HEAD (`to`, inclusive).
+struct CommittedRange {
+    std::string base;  ///< the ref as the caller wrote it
+    std::string from;  ///< merge base, full SHA
+    std::string to;    ///< HEAD, full SHA
+    int commits = 0;
+};
+
 struct RiskItem {
     std::string title;
     std::string why;

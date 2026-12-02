@@ -488,6 +488,25 @@ std::vector<RiskItem> parse_risk_output(std::string_view text) {
     return {};
 }
 
+namespace {
+
+// Most severe first, then by location, so merged reports read the same way
+// whichever unit finished first.
+void sort_by_severity(std::vector<Finding>& findings) {
+    std::ranges::sort(findings, [](const Finding& a, const Finding& b) {
+        const auto sa = severity_rank(effective_severity(a));
+        const auto sb = severity_rank(effective_severity(b));
+        if (sa != sb) return sa < sb;
+        if (a.absolute_file_path != b.absolute_file_path) {
+            return a.absolute_file_path < b.absolute_file_path;
+        }
+        if (a.line_start != b.line_start) return a.line_start < b.line_start;
+        return a.title < b.title;
+    });
+}
+
+} // namespace
+
 Report aggregate_reports(std::span<const Report> reports,
                          std::span<const std::string> skipped_paths,
                          std::span<const std::string> warnings) {
@@ -575,16 +594,7 @@ Report aggregate_reports(std::span<const Report> reports,
         }
     }
 
-    std::ranges::sort(deduped, [](const Finding& a, const Finding& b) {
-        const auto sa = severity_rank(effective_severity(a));
-        const auto sb = severity_rank(effective_severity(b));
-        if (sa != sb) return sa < sb;
-        if (a.absolute_file_path != b.absolute_file_path) {
-            return a.absolute_file_path < b.absolute_file_path;
-        }
-        if (a.line_start != b.line_start) return a.line_start < b.line_start;
-        return a.title < b.title;
-    });
+    sort_by_severity(deduped);
 
     for (const auto& finding : deduped) {
         const auto severity = effective_severity(finding);
@@ -617,6 +627,54 @@ Report aggregate_reports(std::span<const Report> reports,
             out.findings.size(),
             out.groups_reviewed);
     }
+    return out;
+}
+
+std::string clamp_text(std::string_view text, std::size_t limit) {
+    if (text.size() <= limit) return std::string(text);
+    std::size_t cut = limit;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+    if (const auto space = text.find_last_of(" \n\t", cut); space != std::string_view::npos
+        && space > limit / 2) {
+        cut = space;
+    }
+    std::string out(trim_ascii_copy(text.substr(0, cut)));
+    out += "...";
+    return out;
+}
+
+std::string failure_warning(const FailedGroup& group) {
+    return std::format("Could not review {}: {}", group.label, group.reason);
+}
+
+std::string failed_groups_sentence(std::size_t failed) {
+    return std::format(" {} file-group(s) could not be reviewed.", failed);
+}
+
+Report combine_reports(const Report& primary, const Report& rerun) {
+    Report out = primary;
+    out.findings.insert(out.findings.end(), rerun.findings.begin(), rerun.findings.end());
+    sort_by_severity(out.findings);
+    out.warnings.insert(out.warnings.end(), rerun.warnings.begin(), rerun.warnings.end());
+    out.failed_groups.insert(out.failed_groups.end(),
+                             rerun.failed_groups.begin(),
+                             rerun.failed_groups.end());
+    out.groups_reviewed += rerun.groups_reviewed;
+    out.plan_passes += rerun.plan_passes;
+    if (rerun.groups_reviewed > 0) {
+        if (is_incorrect(rerun.overall_correctness) || primary.groups_reviewed == 0) {
+            out.overall_correctness = rerun.overall_correctness;
+        }
+        const auto first = trim_ascii_copy(primary.groups_reviewed > 0
+                                               ? std::string_view(primary.overall_explanation)
+                                               : std::string_view{});
+        const auto second = trim_ascii_copy(rerun.overall_explanation);
+        out.overall_explanation = first.empty() ? second
+            : second.empty()                    ? first
+                                                : first + " " + second;
+    }
+    // A confidence averaged over two models would describe neither.
+    out.overall_confidence.reset();
     return out;
 }
 

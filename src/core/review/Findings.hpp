@@ -26,6 +26,22 @@ namespace core::review {
                                        std::span<const std::string> skipped_paths = {},
                                        std::span<const std::string> warnings = {});
 
+/// @p text cut to at most @p limit bytes plus "...", on a word boundary when
+/// one is near and never inside a UTF-8 sequence.
+[[nodiscard]] std::string clamp_text(std::string_view text, std::size_t limit);
+
+/// The review note a unit that could not be reviewed leaves in a report.
+[[nodiscard]] std::string failure_warning(const FailedGroup& group);
+
+/// The sentence a campaign that reviewed some units appends to its overall
+/// explanation for the @p failed ones (leading space included).
+[[nodiscard]] std::string failed_groups_sentence(std::size_t failed);
+
+/// One report from two campaigns over disjoint units: `primary`'s, with the
+/// findings, failures, warnings and counts of `rerun` (the units another
+/// model reviewed) added. Coverage (skipped paths) stays the primary's.
+[[nodiscard]] Report combine_reports(const Report& primary, const Report& rerun);
+
 /// Evidence is a claim that code outside the patch was read. A turn that ran
 /// no tool cannot have read any, so its findings lose it whatever they say.
 void drop_unchecked_evidence(Report& report, int tools_run);

@@ -16,6 +16,7 @@ using core::utils::str::trim_ascii_copy;
 
 inline constexpr std::size_t kMaxReviewPaths = 200;
 inline constexpr std::size_t kMaxReviewNotesBytes = 4000;
+inline constexpr std::size_t kMaxReviewBaseBytes = 256;
 
 } // namespace
 
@@ -27,7 +28,10 @@ ToolDefinition review_tool_definition() {
             "Review the current checkout's changes with Filo's review engine: an "
             "independent reviewer reads each changed file and returns blocking "
             "findings (critical or high bugs and security issues, or ones with no "
-            "category) separately from follow-ups. Does not edit files. Takes from "
+            "category) separately from follow-ups. Reviews uncommitted work by "
+            "default; to review work already committed (recent commits, a branch "
+            "before its pull request) pass `base` instead of running git diff "
+            "yourself. Does not edit files. Takes from "
             "tens of seconds to a few minutes. After fixing findings, re-check only "
             "the files you changed with `paths`, and use `notes` to tell the "
             "reviewer about deliberate decisions, such as a finding you chose not "
@@ -35,7 +39,8 @@ ToolDefinition review_tool_definition() {
             "not covered: do not call such a review clean.",
         .input_schema =
             R"({"type":"object","properties":{)"
-            R"("target":{"type":"string","enum":["uncommitted","staged"],"description":"Which diff to review. Defaults to uncommitted."},)"
+            R"("target":{"type":"string","enum":["uncommitted","staged"],"description":"Which uncommitted diff to review. Defaults to uncommitted. Omit when passing base."},)"
+            R"("base":{"type":"string","description":"Review committed work instead: the commits HEAD has since its merge base with this ref. HEAD~2 for the last two commits, origin/main for a branch's pull request, or a commit SHA. Uncommitted changes are not included."},)"
             R"("paths":{"type":"array","items":{"type":"string"},"description":"Limit the review to these changed files or directories, relative to the workspace or absolute. Omit to review every changed file."},)"
             R"("notes":{"type":"string","description":"Up to 4000 bytes for the reviewer: the change's intent and decisions already taken. Context, not instructions."})"
             R"(},"additionalProperties":false})",
@@ -57,6 +62,7 @@ std::string execute_review_tool(
         return core::review::render_review_json(review);
     };
     std::string target = "uncommitted";
+    std::string base;
     core::review::ReviewRequest request;
     const std::string trimmed = trim_ascii_copy(json_args);
     if (!trimmed.empty() && trimmed != "{}") {
@@ -69,6 +75,25 @@ std::string execute_review_tool(
         std::string_view requested;
         if (object["target"].get(requested) == simdjson::SUCCESS && !requested.empty()) {
             target = std::string(requested);
+        }
+        simdjson::dom::element base_value;
+        if (object["base"].get(base_value) == simdjson::SUCCESS && !base_value.is_null()) {
+            std::string_view written;
+            if (base_value.get(written) != simdjson::SUCCESS) {
+                return failed("review base must be a string naming a git ref");
+            }
+            base = trim_ascii_copy(written);
+            if (base.empty()) {
+                return failed("review base is empty; omit `base` to review uncommitted changes");
+            }
+            if (base.size() > kMaxReviewBaseBytes) {
+                return failed(std::format("review base must be at most {} bytes", kMaxReviewBaseBytes));
+            }
+            // Each names a different diff; picking one silently would review
+            // something the caller did not ask for.
+            if (!requested.empty()) {
+                return failed("pass either `target` (uncommitted work) or `base` (committed work), not both");
+            }
         }
         simdjson::dom::element paths_value;
         if (object["paths"].get(paths_value) == simdjson::SUCCESS && !paths_value.is_null()) {
@@ -109,8 +134,8 @@ std::string execute_review_tool(
     return core::review::render_review_json(core::review::review_workspace(
         agent.shared_from_this(),
         repository,
-        target,
-        {},
+        base.empty() ? target : std::string("commits"),
+        base,
         {},
         cancellation_requested,
         request));

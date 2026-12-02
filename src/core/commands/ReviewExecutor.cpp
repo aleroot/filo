@@ -1,6 +1,6 @@
 #include "ReviewExecutor.hpp"
 
-#include "../review/Engine.hpp"
+#include "../review/Fallback.hpp"
 #include "../review/Findings.hpp"
 #include "../review/Git.hpp"
 #include "../review/Prompt.hpp"
@@ -582,52 +582,77 @@ make_progress_renderer(const CommandContext& ctx, std::string hint) {
     };
 }
 
+// "file" or "N files", read after "the".
+[[nodiscard]] std::string files_phrase(std::size_t files) {
+    return files == 1 ? std::string("file") : std::format("{} files", files);
+}
+
+// Who reviewed, for the report's "Reviewed by" line: the configured reviewer,
+// and the conversation's model for whatever that reviewer could not take.
+[[nodiscard]] std::string reviewed_by(const core::review::ReviewRuns& runs) {
+    if (!runs.fallback.has_value()) return runs.reviewer;
+    if (!runs.primary.has_value()) {
+        return std::format("{} (the configured reviewer could not run)", runs.fallback_reviewer);
+    }
+    return std::format("{}; {} for the {} it could not review",
+                       runs.reviewer,
+                       runs.fallback_reviewer,
+                       files_phrase(static_cast<std::size_t>(runs.fallback->files_in_scope)));
+}
+
+[[nodiscard]] std::string fallback_notice(const core::review::FallbackNotice& notice) {
+    constexpr std::size_t kMaxReasonBytes = 300;
+    const std::string reason = core::review::clamp_text(trim_ascii_copy(notice.reason), kMaxReasonBytes);
+    const std::string what = notice.files == 0
+        ? std::string("Reviewing")
+        : std::format("Reviewing the {} it could not take", files_phrase(notice.files));
+    return std::format("\nℹ  {}. {} with {} instead.\n",
+                       reason.empty() ? std::string("The configured reviewer could not run") : reason,
+                       what,
+                       notice.fallback_reviewer);
+}
+
 void run_grouped_review(const CommandContext& ctx,
-                        core::review::CampaignInput input) {
+                        const core::review::CampaignInput& input,
+                        const std::filesystem::path& root) {
     const auto set_review_activity_fn = ctx.set_review_activity_fn;
+    const auto stop_activity = [&] {
+        if (set_review_activity_fn) set_review_activity_fn(false, "");
+    };
     const std::string hint = input.user_facing_hint;
     auto agent = ctx.agent;
-    auto reviewer = core::review::resolve_reviewer(*agent);
-    if (!reviewer) {
-        ctx.append_history_fn(std::format("\n✗  {}\n", reviewer.error()));
-        if (set_review_activity_fn) {
-            set_review_activity_fn(false, "");
-        }
-        return;
-    }
-    auto review_agent = core::review::make_review_agent(*agent, *reviewer);
-    if (!review_agent) {
-        ctx.append_history_fn("\n✗  Review requires an active provider.\n");
-        if (set_review_activity_fn) {
-            set_review_activity_fn(false, "");
-        }
-        return;
-    }
 
-    core::review::Engine engine({
-        .runner = std::make_unique<core::review::AgentTurnRunner>(
-            std::move(review_agent),
-            [agent] {
-                return agent && agent->is_stop_requested();
-            }),
-        .cancellation_requested = [agent] {
-            return agent && agent->is_stop_requested();
-        },
+    // The configured reviewer first; what it cannot review (signed out, out
+    // of quota, unreachable) goes to the conversation's own model, as for
+    // the review tool.
+    const auto runs = core::review::run_with_fallback(agent, root, input, {
         .on_progress = make_progress_renderer(ctx, hint),
+        .cancellation_requested = [agent] { return agent && agent->is_stop_requested(); },
+        .summarize = true,
+        .on_fallback = [&ctx](const core::review::FallbackNotice& notice) {
+            ctx.append_history_fn(fallback_notice(notice));
+        },
     });
+    if (!runs.primary.has_value() && !runs.fallback.has_value()) {
+        ctx.append_history_fn(std::format("\n✗  Review failed: {}\n", runs.error));
+        stop_activity();
+        return;
+    }
 
-    auto result = engine.run(input);
-    result.report.reviewer = reviewer->label;
+    auto report = core::review::merged_report(runs);
+    report.reviewer = reviewed_by(runs);
+    // The campaign that ran last speaks for the units nobody reviewed.
+    const std::string& last_error = runs.fallback.has_value() ? runs.fallback->error
+                                                              : runs.primary->error;
 
     const auto publish_report = [&](std::string_view trailer) {
-        auto rendered = render_review(result.report, trailer);
+        auto rendered = render_review(report, trailer);
         persist_review_summary(ctx, hint, rendered);
         ReviewOutput(ctx).publish(std::move(rendered));
     };
 
-    if (result.interrupted) {
-        const bool has_partial = result.report.groups_reviewed > 0
-            || !result.report.findings.empty();
+    if (runs.interrupted()) {
+        const bool has_partial = report.groups_reviewed > 0 || !report.findings.empty();
         if (has_partial) {
             publish_report(
                 "\n\nReview was interrupted. Findings above cover the units that finished.");
@@ -635,23 +660,23 @@ void run_grouped_review(const CommandContext& ctx,
             ctx.append_history_fn(
                 "\nℹ  Review was interrupted. Re-run /review and wait for it to complete.\n");
         }
-        if (set_review_activity_fn) {
-            set_review_activity_fn(false, "");
-        }
+        stop_activity();
         return;
     }
-    if (!result.error.empty()) {
-        ctx.append_history_fn(std::format("\n✗  Review failed: {}\n", result.error));
-        if (set_review_activity_fn) {
-            set_review_activity_fn(false, "");
+    if (report.groups_reviewed == 0 && !last_error.empty()) {
+        // With two campaigns the units can have failed for different reasons;
+        // each is worth seeing.
+        std::string failure = std::format("\n✗  Review failed: {}\n", last_error);
+        if (report.warnings.size() > 1) {
+            for (const auto& warning : report.warnings) failure += std::format("   - {}\n", warning);
         }
+        ctx.append_history_fn(failure);
+        stop_activity();
         return;
     }
 
     publish_report({});
-    if (set_review_activity_fn) {
-        set_review_activity_fn(false, "");
-    }
+    stop_activity();
 }
 
 } // namespace
@@ -805,7 +830,7 @@ void ReviewExecutor::execute(const CommandContext& ctx, std::string_view raw_arg
         workspace.primary(), workspace.additional());
     input.steering = core::review::load_review_steering_guidance(
         input.snapshot, steering_roots, session.steering_policy);
-    run_grouped_review(ctx, std::move(input));
+    run_grouped_review(ctx, input, workspace.primary());
 }
 
 } // namespace core::commands

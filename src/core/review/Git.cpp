@@ -372,4 +372,44 @@ std::expected<GitSnapshot, std::string> GitClient::collect_commit(std::string_vi
     return snapshot;
 }
 
+std::expected<CommittedRange, std::string>
+GitClient::resolve_committed_range(std::string_view base) const {
+    const std::string written = trim_ascii_copy(base);
+    if (written.empty()) return std::unexpected(std::string("review base is empty"));
+    // Quoting stops the shell, not git: a leading '-' would be read as an option.
+    if (written.starts_with('-')) {
+        return std::unexpected(std::format("review base '{}' is not a git ref", written));
+    }
+    const auto head = rev_parse("HEAD^{commit}");
+    if (!head.has_value()) {
+        return std::unexpected(std::string("the repository has no commits yet"));
+    }
+    if (!rev_parse(written + "^{commit}").has_value()) {
+        return std::unexpected(
+            std::format("review base '{}' is not a commit in this repository", written));
+    }
+    const auto from = merge_base_with_head(written);
+    if (!from.has_value()) {
+        return std::unexpected(
+            std::format("review base '{}' shares no history with HEAD", written));
+    }
+    CommittedRange range{.base = written, .from = *from, .to = *head};
+    if (const auto count = run_git_stdout(repository_, std::format(
+            "rev-list --count {}", shell_quote(std::format("{}..{}", range.from, range.to))))) {
+        std::stringstream(*count) >> range.commits;
+    }
+    return range;
+}
+
+std::expected<GitSnapshot, std::string> GitClient::collect_range(const CommittedRange& range) const {
+    const std::string revisions =
+        std::format("{} {}", shell_quote(range.from), shell_quote(range.to));
+    auto snapshot = collect_snapshot(
+        std::format("diff --stat {} --", revisions),
+        std::format("diff --patch --find-renames {} --", revisions),
+        false);
+    if (snapshot.has_value()) snapshot->status.clear();
+    return snapshot;
+}
+
 } // namespace core::review

@@ -43,6 +43,7 @@
 #include "McpServersPanel.hpp"
 #include "AgentsVisualizerPanel.hpp"
 #include "DocumentPane.hpp"
+#include "FaultBarrier.hpp"
 #include "TuiTheme.hpp"
 #include "core/session/SessionData.hpp"
 #include "core/session/ThreadCatalog.hpp"
@@ -11451,7 +11452,10 @@ RunResult run(RunOptions opts) {
     input_component->TakeFocus();
 
     // ── Renderer ─────────────────────────────────────────────────────────────
-    auto renderer = Renderer(main_container, [&]() {
+    // An exception from a frame or a key used to abort the process and lose
+    // the turn in flight; the barrier logs it and keeps the session running.
+    const FaultBarrier fault_barrier;
+    auto renderer = Renderer(main_container, fault_barrier.guard_render([&]() {
         composer_has_draft.store(!input_text.empty(), std::memory_order_relaxed);
         refresh_status_labels();
         auto command_snapshot = current_command_snapshot();
@@ -12455,7 +12459,7 @@ RunResult run(RunOptions opts) {
                 &agents_visualizer_popover_box);
         }
         return app_window;
-    });
+    }));
 
     std::jthread animation_thread([&](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
@@ -12493,7 +12497,7 @@ RunResult run(RunOptions opts) {
         }
     });
 
-    screen.Loop(renderer);
+    screen.Loop(fault_barrier.guard_events(renderer));
 
     // Force-dismiss any interactive blockers before the idle barriers, or a
     // waiting worker would block shutdown forever (permission slot queue,

@@ -88,6 +88,12 @@ struct ReviewResult {
     std::string                   fallback_reason;
     /// Changed files the call's `paths` left out of the review.
     std::int64_t                  files_outside_paths = 0;
+    /// For a review of committed work: the base it was asked for, and the
+    /// commits since their merge base (`from`..`to`, abbreviated SHAs).
+    std::string                   commits_base;
+    std::int64_t                  commits = 0;
+    std::string                   commits_from;
+    std::string                   commits_to;
     std::string                   error;
     bool                          empty = false;
     bool                          incomplete = false;

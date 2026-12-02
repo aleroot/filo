@@ -1323,8 +1323,22 @@ Element render_review_result(const ReviewResult& review) {
     if (!review.error.empty()) {
         rows.push_back(paragraph(review.error) | ftxui::color(ColorToolFail) | xflex);
     }
+    if (!review.commits_base.empty()) {
+        std::string scope = std::format(
+            "{} since {}",
+            count_label(static_cast<std::size_t>(review.commits), "commit", "commits"),
+            review.commits_base);
+        if (!review.commits_from.empty() && !review.commits_to.empty()) {
+            scope += std::format(" ({}..{})",
+                                 review.commits_from.substr(0, 7),
+                                 review.commits_to.substr(0, 7));
+        }
+        rows.push_back(placeholder_text(scope));
+    }
     if (review.empty) {
-        rows.push_back(placeholder_text("No changes to review."));
+        rows.push_back(placeholder_text(review.commits_base.empty()
+                                            ? "No changes to review."
+                                            : "No committed changes to review."));
     } else if (review.error.empty()
                && review.blocking.empty() && review.follow_ups.empty()) {
         rows.push_back(

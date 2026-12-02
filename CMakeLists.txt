@@ -248,6 +248,7 @@ set(FILO_CORE_SOURCES
     src/tui/HistoryComponent.cpp
     src/tui/TranscriptViewport.cpp
     src/tui/ElementLayout.cpp
+    src/tui/FaultBarrier.cpp
     src/tui/MarkdownRenderer.cpp
     src/tui/DocumentLink.cpp
     src/tui/DocumentView.cpp
@@ -623,6 +624,7 @@ set(FILO_CORE_SOURCES
     src/core/review/Annotations.cpp
     src/core/review/TurnRunners.cpp
     src/core/review/Engine.cpp
+    src/core/review/Fallback.cpp
     src/core/review/RunReview.cpp
     src/core/review/Scope.cpp
     src/core/review/Reviewer.cpp
@@ -967,6 +969,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_prompt_input.cpp
     tests/test_prompt_highlights.cpp
     tests/test_inline_commands.cpp
+    tests/test_prompt_cursor_sweep.cpp
+    tests/test_fault_barrier.cpp
     tests/test_http_response_lifecycle.cpp
     tests/test_stream_resilience.cpp
     tests/test_execution_journal.cpp
@@ -1268,6 +1272,8 @@ source_group(
         tests/test_prompt_input.cpp
         tests/test_prompt_highlights.cpp
         tests/test_inline_commands.cpp
+        tests/test_prompt_cursor_sweep.cpp
+        tests/test_fault_barrier.cpp
         tests/test_session.cpp
         tests/test_session_retention.cpp
         tests/test_thread_catalog.cpp

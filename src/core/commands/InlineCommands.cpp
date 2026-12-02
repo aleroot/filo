@@ -178,6 +178,8 @@ std::optional<ActiveInlineCommand> find_active_inline_command(std::string_view p
     if (core::context::is_inside_prompt_code(prompt, word_begin)) return std::nullopt;
 
     if (word_begin < prompt.size() && prompt[word_begin] == '/') {
+        // A cursor in front of the slash is not in the name yet.
+        if (cursor == word_begin) return std::nullopt;
         const std::string_view query = prompt.substr(word_begin, cursor - word_begin);
         const bool letters_only = std::ranges::all_of(query.substr(1), [](char ch) {
             return ascii::is_alpha(static_cast<unsigned char>(ch));

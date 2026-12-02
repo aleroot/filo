@@ -153,8 +153,10 @@ CampaignResult Engine::run(const CampaignInput& input) const {
     int plan_passes = 0;
     int files_reviewed = 0;
     // The summary turn runs on options_.runner; once that runner abandoned a
-    // turn it must not be given another.
+    // turn it must not be given another, and after a provider failure it
+    // would only repeat the error.
     std::atomic_bool main_runner_retired{false};
+    std::atomic_bool stopped_after_provider_failure{false};
 
     // Stop/Esc used to return an empty CampaignResult, throwing away every
     // group that had already finished. Seal whatever we have so the caller can
@@ -170,8 +172,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
 
         auto warnings = plan.warnings;
         for (const auto& failure : failed_groups) {
-            warnings.push_back(std::format(
-                "Could not review {}: {}", failure.label, failure.reason));
+            warnings.push_back(failure_warning(failure));
         }
 
         if (group_reports.empty()) {
@@ -193,8 +194,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         out.report = aggregate_reports(group_reports, plan.skipped_paths, warnings);
         out.report.plan_passes = plan_passes;
         if (!failed_groups.empty()) {
-            out.report.overall_explanation += std::format(
-                " {} file-group(s) could not be reviewed.", failed_groups.size());
+            out.report.overall_explanation += failed_groups_sentence(failed_groups.size());
         }
         if (interrupted
             && group_reports.size() + failed_groups.size() < plan.groups.size()) {
@@ -212,6 +212,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         if (!interrupted
             && options_.summarize
             && !main_runner_retired.load(std::memory_order_acquire)
+            && !stopped_after_provider_failure.load(std::memory_order_acquire)
             && campaign_needs_summary(out.report)
             && !cancelled(options_.cancellation_requested)) {
             Progress summarizing{.phase = ProgressPhase::Summarizing};
@@ -440,7 +441,6 @@ CampaignResult Engine::run(const CampaignInput& input) const {
 
     std::atomic_size_t next_group{0};
     std::atomic_bool stop_dispatching{false};
-    std::atomic_bool stopped_after_provider_failure{false};
     std::mutex fork_mutex;
     std::vector<std::jthread> workers;
     workers.reserve(runners.size());
