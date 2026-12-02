@@ -2,6 +2,7 @@
 
 #include "../LLMProvider.hpp"
 #include "../ProviderManager.hpp"
+#include "../routing/CacheAffinity.hpp"
 #include "../routing/ProviderHealth.hpp"
 #include "../routing/RouterEngine.hpp"
 
@@ -69,6 +70,9 @@ public:
 private:
     /// The provider and model that served the last request.
     [[nodiscard]] std::pair<std::shared_ptr<LLMProvider>, std::string> last_route() const;
+    /// Records @p route as @p conversation's cached route; state_mutex_ held.
+    void remember_route_unlocked(const std::string& conversation,
+                                 core::llm::routing::CacheAffinity route);
 
     core::llm::ProviderManager& provider_manager_;
     std::shared_ptr<core::llm::routing::RouterEngine> router_engine_;
@@ -89,6 +93,10 @@ private:
     PromptCacheProfile last_prompt_cache_profile_ = PromptCacheProfile::none();
     /// The provider that served the last request (with last_model_).
     std::shared_ptr<LLMProvider> last_provider_;
+    /// Per conversation (ChatRequest::conversation_scope, else session_id),
+    /// the route holding its prompt cache: routing prefers it so a turn never
+    /// changes provider mid-way and a warm cache is not thrown away.
+    std::unordered_map<std::string, core::llm::routing::CacheAffinity> cache_affinity_;
     bool isolate_target_requests_ = false;
     std::shared_ptr<LLMProvider> active_isolated_provider_;
 };

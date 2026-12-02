@@ -252,6 +252,10 @@ void RouterProvider::stream_response(
 
     const auto failover = router_engine_->failover_config();
     const auto wait_started_at = std::chrono::steady_clock::now();
+    const std::string conversation = !request.conversation_scope.empty()
+        ? request.conversation_scope
+        : request.session_id;
+    const auto request_started_at = std::chrono::system_clock::now();
 
     // Outer loop: one iteration per routing attempt.  With the wait-for-reset
     // failover policy enabled, an exhausted chain parks the turn until the
@@ -269,6 +273,21 @@ void RouterProvider::stream_response(
         auto single = router_engine_->route(route_context);
         callback(StreamChunk::make_error(std::format("\n[Router error: {}]", single.reason)));
         return;
+    }
+
+    for (auto& decision : chain) {
+        if (!decision.model.empty()) continue;
+        if (const auto it = provider_default_models_.find(decision.provider);
+            it != provider_default_models_.end()) {
+            decision.model = it->second;
+        }
+    }
+    if (!conversation.empty()) {
+        std::lock_guard lock(state_mutex_);
+        if (const auto it = cache_affinity_.find(conversation); it != cache_affinity_.end()) {
+            core::llm::routing::prefer_cached_route(
+                chain, it->second, request.transport_turn_id, request_started_at);
+        }
     }
 
     // Iterate through the chain.  For each candidate, attempt up to (retries+1) calls.
@@ -444,6 +463,15 @@ void RouterProvider::stream_response(
                             last_provider_ = tp;
                             last_should_estimate_cost_ = tp->should_estimate_cost();
                             last_prompt_cache_profile_ = tp->prompt_cache_profile(dec.model);
+                            if (!conversation.empty()) {
+                                remember_route_unlocked(conversation, core::llm::routing::CacheAffinity{
+                                    .provider = dec.provider,
+                                    .model = dec.model,
+                                    .turn = request.transport_turn_id,
+                                    .last_used = request_started_at,
+                                    .ttl = last_prompt_cache_profile_.ttl,
+                                });
+                            }
                             if (!guardrail_blocks.empty()) {
                                 last_guardrail_summary_ = join_limited(guardrail_blocks);
                                 last_route_summary_ = std::format(
@@ -665,6 +693,21 @@ std::pair<std::shared_ptr<LLMProvider>, std::string> RouterProvider::last_route(
     return {last_provider_, last_model_};
 }
 
+void RouterProvider::remember_route_unlocked(const std::string& conversation,
+                                             core::llm::routing::CacheAffinity route) {
+    // Delegated workers each bring a conversation of their own; forget the
+    // ones whose cache is long gone so the map stays small.
+    constexpr std::size_t kPruneAbove = 64;
+    if (cache_affinity_.size() >= kPruneAbove) {
+        const auto now = std::chrono::system_clock::now();
+        std::erase_if(cache_affinity_, [&](const auto& entry) {
+            return now - entry.second.last_used >= std::max(
+                entry.second.ttl, std::chrono::seconds{std::chrono::hours{1}});
+        });
+    }
+    cache_affinity_[conversation] = std::move(route);
+}
+
 int RouterProvider::max_context_size_for(std::string_view) const noexcept {
     const auto [provider, model] = last_route();
     return provider ? provider->max_context_size_for(model) : 0;
@@ -705,6 +748,10 @@ void RouterProvider::cancel() {
 }
 
 void RouterProvider::reset_conversation_state() {
+    {
+        std::lock_guard lock(state_mutex_);
+        cache_affinity_.clear();
+    }
     if (isolate_target_requests_) {
         std::shared_ptr<LLMProvider> active_provider;
         {

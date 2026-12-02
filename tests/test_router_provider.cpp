@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/llm/providers/RouterProvider.hpp"
+#include "core/llm/routing/CacheAffinity.hpp"
 #include "core/llm/routing/PolicyLoader.hpp"
 #include "core/llm/routing/RouterEngine.hpp"
 #include "core/llm/ProviderManager.hpp"
@@ -79,6 +80,12 @@ public:
     }
 
     [[nodiscard]] bool should_estimate_cost() const override { return should_estimate_cost_; }
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(std::string_view) const noexcept override {
+        return cache_ttl.count() > 0 ? PromptCacheProfile::documented(cache_ttl, true)
+                                     : PromptCacheProfile::none();
+    }
+    /// Lifetime of the billed cache this provider reports; zero = none.
+    std::chrono::seconds cache_ttl{0};
     [[nodiscard]] ProviderCapabilities capabilities() const override {
         return ProviderCapabilities{.supports_tool_calls = true, .is_local = is_local_};
     }
@@ -910,4 +917,138 @@ TEST_CASE("RouterProvider: cancel aborts a wait-for-reset park",
     CHECK_FALSE(saw_error);                                 // cancelled, not failed
     CHECK(elapsed < 5s);
     REQUIRE(primary->call_count() == 1);
+}
+
+// ─── Prompt-cache affinity ───────────────────────────────────────────────────
+
+TEST_CASE("Cached route ordering keeps a turn on one provider and a warm cache in use",
+          "[router_provider][prompt-cache]") {
+    using core::llm::routing::CacheAffinity;
+    using core::llm::routing::prefer_cached_route;
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::system_clock::now();
+    const auto chain = [] {
+        return std::vector<RouteDecision>{
+            {.provider = "fast", .model = "f", .retries = 2},
+            {.provider = "deep", .model = "d"},
+        };
+    };
+    const auto order = [](const std::vector<RouteDecision>& routes) {
+        std::string out;
+        for (const auto& route : routes) out += route.provider + " ";
+        return out;
+    };
+
+    SECTION("a warm cache listed by the rule goes first in a later turn") {
+        auto routes = chain();
+        prefer_cached_route(routes, {.provider = "deep", .model = "d", .turn = "t1",
+                                     .last_used = now - 2min, .ttl = 5min}, "t2", now);
+        CHECK(order(routes) == "deep fast ");
+    }
+    SECTION("an expired cache leaves a later turn to the rule") {
+        auto routes = chain();
+        prefer_cached_route(routes, {.provider = "deep", .model = "d", .turn = "t1",
+                                     .last_used = now - 6min, .ttl = 5min}, "t2", now);
+        CHECK(order(routes) == "fast deep ");
+    }
+    SECTION("a rule that no longer lists the warm route wins in a later turn") {
+        auto routes = chain();
+        prefer_cached_route(routes, {.provider = "other", .model = "o", .turn = "t1",
+                                     .last_used = now - 1min, .ttl = 5min}, "t2", now);
+        CHECK(order(routes) == "fast deep ");
+    }
+    SECTION("the same model on another provider is another cache") {
+        auto routes = chain();
+        prefer_cached_route(routes, {.provider = "deep", .model = "f", .turn = "t1",
+                                     .last_used = now - 1min, .ttl = 5min}, "t2", now);
+        CHECK(order(routes) == "fast deep ");
+    }
+    SECTION("within a turn the route is pinned even when the rule dropped it") {
+        auto routes = chain();
+        prefer_cached_route(routes, {.provider = "other", .model = "o", .turn = "t1",
+                                     .last_used = now - 1h, .ttl = 0s}, "t1", now);
+        CHECK(order(routes) == "other fast deep ");
+        CHECK(routes.front().model == "o");
+        CHECK(routes.front().retries == 2);  // a transient error is retried, not switched
+    }
+    SECTION("no turn id never counts as the same turn") {
+        auto routes = chain();
+        prefer_cached_route(routes, {.provider = "other", .model = "o",
+                                     .last_used = now, .ttl = 0s}, "", now);
+        CHECK(order(routes) == "fast deep ");
+    }
+}
+
+TEST_CASE("RouterProvider: a turn stays on its provider when tool results change the matched rule",
+          "[router_provider][prompt-cache]") {
+    auto chat = std::make_shared<MockProvider>(0, true, "chat");
+    auto tools = std::make_shared<MockProvider>(0, true, "tools");
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "strategy": "fallback",
+            "defaults": [{ "provider": "rp_aff_chat", "model": "c" }],
+            "rules": [{ "name": "tool-heavy", "priority": 10, "strategy": "fallback",
+                "when": { "needs_tool_history": true },
+                "candidates": [{ "provider": "rp_aff_tools", "model": "t" }] }]
+        }}
+    })", {{"rp_aff_chat", chat}, {"rp_aff_tools", tools}});
+    auto router = f.make_router();
+
+    const auto send = [&](std::string turn, bool with_tool_result) {
+        ChatRequest request;
+        request.conversation_scope = "conversation";
+        request.transport_turn_id = std::move(turn);
+        request.messages.push_back({.role = "user", .content = "do it"});
+        if (with_tool_result) {
+            request.messages.push_back({.role = "assistant", .tool_calls = {
+                {.index = 0, .id = "c1", .function = {.name = "read", .arguments = "{}"}}}});
+            request.messages.push_back({.role = "tool", .content = "{}", .tool_call_id = "c1"});
+        }
+        std::string text;
+        router.stream_response(request, [&](const StreamChunk& chunk) { text += chunk.content; });
+        return text;
+    };
+
+    // The first step matches no rule; its tool step would match tool-heavy.
+    CHECK(send("turn-1", false) == "chat");
+    CHECK(send("turn-1", true) == "chat");
+    CHECK(tools->call_count() == 0);
+    // A new turn with no warm cache to protect follows the rule again.
+    CHECK(send("turn-2", true) == "tools");
+
+    SECTION("a warm cache keeps the next turn where it is when the rule allows it") {
+        // Same policy, but the chat provider bills a cache and is listed as a
+        // tool-heavy fallback.
+        auto cached = std::make_shared<MockProvider>(0, true, "cached");
+        cached->cache_ttl = std::chrono::minutes{5};
+        auto other = std::make_shared<MockProvider>(0, true, "other");
+        RouterFixture g(R"({
+            "enabled": true, "default_policy": "p",
+            "policies": { "p": { "strategy": "fallback",
+                "defaults": [{ "provider": "rp_aff_cached", "model": "c" }],
+                "rules": [{ "name": "tool-heavy", "priority": 10, "strategy": "fallback",
+                    "when": { "needs_tool_history": true },
+                    "candidates": [{ "provider": "rp_aff_other", "model": "o" },
+                                   { "provider": "rp_aff_cached", "model": "c" }] }]
+            }}
+        })", {{"rp_aff_cached", cached}, {"rp_aff_other", other}});
+        auto warm_router = g.make_router();
+        ChatRequest first;
+        first.conversation_scope = "warm";
+        first.transport_turn_id = "a";
+        first.messages.push_back({.role = "user", .content = "start"});
+        warm_router.stream_response(first, [](const StreamChunk&) {});
+        auto next = first;
+        next.transport_turn_id = "b";
+        next.messages.push_back({.role = "tool", .content = "{}", .tool_call_id = "x"});
+        std::string text;
+        warm_router.stream_response(next, [&](const StreamChunk& chunk) { text += chunk.content; });
+        CHECK(text == "cached");
+        CHECK(other->call_count() == 0);
+        // Clearing the conversation releases it.
+        warm_router.reset_conversation_state();
+        text.clear();
+        warm_router.stream_response(next, [&](const StreamChunk& chunk) { text += chunk.content; });
+        CHECK(text == "other");
+    }
 }
