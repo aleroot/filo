@@ -28,6 +28,7 @@ PromptCacheAssessment PromptCacheGuard::assess(
     std::chrono::system_clock::time_point now) noexcept {
     PromptCacheAssessment assessment{
         .context_tokens = state.context_tokens,
+        .conversation_turns = state.conversation_turns,
         .profile = state.profile,
     };
     if (!state.profile.remote() || !state.last_exchange_at.has_value()) {

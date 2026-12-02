@@ -198,15 +198,16 @@ struct PromptCacheWatch::Shared final : std::enable_shared_from_this<Shared> {
     [[nodiscard]] std::optional<prompt_cache::AutoRenewal> claim_auto_renewal(
         const std::string& session_id,
         const core::agent::PromptCacheGuard& policy,
-        const core::llm::PromptCacheProfile& profile) {
+        const core::agent::PromptCacheAssessment& assessment) {
         std::lock_guard lock(mutex);
         const auto it = auto_renewals.find(session_id);
         const int done = it == auto_renewals.end() ? 0 : it->second;
-        if (!alive || !policy.should_keep_warm(profile, done)) return std::nullopt;
+        if (!alive || !policy.should_keep_warm(assessment, done)) return std::nullopt;
         auto_renewals[session_id] = done + 1;
         return prompt_cache::AutoRenewal{
             .number = done + 1,
-            .budget = core::agent::PromptCacheGuard::keep_warm_budget(profile),
+            .budget = core::agent::PromptCacheGuard::keep_warm_budget(
+                assessment.profile, assessment.conversation_turns),
         };
     }
 
@@ -227,7 +228,7 @@ struct PromptCacheWatch::Shared final : std::enable_shared_from_this<Shared> {
         const auto session_id = runtime->session_id();
         // A renewal touches neither the keyboard nor the conversation, so it
         // need not wait for the composer.
-        if (const auto renewal = claim_auto_renewal(session_id, due->policy, due->assessment.profile)) {
+        if (const auto renewal = claim_auto_renewal(session_id, due->policy, due->assessment)) {
             keep_warm(runtime, due->assessment.profile, renewal);
             return;
         }

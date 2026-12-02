@@ -8,8 +8,9 @@
 //   * shortly before an idle heavy cache expires — "Keep warm / Compact now /
 //     Let it expire". An unanswered notice is withdrawn at expiry and replaced
 //     by a one-line note in the transcript. With `prompt_cache_keep_warm`
-//     set to auto the cache is renewed instead, without asking, until the
-//     renewals would cost more than the cold write they avoid. Set to
+//     set to auto the cache is renewed instead, without asking, as many times
+//     as the conversation's depth makes a return likely enough to pay for
+//     (PromptCacheGuard::keep_warm_budget), then asked as usual. Set to
 //     compact, a summary is written from the warm cache instead, and the
 //     next prompt uses it only if it comes after the cache expired; the
 //     question is asked as usual when no summary could be written.

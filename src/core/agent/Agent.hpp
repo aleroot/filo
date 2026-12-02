@@ -861,15 +861,25 @@ private:
     /// Rarely changing conversation state (the compaction summary): part of
     /// the prompt prefix every wire can cache.
     [[nodiscard]] std::string build_session_state_prompt() const;
-    /// Live task state (goal, DAG, todos): the prompt's dynamic tail, which
-    /// protocols can move behind the conversation when their wire permits it.
+    /// Live task state (goal, DAG, todos), rendered for the prompt.
     [[nodiscard]] std::string build_task_state_prompt() const;
+    /// The task state the conversation's prompt carries: the live state when
+    /// its first request is built, then frozen until the conversation is
+    /// replaced, compacted or rewound. The prompt is cached ahead of the whole
+    /// conversation, so re-rendering it on every change would re-write the
+    /// entire conversation to the provider's cache; later changes arrive as
+    /// [Task State Update] messages instead.
+    [[nodiscard]] const std::string& prompt_task_state_unlocked();
     void append_project_facts_update_unlocked(
         std::optional<core::context::ProjectFactsSnapshot> current);
     /// Tells the model, in a [Session Update] message, how the session
     /// settings differ from the ones it was last told about. Nothing before
     /// the conversation's first request: its system prompt tells it.
     void append_session_update_unlocked();
+    /// Tells the model, in a [Task State Update] message, the task state that
+    /// replaced the one it was last told about. Nothing before the
+    /// conversation's first request: its system prompt tells it.
+    void append_task_state_update_unlocked();
     [[nodiscard]] SessionSettings session_settings_unlocked() const;
     /// What the model was told about the repository and the session belongs
     /// to the conversation that told it; a replaced one is told afresh.
@@ -1012,6 +1022,11 @@ private:
     /// messages. Unset until that request, and again once the conversation is
     /// replaced, compacted or rewound, when the next frozen prompt tells it.
     std::optional<SessionSettings> announced_settings_;
+    /// prompt_task_state_unlocked's frozen state; unset like announced_settings_.
+    std::optional<std::string> prompt_task_state_;
+    /// The task state the model was last told about, by the prompt or by the
+    /// latest [Task State Update].
+    std::string announced_task_state_;
     /// The session settings stable_prompt_plan_ describes.
     SessionSettings prompt_settings_;
     core::context::PromptPlan stable_prompt_plan_;

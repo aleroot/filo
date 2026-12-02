@@ -1145,14 +1145,27 @@ cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) cons
     return headers;
 }
 
-PromptCacheProfile ClaudeProtocol::prompt_cache_profile(std::string_view) const noexcept {
+PromptCacheProfile ClaudeProtocol::prompt_cache_profile(std::string_view model) const noexcept {
     using namespace std::chrono_literals;
-    // Anthropic prices a cache read at 0.1x input and a write at 1.25x (5 min)
-    // or 2x (1 h).
     const bool extended = cache_ttl_.conversation == PromptCacheTtl::Extended;
+    // The model card's prices when it has them (Claude 5.5 models read at
+    // 0.05x), else Anthropic's long-standing 0.1x read and 1.25x 5-minute
+    // write. A 1-hour write costs 2x input on every model.
+    double read = 0.10;
+    double write = 1.25;
+    if (const auto info = ModelRegistry::instance().lookup(model);
+        info && info->pricing.input_per_mtok > 0) {
+        const auto& pricing = info->pricing;
+        if (pricing.has_cached_pricing()) read = pricing.cached_input_per_mtok / pricing.input_per_mtok;
+        if (pricing.has_prompt_caching()) write = pricing.prompt_caching_write_per_mtok / pricing.input_per_mtok;
+    }
+    if (extended) write = 2.0;
+    const auto percent = [](double ratio) {
+        return static_cast<std::uint16_t>(std::lround(ratio * 100.0));
+    };
     return PromptCacheProfile::documented(extended ? std::chrono::seconds{1h} : std::chrono::seconds{5min},
                                           /*replay_renews=*/true)
-        .with_costs(/*read_percent=*/10, /*write_percent=*/extended ? 200 : 125);
+        .with_costs(percent(read), percent(write));
 }
 
 std::unique_ptr<ApiProtocolBase> ClaudeProtocol::clone() const {

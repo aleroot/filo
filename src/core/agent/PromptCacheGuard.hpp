@@ -18,7 +18,7 @@ namespace core::agent {
 enum class PromptCacheKeepWarm : std::uint8_t {
     /// Ask: keep warm, compact now, or let it expire.
     Ask,
-    /// Renew it without asking while that is cheaper than letting it go cold
+    /// Renew it without asking while a return is likely enough to pay for it
     /// (PromptCacheGuard::keep_warm_budget), then ask as usual.
     Auto,
     /// Write a compaction summary from the warm cache without asking, and use
@@ -90,6 +90,8 @@ struct PromptCacheState {
     std::optional<std::chrono::system_clock::time_point> last_exchange_at;
     /// Tokens the next request re-reads.
     std::int64_t context_tokens = 0;
+    /// User prompts in the conversation the cache holds.
+    int conversation_turns = 0;
     core::llm::PromptCacheProfile profile;
 };
 
@@ -106,6 +108,7 @@ struct PromptCacheAssessment {
     /// Time left before expiry; zero once expired.
     std::chrono::seconds remaining{0};
     std::int64_t context_tokens = 0;
+    int conversation_turns = 0;
     core::llm::PromptCacheProfile profile;
 
     [[nodiscard]] constexpr bool expired() const noexcept {
@@ -159,7 +162,7 @@ public:
     /// saving is (write - read) and each replay costs one read: 11 replays on
     /// a 5-minute Anthropic cache (1.25x vs 0.1x), 19 on a 1-hour one. Zero
     /// where keeping warm is impossible or the prices are unknown.
-    [[nodiscard]] static constexpr int keep_warm_budget(
+    [[nodiscard]] static constexpr int break_even_replays(
         const core::llm::PromptCacheProfile& profile) noexcept {
         const int read = profile.read_cost_percent;
         const int write = profile.write_cost_percent;
@@ -167,12 +170,33 @@ public:
         return (write - read) / read;
     }
 
+    /// How many replays in a row are worth sending for a conversation of
+    /// @p conversation_turns user prompts. Break-even only bounds the loss if
+    /// the user never returns; a replay pays off when the user returns within
+    /// the lifetime it buys, and that grows less likely with every one. On
+    /// Filo's own recorded sessions (715 idle spells, 2026-11/12) the chance
+    /// of returning in each further 4-minute window fell below the 5-minute
+    /// break-even (~4%) after 2 windows up to 6 prompts deep, after 3 up to
+    /// 10, and stayed above it longer only in deeper conversations; per hour,
+    /// shallow conversations (up to 3 prompts) never cleared the 1-hour
+    /// break-even (~2.6%), deeper ones cleared it once, the deepest twice.
+    [[nodiscard]] static constexpr int keep_warm_budget(
+        const core::llm::PromptCacheProfile& profile, int conversation_turns) noexcept {
+        const bool hourly = profile.ttl >= std::chrono::hours{1};
+        int worth = 0;
+        if (conversation_turns <= 3) worth = hourly ? 0 : 2;
+        else if (conversation_turns <= 6) worth = hourly ? 1 : 2;
+        else if (conversation_turns <= 10) worth = hourly ? 1 : 3;
+        else worth = hourly ? 2 : 5;
+        return std::min(worth, break_even_replays(profile));
+    }
+
     /// True when the cache should be renewed without asking, @p replays
     /// automatic renewals having already run since the user last sent.
     [[nodiscard]] constexpr bool should_keep_warm(
-        const core::llm::PromptCacheProfile& profile, int replays) const noexcept {
+        const PromptCacheAssessment& assessment, int replays) const noexcept {
         return settings_.keep_warm == PromptCacheKeepWarm::Auto
-            && replays < keep_warm_budget(profile);
+            && replays < keep_warm_budget(assessment.profile, assessment.conversation_turns);
     }
 
     /// True when an idle heavy cache should be summarised at its notice rather

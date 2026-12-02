@@ -2618,22 +2618,42 @@ TEST_CASE("Agent keeps live task state out of the cached prompt prefix",
     send_and_wait(agent, "QUESTION_ALPHA");
     graph_state = "GRAPH_V2";
     send_and_wait(agent, "QUESTION_BETA");
+    send_and_wait(agent, "QUESTION_GAMMA");
 
     const auto requests = provider->requests_snapshot();
-    REQUIRE(requests.size() == 2);
+    REQUIRE(requests.size() == 3);
     const auto& first_plan = requests[0].prompt_plan;
     const auto& second_plan = requests[1].prompt_plan;
 
-    // The live task state is the plan's Dynamic tail ...
+    // The task state is the plan's Dynamic tail, frozen for the conversation:
+    // Anthropic and Codex wires place the whole system prompt ahead of the
+    // conversation, so a churning tail would re-write the entire conversation
+    // to the provider's cache at every change.
     CHECK_THAT(first_plan.render_from(core::context::PromptStability::Dynamic),
                Catch::Matchers::ContainsSubstring("GRAPH_V1"));
-    CHECK_THAT(second_plan.render_from(core::context::PromptStability::Dynamic),
-               Catch::Matchers::ContainsSubstring("GRAPH_V2"));
-    // ... and the prefix above it is byte-identical while that tail churns.
-    CHECK(first_plan.render_through(core::context::PromptStability::Session)
-          == second_plan.render_through(core::context::PromptStability::Session));
+    CHECK(first_plan.render() == second_plan.render());
+    CHECK(first_plan.render() == requests[2].prompt_plan.render());
     CHECK(first_plan.render_through(core::context::PromptStability::Session)
               .find("GRAPH_") == std::string::npos);
+
+    // The change reaches the model once, as an update ahead of the prompt it
+    // applies to, and an unchanged state is not repeated.
+    const auto updates = [](const core::llm::ChatRequest& request) {
+        std::vector<std::size_t> found;
+        for (std::size_t i = 0; i < request.messages.size(); ++i) {
+            if (request.messages[i].content.starts_with("[Task State Update]")) found.push_back(i);
+        }
+        return found;
+    };
+    CHECK(updates(requests[0]).empty());
+    const auto second_updates = updates(requests[1]);
+    REQUIRE(second_updates.size() == 1);
+    const auto& update = requests[1].messages[second_updates.front()];
+    CHECK(update.synthetic);
+    CHECK_THAT(update.content, Catch::Matchers::ContainsSubstring("GRAPH_V2"));
+    CHECK(requests[1].messages.back().content.contains("QUESTION_BETA"));
+    CHECK(second_updates.front() < requests[1].messages.size() - 1);
+    CHECK(updates(requests[2]) == second_updates);
 
     // The system message keeps the full render for legacy consumers; the wire
     // layout is the serializer's job.
@@ -4066,6 +4086,47 @@ TEST_CASE("Recalled memories are ranked against the prompt that opened the conve
     REQUIRE(later_editor != std::string::npos);
     REQUIRE(later_revert != std::string::npos);
     CHECK(later_editor < later_revert);
+}
+
+TEST_CASE("A memory the agent saves leaves the cached prompt prefix untouched",
+          "[agent][memory][prompt][cache][regression]") {
+    TempDir temp(std::filesystem::temp_directory_path() /
+        std::format("filo_memory_prefix_{}", std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedCurrentPath cwd(temp.path());
+    const auto context = test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+        .primary = temp.path(), .enforce = true, .version = 1});
+    core::memory::MemoryStore store{temp.path() / "memory.json"};
+    REQUIRE(store.for_context(context).remember("An earlier durable fact.").ok);
+
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<core::tools::MemoryTool>(store));
+    // The second request saves "A concise durable fact"; the third answers.
+    auto provider = std::make_shared<MemoryFailureProvider>(/*correct=*/true);
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, context,
+        core::agent::ToolResultStore::default_root(),
+        std::shared_ptr<core::power::SleepInhibitor>{},
+        std::shared_ptr<core::session::SessionStatsRegistry>{},
+        nullptr,
+        std::make_shared<core::memory::MemorySystem>(
+            store, std::make_shared<core::memory::NullToolRecoveryMemory>()));
+    agent->set_permission_fn([](std::string_view, std::string_view) { return true; });
+
+    send_and_wait(agent, "Remember the fact, then answer.");
+    send_and_wait(agent, "Answer the next question.");
+
+    REQUIRE(provider->requests_.size() == 4);
+    REQUIRE(std::ranges::any_of(agent->get_history(), [](const auto& message) {
+        return message.role == "tool" && message.name == core::tools::names::kMemory
+            && message.content.contains("\"ok\":true");
+    }));
+    const auto first = provider->requests_.front().prompt_plan.render();
+    const auto next_turn = provider->requests_.back().prompt_plan.render();
+    REQUIRE_THAT(first, Catch::Matchers::ContainsSubstring("An earlier durable fact."));
+    // A rebuilt memory block would re-write the whole conversation to the
+    // provider's cache; the saved fact is already in the conversation.
+    CHECK(next_turn == first);
+    CHECK(next_turn.find("A concise durable fact") == std::string::npos);
 }
 
 TEST_CASE("Agent chains a truncated-turn continuation only after the provider stream unwinds",

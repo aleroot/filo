@@ -169,21 +169,51 @@ TEST_CASE("Automatic keep-warm stops where a cold write would have been cheaper"
     using core::agent::PromptCacheKeepWarm;
     const auto claude = PromptCacheProfile::documented(5min, true).with_costs(10, 125);
     const auto claude_1h = PromptCacheProfile::documented(1h, true).with_costs(10, 200);
-    CHECK(PromptCacheGuard::keep_warm_budget(claude) == 11);
-    CHECK(PromptCacheGuard::keep_warm_budget(claude_1h) == 19);
+    CHECK(PromptCacheGuard::break_even_replays(claude) == 11);
+    CHECK(PromptCacheGuard::break_even_replays(claude_1h) == 19);
     // No replay, or no prices to weigh it against: never automatic.
-    CHECK(PromptCacheGuard::keep_warm_budget(PromptCacheProfile::documented(5min, true)) == 0);
-    CHECK(PromptCacheGuard::keep_warm_budget(
+    CHECK(PromptCacheGuard::break_even_replays(PromptCacheProfile::documented(5min, true)) == 0);
+    CHECK(PromptCacheGuard::break_even_replays(
               PromptCacheProfile::documented(5min, false).with_costs(10, 125)) == 0);
-    CHECK(PromptCacheGuard::keep_warm_budget(
+    CHECK(PromptCacheGuard::break_even_replays(
               PromptCacheProfile::estimated(core::llm::kEstimatedPromptCacheTtl)) == 0);
+    CHECK(PromptCacheGuard::keep_warm_budget(PromptCacheProfile::documented(5min, true), 50) == 0);
+    // A replay that costs almost as much as the write is capped by break-even
+    // whatever the depth.
+    CHECK(PromptCacheGuard::keep_warm_budget(
+              PromptCacheProfile::documented(5min, true).with_costs(50, 125), 50) == 1);
 
+    const auto assessed = [](const PromptCacheProfile& profile, int turns) {
+        return core::agent::PromptCacheAssessment{.conversation_turns = turns, .profile = profile};
+    };
     const PromptCacheGuard ask{PromptCacheGuardSettings{}};
     const PromptCacheGuard automatic{PromptCacheGuardSettings{.keep_warm = PromptCacheKeepWarm::Auto}};
-    CHECK_FALSE(ask.should_keep_warm(claude, 0));
-    CHECK(automatic.should_keep_warm(claude, 0));
-    CHECK(automatic.should_keep_warm(claude, 10));
-    CHECK_FALSE(automatic.should_keep_warm(claude, 11));
+    CHECK_FALSE(ask.should_keep_warm(assessed(claude, 20), 0));
+    CHECK(automatic.should_keep_warm(assessed(claude, 20), 0));
+    CHECK(automatic.should_keep_warm(assessed(claude, 20), 4));
+    CHECK_FALSE(automatic.should_keep_warm(assessed(claude, 20), 5));
+}
+
+TEST_CASE("Automatic keep-warm sends fewer replays the less likely a return is",
+          "[prompt-cache][guard]") {
+    // Claude 5.5 prices: break-even would allow 24 five-minute replays and 39
+    // hourly ones; how deep the conversation is decides instead.
+    const auto five_minutes = PromptCacheProfile::documented(5min, true).with_costs(5, 125);
+    const auto one_hour = PromptCacheProfile::documented(1h, true).with_costs(5, 200);
+    REQUIRE(PromptCacheGuard::break_even_replays(five_minutes) == 24);
+    REQUIRE(PromptCacheGuard::break_even_replays(one_hour) == 39);
+
+    CHECK(PromptCacheGuard::keep_warm_budget(five_minutes, 1) == 2);
+    CHECK(PromptCacheGuard::keep_warm_budget(five_minutes, 6) == 2);
+    CHECK(PromptCacheGuard::keep_warm_budget(five_minutes, 7) == 3);
+    CHECK(PromptCacheGuard::keep_warm_budget(five_minutes, 10) == 3);
+    CHECK(PromptCacheGuard::keep_warm_budget(five_minutes, 11) == 5);
+    CHECK(PromptCacheGuard::keep_warm_budget(five_minutes, 300) == 5);
+
+    CHECK(PromptCacheGuard::keep_warm_budget(one_hour, 3) == 0);
+    CHECK(PromptCacheGuard::keep_warm_budget(one_hour, 4) == 1);
+    CHECK(PromptCacheGuard::keep_warm_budget(one_hour, 10) == 1);
+    CHECK(PromptCacheGuard::keep_warm_budget(one_hour, 11) == 2);
 }
 
 TEST_CASE("Prompt cache guard settings come from the configuration", "[prompt-cache][config]") {
@@ -277,6 +307,15 @@ TEST_CASE("Each protocol reports the cache it asks for", "[prompt-cache][protoco
         .conversation = PromptCacheTtl::Extended, .auxiliary = PromptCacheTtl::Standard};
     CHECK(ClaudeProtocol{{}, kAnthropicDefaultMaxTokens, subscription}
               .prompt_cache_profile("claude-sonnet-4-6") == claude_1h);
+
+    // Prices come from the model card: the 5.5 generation reads its cache at
+    // 0.05x input. A model Filo has no card for keeps Anthropic's 0.1x/1.25x.
+    CHECK(ClaudeProtocol{}.prompt_cache_profile("claude-opus-5-5")
+          == PromptCacheProfile::documented(5min, true).with_costs(5, 125));
+    CHECK(ClaudeProtocol{{}, kAnthropicDefaultMaxTokens, extended}.prompt_cache_profile("claude-opus-5-5")
+          == PromptCacheProfile::documented(1h, true).with_costs(5, 200));
+    CHECK(ClaudeProtocol{}.prompt_cache_profile("claude-unknown-9")
+          == PromptCacheProfile::documented(5min, true).with_costs(10, 125));
 
     // OpenAI documents no fixed lifetime, and a Responses replay would chain
     // the conversation onto itself through previous_response_id: estimated,
@@ -488,8 +527,10 @@ TEST_CASE("Kimi renewals protect an existing five-minute prefix after requesting
     CHECK(guard.should_confirm_send(PromptCacheGuard::assess(state, kT0 + 6min)));
     // A prefix locked to the cheaper write tier cannot justify the 1h tier's
     // larger automatic replay budget.
-    CHECK(PromptCacheGuard::keep_warm_budget(profile) == 9);
-    CHECK_FALSE(guard.should_keep_warm(profile, 9));
+    CHECK(PromptCacheGuard::break_even_replays(profile) == 9);
+    const core::agent::PromptCacheAssessment deep{.conversation_turns = 300, .profile = profile};
+    CHECK(guard.should_keep_warm(deep, 4));
+    CHECK_FALSE(guard.should_keep_warm(deep, 5));
 }
 
 // ── Agent bookkeeping ───────────────────────────────────────────────────────
@@ -508,6 +549,15 @@ TEST_CASE("Agent records when the conversation last used the provider cache",
     CHECK(*state.last_exchange_at <= Clock::now());
     CHECK(state.profile == PromptCacheProfile::documented(5min, true));
     CHECK(state.context_tokens >= 2'000);
+    CHECK(state.conversation_turns == 1);
+    // A changed plan reaches the next turn as a synthetic user message.
+    REQUIRE(agent->add_todo("Check the cache").has_value());
+    test_support::send_prompt_and_wait(agent, "and again");
+    REQUIRE(std::ranges::any_of(agent->get_history(), [](const core::llm::Message& message) {
+        return message.role == "user" && message.synthetic;
+    }));
+    // Only the user's own prompts count, not the context Filo adds.
+    CHECK(agent->prompt_cache_state().conversation_turns == 2);
 
     SECTION("a provider switch leaves the old cache's age behind") {
         agent->set_provider(std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true)));
@@ -846,7 +896,9 @@ TEST_CASE("Compact-while-idle needs a replayable cache", "[prompt-cache][guard][
     CHECK_FALSE(compact.should_compact_idle(PromptCacheProfile::documented(1h, false)));
     CHECK_FALSE(compact.should_compact_idle(PromptCacheProfile::estimated(5min)));
     // Compacting is not renewing: no automatic renewal budget applies.
-    CHECK_FALSE(compact.should_keep_warm(PromptCacheProfile::documented(5min, true).with_costs(10, 125), 0));
+    CHECK_FALSE(compact.should_keep_warm(core::agent::PromptCacheAssessment{
+        .conversation_turns = 20,
+        .profile = PromptCacheProfile::documented(5min, true).with_costs(10, 125)}, 0));
     CHECK_FALSE(PromptCacheGuard{PromptCacheGuardSettings{}}.should_compact_idle(
         PromptCacheProfile::documented(1h, true)));
 

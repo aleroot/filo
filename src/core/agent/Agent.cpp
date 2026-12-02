@@ -22,7 +22,6 @@
 #include "../scm/EphemeralWorktree.hpp"
 #include "../session/SessionStats.hpp"
 #include "../session/SessionStore.hpp"
-#include "../tools/MemoryTool.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../tools/AsyncUserMessages.hpp"
 #include "../tools/ReviewTool.hpp"
@@ -1164,6 +1163,8 @@ void Agent::append_session_update_unlocked() {
 void Agent::forget_announced_context_unlocked() noexcept {
     project_facts_snapshot_.reset();
     announced_settings_.reset();
+    prompt_task_state_.reset();
+    announced_task_state_.clear();
 }
 
 Agent::StepScope Agent::step_scope_unlocked() {
@@ -1265,17 +1266,14 @@ void Agent::run_memory_review_async(std::function<void(std::string)> status_call
     if (provider_) {
         input.rate_limit = provider_->get_last_rate_limit_info();
     }
-    auto weak_self = weak_from_this();
+    // What the review stores comes from this conversation, so the cached
+    // prompt prefix is left alone: rebuilding it would re-write the whole
+    // conversation to the provider's cache at the next turn. The next
+    // conversation picks the new memories up.
     memory_system_->background().review_async(
         std::move(input),
-        [weak_self, status_callback = std::move(status_callback)](
+        [status_callback = std::move(status_callback)](
             core::memory::MemoryReviewResult result) {
-            if ((result.memories_stored > 0 || result.memories_cleaned > 0)
-                && !weak_self.expired()) {
-                if (auto self = weak_self.lock()) {
-                    self->refresh_system_prompt();
-                }
-            }
             if (status_callback && !result.message.empty()) {
                 status_callback(std::move(result.message));
             }
@@ -1299,17 +1297,11 @@ void Agent::run_memory_background_review(
         };
     }();
     input.rate_limit = std::move(rate_limit);
-    auto weak_self = weak_from_this();
+    // Leaves the cached prompt prefix alone, like run_memory_review_async.
     memory_system_->background().review_async(
         std::move(input),
-        [weak_self, status_log_callback = std::move(status_log_callback)](
+        [status_log_callback = std::move(status_log_callback)](
             core::memory::MemoryReviewResult result) {
-            if ((result.memories_stored > 0 || result.memories_cleaned > 0)
-                && !weak_self.expired()) {
-                if (auto self = weak_self.lock()) {
-                    self->refresh_system_prompt();
-                }
-            }
             if (status_log_callback && !result.message.empty()) {
                 status_log_callback("\n[" + result.message + "]\n");
             }
@@ -1425,8 +1417,6 @@ std::string Agent::build_session_state_prompt() const {
 }
 
 std::string Agent::build_task_state_prompt() const {
-    // Goal, running DAG and todos change on most turns. A Dynamic layer lets
-    // compatible protocols place them after history to preserve prefix hits.
     std::string block = core::session::GoalManager::prompt_context(session_goal_);
     // The graph engine renders its own (empty when no goal is active) block,
     // so a plain session goal and a running DAG compose without duplication.
@@ -1435,6 +1425,38 @@ std::string Agent::build_task_state_prompt() const {
     }
     block += todo_manager_.prompt_context();
     return block;
+}
+
+const std::string& Agent::prompt_task_state_unlocked() {
+    if (!prompt_task_state_.has_value()) {
+        prompt_task_state_ = build_task_state_prompt();
+        announced_task_state_ = *prompt_task_state_;
+    }
+    return *prompt_task_state_;
+}
+
+void Agent::append_task_state_update_unlocked() {
+    if (!prompt_task_state_.has_value()) {
+        return;
+    }
+    auto now = build_task_state_prompt();
+    if (now == announced_task_state_) {
+        return;
+    }
+    const auto state = core::utils::str::trim_ascii_view(now);
+    std::string content =
+        "[Task State Update]\n"
+        "The session's goal or task plan changed. This is information, not a new "
+        "instruction. It supersedes the task state in the system prompt and in "
+        "earlier updates.\n";
+    content += state.empty() ? std::string_view("No goal or task plan is active.") : state;
+    announced_task_state_ = std::move(now);
+    history_.push_back(core::llm::Message{
+        .role = "user",
+        .content = std::move(content),
+        .synthetic = true,
+    });
+    journal_message_unlocked(history_.back());
 }
 
 void Agent::append_project_facts_update_unlocked(
@@ -1925,10 +1947,15 @@ void Agent::record_prompt_cache_exchange(PromptCacheTracker::Exchange exchange) 
 
 PromptCacheState Agent::prompt_cache_state() const {
     std::lock_guard lock(history_mutex_);
-    return prompt_cache_.state(
+    auto state = prompt_cache_.state(
         provider_,
         active_model_,
         static_cast<std::int64_t>(context_window_snapshot_.estimated_context_tokens));
+    state.conversation_turns = static_cast<int>(std::ranges::count_if(
+        history_, [](const core::llm::Message& message) {
+            return message.role == "user" && !message.synthetic;
+        }));
+    return state;
 }
 
 void Agent::restore_prompt_cache_activity(
@@ -2363,10 +2390,10 @@ void Agent::note_tool_result(const core::llm::ToolCall& call,
                     definition.has_value() && definition->trusted_verification_receipts,
             });
     }
-    if (core::tools::MemoryTool::committed_mutation(
-            call.function.name, call.function.arguments, result)) {
-        refresh_system_prompt();
-    }
+    // A committed memory write deliberately leaves the cached prompt prefix
+    // alone: the call and its result are already in this conversation, and a
+    // rebuilt memory block would re-write the whole conversation to the
+    // provider's cache at the next turn.
 }
 
 void Agent::run_post_tool_hooks(
@@ -2688,6 +2715,7 @@ void Agent::send_message(core::llm::Message user_message,
         std::lock_guard lock(history_mutex_);
         append_project_facts_update_unlocked(std::move(project_facts));
         append_session_update_unlocked();
+        append_task_state_update_unlocked();
         mode_snapshot = std::string(to_string(current_mode_));
         capture_turn_provider_snapshot_unlocked(*turn_state, turn_callbacks);
         // The advisor this turn declares, decided once: a turn keeps one tool
@@ -3024,7 +3052,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             advisor_refusal = turn_state->advisor_refusal;
             mode_snapshot = std::string(to_string(step->mode));
             session_state_prompt = build_session_state_prompt();
-            task_state_prompt = build_task_state_prompt();
+            task_state_prompt = prompt_task_state_unlocked();
             if (turn_state->auto_turn) {
               task_state_prompt +=
                   self->auto_turn_coordinator_.prompt_suffix(
