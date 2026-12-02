@@ -4,9 +4,11 @@
 #include "core/agent/Agent.hpp"
 #include "core/session/ActiveSessionLease.hpp"
 #include "core/session/ExecutionJournal.hpp"
+#include "core/session/JournalMembers.hpp"
 #include "core/changes/TurnRecovery.hpp"
 #include "core/utils/Base64.hpp"
 #include "core/utils/Crypto.hpp"
+#include "core/utils/Gzip.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include <simdjson.h>
 #include <algorithm>
@@ -34,12 +36,23 @@ struct JournalFixture {
             core::context::SessionTransport::cli, "journal-test");
     }
 };
-std::vector<std::string> lines(const std::filesystem::path& file) {
-    std::ifstream stream(file);
-    std::vector<std::string> result;
-    std::string line;
-    while (std::getline(stream, line)) result.push_back(line);
-    return result;
+/// The records of @p id, one JSON line each, joined as `gzip -dc` prints them.
+std::string journal_text(const core::session::ExecutionJournal& journal, std::string_view id) {
+    std::string text;
+    for (const auto& record : journal.records(id)) text += record + "\n";
+    return text;
+}
+/// Where each record of a compressed journal file starts.
+std::vector<int64_t> member_offsets(const std::filesystem::path& file) {
+    const auto bytes = core::utils::read_file(file).value();
+    std::vector<int64_t> offsets;
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto header = core::session::journal_members::probe(std::string_view(bytes).substr(at));
+        REQUIRE(header.kind == core::session::journal_members::Header::Complete);
+        offsets.push_back(static_cast<int64_t>(at));
+        at += header.length;
+    }
+    return offsets;
 }
 class LargeResultTool final : public core::tools::Tool {
 public:
@@ -78,9 +91,11 @@ TEST_CASE("Execution journal appends private ordered records and recovers a torn
     REQUIRE(journal->append("abc123", "agent", "", "message", R"({"content":"first\nmessage"})"));
     const auto path = journal->path_for("abc123");
     const auto original = core::utils::read_file(path).value();
-    std::ofstream(path, std::ios::app) << R"({"broken":)";
+    // Half of a record, as a crash in another writer leaves it.
+    const auto torn = core::session::journal_members::encode(R"({"broken":true})" "\n").value();
+    std::ofstream(path, std::ios::app | std::ios::binary) << torn.substr(0, torn.size() / 2);
     REQUIRE(journal->append("abc123", "child", "call-1", "clear", "{}"));
-    auto records = lines(path);
+    auto records = journal->records("abc123");
     REQUIRE(records.size() == 2);
     CHECK(core::utils::read_file(path)->starts_with(original));
     simdjson::dom::parser parser;
@@ -111,13 +126,14 @@ TEST_CASE("An execution journal held open follows the file another writer remove
 
     REQUIRE(other->remove("abc123"));
     REQUIRE(journal->append("abc123", "agent", "", "message", R"({"n":1})"));
-    REQUIRE(lines(path).size() == 1);  // Into the new file, not the unlinked one.
+    REQUIRE(journal->records("abc123").size() == 1);  // Into the new file, not the unlinked one.
 
     const auto replacement = fixture.root / "replacement";
-    std::ofstream(replacement) << R"({"replaced":true})" << '\n';
+    std::ofstream(replacement, std::ios::binary)
+        << core::session::journal_members::encode(R"({"replaced":true})" "\n").value();
     std::filesystem::rename(replacement, path);
     REQUIRE(journal->append("abc123", "agent", "", "message", R"({"n":2})"));
-    const auto records = lines(path);
+    const auto records = journal->records("abc123");
     REQUIRE(records.size() == 2);
     CHECK(records.front() == R"({"replaced":true})");
     CHECK_THAT(records.back(), Catch::Matchers::ContainsSubstring(R"("data":{"n":2})"));
@@ -125,7 +141,7 @@ TEST_CASE("An execution journal held open follows the file another writer remove
     // A copy appends through the same descriptor.
     const auto copy = *journal;
     REQUIRE(copy.append("abc123", "agent", "", "message", R"({"n":3})"));
-    CHECK(lines(path).size() == 3);
+    CHECK(journal->records("abc123").size() == 3);
 }
 
 TEST_CASE("Execution journal serializes concurrent writers without interleaving", "[journal]") {
@@ -142,14 +158,15 @@ TEST_CASE("Execution journal serializes concurrent writers without interleaving"
     }
     for (auto& thread : threads) thread.join();
     REQUIRE(failures == 0);
-    auto records = lines(fixture.journal()->path_for("shared"));
+    auto records = fixture.journal()->records("shared");
     REQUIRE(records.size() == 48);
-    int64_t expected_offset = 0;
-    for (const auto& line : records) {
+    // Each record names where it starts in the file.
+    const auto offsets = member_offsets(fixture.journal()->path_for("shared"));
+    REQUIRE(offsets.size() == records.size());
+    for (std::size_t i = 0; i < records.size(); ++i) {
         simdjson::dom::parser parser;
-        auto doc = parser.parse(line);
-        CHECK(int64_t(doc["offset"]) == expected_offset);
-        expected_offset += static_cast<int64_t>(line.size() + 1);
+        auto doc = parser.parse(records[i]);
+        CHECK(int64_t(doc["offset"]) == offsets[i]);
     }
 }
 
@@ -177,8 +194,8 @@ TEST_CASE("Agent compaction rewind clear and resume never replace execution hist
     agent->set_execution_journal(journal);
     agent->load_history(compacted, "compact summary", "BUILD");
     agent->append_history_message({.role = "user", .content = "after restart"});
-    const auto full = core::utils::read_file(journal->path_for("journal-test")).value();
-    CHECK(full.starts_with(before));
+    CHECK(core::utils::read_file(journal->path_for("journal-test")).value().starts_with(before));
+    const auto full = journal_text(*journal, "journal-test");
     for (const auto& expected : {"original request", "details discarded by compaction", "rewound request",
                                   "rewound answer", "compaction", "rewind", "clear", "resume", "after restart"})
         CHECK_THAT(full, Catch::Matchers::ContainsSubstring(expected));
@@ -213,7 +230,7 @@ TEST_CASE("Setting the conversation aside journals markers, not copies", "[journ
     REQUIRE(restored.size() == history.size());
     CHECK(restored.front().content == large);
 
-    const auto events = lines(journal->path_for("journal-test"));
+    const auto events = journal->records("journal-test");
     const auto count = [&](std::string_view needle) {
         return std::ranges::count_if(events, [&](const std::string& line) {
             return line.find(needle) != std::string::npos;
@@ -247,7 +264,7 @@ TEST_CASE("Agent journal keeps full tool output and usage before context compres
         [](const std::string&, const std::string&) {}, [&] { done.set_value(); },
         {.allow_background_memory_review = false});
     REQUIRE(completion.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
-    const auto records = lines(journal->path_for("journal-test"));
+    const auto records = journal->records("journal-test");
     int raw_results = 0;
     int usages = 0;
     for (const auto& record : records) {
@@ -444,7 +461,7 @@ TEST_CASE("Execution journal coordinates separate processes", "[journal]") {
         REQUIRE(WIFEXITED(status));
         CHECK(WEXITSTATUS(status) == 0);
     }
-    CHECK(lines(fixture.journal()->path_for("processes")).size() == 16);
+    CHECK(fixture.journal()->records("processes").size() == 16);
 }
 
 TEST_CASE("Resume surfaces durable file recovery and saving the session acknowledges it",
@@ -553,7 +570,7 @@ TEST_CASE("The journal writes a tool's output and arguments once", "[journal][ag
             {.allow_background_memory_review = false});
         REQUIRE(completion.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     }
-    const auto records = lines(journal->path_for("journal-test"));
+    const auto records = journal->records("journal-test");
     const auto count = [&](std::string_view needle) {
         return std::ranges::count_if(records, [&](const std::string& line) {
             return line.find(needle) != std::string::npos;
@@ -592,4 +609,199 @@ TEST_CASE("The journal records an inline image by its hash, not its bytes", "[jo
     message.content_parts.pop_back();
     CHECK(core::session::ExecutionJournal::message_payload(message)
           == core::session::SessionStore::message_json(message));
+}
+
+namespace {
+namespace members = core::session::journal_members;
+void append_raw(const std::filesystem::path& file, std::string_view bytes) {
+    std::ofstream(file, std::ios::app | std::ios::binary) << bytes;
+}
+/// The `data` of each record of @p id, as written.
+std::vector<std::string> payloads(const core::session::ExecutionJournal& journal, std::string_view id) {
+    std::vector<std::string> result;
+    for (const auto& record : journal.records(id)) {
+        simdjson::dom::parser parser;
+        result.push_back(simdjson::minify(parser.parse(record)["data"]));
+    }
+    return result;
+}
+} // namespace
+
+TEST_CASE("A compressed journal is a gzip file of JSON lines", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    for (int i = 0; i < 20; ++i)
+        REQUIRE(journal->append("gz", "agent", "", "message", std::format(R"({{"n":{}}})", i)));
+    const auto file = core::utils::read_file(journal->path_for("gz")).value();
+    // What `gzip -dc` prints is exactly the records, one per line.
+    CHECK(core::utils::gzip::decompress(file).value() == journal_text(*journal, "gz"));
+    CHECK(journal->path_for("gz").filename() == "gz.jsonl.gz");
+    CHECK(journal->records("gz").size() == 20);
+    simdjson::dom::parser parser;
+    CHECK(int64_t(parser.parse(journal->records("gz").front())["version"])
+          == core::session::ExecutionJournal::kVersion);
+}
+
+TEST_CASE("A record torn at any byte is cut, and only it", "[journal]") {
+    // Whatever point a crash stops a write at, the next append removes the
+    // partial record and keeps everything before it.
+    const auto torn = members::encode(R"({"version":2,"event":"torn"})" "\n").value();
+    for (std::size_t cut = 1; cut < torn.size(); ++cut) {
+        JournalFixture fixture;
+        auto writer = fixture.journal();
+        REQUIRE(writer->append("t", "agent", "", "message", R"({"n":1})"));
+        const auto path = writer->path_for("t");
+        const auto intact = core::utils::read_file(path).value();
+        append_raw(path, torn.substr(0, cut));
+        // A fresh writer, as after a restart, and the one that wrote before.
+        auto restarted = fixture.journal();
+        auto& next = cut % 2 ? *restarted : *writer;
+        REQUIRE(next.append("t", "agent", "", "message", R"({"n":2})"));
+        CHECK(payloads(next, "t") == std::vector<std::string>{R"({"n":1})", R"({"n":2})"});
+        const auto after = core::utils::read_file(path).value();
+        CHECK(after.starts_with(intact));
+        CHECK(member_offsets(path).size() == 2);
+    }
+}
+
+TEST_CASE("A crash's leftovers at the end of a journal are cut", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    REQUIRE(journal->append("c", "agent", "", "message", R"({"n":1})"));
+    const auto path = journal->path_for("c");
+    const auto intact = core::utils::read_file(path).value();
+
+    SECTION("zeros where a write never landed") {
+        append_raw(path, std::string(4096, '\0'));
+    }
+    SECTION("whole-sized records whose bytes are wrong") {
+        for (int i = 0; i < 3; ++i) {
+            auto damaged = members::encode(std::format(R"({{"lost":{}}})", i) + "\n").value();
+            damaged[members::kHeaderBytes + 2] = static_cast<char>(damaged[members::kHeaderBytes + 2] ^ 0x5a);
+            append_raw(path, damaged);
+        }
+    }
+    auto restarted = fixture.journal();
+    REQUIRE(restarted->append("c", "agent", "", "message", R"({"n":2})"));
+    CHECK(payloads(*restarted, "c") == std::vector<std::string>{R"({"n":1})", R"({"n":2})"});
+    const auto after = core::utils::read_file(path).value();
+    CHECK(after.starts_with(intact));
+    CHECK(member_offsets(path).size() == 2);
+}
+
+TEST_CASE("Damage inside a journal is stepped over, never cut", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    for (int i = 1; i <= 3; ++i)
+        REQUIRE(journal->append("d", "agent", "", "message", std::format(R"({{"n":{}}})", i)));
+    const auto path = journal->path_for("d");
+    auto bytes = core::utils::read_file(path).value();
+    const auto offsets = member_offsets(path);
+    // Damage the second record's compressed data.
+    const auto at = static_cast<std::size_t>(offsets[1]) + members::kHeaderBytes + 1;
+    bytes[at] = static_cast<char>(bytes[at] ^ 0x33);
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+    const auto before = core::utils::read_file(path).value();
+
+    auto restarted = fixture.journal();
+    REQUIRE(restarted->append("d", "agent", "", "message", R"({"n":4})"));
+    CHECK(payloads(*restarted, "d") == std::vector<std::string>{R"({"n":1})", R"({"n":3})", R"({"n":4})"});
+    CHECK(core::utils::read_file(path)->starts_with(before));
+}
+
+TEST_CASE("Bytes that are not a record are kept, and records follow them", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    REQUIRE(journal->append("f", "agent", "", "message", R"({"n":1})"));
+    const auto path = journal->path_for("f");
+    append_raw(path, "someone else's text\n");
+    const auto before = core::utils::read_file(path).value();
+    auto restarted = fixture.journal();
+    REQUIRE(restarted->append("f", "agent", "", "message", R"({"n":2})"));
+    CHECK(core::utils::read_file(path)->starts_with(before));
+    CHECK(payloads(*restarted, "f") == std::vector<std::string>{R"({"n":1})", R"({"n":2})"});
+}
+
+TEST_CASE("A journal another writer shortened is read again from its start", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    for (int i = 1; i <= 3; ++i)
+        REQUIRE(journal->append("s", "agent", "", "message", std::format(R"({{"n":{}}})", i)));
+    const auto path = journal->path_for("s");
+    // Cut inside the third record, below where this writer last ended.
+    const auto offsets = member_offsets(path);
+    std::filesystem::resize_file(path, static_cast<std::uintmax_t>(offsets[2] + 5));
+    REQUIRE(journal->append("s", "agent", "", "message", R"({"n":4})"));
+    CHECK(payloads(*journal, "s") == std::vector<std::string>{R"({"n":1})", R"({"n":2})", R"({"n":4})"});
+    CHECK(member_offsets(path).size() == 3);  // The torn bytes are gone, not stepped over.
+}
+
+TEST_CASE("A plain journal from an earlier version is read first, kept and deleted with its session",
+          "[journal][session]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    const auto legacy = journal->legacy_path_for("old1");
+    CHECK(legacy.filename() == "old1.jsonl");
+    std::filesystem::create_directories(legacy.parent_path());
+    std::ofstream(legacy) << R"({"version":1,"event":"message","data":{"n":1}})" "\n"
+                          << R"({"version":1,"event":"message","data":{"n":2}})" "\n"
+                          << R"({"version":1,"event":"mess)";  // Torn.
+    CHECK(journal->has_records("old1"));
+    const auto plain = core::utils::read_file(legacy).value();
+    REQUIRE(journal->append("old1", "agent", "", "message", R"({"n":3})"));
+    CHECK(core::utils::read_file(legacy) == plain);  // Never written again.
+    CHECK(payloads(*journal, "old1") == std::vector<std::string>{R"({"n":1})", R"({"n":2})", R"({"n":3})"});
+    CHECK(core::session::ExecutionJournal::session_of(legacy) == "old1");
+    CHECK(core::session::ExecutionJournal::session_of(journal->path_for("old1")) == "old1");
+    CHECK_FALSE(core::session::ExecutionJournal::session_of(fixture.root / "old1.json").has_value());
+    CHECK_FALSE(core::session::ExecutionJournal::session_of(fixture.root / "a.b.jsonl.gz").has_value());
+
+    std::ofstream(core::utils::lock_path_for(legacy)) << "";
+    REQUIRE(journal->remove("old1"));
+    for (const auto& gone : {legacy, journal->path_for("old1"), core::utils::lock_path_for(legacy),
+                             core::utils::lock_path_for(journal->path_for("old1"))})
+        CHECK_FALSE(std::filesystem::exists(gone));
+    CHECK_FALSE(journal->has_records("old1"));
+}
+
+TEST_CASE("A damaged record length never cuts the intact records after it", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    for (int i = 1; i <= 3; ++i)
+        REQUIRE(journal->append("l", "agent", "", "message", std::format(R"({{"n":{}}})", i)));
+    const auto path = journal->path_for("l");
+    auto bytes = core::utils::read_file(path).value();
+    const auto offsets = member_offsets(path);
+    const auto set_length = [&](std::uint32_t length) {
+        for (std::size_t i = 0; i < 4; ++i)
+            bytes[static_cast<std::size_t>(offsets[1]) + 16 + i] = static_cast<char>((length >> (8 * i)) & 0xff);
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+    };
+    SECTION("a length past the end of the file") {
+        set_length(static_cast<std::uint32_t>(bytes.size()) * 4);
+    }
+    SECTION("a length that swallows the next record exactly") {
+        set_length(static_cast<std::uint32_t>(bytes.size() - static_cast<std::size_t>(offsets[1])));
+    }
+    const auto before = core::utils::read_file(path).value();
+    auto restarted = fixture.journal();
+    REQUIRE(restarted->append("l", "agent", "", "message", R"({"n":4})"));
+    CHECK(core::utils::read_file(path)->starts_with(before));
+    CHECK(payloads(*restarted, "l") == std::vector<std::string>{R"({"n":1})", R"({"n":3})", R"({"n":4})"});
+}
+
+TEST_CASE("Records that never reached the disk are cut with the zeros after them", "[journal]") {
+    JournalFixture fixture;
+    auto journal = fixture.journal();
+    REQUIRE(journal->append("z", "agent", "", "message", R"({"n":1})"));
+    const auto path = journal->path_for("z");
+    const auto intact = core::utils::read_file(path).value();
+    // A header that landed, data that did not, then nothing.
+    auto lost = members::encode(R"({"lost":true})" "\n").value();
+    std::fill(lost.begin() + members::kHeaderBytes, lost.end(), '\0');
+    append_raw(path, lost + std::string(512, '\0'));
+    auto restarted = fixture.journal();
+    REQUIRE(restarted->append("z", "agent", "", "message", R"({"n":2})"));
+    CHECK(core::utils::read_file(path)->starts_with(intact));
+    CHECK(member_offsets(path).size() == 2);
 }

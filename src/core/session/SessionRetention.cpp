@@ -311,11 +311,13 @@ private:
         if (!sessions_cutoff_) return;
         const auto catalogue = Catalogue::scan(directory_);
         each(listing(journals_), [&](const fs::path& path) {
-            const auto id = path.stem().string();
+            const auto id = ExecutionJournal::session_of(path);
             std::error_code ec;
-            if (catalogue.session(id) || journal_.path_for(id) != path || !fs::is_regular_file(path, ec)) return;
-            expire(catalogue, id, {path}, *sessions_cutoff_,
-                   [&](std::string* error) { return journal_.remove(id, error); }, report_.leftovers);
+            if (!id || catalogue.session(*id) || !is_journal_of(*id, path) || !fs::is_regular_file(path, ec))
+                return;
+            // Both files go together, so both must be idle.
+            expire(catalogue, *id, {journal_.path_for(*id), journal_.legacy_path_for(*id)}, *sessions_cutoff_,
+                   [&](std::string* error) { return journal_.remove(*id, error); }, report_.leftovers);
         });
         const auto sweep_owned = [&](const fs::path& root, auto owned_by) {
             each(subdirectories_of(root), [&](const fs::path& path) {
@@ -339,7 +341,8 @@ private:
         });
         each(listing(journals_), [&](const fs::path& lock) {
             const auto journal = guarded_by(lock, core::utils::lock_path_for);
-            if (!journal || journal_.path_for(journal->stem().string()) != *journal) return;
+            const auto id = journal ? ExecutionJournal::session_of(*journal) : std::nullopt;
+            if (!id || !is_journal_of(*id, *journal)) return;
             if (remove_stale_lock(lock, *journal, now_)) ++report_.leftovers;
         });
     }
@@ -383,6 +386,11 @@ private:
 
     const SessionStore& store_;
     fs::path directory_;
+    /// Whether @p path is one of the two journal files of session @p id.
+    [[nodiscard]] bool is_journal_of(std::string_view id, const fs::path& path) const {
+        return path == journal_.path_for(id) || path == journal_.legacy_path_for(id);
+    }
+
     fs::path journals_;
     ExecutionJournal journal_;
     std::optional<Clock::time_point> sessions_cutoff_;

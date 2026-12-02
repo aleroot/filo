@@ -376,6 +376,41 @@ TEST_CASE("Storage usage adds up each kind of stored data", "[session][retention
     }
 }
 
+TEST_CASE("A conversation's plain and compressed journals expire together", "[session][retention][journal]") {
+    // Journals written before compression keep their plain `.jsonl` name;
+    // a resumed conversation adds a `.jsonl.gz` beside it.
+    RetentionFixture fixture;
+    const auto plain = fixture.journal().legacy_path_for("dddd0003");
+    write_bytes(plain, 40);
+    write_bytes(core::utils::lock_path_for(plain), 0);
+    fixture.age(plain, days{40});
+    fixture.age(core::utils::lock_path_for(plain), days{40});
+
+    SECTION("a plain journal alone is deleted once idle, with its lock") {
+        fixture.run(RetentionPolicy{.sessions = days{30}, .revert_history = days{7}});
+        CHECK_FALSE(fs::exists(plain));
+        CHECK_FALSE(fs::exists(core::utils::lock_path_for(plain)));
+    }
+    SECTION("neither is deleted while the other was written recently") {
+        REQUIRE(fixture.journal().append("dddd0003", "agent", "", "clear", "{}"));
+        fixture.run(RetentionPolicy{.sessions = days{30}, .revert_history = days{7}});
+        CHECK(fs::exists(plain));
+        CHECK(fs::exists(fixture.journal().path_for("dddd0003")));
+    }
+    SECTION("both are deleted once both are idle") {
+        REQUIRE(fixture.journal().append("dddd0003", "agent", "", "clear", "{}"));
+        fixture.age(fixture.journal().path_for("dddd0003"), days{40});
+        fixture.run(RetentionPolicy{.sessions = days{30}, .revert_history = days{7}});
+        CHECK_FALSE(fs::exists(plain));
+        CHECK_FALSE(fs::exists(fixture.journal().path_for("dddd0003")));
+    }
+    SECTION("a stale lock of a deleted plain journal is removed") {
+        fs::remove(plain);
+        fixture.run(RetentionPolicy{.sessions = std::nullopt, .revert_history = std::nullopt});
+        CHECK_FALSE(fs::exists(core::utils::lock_path_for(plain)));
+    }
+}
+
 TEST_CASE("Retention compresses conversations saved as plain JSON", "[session][retention][compression]") {
     RetentionFixture fixture;
     const auto data = fixture.session("aaaa0001", days{3});

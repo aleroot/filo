@@ -597,9 +597,8 @@ text("read");
     agent->set_execution_journal(journal);
 
     CHECK_THAT(run_exec_turn(agent), Catch::Matchers::EndsWith("Output:\nread"));
-    std::ifstream file(journal->path_for("exec-journal"));
     std::vector<std::string> nested;
-    for (std::string line; std::getline(file, line);) {
+    for (const auto& line : journal->records("exec-journal")) {
         if (line.find(R"("parent_tool_call_id":"call-exec")") != std::string::npos) {
             nested.push_back(line);
         }

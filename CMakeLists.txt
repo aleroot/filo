@@ -634,6 +634,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/SkillLoader.cpp
     src/core/tools/TaskTool.cpp
     src/core/session/ExecutionJournal.cpp
+    src/core/session/JournalMembers.cpp
     src/core/session/SessionRetention.cpp
     src/core/session/SessionStore.cpp
     src/core/session/ThreadCatalog.cpp
@@ -974,6 +975,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_http_response_lifecycle.cpp
     tests/test_stream_resilience.cpp
     tests/test_execution_journal.cpp
+    tests/test_journal_members.cpp
     tests/test_session.cpp
     tests/test_session_retention.cpp
     tests/test_thread_catalog.cpp

@@ -1,4 +1,5 @@
 #include "ExecutionJournal.hpp"
+#include "JournalMembers.hpp"
 #include "../utils/Base64.hpp"
 #include "../utils/Crypto.hpp"
 #include "../utils/InterprocessFile.hpp"
@@ -8,11 +9,15 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <expected>
 #include <fcntl.h>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace core::session {
 
@@ -22,12 +27,100 @@ struct ExecutionJournal::Open {
     std::filesystem::path path;
     core::utils::UniqueFd fd;
     bool directory_synced = false;
+    /// The file's size after this instance's last append: everything before
+    /// it is intact records, so the next append need not look again.
+    off_t verified_end = -1;
     void close() noexcept {
         fd.reset();
         path.clear();
         directory_synced = false;
+        verified_end = -1;
     }
 };
+
+namespace {
+
+namespace members = journal_members;
+
+constexpr std::string_view kCompressedExtension = ".jsonl.gz";
+constexpr std::string_view kLegacyExtension = ".jsonl";
+
+bool valid_id(std::string_view id) {
+    return !id.empty() && id.size() <= 128 && std::ranges::all_of(id, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_';
+    });
+}
+
+/// Up to @p count bytes of @p fd from @p at; fewer at the end of the file.
+std::optional<std::string> read_at(int fd, off_t at, std::size_t count) {
+    std::string bytes(count, '\0');
+    std::size_t got = 0;
+    while (got < count) {
+        const auto n = ::pread(fd, bytes.data() + got, count - got, at + static_cast<off_t>(got));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return std::nullopt;
+        if (n == 0) break;
+        got += static_cast<std::size_t>(n);
+    }
+    bytes.resize(got);
+    return bytes;
+}
+
+/// Where the next record goes in a compressed journal of @p size bytes whose
+/// records before @p from are known intact: after the last intact record,
+/// with a torn write at the end cut off. Only bytes no intact record follows
+/// are ever cut, and only when they are a record's start, records that fail
+/// their check, or zeros: damage an intact record follows stays (readers step
+/// over it), and bytes that are not records at all are kept and written after.
+std::expected<off_t, std::string> append_position(int fd, off_t from, off_t size) {
+    const auto unreadable = [] { return std::unexpected(std::string("Cannot read the execution journal.")); };
+    off_t at = from;
+    for (;;) {
+        std::vector<std::pair<off_t, off_t>> walked;  // Start and size of each record read.
+        bool foreign = false;
+        while (at < size) {
+            const auto head = read_at(fd, at, members::kHeaderBytes);
+            if (!head) return unreadable();
+            const auto header = members::probe(*head);
+            if (header.kind != members::Header::Complete || header.length > static_cast<std::uint64_t>(size - at)) {
+                foreign = header.kind == members::Header::Foreign;
+                break;
+            }
+            walked.emplace_back(at, static_cast<off_t>(header.length));
+            at += static_cast<off_t>(header.length);
+        }
+        // A crash can also leave whole-sized records whose bytes never
+        // reached the disk: walk back over those that fail their check. The
+        // first check normally passes, on the last record.
+        off_t cut = at;
+        while (!walked.empty() && walked.back().first + walked.back().second == cut) {
+            const auto [start, length] = walked.back();
+            const auto bytes = read_at(fd, start, static_cast<std::size_t>(length));
+            if (!bytes) return unreadable();
+            if (bytes->size() == static_cast<std::size_t>(length) && members::decode(*bytes)) break;
+            cut = start;
+            walked.pop_back();
+        }
+        if (cut == size) return size;
+        const auto tail = read_at(fd, cut, static_cast<std::size_t>(size - cut));
+        if (!tail || tail->size() != static_cast<std::size_t>(size - cut)) return unreadable();
+        // A damaged length can make a record seem to run over the ones after
+        // it: an intact record anywhere in the tail means it is not torn.
+        if (const auto next = members::find_intact(*tail, 0); next != std::string_view::npos) {
+            at = cut + static_cast<off_t>(next);
+            continue;
+        }
+        // What follows the records that failed their check, if anything, is
+        // a record's start or, if the walk stopped at bytes that are not one,
+        // must be zeros: what a crash leaves where a write never landed.
+        const auto after = std::string_view(*tail).substr(static_cast<std::size_t>(at - cut));
+        const bool torn = !foreign || std::ranges::all_of(after, [](char c) { return c == '\0'; });
+        return torn ? cut : size;
+    }
+}
+
+} // namespace
 
 ExecutionJournal::ExecutionJournal(std::filesystem::path root)
     : root_(std::move(root)), open_(std::make_shared<Open>()) {}
@@ -38,42 +131,81 @@ std::filesystem::path ExecutionJournal::root_in(const std::filesystem::path& ses
     return sessions_dir / "journals";
 }
 std::filesystem::path ExecutionJournal::path_for(std::string_view id) const {
-    if (id.empty() || id.size() > 128 || !std::ranges::all_of(id, [](unsigned char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-            || (c >= '0' && c <= '9') || c == '-' || c == '_';
-    })) return {};
-    return root_ / (std::string(id) + ".jsonl");
+    if (!valid_id(id)) return {};
+    return root_ / (std::string(id) + std::string(kCompressedExtension));
+}
+std::filesystem::path ExecutionJournal::legacy_path_for(std::string_view id) const {
+    if (!valid_id(id)) return {};
+    return root_ / (std::string(id) + std::string(kLegacyExtension));
+}
+
+std::optional<std::string> ExecutionJournal::session_of(const std::filesystem::path& file) {
+    const auto name = file.filename().string();
+    for (const auto extension : {kCompressedExtension, kLegacyExtension}) {
+        if (!name.ends_with(extension)) continue;
+        auto id = name.substr(0, name.size() - extension.size());
+        if (valid_id(id)) return id;
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 bool ExecutionJournal::remove(std::string_view id, std::string* error) const {
-    const auto target = path_for(id);
     // No journal can exist under an ID that cannot name one, so there is
     // nothing to remove; failing here would block deleting the session itself.
-    if (target.empty()) return true;
-    {
-        std::lock_guard guard(open_->mutex);
-        if (open_->path == target) open_->close();
+    if (!valid_id(id)) return true;
+    for (const auto& target : {path_for(id), legacy_path_for(id)}) {
+        {
+            std::lock_guard guard(open_->mutex);
+            if (open_->path == target) open_->close();
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(target, ec)) {
+            if (!ec) continue;
+            if (error) *error = ec.message();
+            return false;
+        }
+        const auto lock_path = core::utils::lock_path_for(target);
+        auto lock = core::utils::InterprocessFileLock::acquire(lock_path, error);
+        if (!lock) return false;
+        std::filesystem::remove(target, ec);
+        if (ec) {
+            if (error) *error = ec.message();
+            return false;
+        }
+        std::filesystem::remove(lock_path, ec);  // Still held, like the session's.
     }
-    std::error_code ec;
-    if (!std::filesystem::exists(target, ec)) return !ec;
-    const auto lock_path = core::utils::lock_path_for(target);
-    auto lock = core::utils::InterprocessFileLock::acquire(lock_path, error);
-    if (!lock) return false;
-    std::filesystem::remove(target, ec);
-    if (ec) {
-        if (error) *error = ec.message();
-        return false;
-    }
-    std::filesystem::remove(lock_path, ec);  // Still held, like the session's.
     return true;
 }
 
 bool ExecutionJournal::has_records(std::string_view id) const {
-    const auto target = path_for(id);
-    if (target.empty()) return false;
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(target, ec);
-    return !ec && size > 0;
+    if (!valid_id(id)) return false;
+    for (const auto& target : {path_for(id), legacy_path_for(id)}) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(target, ec);
+        if (!ec && size > 0) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> ExecutionJournal::records(std::string_view id) const {
+    std::vector<std::string> result;
+    if (!valid_id(id)) return result;
+    if (const auto legacy = core::utils::read_file(legacy_path_for(id))) {
+        // Whole lines only: one without its newline was torn.
+        std::string_view rest = *legacy;
+        for (auto newline = rest.find('\n'); newline != std::string_view::npos; newline = rest.find('\n')) {
+            if (newline > 0) result.emplace_back(rest.substr(0, newline));
+            rest.remove_prefix(newline + 1);
+        }
+    }
+    if (const auto compressed = core::utils::read_file(path_for(id))) {
+        for (auto& record : members::decode_all(*compressed)) {
+            if (record.ends_with('\n')) record.pop_back();
+            result.push_back(std::move(record));
+        }
+    }
+    return result;
 }
 
 std::string ExecutionJournal::message_payload(const core::llm::Message& message) {
@@ -141,23 +273,19 @@ bool ExecutionJournal::append(std::string_view id, std::string_view actor,
         return fail("Execution journal must be a regular file with one link.");
     }
 
-    // Newlines only occur between records: JSON strings escape them. Recover
-    // a torn final record under the same lock as the append.
+    // Recover a torn final record under the same lock as the append. Records
+    // up to this instance's own last append need no second look.
     off_t end = status.st_size;
-    char block[4096];
-    while (end > 0) {
-        const off_t start = std::max<off_t>(0, end - static_cast<off_t>(sizeof(block)));
-        const auto count = ::pread(fd, block, static_cast<std::size_t>(end - start), start);
-        if (count != end - start) return fail("Cannot inspect execution journal tail.");
-        bool found = false;
-        for (ssize_t i = count; i > 0; --i) {
-            if (block[i - 1] == '\n') { end = start + i; found = true; break; }
-        }
-        if (found) break;
-        end = start;
+    if (open_->verified_end != status.st_size) {
+        const bool known = open_->verified_end >= 0 && open_->verified_end <= status.st_size;
+        const auto position = append_position(fd, known ? open_->verified_end : 0, status.st_size);
+        if (!position) return fail(position.error());
+        end = *position;
     }
+    open_->verified_end = -1;
     if (end != status.st_size && ::ftruncate(fd, end) != 0)
         return fail(std::strerror(errno));
+    open_->verified_end = end;
     core::utils::JsonWriter writer;
     {
         auto object = writer.object();
@@ -174,17 +302,20 @@ bool ExecutionJournal::append(std::string_view id, std::string_view actor,
     }
     std::string line = std::move(writer).take();
     line += '\n';
+    auto member = members::encode(line);
+    if (!member) return fail(member.error());
     std::size_t written = 0;
-    while (written < line.size()) {
-        const auto count = ::write(fd, line.data() + written, line.size() - written);
+    while (written < member->size()) {
+        const auto count = ::write(fd, member->data() + written, member->size() - written);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) {
             const int saved_errno = errno;
-            (void)::ftruncate(fd, end);
+            if (::ftruncate(fd, end) != 0) open_->verified_end = -1;
             return fail(std::strerror(saved_errno));
         }
         written += static_cast<std::size_t>(count);
     }
+    open_->verified_end = end + static_cast<off_t>(member->size());
     // Commit completed turns, not each event within the turn. A power loss
     // can still lose the tail of an in-progress turn.
     if (event == "turn_end") {
