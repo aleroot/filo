@@ -1,4 +1,6 @@
 #include "ExecutionJournal.hpp"
+#include "../utils/Base64.hpp"
+#include "../utils/Crypto.hpp"
 #include "../utils/InterprocessFile.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/UniqueFd.hpp"
@@ -7,6 +9,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <format>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -63,6 +66,37 @@ bool ExecutionJournal::remove(std::string_view id, std::string* error) const {
     }
     std::filesystem::remove(lock_path, ec);  // Still held, like the session's.
     return true;
+}
+
+bool ExecutionJournal::has_records(std::string_view id) const {
+    const auto target = path_for(id);
+    if (target.empty()) return false;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(target, ec);
+    return !ec && size > 0;
+}
+
+std::string ExecutionJournal::message_payload(const core::llm::Message& message) {
+    constexpr std::string_view kMarker = ";base64,";
+    const auto inline_bytes = [&](const core::llm::ContentPart& part) {
+        return part.url.starts_with("data:") && part.url.find(kMarker) != std::string::npos;
+    };
+    if (std::ranges::none_of(message.content_parts, inline_bytes))
+        return SessionStore::message_json(message);
+    auto recorded = message;
+    for (auto& part : recorded.content_parts) {
+        if (!inline_bytes(part)) continue;
+        const auto payload = std::string_view(part.url).substr(part.url.find(kMarker) + kMarker.size());
+        const auto bytes = core::utils::Base64::decode(payload);
+        if (!bytes) continue;  // Not what it claims to be: kept as it is.
+        part.url = std::format("omitted:sha256={};bytes={}", core::utils::crypto::sha256_hex(*bytes), bytes->size());
+    }
+    return SessionStore::message_json(recorded);
+}
+
+void ExecutionJournal::add_member(std::string& payload, std::string_view member) {
+    if (payload.size() < 2 || payload.back() != '}') return;
+    payload.insert(payload.size() - 1, std::string(payload.size() > 2 ? "," : "") + std::string(member));
 }
 
 bool ExecutionJournal::append(std::string_view id, std::string_view actor,

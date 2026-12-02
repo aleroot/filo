@@ -346,6 +346,20 @@ TEST_CASE("Storage usage adds up each kind of stored data", "[session][retention
         CHECK(usage.total() == 250);
         CHECK(usage.complete);
     }
+    SECTION("a file hard-linked across sessions is counted once") {
+        // Revert history shares identical contents between sessions by hard
+        // link; summing every link overstated it several times over.
+        const auto first = fixture.recovery("aaaa0001") / "objects" / "hash";
+        write_bytes(first, 20);
+        for (const auto* id : {"aaaa0002", "aaaa0003"}) {
+            fs::create_directories(fixture.recovery(id) / "objects");
+            fs::create_hard_link(first, fixture.recovery(id) / "objects" / "hash");
+        }
+        write_bytes(fixture.recovery("aaaa0002") / "objects" / "other", 7);
+        const auto usage = core::session::measure_storage(fixture.store);
+        CHECK(usage.revert_history == 27);
+        CHECK(usage.complete);
+    }
     SECTION("a missing sessions directory holds nothing") {
         fs::remove_all(fixture.sessions);
         const auto usage = core::session::measure_storage(fixture.store);

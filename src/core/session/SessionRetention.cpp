@@ -18,6 +18,8 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <cerrno>
+#include <sys/stat.h>
 
 namespace core::session {
 namespace fs = std::filesystem;
@@ -211,31 +213,38 @@ private:
 
 // ── Disk use ─────────────────────────────────────────────────────────────────
 
+/// Files already counted, by device and inode: revert history and media are
+/// content-addressed stores whose objects are hard-linked across sessions, so
+/// summing every link measured one file once per session that shares it
+/// (observed: 485 MB reported for 109 MB on disk).
+using CountedFiles = std::set<std::pair<dev_t, ino_t>>;
+
 /// Adds up the regular files under @p path, or @p path itself when it is one;
-/// symlinks are not followed. Files deleted meanwhile count as nothing. Clears
-/// @p complete when anything else cannot be measured or @p stop is requested.
-std::uintmax_t bytes_under(const fs::path& path, const std::stop_token& stop, bool& complete) {
-    const auto measure = [&](const fs::directory_entry& entry) -> std::uintmax_t {
-        std::error_code ec;
-        const auto type = entry.symlink_status(ec).type();
-        if (ec || type != fs::file_type::regular) {
-            if (ec && ec != std::errc::no_such_file_or_directory) complete = false;
+/// symlinks are not followed, and a file with several hard links counts once
+/// across every call sharing @p counted. Files deleted meanwhile count as
+/// nothing. Clears @p complete when anything else cannot be measured or
+/// @p stop is requested.
+std::uintmax_t bytes_under(const fs::path& path, const std::stop_token& stop, bool& complete,
+                           CountedFiles& counted) {
+    const auto measure = [&](const fs::path& file) -> std::uintmax_t {
+        struct stat status {};
+        if (::lstat(file.c_str(), &status) != 0) {
+            if (errno != ENOENT) complete = false;
             return 0;
         }
-        const auto size = entry.file_size(ec);
-        if (!ec) return size;
-        if (ec != std::errc::no_such_file_or_directory) complete = false;
-        return 0;
+        if (!S_ISREG(status.st_mode)) return 0;
+        if (status.st_nlink > 1 && !counted.emplace(status.st_dev, status.st_ino).second) return 0;
+        return static_cast<std::uintmax_t>(status.st_size);
     };
     std::error_code ec;
-    if (type_of(path) != fs::file_type::directory) return present(path) ? measure(fs::directory_entry(path, ec)) : 0;
+    if (type_of(path) != fs::file_type::directory) return present(path) ? measure(path) : 0;
     std::uintmax_t total = 0;
     for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
         if (stop.stop_requested()) {
             complete = false;
             return total;
         }
-        total += measure(*it);
+        total += measure(it->path());
     }
     if (ec && ec != std::errc::no_such_file_or_directory) complete = false;
     return total;
@@ -388,14 +397,17 @@ private:
 StorageUsage measure_storage(const SessionStore& store, std::stop_token stop) {
     const auto& directory = store.sessions_dir();
     StorageUsage usage;
+    CountedFiles counted;
     for (const auto& path : listing(directory)) {
-        if (type_of(path) != fs::file_type::directory) usage.conversations += bytes_under(path, stop, usage.complete);
+        if (type_of(path) != fs::file_type::directory)
+            usage.conversations += bytes_under(path, stop, usage.complete, counted);
     }
     usage.conversation_count = Catalogue::scan(directory).size();
-    usage.revert_history = bytes_under(core::changes::RecoveryStore::root_in(directory), stop, usage.complete);
-    usage.journals = bytes_under(ExecutionJournal::root_in(directory), stop, usage.complete);
-    usage.tool_output = bytes_under(SessionStore::tool_results_dir(directory), stop, usage.complete);
-    usage.media = bytes_under(SessionStore::media_dir(directory), stop, usage.complete);
+    usage.revert_history =
+        bytes_under(core::changes::RecoveryStore::root_in(directory), stop, usage.complete, counted);
+    usage.journals = bytes_under(ExecutionJournal::root_in(directory), stop, usage.complete, counted);
+    usage.tool_output = bytes_under(SessionStore::tool_results_dir(directory), stop, usage.complete, counted);
+    usage.media = bytes_under(SessionStore::media_dir(directory), stop, usage.complete, counted);
     return usage;
 }
 

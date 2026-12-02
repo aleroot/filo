@@ -504,7 +504,10 @@ void Agent::set_execution_journal(
     if (turn_in_progress_.load(std::memory_order_acquire)) return;
     execution_journal_ = std::move(journal);
     journal_request_context_.clear();
+    journal_request_tools_.clear();
     journal_context_session_id_.clear();
+    journal_tool_results_.clear();
+    journal_tool_arguments_.clear();
     journal_request_fingerprint_.reset();
     journal_actor_ = std::move(actor);
     journal_parent_tool_call_id_ = std::move(parent_tool_call_id);
@@ -539,7 +542,27 @@ void Agent::journal_tool_event(std::string_view event,
     std::lock_guard lock(history_mutex_);
     if (!execution_journal_) return;
     try {
-        journal_unlocked(event, core::session::SessionStore::message_json(message),
+        // Only this agent's own calls reach history; an `exec` script's
+        // nested calls (a parent id) are journaled here alone.
+        if (parent_tool_call_id.empty() && event == "tool_start" && message.tool_calls.size() == 1) {
+            const auto& call = message.tool_calls.front();
+            const auto known = journal_tool_arguments_.find(call.id);
+            if (known != journal_tool_arguments_.end()) {
+                const bool same = known->second == call.function.arguments;
+                journal_tool_arguments_.erase(known);
+                if (same) {
+                    auto stub = message;
+                    stub.tool_calls.front().function.arguments.clear();
+                    auto payload = core::session::ExecutionJournal::message_payload(stub);
+                    core::session::ExecutionJournal::add_member(payload, R"("arguments_in":"message")");
+                    journal_unlocked(event, payload);
+                    return;
+                }
+            }
+        }
+        if (parent_tool_call_id.empty() && event == "tool_result" && !message.tool_call_id.empty())
+            journal_tool_results_.insert_or_assign(message.tool_call_id, message.content);
+        journal_unlocked(event, core::session::ExecutionJournal::message_payload(message),
                          parent_tool_call_id);
     } catch (...) {
         core::logging::warn("Execution history tool event could not be encoded.");
@@ -549,7 +572,24 @@ void Agent::journal_tool_event(std::string_view event,
 void Agent::journal_message_unlocked(const core::llm::Message& message) const noexcept {
     if (!execution_journal_ || message.role == "system") return;
     try {
-        journal_unlocked("message", core::session::SessionStore::message_json(message));
+        for (const auto& call : message.tool_calls)
+            journal_tool_arguments_.insert_or_assign(call.id, call.function.arguments);
+        if (message.role == "tool") {
+            const auto raw = journal_tool_results_.find(message.tool_call_id);
+            if (raw != journal_tool_results_.end()) {
+                const bool same = raw->second == message.content;
+                journal_tool_results_.erase(raw);
+                if (same) {
+                    auto stub = message;
+                    stub.content.clear();
+                    auto payload = core::session::ExecutionJournal::message_payload(stub);
+                    core::session::ExecutionJournal::add_member(payload, R"("content_in":"tool_result")");
+                    journal_unlocked("message", payload);
+                    return;
+                }
+            }
+        }
+        journal_unlocked("message", core::session::ExecutionJournal::message_payload(message));
     } catch (...) {
         core::logging::warn("Execution history message could not be encoded.");
     }
@@ -2788,6 +2828,8 @@ void Agent::send_message(core::llm::Message user_message,
                 context.kv_str("mode", mode_snapshot);
             }
             journal_unlocked("turn_start", context.view());
+            journal_tool_results_.clear();
+            journal_tool_arguments_.clear();
         }
         journal_message_unlocked(user_message);
         history_.push_back(std::move(user_message));
@@ -3282,14 +3324,28 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             context.model = request.model;
             context.effort = request.effort;
             context.max_tokens = request.max_tokens;
-            context.tools = request.tools;
             for (const auto& message : request.messages)
                 if (message.role == "system") context.messages.push_back(message);
-            auto encoded = core::llm::Serializer::serialize(context);
             const bool new_session = journal_context_session_id_ != session_context_.session_id;
-            if (encoded != journal_request_context_ || new_session) {
-                journal_unlocked("request_context", encoded);
-                journal_request_context_ = std::move(encoded);
+            // The system prompt changes far more often than the tool list,
+            // so a record repeats the tools only when they changed.
+            auto system = core::llm::Serializer::serialize(context);
+            core::llm::ChatRequest tools_only;
+            tools_only.tools = request.tools;
+            auto tools = core::llm::Serializer::serialize(tools_only);
+            const bool tools_changed = new_session || tools != journal_request_tools_;
+            if (tools_changed || system != journal_request_context_) {
+                std::string record;
+                if (tools_changed) {
+                    context.tools = request.tools;
+                    record = core::llm::Serializer::serialize(context);
+                } else {
+                    record = system;
+                    core::session::ExecutionJournal::add_member(record, R"("tools_unchanged":true)");
+                }
+                journal_unlocked("request_context", record);
+                journal_request_context_ = std::move(system);
+                journal_request_tools_ = std::move(tools);
                 journal_context_session_id_ = session_context_.session_id;
             }
             // Which part of the prompt changed since the last request: the
@@ -3409,7 +3465,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             {
                 std::lock_guard lock(self->history_mutex_);
                 if (self->execution_journal_)
-                    self->journal_unlocked("attempt_reset", core::session::SessionStore::message_json(
+                    self->journal_unlocked("attempt_reset", core::session::ExecutionJournal::message_payload(
                         core::llm::Message{.role = "assistant", .content = *assistant_response,
                             .tool_calls = *tool_calls_accum, .reasoning_content = *reasoning_accum}));
             }
@@ -4895,19 +4951,28 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
       }
       journal_unlocked(kind == HistoryLoad::Detach ? "detach" : "reattach", event.view());
     } else if (execution_journal_) {
+      // A journal that already holds this session recorded its messages as
+      // they were made, so a resume names how many it restored instead of
+      // copying the whole conversation again (measured ~600 KB a resume).
+      const bool recorded = execution_journal_->has_records(session_context_.session_id);
       core::utils::JsonWriter event;
       {
         auto object = event.object();
         event.kv_str("context_summary", context_summary).comma();
         event.kv_str("working_dir", session_context_.workspace_view().primary().string()).comma();
         event.kv_str("origin", "resume_snapshot").comma();
-        event.key("messages");
-        auto array = event.array();
-        bool first = true;
-        for (const auto& message : messages) {
-          if (!first) event.comma();
-          first = false;
-          event.raw(core::session::SessionStore::message_json(message));
+        if (recorded) {
+          event.kv_num("message_count", messages.size()).comma();
+          event.kv_str("messages_in", "journal");
+        } else {
+          event.key("messages");
+          auto array = event.array();
+          bool first = true;
+          for (const auto& message : messages) {
+            if (!first) event.comma();
+            first = false;
+            event.raw(core::session::ExecutionJournal::message_payload(message));
+          }
         }
       }
       journal_unlocked("resume", event.view());

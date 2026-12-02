@@ -5,6 +5,8 @@
 #include "core/session/ActiveSessionLease.hpp"
 #include "core/session/ExecutionJournal.hpp"
 #include "core/changes/TurnRecovery.hpp"
+#include "core/utils/Base64.hpp"
+#include "core/utils/Crypto.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include <simdjson.h>
 #include <algorithm>
@@ -180,6 +182,12 @@ TEST_CASE("Agent compaction rewind clear and resume never replace execution hist
     for (const auto& expected : {"original request", "details discarded by compaction", "rewound request",
                                   "rewound answer", "compaction", "rewind", "clear", "resume", "after restart"})
         CHECK_THAT(full, Catch::Matchers::ContainsSubstring(expected));
+    // The journal already holds the conversation, so resumes do not copy it.
+    std::size_t copies = 0;
+    for (auto at = full.find("original request"); at != std::string::npos; at = full.find("original request", at + 1))
+        ++copies;
+    CHECK(copies == 1);
+    CHECK_THAT(full, Catch::Matchers::ContainsSubstring(R"("messages_in":"journal")"));
 }
 
 TEST_CASE("Setting the conversation aside journals markers, not copies", "[journal][agent]") {
@@ -485,4 +493,103 @@ TEST_CASE("Resume surfaces durable file recovery and saving the session acknowle
     agent.reset();
     CHECK(store.remove(id));
     CHECK_FALSE(std::filesystem::exists(root));
+}
+
+namespace {
+class SmallResultTool final : public core::tools::Tool {
+public:
+    core::tools::ToolDefinition get_definition() const override {
+        return {.name = "journal_small_result", .description = "Return a small result.",
+            .input_schema = R"({"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":false})",
+            .annotations = {.read_only_hint = true}};
+    }
+    std::string execute(const std::string&, const core::context::SessionContext&) override {
+        return R"({"output":"SMALL_RESULT_TEXT"})";
+    }
+};
+/// Each turn: one call to journal_small_result, then a reply.
+class SmallToolProvider final : public core::llm::LLMProvider {
+public:
+    int calls = 0;
+    void stream_response(const core::llm::ChatRequest&,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        set_last_usage(100, 20);
+        const bool tool_step = calls++ % 2 == 0;
+        if (tool_step) {
+            core::llm::StreamChunk chunk;
+            chunk.tools = {core::llm::ToolCall{.index = 0, .id = "small-call-" + std::to_string(calls),
+                .function = {.name = "journal_small_result", .arguments = R"({"q":"UNIQUE_ARGUMENT_TEXT"})"}}};
+            callback(chunk);
+        } else callback(core::llm::StreamChunk::make_content("Finished."));
+        auto final = core::llm::StreamChunk::make_final();
+        final.stop_reason = tool_step ? "tool_use" : "end_turn";
+        callback(final);
+    }
+    bool should_estimate_cost() const override { return false; }
+};
+}
+
+TEST_CASE("The journal writes a tool's output and arguments once", "[journal][agent]") {
+    JournalFixture fixture;
+    auto& tools = core::tools::ToolManager::get_instance();
+    tools.register_tool(std::make_shared<SmallResultTool>());
+    struct Unregister {
+        core::tools::ToolManager& tools;
+        ~Unregister() { (void)tools.unregister_tool("journal_small_result"); }
+    } unregister{tools};
+    auto agent = std::make_shared<core::agent::Agent>(std::make_shared<SmallToolProvider>(), tools,
+                                                      fixture.context(), fixture.root / "results");
+    auto journal = fixture.journal();
+    agent->set_execution_journal(journal);
+    agent->set_mode("BUILD");
+    agent->set_auto_compact_threshold(0);
+    for (int turn = 0; turn < 2; ++turn) {
+        // A goal changes the system prompt but not the tools.
+        if (turn == 1) agent->set_session_goal(core::session::SessionGoal{.objective = "SECOND_TURN_GOAL"});
+        std::promise<void> done;
+        auto completion = done.get_future();
+        agent->send_message("Run the tool", [](const std::string&) {},
+            [](const std::string&, const std::string&) {}, [&] { done.set_value(); },
+            {.allow_background_memory_review = false});
+        REQUIRE(completion.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    }
+    const auto records = lines(journal->path_for("journal-test"));
+    const auto count = [&](std::string_view needle) {
+        return std::ranges::count_if(records, [&](const std::string& line) {
+            return line.find(needle) != std::string::npos;
+        });
+    };
+    // Once per call: in the raw result, and in the assistant message.
+    CHECK(count("SMALL_RESULT_TEXT") == 2);
+    CHECK(count("UNIQUE_ARGUMENT_TEXT") == 2);
+    CHECK(count(R"("content_in":"tool_result")") == 2);
+    CHECK(count(R"("arguments_in":"message")") == 2);
+    // The tool list is recorded once while it stays the same.
+    CHECK(count(R"("event":"request_context")") == 2);
+    CHECK(count(R"("tools_unchanged":true)") == 1);
+    CHECK(count(R"(journal_small_result","description)") == 1);
+    // History itself keeps the output.
+    const auto history = agent->get_history();
+    CHECK(std::ranges::count_if(history, [](const auto& m) {
+        return m.role == "tool" && m.content.find("SMALL_RESULT_TEXT") != std::string::npos;
+    }) == 2);
+}
+
+TEST_CASE("The journal records an inline image by its hash, not its bytes", "[journal]") {
+    const std::string bytes = "\x89PNG\r\n\x1a\n-fake-image-bytes";
+    core::llm::Message message{.role = "user", .content = "look"};
+    message.content_parts.push_back(core::llm::ContentPart::make_text("look"));
+    message.content_parts.push_back(core::llm::ContentPart::make_pinned_image("/tmp/shot.png", "image/png", bytes));
+    const auto payload = core::session::ExecutionJournal::message_payload(message);
+    CHECK(payload.find(core::utils::Base64::encode(bytes)) == std::string::npos);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        "omitted:sha256=" + core::utils::crypto::sha256_hex(bytes) + ";bytes=" + std::to_string(bytes.size())));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("/tmp/shot.png"));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("image/png"));
+    // The message itself is untouched, and one without inline media is
+    // recorded exactly as the session records it.
+    CHECK(message.content_parts[1].url.starts_with("data:image/png;base64,"));
+    message.content_parts.pop_back();
+    CHECK(core::session::ExecutionJournal::message_payload(message)
+          == core::session::SessionStore::message_json(message));
 }

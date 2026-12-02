@@ -29,6 +29,18 @@ public:
 
     bool remove(std::string_view session_id, std::string* error = nullptr) const;
 
+    /// Whether session @p session_id's journal already holds any record.
+    [[nodiscard]] bool has_records(std::string_view session_id) const;
+
+    /// @p message as the journal records it: SessionStore::message_json, but
+    /// an inline image (`data:` URL) is recorded by reference, as
+    /// `omitted:sha256=<hex of its bytes>;bytes=<size>`. The session file
+    /// keeps the bytes; copying them here made images 22% of all journals.
+    [[nodiscard]] static std::string message_payload(const core::llm::Message& message);
+
+    /// Adds @p member (`"key":value`) to the JSON object @p payload.
+    static void add_member(std::string& payload, std::string_view member);
+
     /// payload is a JSON object produced by Filo's serializers, not model text.
     bool append(std::string_view session_id, std::string_view actor,
                 std::string_view parent_tool_call_id, std::string_view event,

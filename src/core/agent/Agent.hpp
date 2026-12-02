@@ -856,7 +856,17 @@ private:
     std::string journal_actor_ = "agent";
     std::string journal_parent_tool_call_id_;
     std::string journal_request_context_;
+    /// The tool list the last `request_context` record carried; a record
+    /// whose tools are the same says so instead of repeating ~20 KB of schema.
+    std::string journal_request_tools_;
     std::string journal_context_session_id_;
+    /// Raw tool output journaled as `tool_result`, by call, until its history
+    /// message is journaled: when that message carries the same text, it
+    /// refers to the result instead of writing the output a second time.
+    mutable std::unordered_map<std::string, std::string> journal_tool_results_;
+    /// Arguments of the tool calls in journaled assistant messages, by call:
+    /// a `tool_start` with the same arguments refers to the message.
+    mutable std::unordered_map<std::string, std::string> journal_tool_arguments_;
     /// The last journaled request, for the next one's `request_prefix` record.
     std::optional<RequestFingerprint> journal_request_fingerprint_;
 
