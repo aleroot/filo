@@ -260,10 +260,73 @@ TEST_CASE("Agent journal keeps full tool output and usage before context compres
     }
     CHECK(raw_results == 1);
     CHECK(usages == 2);
+    // Every request records what it kept of the one before: the tool step
+    // only appended, so it should have read the whole earlier prompt.
+    std::vector<std::string> prefixes;
+    for (const auto& record : records) {
+        simdjson::dom::parser parser;
+        auto doc = parser.parse(record);
+        if (std::string_view(doc["event"]) == "request_prefix") {
+            prefixes.push_back(simdjson::minify(doc["data"]));
+        }
+    }
+    REQUIRE(prefixes.size() == 2);
+    CHECK_THAT(prefixes[0], Catch::Matchers::ContainsSubstring(R"("first":true)"));
+    simdjson::dom::parser parser;
+    const auto second = parser.parse(prefixes[1]);
+    CHECK(int64_t(second["kept_messages"]) == int64_t(second["previous_messages"]));
+    CHECK(int64_t(second["messages"]) > int64_t(second["previous_messages"]));
+    CHECK(simdjson::dom::array(second["changed"]).size() == 0);
     const auto history = agent->get_history();
     auto tool = std::ranges::find_if(history, [](const auto& m) { return m.role == "tool"; });
     REQUIRE(tool != history.end());
     CHECK(tool->content.size() < 200'000);
+}
+
+TEST_CASE("A request prefix record names what changed since the last request",
+          "[journal][prompt-cache]") {
+    using core::agent::describe_prefix_change;
+    using core::agent::fingerprint;
+    core::llm::ChatRequest request;
+    request.model = "claude-opus-5-5";
+    request.prompt_plan.append(core::context::ContextLayer{
+        .kind = core::context::ContextLayerKind::ConversationState,
+        .stability = core::context::PromptStability::Dynamic,
+        .name = "conversation_state", .content = "PLAN_V1"});
+    request.messages = {{.role = "system", .content = "rendered"},
+                        {.role = "user", .content = "first"},
+                        {.role = "assistant", .content = "answer"},
+                        {.role = "user", .content = "second"}};
+    const auto before = fingerprint(request);
+    CHECK(before.messages.size() == 3);
+
+    SECTION("a pure append keeps every message and changes nothing") {
+        auto next = request;
+        next.messages.push_back({.role = "assistant", .content = "more"});
+        CHECK(describe_prefix_change(&before, fingerprint(next))
+              == R"({"messages":4,"previous_messages":3,"kept_messages":3,"changed":[]})");
+    }
+    SECTION("a rewritten earlier message is located") {
+        auto next = request;
+        next.messages[2].content = "answer, shortened";
+        CHECK(describe_prefix_change(&before, fingerprint(next))
+              == R"({"messages":3,"previous_messages":3,"kept_messages":1,"changed":[]})");
+    }
+    SECTION("a changed system layer and tools are named") {
+        auto next = request;
+        auto plan = core::context::PromptPlan{};
+        plan.append(core::context::ContextLayer{
+            .kind = core::context::ContextLayerKind::ConversationState,
+            .stability = core::context::PromptStability::Dynamic,
+            .name = "conversation_state", .content = "PLAN_V2"});
+        next.prompt_plan = plan;
+        next.tools.push_back(core::llm::Tool{.function = {.name = "added_tool"}});
+        next.effort = "high";
+        CHECK(describe_prefix_change(&before, fingerprint(next))
+              == R"({"messages":3,"previous_messages":3,"kept_messages":3,)"
+                 R"("changed":["settings","tools","system:conversation_state"]})");
+    }
+    CHECK(describe_prefix_change(nullptr, before) == R"({"messages":3,"first":true})");
 }
 
 TEST_CASE("Deleting a saved session also deletes its execution journal", "[journal][session]") {

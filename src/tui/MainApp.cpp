@@ -1733,7 +1733,8 @@ RunResult run(RunOptions opts) {
             .category = "Session",
             .label = "Cache Keep-Warm",
             .description = "At the expiry notice, ask or act without asking. Auto renews the "
-                           "cache until that would cost more than a cold cache, then asks. "
+                           "cache a few times, more often the longer the conversation (a "
+                           "return is likelier), then asks. "
                            "Compact writes a summary from the warm cache and uses it only if "
                            "you come back after the cache has expired.",
             .choices = {

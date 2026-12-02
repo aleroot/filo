@@ -505,6 +505,7 @@ void Agent::set_execution_journal(
     execution_journal_ = std::move(journal);
     journal_request_context_.clear();
     journal_context_session_id_.clear();
+    journal_request_fingerprint_.reset();
     journal_actor_ = std::move(actor);
     journal_parent_tool_call_id_ = std::move(parent_tool_call_id);
 }
@@ -3253,11 +3254,21 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             for (const auto& message : request.messages)
                 if (message.role == "system") context.messages.push_back(message);
             auto encoded = core::llm::Serializer::serialize(context);
-            if (encoded != journal_request_context_ || journal_context_session_id_ != session_context_.session_id) {
+            const bool new_session = journal_context_session_id_ != session_context_.session_id;
+            if (encoded != journal_request_context_ || new_session) {
                 journal_unlocked("request_context", encoded);
                 journal_request_context_ = std::move(encoded);
                 journal_context_session_id_ = session_context_.session_id;
             }
+            // Which part of the prompt changed since the last request: the
+            // evidence a prompt-cache miss is traced with.
+            auto current = fingerprint(request);
+            journal_unlocked("request_prefix",
+                             describe_prefix_change(
+                                 new_session || !journal_request_fingerprint_
+                                     ? nullptr : &*journal_request_fingerprint_,
+                                 current));
+            journal_request_fingerprint_ = std::move(current);
         }
     }
 

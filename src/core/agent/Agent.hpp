@@ -30,6 +30,7 @@
 #include "PermissionGate.hpp"
 #include "PromptCacheGuard.hpp"
 #include "PromptCacheTracker.hpp"
+#include "RequestFingerprint.hpp"
 #include "SubagentEvents.hpp"
 #include "SubagentOrchestrator.hpp"
 #include "ToolApproval.hpp"
@@ -851,6 +852,8 @@ private:
     std::string journal_parent_tool_call_id_;
     std::string journal_request_context_;
     std::string journal_context_session_id_;
+    /// The last journaled request, for the next one's `request_prefix` record.
+    std::optional<RequestFingerprint> journal_request_fingerprint_;
 
     void ensure_system_prompt();
     void refresh_stable_prompt_state_unlocked();

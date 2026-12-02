@@ -431,6 +431,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/PromptCacheGuard.cpp
     src/core/agent/SessionUpdate.cpp
     src/core/agent/PromptCacheTracker.cpp
+    src/core/agent/RequestFingerprint.cpp
     src/core/agent/HistoryCompactionPlanner.cpp
     src/core/agent/SemanticHistoryEditor.cpp
     src/core/agent/ToolCallDeduplicator.cpp
