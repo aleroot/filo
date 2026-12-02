@@ -7,6 +7,7 @@
 #include "QuestionDialogController.hpp"
 #include "core/agent/Agent.hpp"
 #include "core/agent/PromptCacheGuard.hpp"
+#include "core/llm/CodexRateCard.hpp"
 #include "core/tools/AskUserQuestionTool.hpp"
 
 #include <optional>
@@ -79,11 +80,17 @@ struct AutoRenewal {
 [[nodiscard]] std::string idle_compaction_used_notice();
 
 /// What a switch costs the first request on the target, when the picker can
-/// price it. Unset @p usd_per_million: no known price (or a plan that bills
-/// quota, not tokens, when @p plan_quota).
+/// price it: plan credits when the target's plan publishes them, else USD
+/// per million uncached input tokens, else (@p plan_quota) the plan's
+/// unpublished quota.
 struct SwitchPrice {
     std::optional<double> usd_per_million;
     bool plan_quota = false;
+    /// The target model's plan rates at the tier it would be sent at.
+    std::optional<core::llm::PlanCreditRates> target_credits;
+    /// The current model's plan rates, when it bills the same plan's credits:
+    /// the hint then says how many times dearer or cheaper the target is.
+    std::optional<core::llm::PlanCreditRates> current_credits;
 };
 
 /// Short note beside a model in the picker: whether switching to it keeps a

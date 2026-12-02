@@ -691,10 +691,10 @@ PromptCacheProfile HttpLLMProvider::prompt_cache_profile(
 }
 
 ProviderCapabilities HttpLLMProvider::capabilities() const {
-    const bool is_ollama = protocol_ && protocol_->name() == "ollama";
     return ProviderCapabilities{
         .supports_tool_calls = true,
-        .is_local = is_ollama && looks_like_loopback_base_url(base_url_),
+        .is_local = protocol_ && protocol_->serves_local_models()
+            && looks_like_loopback_base_url(base_url_),
         .supports_parallel_requests = true,
         .supports_mid_turn_compaction = protocol_ && protocol_->supports_mid_turn_compaction(),
         .supports_native_compaction = protocol_ && protocol_->supports_native_compaction(),

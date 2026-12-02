@@ -2342,9 +2342,11 @@ std::string CodexResponsesProtocol::serialize_codex_with_input_items(
     return payload;
 }
 
-std::string CodexResponsesProtocol::request_service_tier(const ChatRequest& request) const {
-    std::string configured = request.service_tier.empty()
-        ? default_service_tier_ : request.service_tier;
+namespace {
+
+/// The tier sent for @p request: @p configured when the request's catalog
+/// offers it (or publishes no tiers), else the catalog's own default.
+[[nodiscard]] std::string choose_codex_tier(const ChatRequest& request, std::string configured) {
     if (configured == "flex") return configured;
     if (!request.catalog_service_tiers.has_value()) {
         // No catalog evidence: send what the user configured, except the
@@ -2358,6 +2360,26 @@ std::string CodexResponsesProtocol::request_service_tier(const ChatRequest& requ
         return {};
     }
     return configured;
+}
+
+} // namespace
+
+std::string CodexResponsesProtocol::request_service_tier(const ChatRequest& request) const {
+    return choose_codex_tier(request, request.service_tier.empty()
+        ? default_service_tier_ : request.service_tier);
+}
+
+std::string codex_service_tier(std::string_view model,
+                               std::string_view configured_tier,
+                               const ModelInfo* card) {
+    ChatRequest request;
+    request.model = std::string(model);
+    if (card && card->service_tiers.has_value()) {
+        request.catalog_service_tiers = card->service_tiers;
+        request.catalog_default_service_tier = card->default_service_tier;
+    }
+    apply_bundled_gpt62_deployment(request);
+    return choose_codex_tier(request, std::string(configured_tier));
 }
 
 void CodexResponsesProtocol::prepare_headers(cpr::Header& headers,

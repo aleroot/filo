@@ -72,6 +72,7 @@ public:
     [[nodiscard]] std::string_view event_delimiter() const noexcept override { return "\n"; }
     [[nodiscard]] ParseResult      parse_event(std::string_view raw_event) override;
     [[nodiscard]] std::string_view name()  const noexcept override { return "ollama"; }
+    [[nodiscard]] bool serves_local_models() const noexcept override { return true; }
     /// Ollama keeps its KV cache in the serving process and bills no prompt
     /// cache, so an idle conversation has nothing to lose.
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(

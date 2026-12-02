@@ -71,6 +71,7 @@
 #include "core/llm/ModelCatalogDiscovery.hpp"
 #include "core/llm/ModelMetadata.hpp"
 #include "core/llm/ModelRegistry.hpp"
+#include "core/llm/PlanCreditPricing.hpp"
 #include "core/llm/ProviderCatalogGrouping.hpp"
 #include "core/llm/ProviderCredentialStatus.hpp"
 #include "core/llm/ReasoningEffortResolution.hpp"
@@ -5165,6 +5166,22 @@ RunResult run(RunOptions opts) {
         // A sink chooses for another target, whose cache this is not.
         bool some_switch_rewrites = false;
         if (!target && agent) {
+            // Plan credits per provider: only a ChatGPT Codex endpoint has them.
+            const auto credits_for = [&](const std::shared_ptr<core::llm::LLMProvider>& llm,
+                                         std::string_view provider, std::string_view model)
+                -> std::optional<core::llm::PlanCreditRates> {
+                const auto endpoint = llm ? llm->metadata() : std::nullopt;
+                if (!endpoint) return std::nullopt;
+                const auto configured = config.providers.find(std::string(provider));
+                return core::llm::plan_credit_rates(
+                    *endpoint,
+                    configured == config.providers.end() ? std::string_view{}
+                                                         : configured->second.service_tier,
+                    model);
+            };
+            const auto current_credits = credits_for(
+                agent->get_provider(), agent->get_active_provider_name(),
+                agent->get_active_model_name());
             for (auto& row : rows) {
                 if (row.active || row.id.empty() || row.id.front() == '<') continue;
                 const std::string source = row.source_provider.empty()
@@ -5174,6 +5191,8 @@ RunResult run(RunOptions opts) {
                 try {
                     if (const auto llm = provider_manager.get_provider(source)) {
                         price.plan_quota = !llm->should_estimate_cost();
+                        price.target_credits = credits_for(llm, source, row.id);
+                        price.current_credits = current_credits;
                     }
                 } catch (const std::exception&) {
                     // Unpriced: the hint names the tokens only.

@@ -6,6 +6,10 @@
 #include "core/llm/protocols/ReasoningEffortRejection.hpp"
 #include "core/tools/AsyncUserMessages.hpp"
 #include "core/llm/CodexUsageClient.hpp"
+#include "core/llm/LLMProvider.hpp"
+#include "core/llm/ModelRegistry.hpp"
+#include "core/llm/OpenAIEndpointUtils.hpp"
+#include "core/llm/PlanCreditPricing.hpp"
 #include "core/llm/Models.hpp"
 #include "core/utils/ClientPlatform.hpp"
 
@@ -2860,3 +2864,66 @@ TEST_CASE("A script model asks the user through Codex's request_user_input",
     CHECK_THAT(direct, !Catch::Matchers::ContainsSubstring("request_user_input"));
 }
 #endif
+
+// ── ChatGPT plan credits ────────────────────────────────────────────────────
+
+TEST_CASE("The Codex rate card matches OpenAI's published credits per million tokens",
+          "[codex][credits]") {
+    using core::llm::PlanCreditRates;
+    using core::llm::codex_standard_credit_rates;
+    // learn.chatgpt.com/docs/pricing "Token rates", read 2026-12-02.
+    CHECK(codex_standard_credit_rates("gpt-6.2-astra") == PlanCreditRates{200, 10, 1000});
+    CHECK(codex_standard_credit_rates("gpt-6.2-sol") == PlanCreditRates{50, 2.5, 250});
+    CHECK(codex_standard_credit_rates("gpt-6.1-sol") == PlanCreditRates{50, 2.5, 250});
+    CHECK(codex_standard_credit_rates("gpt-6.1-terra") == PlanCreditRates{25, 1.25, 125});
+    CHECK(codex_standard_credit_rates("gpt-6-astra") == PlanCreditRates{250, 25, 1250});
+    CHECK(codex_standard_credit_rates("gpt-6-sol") == PlanCreditRates{50, 5, 250});
+    CHECK(codex_standard_credit_rates("gpt-6-luna") == PlanCreditRates{2.5, 0.25, 12.5});
+    CHECK(codex_standard_credit_rates("gpt-5.6-sol") == PlanCreditRates{100, 10, 500});
+    CHECK(codex_standard_credit_rates("gpt-5.6-terra") == PlanCreditRates{50, 5, 300});
+    CHECK(codex_standard_credit_rates("gpt-5.6-luna") == PlanCreditRates{5, 0.5, 30});
+    // Not on the card: no guess, not even for a near name.
+    CHECK_FALSE(codex_standard_credit_rates("gpt-6.2-sol-mini").has_value());
+    CHECK_FALSE(codex_standard_credit_rates("claude-opus-5-5").has_value());
+
+    // "Speed multipliers", Fast, included usage column.
+    using core::llm::codex_included_usage_multiplier;
+    CHECK(codex_included_usage_multiplier("gpt-6.2-sol", "") == 1.0);
+    CHECK(codex_included_usage_multiplier("gpt-6.2-astra", "priority") == 2.0);
+    CHECK(codex_included_usage_multiplier("gpt-6.1-terra", "priority") == 2.5);
+    CHECK(codex_included_usage_multiplier("gpt-6-luna", "priority") == 2.5);
+    // Unpublished pairs: no figure rather than a wrong one.
+    CHECK_FALSE(codex_included_usage_multiplier("gpt-5.6-sol", "priority").has_value());
+    CHECK_FALSE(codex_included_usage_multiplier("gpt-6.2-sol", "flex").has_value());
+    CHECK(core::llm::codex_credit_rates("gpt-6.2-sol", "priority") == PlanCreditRates{100, 5, 500});
+}
+
+TEST_CASE("Plan credits follow the tier a Codex request is sent at",
+          "[codex][credits]") {
+    using core::llm::PlanCreditRates;
+    using core::llm::protocols::codex_service_tier;
+    // GPT-6.2's bundled deployment offers Fast without making it the default.
+    CHECK(codex_service_tier("gpt-6.2-sol", "", nullptr).empty());
+    CHECK(codex_service_tier("gpt-6.2-sol", "priority", nullptr) == "priority");
+    // A live card that makes Fast the default.
+    core::llm::ModelInfo fast_default;
+    fast_default.service_tiers = std::vector<std::string>{"priority"};
+    fast_default.default_service_tier = "priority";
+    CHECK(codex_service_tier("gpt-6.2-sol", "", &fast_default) == "priority");
+    // A tier the live card does not offer is not sent.
+    core::llm::ModelInfo standard_only;
+    standard_only.service_tiers = std::vector<std::string>{};
+    CHECK(codex_service_tier("gpt-6.2-sol", "priority", &standard_only).empty());
+
+    // The rates are priced only for the ChatGPT Codex backend.
+    const core::llm::ProviderMetadata chatgpt{
+        .provider_name = "openai-credits-test",
+        .base_url = std::string(core::llm::openai_endpoint::kChatGptCodexBaseUrl) + "/"};
+    CHECK(core::llm::plan_credit_rates(chatgpt, "", "gpt-6.2-sol") == PlanCreditRates{50, 2.5, 250});
+    CHECK(core::llm::plan_credit_rates(chatgpt, "priority", "gpt-6.2-sol")
+          == PlanCreditRates{100, 5, 500});
+    const core::llm::ProviderMetadata api_key{
+        .provider_name = "openai-credits-test",
+        .base_url = std::string(core::llm::openai_endpoint::kPublicApiBaseUrl)};
+    CHECK_FALSE(core::llm::plan_credit_rates(api_key, "", "gpt-6.2-sol").has_value());
+}

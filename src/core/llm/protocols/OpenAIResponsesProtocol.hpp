@@ -17,6 +17,7 @@ class IUsageSource;
 }
 
 namespace core::llm {
+struct ModelInfo;
 class IProviderClientIdentitySource;
 }
 
@@ -455,5 +456,13 @@ private:
     mutable std::vector<std::string> active_response_items_;
     mutable std::string active_continuation_;
 };
+
+/// The service tier the ChatGPT Codex backend would receive for a request to
+/// @p model: the configured tier, checked against the tiers the model's live
+/// catalog @p card (or its bundled deployment when null) offers, exactly as
+/// CodexResponsesProtocol::request_service_tier chooses it. Empty = Standard.
+[[nodiscard]] std::string codex_service_tier(std::string_view model,
+                                             std::string_view configured_tier,
+                                             const ModelInfo* card);
 
 } // namespace core::llm::protocols

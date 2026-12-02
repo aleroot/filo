@@ -3,7 +3,9 @@
 #include "ActivityTimer.hpp"
 #include "core/budget/TokenUsageFormatters.hpp"
 
+#include <cmath>
 #include <format>
+#include <locale>
 
 namespace tui::prompt_cache {
 
@@ -174,7 +176,27 @@ std::string switch_hint(const core::agent::SwitchCacheEstimate& estimate,
         break;
     }
     std::string hint = std::format("re-sends {}", tokens(estimate.resend_tokens));
-    if (price.plan_quota) {
+    if (price.target_credits.has_value()) {
+        // Codex bills no cache write: the re-sent context is plain input.
+        const double credits =
+            static_cast<double>(estimate.resend_tokens) / 1e6 * price.target_credits->input;
+        hint += credits < 10.0 ? std::format(" \xe2\x89\x88 {:.1f} credits", credits)
+                               : std::format(" \xe2\x89\x88 {:.0f} credits", credits);
+        if (price.current_credits.has_value() && price.current_credits->input > 0.0) {
+            const double ratio = price.target_credits->input / price.current_credits->input;
+            // One decimal, without a trailing ".0": 4x, 2.5x, 1.3x.
+            const auto factor = [](double value) {
+                return value == std::floor(value)
+                    ? std::format(std::locale::classic(), "{:.0f}", value)
+                    : std::format(std::locale::classic(), "{:.1f}", value);
+            };
+            if (ratio >= 1.05) {
+                hint += std::format(" \xc2\xb7 {}\xc3\x97 the current model's rate", factor(ratio));
+            } else if (ratio <= 0.95) {
+                hint += std::format(" \xc2\xb7 {}\xc3\x97 cheaper than the current model", factor(1.0 / ratio));
+            }
+        }
+    } else if (price.plan_quota) {
         hint += " of plan quota";
     } else if (price.usd_per_million.has_value()) {
         hint += std::format(" \xe2\x89\x88 ${:.2f}",

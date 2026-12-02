@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <locale>
 
 using namespace std::chrono_literals;
 using Catch::Matchers::ContainsSubstring;
@@ -145,4 +146,41 @@ TEST_CASE("The model picker notes what a switch does to the prompt cache",
     CHECK(prompt_cache::switch_hint(rewrite, {.usd_per_million = 5.0, .plan_quota = true})
           == "re-sends 160k of plan quota");
     CHECK(prompt_cache::switch_hint(rewrite, {}) == "re-sends 160k");
+}
+
+TEST_CASE("On a ChatGPT plan the switch hint counts plan credits",
+          "[prompt-cache][dialog][switch][credits]") {
+    using core::agent::SwitchCacheCost;
+    const core::agent::SwitchCacheEstimate rewrite{.cost = SwitchCacheCost::Rewrite,
+                                                   .resend_tokens = 160'000};
+    const core::llm::PlanCreditRates sol{50, 2.5, 250};
+    const core::llm::PlanCreditRates astra{200, 10, 1000};
+    // 160k uncached input tokens at 200 credits per million.
+    CHECK(prompt_cache::switch_hint(rewrite, {.plan_quota = true, .target_credits = astra,
+                                              .current_credits = sol})
+          == "re-sends 160k \xe2\x89\x88 32 credits \xc2\xb7 4\xc3\x97 the current model's rate");
+    CHECK(prompt_cache::switch_hint(rewrite, {.plan_quota = true, .target_credits = sol,
+                                              .current_credits = astra})
+          == "re-sends 160k \xe2\x89\x88 8.0 credits \xc2\xb7 4\xc3\x97 cheaper than the current model");
+    // Same rate, or a current model on another bill: no comparison.
+    CHECK(prompt_cache::switch_hint(rewrite, {.plan_quota = true, .target_credits = sol,
+                                              .current_credits = sol})
+          == "re-sends 160k \xe2\x89\x88 8.0 credits");
+    CHECK(prompt_cache::switch_hint(rewrite, {.plan_quota = true, .target_credits = sol})
+          == "re-sends 160k \xe2\x89\x88 8.0 credits");
+    // Uneven ratios are rounded to one decimal.
+    CHECK(prompt_cache::switch_hint(rewrite, {.plan_quota = true, .target_credits = sol,
+                                              .current_credits = core::llm::PlanCreditRates{37.5, 0, 0}})
+          == "re-sends 160k \xe2\x89\x88 8.0 credits \xc2\xb7 1.3\xc3\x97 the current model's rate");
+    // A comma-decimal global locale must not change the wording.
+    const auto previous_locale = std::locale();
+    try {
+        std::locale::global(std::locale{"de_DE.UTF-8"});
+        CHECK(prompt_cache::switch_hint(rewrite, {.plan_quota = true, .target_credits = astra,
+                                                  .current_credits = sol})
+              == "re-sends 160k \xe2\x89\x88 32 credits \xc2\xb7 4\xc3\x97 the current model's rate");
+    } catch (const std::runtime_error&) {
+        // The locale is not installed on this machine: nothing to check.
+    }
+    std::locale::global(previous_locale);
 }

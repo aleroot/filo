@@ -707,6 +707,9 @@ public:
     /// with one ContinuationItem of kind kCheckpointContinuationKind, and
     /// replay such an item in place of the history it condenses.
     [[nodiscard]] virtual bool supports_native_compaction() const noexcept { return false; }
+    /// The protocol is a local inference server's own (Ollama), so an
+    /// endpoint on this machine runs the model here rather than relaying it.
+    [[nodiscard]] virtual bool serves_local_models() const noexcept { return false; }
 
     /// The conversation control items this wire wants recorded for a request
     /// (a durable reasoning-effort change, for example). The protocol owns
