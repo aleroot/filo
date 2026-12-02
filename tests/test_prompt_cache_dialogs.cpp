@@ -130,3 +130,19 @@ TEST_CASE("Automatic keep-warm results count down to the next question",
     CHECK_THAT(prompt_cache::keep_warm_notice(hit, profile),
                !ContainsSubstring("automatic"));
 }
+
+TEST_CASE("The model picker notes what a switch does to the prompt cache",
+          "[prompt-cache][dialog][switch]") {
+    using core::agent::SwitchCacheCost;
+    using core::agent::SwitchCacheEstimate;
+    using namespace std::chrono_literals;
+    CHECK(prompt_cache::switch_hint({.cost = SwitchCacheCost::Free, .resend_tokens = 160'000}, {})
+          .empty());
+    CHECK(prompt_cache::switch_hint({.cost = SwitchCacheCost::Warm, .remaining = 4min}, {})
+          == "cache warm, 4m left");
+    const SwitchCacheEstimate rewrite{.cost = SwitchCacheCost::Rewrite, .resend_tokens = 160'000};
+    CHECK(prompt_cache::switch_hint(rewrite, {.usd_per_million = 5.0}) == "re-sends 160k \xe2\x89\x88 $0.80");
+    CHECK(prompt_cache::switch_hint(rewrite, {.usd_per_million = 5.0, .plan_quota = true})
+          == "re-sends 160k of plan quota");
+    CHECK(prompt_cache::switch_hint(rewrite, {}) == "re-sends 160k");
+}

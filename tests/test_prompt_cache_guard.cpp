@@ -605,6 +605,35 @@ TEST_CASE("Compact-then continues either way and leaves no cache to track",
     CHECK_FALSE(agent->prompt_cache_state().last_exchange_at.has_value());
 }
 
+TEST_CASE("A manual compaction between turns reads the conversation from the warm cache",
+          "[prompt-cache][agent][compaction]") {
+    auto provider = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true));
+    auto agent = test_support::make_prompt_cache_agent(provider);
+    test_support::send_prompt_and_wait(agent, "hello");
+
+    std::promise<bool> finished;
+    auto compacted = finished.get_future();
+    agent->compact_history_then({}, [&finished](bool applied) { finished.set_value(applied); });
+    REQUIRE(compacted.wait_for(5s) == std::future_status::ready);
+    REQUIRE(compacted.get());
+
+    // The summary request is the cached request unchanged, its answer, then
+    // the instruction: a standalone summary prompt would re-read the whole
+    // conversation at full price, which defeats compacting before a switch.
+    const auto requests = provider->requests();
+    REQUIRE(requests.size() == 2);
+    const auto& cached = requests[0];
+    const auto& summary = requests[1];
+    REQUIRE(summary.messages.size() == cached.messages.size() + 2);
+    for (std::size_t i = 0; i < cached.messages.size(); ++i) {
+        CHECK(summary.messages[i].content == cached.messages[i].content);
+    }
+    CHECK(summary.messages[cached.messages.size()].content == "ok");
+    CHECK(summary.tools.size() == cached.tools.size());
+    CHECK(summary.continuation_scope.empty());
+    CHECK(agent->get_context_summary().find("ok") != std::string::npos);
+}
+
 namespace {
 
 /// A provider that compacts natively when asked: a native_compaction request
@@ -908,5 +937,63 @@ TEST_CASE("Compact-while-idle needs a replayable cache", "[prompt-cache][guard][
     for (const auto mode : {PromptCacheKeepWarm::Ask, PromptCacheKeepWarm::Auto, PromptCacheKeepWarm::Compact}) {
         config.prompt_cache_keep_warm = std::string(core::agent::prompt_cache_keep_warm_token(mode));
         CHECK(core::agent::prompt_cache_guard_settings(config).keep_warm == mode);
+    }
+}
+
+// ── Switching models ────────────────────────────────────────────────────────
+
+TEST_CASE("A switch costs a rewrite only while the current cache is warm",
+          "[prompt-cache][guard][switch]") {
+    using core::agent::PromptCacheAssessment;
+    using core::agent::PromptCacheVisit;
+    using core::agent::PromptCacheWarmth;
+    using core::agent::SwitchCacheCost;
+    using core::agent::estimate_switch;
+    const PromptCacheAssessment warm{.warmth = PromptCacheWarmth::Warm};
+    const PromptCacheAssessment cold{.warmth = PromptCacheWarmth::Expired};
+
+    const auto rewrite = estimate_switch(warm, std::nullopt, 160'000, kT0);
+    CHECK(rewrite.cost == SwitchCacheCost::Rewrite);
+    CHECK(rewrite.resend_tokens == 160'000);
+    // Expired, or nothing cached yet: the next request pays in full anyway.
+    CHECK(estimate_switch(cold, std::nullopt, 160'000, kT0).cost == SwitchCacheCost::Free);
+    CHECK(estimate_switch(PromptCacheAssessment{}, std::nullopt, 160'000, kT0).cost
+          == SwitchCacheCost::Free);
+
+    // Back to a model whose cache of this conversation is still warm: only
+    // what it missed is sent uncached.
+    const PromptCacheVisit visited{.last_used = kT0 - 2min, .ttl = 5min, .cached_tokens = 150'000};
+    const auto back = estimate_switch(warm, visited, 160'000, kT0);
+    CHECK(back.cost == SwitchCacheCost::Warm);
+    CHECK(back.resend_tokens == 10'000);
+    CHECK(back.remaining == 3min);
+    // Once that cache expired it is a rewrite like any other.
+    CHECK(estimate_switch(warm, visited, 160'000, kT0 + 4min).cost == SwitchCacheCost::Rewrite);
+}
+
+TEST_CASE("Agent remembers each model's cache so a switch back is recognised as warm",
+          "[prompt-cache][agent][switch]") {
+    auto first = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(1h, true));
+    auto agent = test_support::make_prompt_cache_agent(first);
+    test_support::send_prompt_and_wait(agent, "hello");
+
+    using core::agent::SwitchCacheCost;
+    // Nothing has been sent to the other model: switching re-sends it all.
+    CHECK(agent->switch_cache_estimate("other", "other-model").cost == SwitchCacheCost::Rewrite);
+
+    auto second = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true));
+    agent->set_provider(second);
+    agent->set_active_provider_name("other");
+    agent->set_active_model("other-model");
+    test_support::send_prompt_and_wait(agent, "on the other model");
+
+    // The first model still holds the conversation up to where it left.
+    const auto back = agent->switch_cache_estimate("caching", "cache-model");
+    CHECK(back.cost == SwitchCacheCost::Warm);
+    CHECK(back.remaining > 50min);
+
+    SECTION("a rewritten history forgets every cache") {
+        agent->clear_history();
+        CHECK(agent->switch_cache_estimate("caching", "cache-model").cost == SwitchCacheCost::Free);
     }
 }

@@ -78,4 +78,22 @@ struct AutoRenewal {
 /// written while the session was idle.
 [[nodiscard]] std::string idle_compaction_used_notice();
 
+/// What a switch costs the first request on the target, when the picker can
+/// price it. Unset @p usd_per_million: no known price (or a plan that bills
+/// quota, not tokens, when @p plan_quota).
+struct SwitchPrice {
+    std::optional<double> usd_per_million;
+    bool plan_quota = false;
+};
+
+/// Short note beside a model in the picker: whether switching to it keeps a
+/// warm cache, and what it re-sends otherwise. Empty when switching costs
+/// nothing extra over staying.
+[[nodiscard]] std::string switch_hint(const core::agent::SwitchCacheEstimate& estimate,
+                                      const SwitchPrice& price);
+
+/// Transcript line when "compact, then switch" could not compact and switched
+/// with the whole history.
+[[nodiscard]] std::string compact_before_switch_skipped_notice();
+
 } // namespace tui::prompt_cache

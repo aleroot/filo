@@ -162,4 +162,29 @@ std::string idle_compaction_used_notice() {
            "written before it did.\n";
 }
 
+std::string switch_hint(const core::agent::SwitchCacheEstimate& estimate,
+                        const SwitchPrice& price) {
+    using core::agent::SwitchCacheCost;
+    switch (estimate.cost) {
+    case SwitchCacheCost::Free:
+        return {};
+    case SwitchCacheCost::Warm:
+        return std::format("cache warm, {} left", duration(estimate.remaining));
+    case SwitchCacheCost::Rewrite:
+        break;
+    }
+    std::string hint = std::format("re-sends {}", tokens(estimate.resend_tokens));
+    if (price.plan_quota) {
+        hint += " of plan quota";
+    } else if (price.usd_per_million.has_value()) {
+        hint += std::format(" \xe2\x89\x88 ${:.2f}",
+                            static_cast<double>(estimate.resend_tokens) / 1e6 * *price.usd_per_million);
+    }
+    return hint;
+}
+
+std::string compact_before_switch_skipped_notice() {
+    return "\n\xe2\x84\xb9  The conversation was not compacted; switched with the whole history.\n";
+}
+
 } // namespace tui::prompt_cache

@@ -5161,11 +5161,40 @@ RunResult run(RunOptions opts) {
         const std::size_t focus_row =
             focus ? focus_model_row(rows, *focus, models_equivalent) : 0;
         mark_model_rows(rows, current, recent, models_equivalent);
+        // Beside each other model: what the switch does to the prompt cache.
+        // A sink chooses for another target, whose cache this is not.
+        bool some_switch_rewrites = false;
+        if (!target && agent) {
+            for (auto& row : rows) {
+                if (row.active || row.id.empty() || row.id.front() == '<') continue;
+                const std::string source = row.source_provider.empty()
+                    ? provider_name : row.source_provider;
+                const auto estimate = agent->switch_cache_estimate(source, row.id);
+                tui::prompt_cache::SwitchPrice price;
+                try {
+                    if (const auto llm = provider_manager.get_provider(source)) {
+                        price.plan_quota = !llm->should_estimate_cost();
+                    }
+                } catch (const std::exception&) {
+                    // Unpriced: the hint names the tokens only.
+                }
+                if (const auto info = core::llm::ModelRegistry::instance().lookup(row.id);
+                    info && info->pricing.input_per_mtok > 0) {
+                    price.usd_per_million = info->pricing.has_prompt_caching()
+                        ? info->pricing.prompt_caching_write_per_mtok
+                        : info->pricing.input_per_mtok;
+                }
+                row.cache_hint = tui::prompt_cache::switch_hint(estimate, price);
+                some_switch_rewrites = some_switch_rewrites
+                    || estimate.cost == core::agent::SwitchCacheCost::Rewrite;
+            }
+        }
         const tui::ProviderModelPickerKeys keys{
             .escape_returns_to_providers = opened_from_providers,
             .older_model =
                 older_model_choice(recent, history_position).has_value(),
             .newer_model = history_position.has_value(),
+            .compact_then_switch = some_switch_rewrites,
         };
         {
             std::lock_guard lock(ui_mutex);
@@ -10560,6 +10589,7 @@ RunResult run(RunOptions opts) {
         std::optional<std::string> return_to_model_providers;
         std::optional<bool> walk_older_model;
         bool provider_model_picker_closed = false;
+        bool compact_before_switch = false;
         {
             std::lock_guard lock(ui_mutex);
             if (provider_model_picker_state.active) {
@@ -10584,6 +10614,15 @@ RunResult run(RunOptions opts) {
                     }
                 } else if (!model_picker_sink && (is_ctrl_p_event(event) || is_ctrl_n_event(event))) {
                     walk_older_model = is_ctrl_p_event(event);
+                } else if (!model_picker_sink && provider_model_picker_state.keys.compact_then_switch
+                           && (event == Event::Character('c') || event == Event::Character('C'))) {
+                    if (count > 0) {
+                        compact_before_switch = true;
+                        provider_model_choice = provider_model_picker_state.selected;
+                        provider_model_provider_name = provider_model_picker_state.provider_name;
+                        provider_model_rows_snapshot = provider_model_picker_state.models;
+                        provider_model_picker_state.active = false;
+                    }
                 } else if (event == Event::ArrowLeft || event == Event::Backspace) {
                     return_to_model_providers = provider_model_picker_state.provider_name;
                 } else if (event == Event::Escape) {
@@ -10628,6 +10667,38 @@ RunResult run(RunOptions opts) {
                 const std::string selector = row.selector.empty()
                     ? effective_provider
                     : effective_provider + " " + row.selector;
+                if (compact_before_switch && !row.active && agent) {
+                    // Summarise on the current model while its cache is warm
+                    // (a cache read), so the new model receives the summary
+                    // instead of re-reading the whole conversation uncached.
+                    const auto compacting = agent;
+                    const auto from = compacting->get_active_provider_name() + " "
+                        + compacting->get_active_model_name();
+                    append_history(std::format(
+                        "\n\xe2\x84\xb9  Compacting on the current model before switching to {}\xe2\x80\xa6\n",
+                        row.id));
+                    compacting->compact_history_then(
+                        append_history,
+                        [&, compacting, selector, from](bool compacted) {
+                            post_ui_task([&, compacting, selector, from, compacted] {
+                                if (agent != compacting) {
+                                    append_history("\n\xe2\x84\xb9  Not switched: another thread is active now.\n");
+                                    return;
+                                }
+                                // A choice made while it compacted wins.
+                                if (compacting->get_active_provider_name() + " "
+                                        + compacting->get_active_model_name() != from) {
+                                    append_history("\n\xe2\x84\xb9  Not switched: the model was changed meanwhile.\n");
+                                    return;
+                                }
+                                if (!compacted) {
+                                    append_history(tui::prompt_cache::compact_before_switch_skipped_notice());
+                                }
+                                append_model_switch_result(apply_model_selector(selector, true));
+                            });
+                        });
+                    return true;
+                }
                 const std::string result = apply_model_selector(selector, true);
                 append_model_switch_result(result);
             } else if (provider_model_picker_closed) {

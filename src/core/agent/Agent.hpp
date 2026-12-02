@@ -305,6 +305,11 @@ public:
     /// next request goes to another provider or model than the last one.
     [[nodiscard]] PromptCacheState prompt_cache_state() const;
 
+    /// What switching this conversation to @p provider_name / @p model would
+    /// do to its prompt cache, for the model picker.
+    [[nodiscard]] SwitchCacheEstimate switch_cache_estimate(std::string_view provider_name,
+                                                            std::string_view model) const;
+
     /// Seeds the last exchange of a resumed session, whose requests an
     /// earlier process made with @p provider_name / @p model. Ignored unless
     /// this agent still talks to that provider and model: any other one
@@ -900,6 +905,17 @@ private:
     /// cannot compact natively or did not serve the last request.
     [[nodiscard]] std::shared_ptr<const core::llm::ChatRequest>
     native_compaction_request_unlocked() const;
+    /// A summary written as a continuation of the conversation's last
+    /// request, so the provider reads the conversation from its warm cache:
+    /// that request, and the final answer that followed it.
+    struct CachedCompaction {
+        std::shared_ptr<const core::llm::ChatRequest> request;
+        std::vector<core::llm::Message> answer;
+    };
+    /// The cached continuation a compaction can take now, or nullopt when
+    /// the last request is not this provider and model's, or more than its
+    /// final answer followed it.
+    [[nodiscard]] std::optional<CachedCompaction> cached_compaction_unlocked() const;
     void launch_compaction_transaction(
         HistoryCompactionPlan plan,
         std::uint64_t base_revision,
@@ -910,7 +926,8 @@ private:
         std::function<void(const std::string&)> status_log_callback,
         std::function<void()> done_callback = {},
         std::function<void(bool compacted)> finished_callback = {},
-        std::shared_ptr<const core::llm::ChatRequest> native_request = {});
+        std::shared_ptr<const core::llm::ChatRequest> native_request = {},
+        std::optional<CachedCompaction> cached = std::nullopt);
     void start_manual_compaction(
         std::function<void(const std::string&)> status_callback,
         std::function<void()> done_callback,

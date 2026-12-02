@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace core::llm {
 class LLMProvider;
@@ -81,10 +82,19 @@ public:
     /// History was rewritten (compaction, clear, load): the old prefix is gone.
     void reset() noexcept;
 
+    /// The last time the conversation used @p provider_name / @p model's
+    /// cache, as long as the history it held has not been rewritten since.
+    [[nodiscard]] std::optional<PromptCacheVisit> visit(std::string_view provider_name,
+                                                        std::string_view model) const;
+
 private:
     [[nodiscard]] std::string calibration_key() const;
+    void forget_current() noexcept;
 
     core::llm::PromptCacheCalibration* calibration_;
+    /// Every cache this history has been sent to, keyed by provider and model:
+    /// switching back to one still warm reads it again.
+    std::unordered_map<std::string, PromptCacheVisit> visits_;
     std::optional<Clock::time_point> last_exchange_at_;
     std::weak_ptr<core::llm::LLMProvider> provider_;
     std::string provider_name_;

@@ -12,7 +12,9 @@ void PromptCacheTracker::record(Exchange exchange) {
         ? exchange.provider->prompt_cache_profile(exchange.model)
         : core::llm::PromptCacheProfile::none();
     if (!profile.remote()) {
-        reset();
+        // A local model holds no billed cache, but the remote caches this
+        // history already reached stay warm for a switch back.
+        forget_current();
         return;
     }
     const bool same_cache = last_exchange_at_.has_value()
@@ -37,6 +39,18 @@ void PromptCacheTracker::record(Exchange exchange) {
         ? std::move(exchange.request)
         : nullptr;
     replay_history_size_ = replay_request_ ? exchange.history_size : 0;
+    visits_[calibration_key()] = PromptCacheVisit{
+        .last_used = exchange.started_at,
+        .ttl = calibration_->refine(calibration_key(), profile).ttl,
+        .cached_tokens = prompt_tokens_,
+    };
+}
+
+std::optional<PromptCacheVisit> PromptCacheTracker::visit(std::string_view provider_name,
+                                                          std::string_view model) const {
+    const auto found = visits_.find(core::llm::PromptCacheCalibration::key(provider_name, model));
+    if (found == visits_.end()) return std::nullopt;
+    return found->second;
 }
 
 void PromptCacheTracker::restore(Clock::time_point last_exchange_at,
@@ -86,10 +100,18 @@ void PromptCacheTracker::renewed(const std::shared_ptr<const core::llm::ChatRequ
                                  Clock::time_point started_at) noexcept {
     if (request && replay_request_ == request) {
         last_exchange_at_ = started_at;
+        if (const auto found = visits_.find(calibration_key()); found != visits_.end()) {
+            found->second.last_used = std::max(found->second.last_used, started_at);
+        }
     }
 }
 
 void PromptCacheTracker::reset() noexcept {
+    forget_current();
+    visits_.clear();
+}
+
+void PromptCacheTracker::forget_current() noexcept {
     last_exchange_at_.reset();
     provider_.reset();
     provider_name_.clear();

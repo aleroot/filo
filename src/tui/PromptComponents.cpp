@@ -1380,6 +1380,9 @@ std::string provider_model_picker_key_hints(const ProviderModelPickerKeys& keys)
     if (keys.newer_model) {
         hints += "Ctrl+N: newer model   ";
     }
+    if (keys.compact_then_switch) {
+        hints += "c: compact, then switch   ";
+    }
     hints += "←: all providers   Esc: ";
     hints += keys.escape_returns_to_providers ? "providers" : "close";
     return hints;
@@ -1410,6 +1413,9 @@ Element render_provider_model_picker_panel(
             label += " (previous)";
         } else if (model.provider_default) {
             label += " (default)";
+        }
+        if (!model.cache_hint.empty()) {
+            label += "  · " + model.cache_hint;
         }
         rows.push_back(make_selection_row(
             label,

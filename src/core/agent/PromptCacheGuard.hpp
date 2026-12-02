@@ -123,6 +123,46 @@ struct PromptCacheDeadlines {
     std::chrono::system_clock::time_point expiry;
 };
 
+/// The last time this conversation used one provider and model's cache.
+struct PromptCacheVisit {
+    std::chrono::system_clock::time_point last_used;
+    std::chrono::seconds ttl{0};
+    /// What that cache holds of the conversation: the prompt then read.
+    std::int64_t cached_tokens = 0;
+};
+
+/// What moving the conversation to another model does to its prompt cache.
+enum class SwitchCacheCost : std::uint8_t {
+    /// The target still holds a warm cache of this conversation: only what
+    /// was said since it last served is sent uncached.
+    Warm,
+    /// The current cache has expired (or there is none): the next request
+    /// pays for the whole context wherever it goes.
+    Free,
+    /// The current cache is warm and the target holds none: switching gives
+    /// up cheap reads and sends the whole context to the target uncached.
+    Rewrite,
+};
+
+struct SwitchCacheEstimate {
+    SwitchCacheCost cost = SwitchCacheCost::Free;
+    /// Tokens the first request on the target sends uncached.
+    std::int64_t resend_tokens = 0;
+    /// Time the target's warm cache has left (Warm only).
+    std::chrono::seconds remaining{0};
+};
+
+/// Compares switching to a target model against staying, from the current
+/// cache's @p current assessment, the target's last @p target visit, and the
+/// conversation's @p context_tokens. Moving right after a compaction or once
+/// the current cache expired costs nothing extra; returning to a model whose
+/// cache is still warm costs only what it missed.
+[[nodiscard]] SwitchCacheEstimate estimate_switch(
+    const PromptCacheAssessment& current,
+    const std::optional<PromptCacheVisit>& target,
+    std::int64_t context_tokens,
+    std::chrono::system_clock::time_point now) noexcept;
+
 /// Decides, from a state snapshot and a clock reading, whether a session's
 /// prompt cache is warm, and when it needs the user. Stateless and free of
 /// I/O so every front end shares one rule and tests drive it with any clock.

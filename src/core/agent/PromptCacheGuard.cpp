@@ -70,4 +70,23 @@ std::optional<PromptCacheDeadlines> PromptCacheGuard::deadlines(
     };
 }
 
+SwitchCacheEstimate estimate_switch(
+    const PromptCacheAssessment& current,
+    const std::optional<PromptCacheVisit>& target,
+    std::int64_t context_tokens,
+    std::chrono::system_clock::time_point now) noexcept {
+    const auto context = std::max<std::int64_t>(0, context_tokens);
+    if (target.has_value() && target->ttl.count() > 0 && now >= target->last_used) {
+        const auto idle = std::chrono::duration_cast<std::chrono::seconds>(now - target->last_used);
+        if (idle < target->ttl) {
+            return {.cost = SwitchCacheCost::Warm,
+                    .resend_tokens = std::max<std::int64_t>(0, context - target->cached_tokens),
+                    .remaining = target->ttl - idle};
+        }
+    }
+    return {.cost = current.warmth == PromptCacheWarmth::Warm ? SwitchCacheCost::Rewrite
+                                                              : SwitchCacheCost::Free,
+            .resend_tokens = context};
+}
+
 } // namespace core::agent

@@ -70,6 +70,9 @@ struct ModelPickerRow {
     bool provider_default = false;
     /// The endpoint serving this row has no usable credential configured.
     bool credentials_missing = false;
+    /// What switching to this model does to the prompt cache ("cache warm,
+    /// 3m left", "re-sends 160k ≈ $0.80"); empty when nothing to say.
+    std::string cache_hint = {};
 };
 
 struct OptionPickerRow {
@@ -244,6 +247,9 @@ struct ProviderModelPickerKeys {
     bool older_model = false;
     /// Ctrl+N has a newer model to move to (the walk is not on the current one).
     bool newer_model = false;
+    /// `c` compacts on the current model, while its cache is warm, before
+    /// switching: some row would otherwise re-send the whole context.
+    bool compact_then_switch = false;
 };
 
 /// A non-empty @p purpose says what the choice is for when it is not the

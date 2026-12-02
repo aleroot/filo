@@ -1820,6 +1820,7 @@ void Agent::start_manual_compaction(
     std::string active_skill_context;
     std::string model;
     std::shared_ptr<const core::llm::ChatRequest> native_request;
+    std::optional<CachedCompaction> cached;
     std::uint64_t base_revision = 0;
     bool already_compacting = false;
     {
@@ -1833,6 +1834,7 @@ void Agent::start_manual_compaction(
             provider = provider_;
             model = active_model_;
             native_request = native_compaction_request_unlocked();
+            cached = cached_compaction_unlocked();
             active_skill_context = collect_active_skill_context(history_);
             base_revision = history_revision_;
             compaction_in_progress_ = true;
@@ -1859,7 +1861,8 @@ void Agent::start_manual_compaction(
         std::move(text_callback),
         std::move(done_callback),
         std::move(finished_callback),
-        std::move(native_request));
+        std::move(native_request),
+        std::move(cached));
 }
 
 void Agent::launch_compaction_transaction(
@@ -1872,9 +1875,13 @@ void Agent::launch_compaction_transaction(
     std::function<void(const std::string&)> status_log_callback,
     std::function<void()> done_callback,
     std::function<void(bool compacted)> finished_callback,
-    std::shared_ptr<const core::llm::ChatRequest> native_request) {
+    std::shared_ptr<const core::llm::ChatRequest> native_request,
+    std::optional<CachedCompaction> cached) {
     auto self = shared_from_this();
-    auto summary_history = plan.summary_history;
+    // Continuing the cached request reads the conversation at the cache
+    // price; a standalone summary request re-reads all of it at full price.
+    auto summary_history = cached ? std::move(cached->answer) : plan.summary_history;
+    auto cached_request = cached ? std::move(cached->request) : nullptr;
     auto applied_flag = std::make_shared<std::atomic<bool>>(false);
     history_compactor_.compact_async(
         HistoryCompactionRequest{
@@ -1882,6 +1889,7 @@ void Agent::launch_compaction_transaction(
             .provider = std::move(provider),
             .model = std::move(model),
             .reason = reason,
+            .cached_request = std::move(cached_request),
             .native_request = std::move(native_request),
         },
         HistoryCompactionCallbacks{
@@ -1957,6 +1965,17 @@ PromptCacheState Agent::prompt_cache_state() const {
             return message.role == "user" && !message.synthetic;
         }));
     return state;
+}
+
+SwitchCacheEstimate Agent::switch_cache_estimate(std::string_view provider_name,
+                                                 std::string_view model) const {
+    const auto now = std::chrono::system_clock::now();
+    const auto current = PromptCacheGuard::assess(prompt_cache_state(), now);
+    std::lock_guard lock(history_mutex_);
+    return estimate_switch(current,
+                           prompt_cache_.visit(provider_name, model),
+                           static_cast<std::int64_t>(context_window_snapshot_.estimated_context_tokens),
+                           now);
 }
 
 void Agent::restore_prompt_cache_activity(
@@ -2093,6 +2112,17 @@ namespace {
 }
 
 } // namespace
+
+std::optional<Agent::CachedCompaction> Agent::cached_compaction_unlocked() const {
+    if (turn_in_progress_.load(std::memory_order_acquire)) return std::nullopt;
+    const auto replay = prompt_cache_.replay();
+    if (!replay.has_value() || replay->provider != provider_ || replay->model != active_model_) {
+        return std::nullopt;
+    }
+    auto answer = final_answer_after(history_, replay->history_size);
+    if (!answer.has_value()) return std::nullopt;
+    return CachedCompaction{.request = replay->request, .answer = std::move(*answer)};
+}
 
 void Agent::summarize_idle_async(std::function<void(const std::string&)> status_callback,
                                  std::function<void(bool kept)> finished_callback) {
