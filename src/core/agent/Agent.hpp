@@ -130,6 +130,8 @@ public:
         double min_context_utilization_for_rotation = 0.0;
         // Bounded workers reserve their last model step for a useful handoff.
         bool reserve_final_step = false;
+        // What that last step is asked for; empty asks for a handoff summary.
+        std::string final_step_instruction{};
         std::function<void(StepBudgetEvent)> on_step_budget_event = {};
         // Explicit capability switch; an empty allowlist still means unrestricted.
         bool allow_tool_calls = true;

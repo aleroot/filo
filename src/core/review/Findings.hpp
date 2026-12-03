@@ -22,6 +22,19 @@ namespace core::review {
 [[nodiscard]] Report parse_review_output(std::string_view text);
 [[nodiscard]] std::vector<RiskItem> parse_risk_output(std::string_view text);
 
+/// The reviewer's second look at one finding it was asked to check.
+struct FindingVerdict {
+    std::size_t index = 0;  ///< 1-based, as the finding was listed
+    bool refuted = false;
+    std::string reason = {};
+};
+
+/// Parses a verification answer: {"verdicts":[{"index":1,"verdict":
+/// "confirmed"|"refuted","reason":"..."}]}. Nullopt when it is not one;
+/// entries with an unknown verdict, no whole-number index, or a refutation
+/// with no reason are skipped.
+[[nodiscard]] std::optional<std::vector<FindingVerdict>> parse_verdicts(std::string_view text);
+
 [[nodiscard]] Report aggregate_reports(std::span<const Report> reports,
                                        std::span<const std::string> skipped_paths = {},
                                        std::span<const std::string> warnings = {});

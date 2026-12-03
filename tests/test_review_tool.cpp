@@ -19,6 +19,7 @@
 #include "core/review/MergePolicy.hpp"
 #include "core/review/Plan.hpp"
 #include "core/review/Prompt.hpp"
+#include "core/review/Reviewer.hpp"
 #include "core/review/RunReview.hpp"
 #include "core/tools/ReviewTool.hpp"
 #include "core/tools/ToolManager.hpp"
@@ -30,6 +31,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <fstream>
 #include <initializer_list>
 #include <memory>
@@ -39,6 +41,10 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace core::review;
 using Catch::Matchers::ContainsSubstring;
@@ -1052,6 +1058,589 @@ TEST_CASE("/review lists every reason when neither reviewer could review anythin
     CHECK_THAT(history, ContainsSubstring("   - Could not review beta.cpp: "));
 }
 
+// ── Hedging a quiet unit ───────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::string_view kFindingOnAlpha =
+    R"({"findings":[{"title":"Guard the new value","body":"It is never checked.","severity":"high","category":"bug","confidence_score":0.9,"code_location":{"absolute_file_path":"alpha.cpp","line_range":{"start":2,"end":2}}}],"overall_correctness":"patch is incorrect","overall_explanation":"bug","overall_confidence_score":0.9})";
+
+// A quiet turn that answers (or fails) at a set time unless abandoned first.
+class ScriptedPending final : public PendingTurn {
+public:
+    struct State {
+        std::atomic_bool abandoned{false};
+        std::chrono::steady_clock::time_point ready_at;
+        std::string text;
+        std::string error;
+        int tools_run = 0;
+    };
+
+    explicit ScriptedPending(std::shared_ptr<State> state) : state_(std::move(state)) {}
+
+    std::optional<TurnRunner::Response> wait_for(std::chrono::milliseconds timeout) override {
+        const auto until = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            if (state_->abandoned.load()) {
+                TurnRunner::Response stopped;
+                stopped.interrupted = true;
+                return stopped;
+            }
+            if (std::chrono::steady_clock::now() >= state_->ready_at) {
+                TurnRunner::Response response;
+                response.text = state_->text;
+                response.error = state_->error;
+                response.tools_run = state_->tools_run;
+                return response;
+            }
+            if (std::chrono::steady_clock::now() >= until) return std::nullopt;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    void abandon() override { state_->abandoned.store(true); }
+
+private:
+    std::shared_ptr<State> state_;
+};
+
+// Goes quiet on alpha.cpp, handing back a ScriptedPending; answers the rest.
+class QuietRunner final : public TurnRunner {
+public:
+    explicit QuietRunner(std::shared_ptr<ScriptedPending::State> pending)
+        : pending_(std::move(pending)) {}
+
+    Response run(const Request& request) override {
+        Response response;
+        if (reviews_file(request, "alpha.cpp") && !request.continue_conversation
+            && request.prompt.find("Before this review is reported") == std::string::npos) {
+            response.timed_out = true;
+            response.error = "the reviewer stopped responding for 120 s";
+            response.pending = std::make_shared<ScriptedPending>(pending_);
+            return response;
+        }
+        response.text = std::string(kCleanReview);
+        return response;
+    }
+
+    [[nodiscard]] std::unique_ptr<TurnRunner> fork_for_parallel_request() const override {
+        return std::make_unique<QuietRunner>(pending_);
+    }
+
+private:
+    std::shared_ptr<ScriptedPending::State> pending_;
+};
+
+// The hedge: answers after `delay`, or reports a stop as soon as asked to.
+class HedgeRunner final : public TurnRunner {
+public:
+    struct State {
+        std::atomic<int> runs{0};
+        std::atomic_bool saw_stop{false};
+        std::chrono::milliseconds delay{50};
+        std::string text = std::string(kFindingOnAlpha);
+        std::string error;
+        int tools_run = 1;
+        std::string verdict;
+    };
+
+    HedgeRunner(std::shared_ptr<State> state, std::function<bool()> stop)
+        : state_(std::move(state)), stop_(std::move(stop)) {}
+
+    Response run(const Request& request) override {
+        state_->runs.fetch_add(1);
+        Response response;
+        if (request.prompt.find("Before this review is reported") != std::string::npos) {
+            // A verification turn on the winning hedge: it must not be
+            // stopped as if the hedge had lost.
+            for (int i = 0; i < 20; ++i) {
+                if (stop_ && stop_()) {
+                    state_->saw_stop.store(true);
+                    response.interrupted = true;
+                    return response;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            response.text = state_->verdict;
+            response.tools_run = 1;
+            return response;
+        }
+        const auto until = std::chrono::steady_clock::now() + state_->delay;
+        while (std::chrono::steady_clock::now() < until) {
+            if (stop_ && stop_()) {
+                state_->saw_stop.store(true);
+                response.interrupted = true;
+                return response;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        response.text = state_->text;
+        response.error = state_->error;
+        response.tools_run = state_->tools_run;
+        return response;
+    }
+
+private:
+    std::shared_ptr<State> state_;
+    std::function<bool()> stop_;
+};
+
+[[nodiscard]] auto hedge_with(const std::shared_ptr<HedgeRunner::State>& state) {
+    return [state](std::function<bool()> stop) -> std::unique_ptr<TurnRunner> {
+        return std::make_unique<HedgeRunner>(state, std::move(stop));
+    };
+}
+
+[[nodiscard]] std::shared_ptr<ScriptedPending::State> pending_ready_in(
+    std::chrono::milliseconds delay, std::string text = std::string(kCleanReview)) {
+    auto state = std::make_shared<ScriptedPending::State>();
+    state->ready_at = std::chrono::steady_clock::now() + delay;
+    state->text = std::move(text);
+    return state;
+}
+
+} // namespace
+
+TEST_CASE("A quiet unit goes to the hedge when the hedge answers first",
+          "[review][engine][hedge]") {
+    auto pending = pending_ready_in(std::chrono::seconds(30));
+    auto hedge = std::make_shared<HedgeRunner::State>();
+    Engine engine({
+        .runner = std::make_unique<QuietRunner>(pending),
+        .max_parallel_groups = 1,
+        .summarize = false,
+        .make_hedge_runner = hedge_with(hedge),
+        .hedge_label = "openai · gpt-test",
+    });
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp", "beta.cpp"});
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = engine.run(input);
+
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(10));
+    CHECK(result.error.empty());
+    CHECK(result.report.failed_groups.empty());
+    CHECK(result.files_reviewed == 2);
+    CHECK(result.hedged_files == 1);
+    CHECK_THAT(result.hedge_reason, ContainsSubstring("openai · gpt-test"));
+    CHECK_THAT(result.hedge_reason, ContainsSubstring("stopped responding"));
+    REQUIRE(result.report.findings.size() == 1);
+    CHECK(result.report.findings.front().title == "Guard the new value");
+    // The quiet turn's answer is no longer wanted.
+    CHECK(pending->abandoned.load());
+    CHECK(hedge->runs.load() == 1);
+}
+
+TEST_CASE("A quiet turn that answers first keeps its unit and stops the hedge",
+          "[review][engine][hedge]") {
+    // The shape of the lost review: the answer came 5 s after the limit.
+    auto pending = pending_ready_in(std::chrono::milliseconds(100), std::string(kFindingOnAlpha));
+    pending->tools_run = 2;
+    auto hedge = std::make_shared<HedgeRunner::State>();
+    hedge->delay = std::chrono::seconds(30);
+    Engine engine({
+        .runner = std::make_unique<QuietRunner>(pending),
+        .max_parallel_groups = 1,
+        .summarize = false,
+        .make_hedge_runner = hedge_with(hedge),
+    });
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = engine.run(input);
+
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(10));
+    CHECK(result.report.failed_groups.empty());
+    CHECK(result.files_reviewed == 1);
+    CHECK(result.hedged_files == 0);
+    REQUIRE(result.report.findings.size() == 1);
+    CHECK(result.report.findings.front().title == "Guard the new value");
+    CHECK(hedge->saw_stop.load());
+    CHECK_FALSE(pending->abandoned.load());
+}
+
+TEST_CASE("A unit both reviewers fail is reported once, marked as already hedged",
+          "[review][engine][hedge]") {
+    auto pending = pending_ready_in(std::chrono::milliseconds(20));
+    pending->text.clear();
+    pending->error = "provider returned an error";
+    auto hedge = std::make_shared<HedgeRunner::State>();
+    hedge->text.clear();
+    hedge->error = "You've hit your usage limit.";
+    Engine engine({
+        .runner = std::make_unique<QuietRunner>(pending),
+        .max_parallel_groups = 1,
+        .summarize = false,
+        // The hedge's provider failure is not the configured reviewer's, so
+        // the campaign keeps dispatching to it.
+        .stop_after_provider_failure = true,
+        .make_hedge_runner = hedge_with(hedge),
+    });
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp", "beta.cpp"});
+
+    const auto result = engine.run(input);
+
+    CHECK(result.files_reviewed == 1);
+    REQUIRE(result.report.failed_groups.size() == 1);
+    const auto& failed = result.report.failed_groups.front();
+    CHECK(failed.paths == std::vector<std::string>{"alpha.cpp"});
+    CHECK(failed.hedged);
+    CHECK(failed.kind == UnitFailure::Provider);
+    CHECK_THAT(failed.reason, ContainsSubstring("usage limit"));
+    CHECK(result.unreached.empty());
+}
+
+TEST_CASE("A hedge that answered stays usable for the unit's verification turn",
+          "[review][engine][hedge][verify]") {
+    auto pending = pending_ready_in(std::chrono::seconds(30));
+    auto hedge = std::make_shared<HedgeRunner::State>();
+    hedge->tools_run = 0;  // raised without reading code: it gets checked
+    hedge->verdict =
+        R"({"verdicts":[{"index":1,"verdict":"refuted","reason":"beta.cpp:4 checks the value first."}]})";
+    Engine engine({
+        .runner = std::make_unique<QuietRunner>(pending),
+        .max_parallel_groups = 1,
+        .summarize = false,
+        .make_hedge_runner = hedge_with(hedge),
+    });
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+    const auto result = engine.run(input);
+
+    CHECK_FALSE(result.interrupted);
+    CHECK_FALSE(hedge->saw_stop.load());
+    CHECK(hedge->runs.load() == 2);
+    CHECK(result.files_reviewed == 1);
+    CHECK(result.report.findings.empty());
+}
+
+TEST_CASE("Without a hedge a quiet unit fails as a timeout and its turn is stopped",
+          "[review][engine][hedge]") {
+    auto pending = pending_ready_in(std::chrono::seconds(30));
+    Engine engine({
+        .runner = std::make_unique<QuietRunner>(pending),
+        .max_parallel_groups = 1,
+        .summarize = false,
+    });
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp", "beta.cpp"});
+
+    const auto result = engine.run(input);
+
+    REQUIRE(result.report.failed_groups.size() == 1);
+    CHECK(result.report.failed_groups.front().kind == UnitFailure::Timeout);
+    CHECK_FALSE(result.report.failed_groups.front().hedged);
+    CHECK(pending->abandoned.load());
+}
+
+// ── Checking blocking findings ─────────────────────────────────────────────
+
+namespace {
+
+// Reports one blocking finding on alpha.cpp without tools, then answers the
+// verification turn with `verdict`.
+class BlockingThenVerdictRunner final : public TurnRunner {
+public:
+    std::vector<Request> requests;
+    std::string verdict;
+    int review_tools_run = 0;
+    int verify_tools_run = 2;
+
+    Response run(const Request& request) override {
+        requests.push_back(request);
+        Response response;
+        if (request.prompt.find("Before this review is reported") != std::string::npos) {
+            response.text = verdict;
+            response.tools_run = verify_tools_run;
+            return response;
+        }
+        response.text = std::string(kFindingOnAlpha);
+        response.tools_run = review_tools_run;
+        return response;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A blocking finding raised without reading code is checked, and dropped when refuted",
+          "[review][engine][verify]") {
+    auto runner = std::make_unique<BlockingThenVerdictRunner>();
+    runner->verdict =
+        R"({"verdicts":[{"index":1,"verdict":"refuted","reason":"alpha.cpp:2 is guarded by the caller at beta.cpp:9."}]})";
+    auto* view = runner.get();
+    Engine engine({.runner = std::move(runner), .summarize = false});
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+    const auto result = engine.run(input);
+
+    REQUIRE(view->requests.size() == 2);
+    const auto& check = view->requests[1];
+    CHECK(check.continue_conversation);
+    CHECK(check.allowed_tools.size() == 3);
+    CHECK_THAT(check.prompt, ContainsSubstring("[1] Guard the new value"));
+    CHECK(result.report.findings.empty());
+    CHECK(result.files_reviewed == 1);
+    REQUIRE_FALSE(result.report.warnings.empty());
+    CHECK_THAT(result.report.warnings.back(), ContainsSubstring("Guard the new value"));
+    CHECK_THAT(result.report.warnings.back(), ContainsSubstring("guarded by the caller"));
+}
+
+TEST_CASE("A confirmed or unreadable verdict leaves the blocking finding standing",
+          "[review][engine][verify]") {
+    for (const std::string& verdict : {
+             std::string(R"({"verdicts":[{"index":1,"verdict":"confirmed","reason":"no guard anywhere"}]})"),
+             std::string("I could not decide."),
+             std::string(R"({"verdicts":[{"index":7,"verdict":"refuted","reason":"wrong index"}]})"),
+         }) {
+        auto runner = std::make_unique<BlockingThenVerdictRunner>();
+        runner->verdict = verdict;
+        Engine engine({.runner = std::move(runner), .summarize = false});
+        CampaignInput input;
+        input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+        const auto result = engine.run(input);
+
+        REQUIRE(result.report.findings.size() == 1);
+        CHECK(result.report.findings.front().title == "Guard the new value");
+    }
+}
+
+TEST_CASE("A refutation reached without reading code drops nothing", "[review][engine][verify]") {
+    auto runner = std::make_unique<BlockingThenVerdictRunner>();
+    runner->verdict =
+        R"({"verdicts":[{"index":1,"verdict":"refuted","reason":"looks fine to me"}]})";
+    runner->verify_tools_run = 0;
+    Engine engine({.runner = std::move(runner), .summarize = false});
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+    const auto result = engine.run(input);
+
+    REQUIRE(result.report.findings.size() == 1);
+}
+
+TEST_CASE("Staged or committed work is not checked against the files on disk",
+          "[review][engine][verify]") {
+    auto runner = std::make_unique<BlockingThenVerdictRunner>();
+    runner->verdict =
+        R"({"verdicts":[{"index":1,"verdict":"refuted","reason":"fixed on disk"}]})";
+    auto* view = runner.get();
+    Engine engine({.runner = std::move(runner), .summarize = false});
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+    input.worktree_is_reviewed = false;
+
+    const auto result = engine.run(input);
+
+    CHECK(view->requests.size() == 1);
+    REQUIRE(result.report.findings.size() == 1);
+}
+
+TEST_CASE("A blocking finding the review turn already checked in code is not checked again",
+          "[review][engine][verify]") {
+    auto runner = std::make_unique<BlockingThenVerdictRunner>();
+    runner->review_tools_run = 1;
+    auto* view = runner.get();
+    Engine engine({.runner = std::move(runner), .summarize = false});
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+    const auto result = engine.run(input);
+
+    CHECK(view->requests.size() == 1);
+    CHECK(result.report.findings.size() == 1);
+}
+
+TEST_CASE("Verdicts are parsed by index, and anything else is not a verdict", "[review][verify]") {
+    const auto parsed = parse_verdicts(
+        R"(Here: {"verdicts":[{"index":2,"verdict":"Refuted","reason":" x "},{"index":0,"verdict":"refuted"},{"index":1,"verdict":"maybe"},{"index":1,"verdict":"confirmed"}]})");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->size() == 2);
+    CHECK(parsed->at(0).index == 2);
+    CHECK(parsed->at(0).refuted);
+    CHECK(parsed->at(0).reason == "x");
+    CHECK(parsed->at(1).index == 1);
+    CHECK_FALSE(parsed->at(1).refuted);
+    CHECK_FALSE(parse_verdicts(kCleanReview).has_value());
+    CHECK_FALSE(parse_verdicts("no").has_value());
+    // An index is a whole number; 1.5 does not name finding 1.
+    const auto fractional = parse_verdicts(R"({"verdicts":[{"index":1.5,"verdict":"refuted"}]})");
+    REQUIRE(fractional.has_value());
+    CHECK(fractional->empty());
+}
+
+TEST_CASE("A finding the verification answer both confirms and refutes stays",
+          "[review][engine][verify]") {
+    auto runner = std::make_unique<BlockingThenVerdictRunner>();
+    runner->verdict =
+        R"({"verdicts":[{"index":1,"verdict":"refuted","reason":"x"},{"index":1,"verdict":"confirmed","reason":"y"}]})";
+    Engine engine({.runner = std::move(runner), .summarize = false});
+    CampaignInput input;
+    input.snapshot.patch = isolated_files_patch({"alpha.cpp"});
+
+    const auto result = engine.run(input);
+
+    REQUIRE(result.report.findings.size() == 1);
+}
+
+// ── A header reviewed with its source ──────────────────────────────────────
+
+TEST_CASE("A header is reviewed with the source that includes it and is named for it",
+          "[review][plan]") {
+    const auto root = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path())
+        / std::format("filo_review_headers_{}",
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+    std::filesystem::create_directories(root / "src/core/review");
+    std::ofstream(root / "src/core/review/TurnRunners.cpp")
+        << "#include \"TurnRunner.hpp\"\n#include \"Types.hpp\"\n#include <vector>\nint x;\n";
+    std::ofstream(root / "src/core/review/Engine.cpp")
+        << "# include \"TurnRunner.hpp\"\n#include \"Types.hpp\"\nint y;\n";
+
+    std::string patch;
+    for (const auto* name : {"src/core/review/TurnRunner.hpp", "src/core/review/TurnRunners.cpp",
+                             "src/core/review/Types.hpp", "src/core/review/Engine.cpp"}) {
+        patch += std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1,1 +1,30 @@\n", name);
+        for (int i = 0; i < 30; ++i) patch += std::format("+int v{} = {};\n", i, i);
+    }
+    const auto files = parse_unified_diff(patch);
+    REQUIRE(files.size() == 4);
+    std::error_code ec_ignored;
+
+    const auto joined = header_families(files, root.string());
+    // TurnRunner.hpp goes with TurnRunners.cpp, not with Engine.cpp, which
+    // includes it too; Types.hpp, which everything includes, stays apart.
+    REQUIRE(joined.size() == 1);
+    CHECK(joined.at("src/core/review/TurnRunner.hpp") == file_family_key("src/core/review/TurnRunners.cpp"));
+
+    const auto plan = plan_review(files, {}, joined);
+    const auto together = std::ranges::find_if(plan.groups, [](const ReviewGroup& group) {
+        return group.files.size() == 2
+            && join_group_paths(group).find("TurnRunner.hpp") != std::string::npos
+            && join_group_paths(group).find("TurnRunners.cpp") != std::string::npos;
+    });
+    CHECK(together != plan.groups.end());
+    // Without the source on disk nothing is joined.
+    CHECK(header_families(files, (root / "missing").string()).empty());
+
+    // A quoted include that names an unchanged header beside its includer
+    // is that header, not a changed one of the same name elsewhere.
+    std::filesystem::create_directories(root / "other");
+    std::ofstream(root / "src/core/review/Widget.hpp") << "#pragma once\n";
+    std::ofstream(root / "src/core/review/WidgetImpl.cpp") << "#include \"Widget.hpp\"\n";
+    std::string widget_patch;
+    for (const auto* name : {"other/Widget.hpp", "src/core/review/WidgetImpl.cpp"}) {
+        widget_patch += std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1,1 +1,2 @@\n+a\n+b\n", name);
+    }
+    CHECK(header_families(parse_unified_diff(widget_patch), root.string()).empty());
+    // ... also when the changed header's own path is spelled the same way.
+    std::ofstream(root / "Widget.hpp") << "#pragma once\n";
+    std::ofstream(root / "src/core/review/Widgets.cpp") << "#include \"Widget.hpp\"\n";
+    std::string root_widget_patch;
+    for (const auto* name : {"Widget.hpp", "src/core/review/Widgets.cpp"}) {
+        root_widget_patch += std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1,1 +1,2 @@\n+a\n+b\n", name);
+    }
+    CHECK(header_families(parse_unified_diff(root_widget_patch), root.string()).empty());
+
+    // A changed source linked to a file outside the worktree is not read.
+    const auto outside = root.parent_path() / (root.filename().string() + "_outside.cpp");
+    std::ofstream(outside) << "#include \"TurnRunner.hpp\"\n";
+    std::filesystem::create_symlink(outside, root / "src/core/review/TurnRunners_out.cpp");
+    std::string out_patch;
+    for (const auto* name : {"src/core/review/TurnRunner.hpp", "src/core/review/TurnRunners_out.cpp"}) {
+        out_patch += std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1,1 +1,2 @@\n+a\n+b\n", name);
+    }
+    CHECK(header_families(parse_unified_diff(out_patch), root.string()).empty());
+    std::filesystem::remove(outside, ec_ignored);
+
+    // A changed source that is a link to a FIFO is not read (reading would
+    // block planning), and one pointing outside the worktree is not either.
+    const auto fifo = root / "pipe";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    std::filesystem::create_symlink(fifo, root / "src/core/review/TurnRunners_link.cpp");
+    std::string link_patch;
+    for (const auto* name : {"src/core/review/TurnRunner.hpp", "src/core/review/TurnRunners_link.cpp"}) {
+        link_patch += std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1,1 +1,2 @@\n+a\n+b\n", name);
+    }
+    // Bounded, so a regression fails here instead of hanging the suite: a
+    // writer opened after the deadline releases a reader stuck on the FIFO.
+    auto probe = std::make_shared<std::promise<bool>>();
+    auto probed = probe->get_future();
+    std::thread prober([probe, files = parse_unified_diff(link_patch), root_text = root.string()] {
+        probe->set_value(header_families(files, root_text).empty());
+    });
+    const bool finished = probed.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    CHECK(finished);
+    if (!finished) {
+        const int writer = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+        if (writer >= 0) ::close(writer);
+    }
+    prober.join();
+    CHECK(probed.get());
+
+    std::filesystem::remove_all(root, ec_ignored);
+}
+
+// ── The reviewer's own conversation ────────────────────────────────────────
+
+TEST_CASE("A review agent opens on the review system prompt and continues its own conversation",
+          "[review][engine][prompt]") {
+    ScopedConfig config("{}");
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto session = conversation_agent(conversation);
+    auto reviewer = make_review_agent(*session, conversation_reviewer(*session));
+    REQUIRE(reviewer);
+    AgentTurnRunner runner(reviewer);
+
+    const auto refused = runner.run(TurnRunner::Request{
+        .prompt = "second",
+        .continue_conversation = true,
+    });
+    CHECK_FALSE(refused.error.empty());
+    CHECK(conversation->prompts().empty());
+
+    const auto first = runner.run(TurnRunner::Request{.prompt = "first unit"});
+    REQUIRE(first.error.empty());
+    const auto second = runner.run(TurnRunner::Request{
+        .prompt = "now the review",
+        .continue_conversation = true,
+    });
+    REQUIRE(second.error.empty());
+
+    std::vector<core::llm::ChatRequest> requests;
+    {
+        std::lock_guard lock(conversation->mutex);
+        requests = conversation->requests;
+    }
+    REQUIRE(requests.size() == 2);
+    for (const auto& request : requests) {
+        REQUIRE_FALSE(request.messages.empty());
+        CHECK(request.messages.front().role == "system");
+        CHECK(request.messages.front().content.starts_with(review_system_prompt()));
+        CHECK(request.effort == kReviewEffort);
+    }
+    // No agent doctrine, no project instructions or memories.
+    CHECK(requests[0].messages.front().content.find("[Working rules]") == std::string::npos);
+    const auto& continued = requests[1].messages;
+    REQUIRE(continued.size() >= 4);
+    CHECK(continued[continued.size() - 3].content == "first unit");
+    CHECK(continued[continued.size() - 2].role == "assistant");
+    CHECK(continued.back().content == "now the review");
+    // A fresh turn starts over.
+    const auto third = runner.run(TurnRunner::Request{.prompt = "another unit"});
+    REQUIRE(third.error.empty());
+    std::lock_guard lock(conversation->mutex);
+    REQUIRE(conversation->requests.size() == 3);
+    CHECK(conversation->requests[2].messages.back().content == "another unit");
+    CHECK(std::ranges::none_of(conversation->requests[2].messages, [](const core::llm::Message& m) {
+        return m.content == "first unit";
+    }));
+}
+
 // ── AgentTurnRunner ────────────────────────────────────────────────────────
 
 TEST_CASE("AgentTurnRunner gives up on a silent turn without calling it a user stop",
@@ -1086,4 +1675,92 @@ TEST_CASE("AgentTurnRunner keeps a turn that is still streaming past the idle li
     CHECK_FALSE(response.interrupted);
     CHECK(response.error.empty());
     CHECK(parse_review_json(response.text).has_value());
+}
+
+namespace {
+
+// Says nothing until the test releases it, then answers: a turn that goes
+// quiet and still answers. A cancel ends it with no answer.
+class LateProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait_for(lock, std::chrono::seconds(30), [this] { return cancelled_ || released_; });
+            if (!released_) {
+                lock.unlock();
+                callback(core::llm::StreamChunk::make_final());
+                return;
+            }
+        }
+        callback(core::llm::StreamChunk::make_content(std::string(kCleanReview)));
+        callback(core::llm::StreamChunk::make_final());
+    }
+
+    void cancel() override {
+        {
+            std::lock_guard lock(mutex_);
+            cancelled_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void release() {
+        {
+            std::lock_guard lock(mutex_);
+            released_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    [[nodiscard]] bool cancelled() {
+        std::lock_guard lock(mutex_);
+        return cancelled_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool cancelled_ = false;
+    bool released_ = false;
+};
+
+} // namespace
+
+TEST_CASE("AgentTurnRunner leaves a quiet turn running, and its late answer arrives",
+          "[review][engine][timeout][hedge]") {
+    auto provider = std::make_shared<LateProvider>();
+    auto agent = conversation_agent(provider);
+    AgentTurnRunner runner(agent, {}, TurnTimeouts{
+        .idle = std::chrono::milliseconds(200),
+        .hard_cap = std::chrono::seconds(30),
+    });
+
+    auto response = runner.run(TurnRunner::Request{.prompt = "review this"});
+
+    CHECK(response.timed_out);
+    REQUIRE(response.pending);
+    CHECK_FALSE(provider->cancelled());
+    CHECK_FALSE(response.pending->wait_for(std::chrono::milliseconds(50)).has_value());
+    provider->release();
+    const auto late = response.pending->wait_for(std::chrono::seconds(10));
+    REQUIRE(late.has_value());
+    CHECK(late->error.empty());
+    CHECK_FALSE(late->interrupted);
+    CHECK(parse_review_json(late->text).has_value());
+}
+
+TEST_CASE("Dropping a quiet turn's handle stops it", "[review][engine][timeout][hedge]") {
+    auto provider = std::make_shared<LateProvider>();
+    auto agent = conversation_agent(provider);
+    AgentTurnRunner runner(agent, {}, TurnTimeouts{
+        .idle = std::chrono::milliseconds(200),
+        .hard_cap = std::chrono::seconds(30),
+    });
+
+    auto response = runner.run(TurnRunner::Request{.prompt = "review this"});
+    REQUIRE(response.pending);
+    response.pending.reset();
+    CHECK(provider->cancelled());
 }

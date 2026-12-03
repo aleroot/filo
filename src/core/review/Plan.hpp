@@ -2,6 +2,7 @@
 
 #include "Types.hpp"
 
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,8 +24,23 @@ struct GrouperConfig {
 
 [[nodiscard]] std::vector<FileChange> parse_unified_diff(std::string_view patch);
 
+/// @p family_overrides puts a file (by display path) in another file's
+/// family, as header_families pairs a header with its source.
 [[nodiscard]] ReviewPlan plan_review(std::span<const FileChange> files,
-                                     const GrouperConfig& config = {});
+                                     const GrouperConfig& config = {},
+                                     const std::map<std::string, std::string>& family_overrides = {});
+
+/// Pairs each changed C-family header that has no family by name with the
+/// changed source file that #includes it and is named for it
+/// (TurnRunner.hpp with TurnRunners.cpp), read from @p worktree_root. Maps
+/// the header's path to that source's family key. A header reviewed apart
+/// from its definitions can only guess at them.
+/// Files whose patch exceeds @p max_patch_chars (the planner skips them)
+/// are not paired.
+[[nodiscard]] std::map<std::string, std::string> header_families(
+    std::span<const FileChange> files,
+    std::string_view worktree_root,
+    std::size_t max_patch_chars = static_cast<std::size_t>(-1));
 
 [[nodiscard]] std::string absolute_review_path(std::string_view worktree_root,
                                                std::string_view relative_path);

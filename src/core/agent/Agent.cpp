@@ -3294,10 +3294,13 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         // again, and the saved tool transcript must remain intact.
         request.messages.push_back(core::llm::Message{
             .role = "user",
-            .content = "This is your final model step for this run. Return a concise handoff "
-                       "using the evidence already collected: findings with file:line references, "
-                       "work completed, and anything still unresolved. If unfinished, say partial. "
-                       "Do not call tools or claim unverified work is complete.",
+            .content = !turn_callbacks.final_step_instruction.empty()
+                ? turn_callbacks.final_step_instruction
+                : std::string(
+                      "This is your final model step for this run. Return a concise handoff "
+                      "using the evidence already collected: findings with file:line references, "
+                      "work completed, and anything still unresolved. If unfinished, say partial. "
+                      "Do not call tools or claim unverified work is complete."),
             .synthetic = true,
         });
         request.tools.clear();

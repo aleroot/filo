@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -56,6 +58,10 @@ struct GroupOutcome {
     /// The runner abandoned a turn that may still finish later, so it must
     /// not be handed another unit.
     bool retire_runner = false;
+    /// The review turn went quiet and the unit was raced on a hedge runner:
+    /// reviewed by it when `reviewed`, failed on both when `failed`.
+    bool hedged = false;
+    std::string hedge_reason;
     UnitFailure failure_kind = UnitFailure::Provider;
     std::string label;
     std::string failure;
@@ -72,13 +78,179 @@ inline constexpr std::string_view kStoppedBeforeUnit = "the review was stopped b
 
 [[nodiscard]] FailedGroup unit_failure(const ReviewGroup& group,
                                        std::string reason,
-                                       UnitFailure kind) {
+                                       UnitFailure kind,
+                                       bool hedged = false) {
     return FailedGroup{
         .label = group_label(group),
         .reason = std::move(reason),
         .paths = group_paths(group),
         .kind = kind,
+        .hedged = hedged,
     };
+}
+
+[[nodiscard]] bool answers_with_review(const TurnRunner::Response& response) {
+    return !response.interrupted && !response.timed_out && response.error.empty()
+        && parse_review_json(response.text).has_value();
+}
+
+struct HedgeRace {
+    /// The answer kept for the unit; empty when the race was stopped.
+    std::optional<TurnRunner::Response> winner;
+    bool from_hedge = false;
+    /// The quiet turn ended on its own; otherwise it may still be unwinding
+    /// on its runner.
+    bool quiet_turn_ended = false;
+};
+
+// Runs @p request on @p hedge_runner while the quiet turn behind @p pending
+// keeps going, and keeps whichever answers with a review first. The loser is
+// stopped and the hedge thread joined before returning. A winning hedge has
+// ended its turn and stays usable: the unit's JSON retry and verification run
+// on it.
+[[nodiscard]] HedgeRace race_quiet_turn(PendingTurn& pending,
+                                        TurnRunner& hedge_runner,
+                                        TurnRunner::Request request,
+                                        std::atomic_bool& stop_hedge,
+                                        const std::function<bool()>& cancellation_requested) {
+    std::mutex hedge_mutex;
+    std::optional<TurnRunner::Response> hedged;
+    std::jthread hedge_thread([&, request = std::move(request)] {
+        auto response = hedge_runner.run(request);
+        std::lock_guard lock(hedge_mutex);
+        hedged = std::move(response);
+    });
+    const auto hedge_result = [&]() -> std::optional<TurnRunner::Response> {
+        std::lock_guard lock(hedge_mutex);
+        return hedged;
+    };
+
+    // After the hedge failed, the quiet turn is given this much longer.
+    static constexpr auto kQuietTurnGrace = std::chrono::minutes(2);
+    std::optional<TurnRunner::Response> original;
+    std::optional<std::chrono::steady_clock::time_point> give_up_at;
+    HedgeRace race;
+    for (;;) {
+        if (!original) {
+            original = pending.wait_for(std::chrono::milliseconds(100));
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        const auto hedge = hedge_result();
+        if (original && answers_with_review(*original)) {
+            race.winner = std::move(original);
+            break;
+        }
+        if (hedge && answers_with_review(*hedge)) {
+            race.winner = hedge;
+            race.from_hedge = true;
+            break;
+        }
+        const bool stopped = (original && original->interrupted)
+            || (hedge && hedge->interrupted)
+            || cancelled(cancellation_requested);
+        if (stopped) {
+            stop_hedge.store(true, std::memory_order_release);
+            pending.abandon();
+            return {};
+        }
+        if (original && hedge) {
+            // Neither answered with a review. One that answered at all (in
+            // prose) still gets the unit's JSON retry; otherwise the hedge's
+            // failure is how the unit is reported.
+            race.from_hedge = !(original->error.empty() && !original->timed_out)
+                || (hedge->error.empty() && !hedge->timed_out);
+            race.winner = race.from_hedge ? hedge : std::move(original);
+            break;
+        }
+        if (hedge && !original) {
+            if (!give_up_at) {
+                give_up_at = std::chrono::steady_clock::now() + kQuietTurnGrace;
+            } else if (std::chrono::steady_clock::now() >= *give_up_at) {
+                race.winner = hedge;
+                race.from_hedge = true;
+                break;
+            }
+        }
+    }
+    race.quiet_turn_ended = original.has_value() && !original->timed_out;
+    if (race.from_hedge) {
+        if (!race.quiet_turn_ended) pending.abandon();
+    } else {
+        stop_hedge.store(true, std::memory_order_release);
+    }
+    if (hedge_thread.joinable()) hedge_thread.join();
+    if (race.from_hedge) {
+        // The pending answer of a quiet hedge is not wanted either.
+        race.winner->pending.reset();
+    }
+    return race;
+}
+
+enum class Verification { Done, Interrupted, TimedOut };
+
+// A blocking finding sends the author into a fix and a re-review, so one the
+// reviewer raised without reading any code outside the patch is checked
+// against that code, continuing @p runner's conversation, before it is
+// reported. Findings the check refutes are dropped from @p report with a
+// warning saying why.
+[[nodiscard]] Verification verify_blocking_findings(TurnRunner& runner,
+                                                    Report& report,
+                                                    const std::vector<std::string>& tools) {
+    std::vector<std::size_t> unchecked;
+    for (std::size_t i = 0; i < report.findings.size(); ++i) {
+        if (blocks_merge(report.findings[i])) unchecked.push_back(i);
+    }
+    if (unchecked.empty()) return Verification::Done;
+
+    std::vector<Finding> listed;
+    listed.reserve(unchecked.size());
+    for (const auto i : unchecked) listed.push_back(report.findings[i]);
+    auto verification = runner.run(TurnRunner::Request{
+        .prompt = build_verification_prompt(listed),
+        .max_tokens = kReviewMaxOutputTokens,
+        .max_steps = kSmallReviewMaxStepsPerTurn,
+        .json_object = false,
+        .allowed_tools = tools,
+        .continue_conversation = true,
+    });
+    if (verification.interrupted) return Verification::Interrupted;
+    if (verification.timed_out) {
+        if (verification.pending) verification.pending->abandon();
+        return Verification::TimedOut;
+    }
+    // Only a verdict reached by reading code may drop a finding: a second
+    // patch-only answer is no check.
+    if (!verification.error.empty() || verification.tools_run == 0) return Verification::Done;
+    const auto verdicts = parse_verdicts(verification.text);
+    if (!verdicts) return Verification::Done;
+
+    // A finding the answer also confirms stays: a split verdict is no
+    // refutation.
+    const auto confirmed = [&](std::size_t index) {
+        return std::ranges::any_of(*verdicts, [&](const FindingVerdict& v) {
+            return v.index == index && !v.refuted;
+        });
+    };
+    std::vector<std::size_t> refuted;
+    for (const auto& verdict : *verdicts) {
+        if (!verdict.refuted || verdict.index > unchecked.size() || confirmed(verdict.index)) {
+            continue;
+        }
+        const auto at = unchecked[verdict.index - 1];
+        if (std::ranges::find(refuted, at) != refuted.end()) continue;
+        refuted.push_back(at);
+        report.warnings.push_back(std::format(
+            "Dropped \"{}\": checked against the code, the reviewer refuted it{}{}",
+            report.findings[at].title,
+            verdict.reason.empty() ? "" : ": ",
+            verdict.reason.empty() ? std::string(".") : verdict.reason));
+    }
+    std::ranges::sort(refuted, std::greater<>());
+    for (const auto at : refuted) {
+        report.findings.erase(report.findings.begin() + static_cast<std::ptrdiff_t>(at));
+    }
+    return Verification::Done;
 }
 
 } // namespace
@@ -122,7 +294,11 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                                     input.snapshot.worktree_root,
                                     input.scope_exact_files);
     const auto& files = scoped.files;
-    const auto plan = plan_review(files, options_.grouper);
+    const auto plan = plan_review(
+        files, options_.grouper,
+        header_families(files, input.snapshot.worktree_root,
+                        static_cast<std::size_t>(static_cast<double>(options_.grouper.prompt_budget_chars)
+                                                 * options_.grouper.skip_budget_ratio)));
     result.files_outside_scope = scoped.outside;
     result.unmatched_scope_paths = scoped.unmatched;
     result.files_in_scope = static_cast<int>(plan.skipped_paths.size());
@@ -152,6 +328,8 @@ CampaignResult Engine::run(const CampaignInput& input) const {
     std::vector<FailedGroup> unreached;
     int plan_passes = 0;
     int files_reviewed = 0;
+    int hedged_files = 0;
+    std::string hedge_reason;
     // The summary turn runs on options_.runner; once that runner abandoned a
     // turn it must not be given another, and after a provider failure it
     // would only repeat the error.
@@ -167,6 +345,8 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         out.unreached = unreached;
         out.files_in_scope = result.files_in_scope;
         out.files_reviewed = files_reviewed;
+        out.hedged_files = hedged_files;
+        out.hedge_reason = hedge_reason;
         out.files_outside_scope = result.files_outside_scope;
         out.unmatched_scope_paths = result.unmatched_scope_paths;
 
@@ -224,7 +404,8 @@ CampaignResult Engine::run(const CampaignInput& input) const {
 
             const auto response = options_.runner->run(TurnRunner::Request{
                 .prompt = build_summary_prompt(input, out.report),
-                .max_tokens = 1024,
+                .max_tokens = kPlanMaxOutputTokens,
+                .effort = std::string(kSummaryEffort),
                 .json_object = true,
             });
             bool summary_applied = false;
@@ -292,23 +473,40 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         };
 
         std::vector<RiskItem> risks;
+        // The review turn continues the risk pass's conversation when there
+        // was one: the patch it holds is then a cached prefix, not input sent
+        // a second time.
+        bool continue_from_risks = false;
+        // Every turn of the unit is offered the same read-only tools, effort
+        // and (no) response format: the review turn extends the risk pass's
+        // conversation, and a request that differs in any of them does not
+        // reuse the cache that conversation built.
+        const std::vector<std::string> read_only_tools{
+            std::string(core::tools::names::kRead),
+            std::string(core::tools::names::kGrepSearch),
+            std::string(core::tools::names::kFileSearch),
+        };
         if (group.needs_plan) {
             report_progress(base_progress(ProgressPhase::RiskPass));
             const auto plan_response = runner.run(TurnRunner::Request{
                 .prompt = build_plan_prompt(input, group),
                 .max_tokens = kPlanMaxOutputTokens,
+                .json_object = false,
+                .allowed_tools = read_only_tools,
             });
             if (plan_response.interrupted) {
                 outcome.interrupted = true;
                 return;
             }
             if (plan_response.timed_out) {
+                if (plan_response.pending) plan_response.pending->abandon();
                 time_out(plan_response);
                 return;
             }
             if (plan_response.error.empty()) {
                 risks = parse_risk_output(plan_response.text);
                 outcome.plan_passed = true;
+                continue_from_risks = true;
             }
         }
 
@@ -317,48 +515,111 @@ CampaignResult Engine::run(const CampaignInput& input) const {
             return;
         }
 
-        // Large units may use read-only tools. If that turn fails or answers
-        // with something that never becomes JSON, the unit is retried once as
-        // a plain JSON-mode turn: the patch alone is still a usable review, and
-        // losing a whole file because one tool turn misbehaved is not.
-        const auto run_review_turn = [&](bool with_tools) {
-            return runner.run(TurnRunner::Request{
-                .prompt = build_review_prompt(input, group, risks, with_tools),
+        // Every unit may read the code around its patch: a unit reviewed from
+        // the patch alone once reported a header "out of step" with a
+        // definition that sat, updated, in another unit. If a tool turn never
+        // answers with JSON, the unit is retried once as a plain JSON-mode
+        // turn: the patch alone is still a usable review, and losing a whole
+        // file because one tool turn misbehaved is not.
+        const auto review_request = [&](bool with_tools, bool follow_up) {
+            return TurnRunner::Request{
+                .prompt = follow_up
+                    ? build_review_followup_prompt(input, group, with_tools)
+                    : build_review_prompt(input, group, risks, with_tools),
                 .max_tokens = kReviewMaxOutputTokens,
+                .max_steps = group.needs_plan ? kReviewMaxStepsPerTurn : kSmallReviewMaxStepsPerTurn,
                 .json_object = !with_tools,
-                .allowed_tools = with_tools
-                    ? std::vector<std::string>{
-                          std::string(core::tools::names::kRead),
-                          std::string(core::tools::names::kGrepSearch),
-                          std::string(core::tools::names::kFileSearch),
-                      }
-                    : std::vector<std::string>{},
-            });
+                .allowed_tools = with_tools ? read_only_tools : std::vector<std::string>{},
+                .continue_conversation = follow_up,
+            };
         };
 
-        const bool with_tools = group.needs_plan;
-        auto review_response = run_review_turn(with_tools);
+        // The runner whose conversation holds the unit's answer, and a hedge
+        // runner kept alive when it was the hedge that answered.
+        TurnRunner* answer_runner = &runner;
+        std::unique_ptr<TurnRunner> hedge_runner;
+
+        auto review_response = runner.run(review_request(true, continue_from_risks));
         if (review_response.interrupted) {
             outcome.interrupted = true;
             return;
         }
         if (review_response.timed_out) {
-            time_out(review_response);
-            return;
+            // The quiet turn may still answer (one once did 5 s after the
+            // limit, with its review's only finding). Keep it running, start
+            // the unit on a hedge runner, and keep whichever answers first.
+            auto pending = std::move(review_response.pending);
+            auto stop_hedge = std::make_shared<std::atomic_bool>(false);
+            if (pending && options_.make_hedge_runner) {
+                const auto user_cancel = options_.cancellation_requested;
+                hedge_runner = options_.make_hedge_runner([stop_hedge, user_cancel] {
+                    return stop_hedge->load(std::memory_order_acquire) || cancelled(user_cancel);
+                });
+            }
+            if (!hedge_runner) {
+                if (pending) pending->abandon();
+                time_out(review_response);
+                return;
+            }
+            const std::string quiet_reason = review_response.error;
+
+            auto race = race_quiet_turn(*pending, *hedge_runner, review_request(true, false),
+                                        *stop_hedge, options_.cancellation_requested);
+            if (!race.winner) {
+                outcome.interrupted = true;
+                return;
+            }
+            const bool from_hedge = race.from_hedge;
+            // The quiet turn that lost may still be unwinding on the lane's
+            // runner, so the lane moves on to a fresh one.
+            if (from_hedge && !race.quiet_turn_ended) outcome.retire_runner = true;
+
+            review_response = std::move(*race.winner);
+            if (from_hedge) answer_runner = hedge_runner.get();
+            if (review_response.timed_out || !review_response.error.empty()) {
+                outcome.failed = true;
+                outcome.hedged = true;
+                outcome.failure_kind = review_response.timed_out
+                    ? UnitFailure::Timeout
+                    : UnitFailure::Provider;
+                outcome.failure = review_response.error;
+                auto failure = base_progress(ProgressPhase::GroupFailed);
+                failure.failure = outcome.failure;
+                report_progress(failure);
+                return;
+            }
+            if (from_hedge) {
+                outcome.hedged = true;
+                outcome.hedge_reason = options_.hedge_label.empty()
+                    ? quiet_reason
+                    : std::format("{}: {}", options_.hedge_label, quiet_reason);
+            }
         }
 
+        // Whether the lane's own runner was already retired (by the race).
+        const bool retire_lane = outcome.retire_runner;
         std::optional<Report> parsed_json;
         if (review_response.error.empty()) {
             parsed_json = parse_review_json(review_response.text);
         }
-        if (!parsed_json.has_value() && with_tools) {
-            auto retry = run_review_turn(false);
+        // A turn that answered, but not with JSON, gets one tool-less JSON-mode
+        // retry. A provider failure does not: the provider already retried,
+        // and the unit goes to another model instead.
+        if (!parsed_json.has_value() && review_response.error.empty()) {
+            auto retry = answer_runner->run(review_request(false, false));
             if (retry.interrupted) {
                 outcome.interrupted = true;
                 return;
             }
             if (retry.timed_out) {
+                if (retry.pending) retry.pending->abandon();
                 time_out(retry);
+                // Only the runner that owns the quiet turn is retired: a
+                // hedge's is discarded with the unit.
+                if (answer_runner != &runner) {
+                    outcome.retire_runner = retire_lane;
+                    outcome.hedged = true;
+                }
                 return;
             }
             if (retry.error.empty()) {
@@ -376,6 +637,8 @@ CampaignResult Engine::run(const CampaignInput& input) const {
 
         if (!parsed_json.has_value()) {
             outcome.failed = true;
+            // Failed on the hedge (the conversation's model) too.
+            outcome.hedged = outcome.hedged || answer_runner != &runner;
             outcome.failure_kind = review_response.error.empty()
                 ? UnitFailure::InvalidAnswer
                 : UnitFailure::Provider;
@@ -409,6 +672,26 @@ CampaignResult Engine::run(const CampaignInput& input) const {
             parsed.warnings.push_back(std::format(
                 "Dropped {} steering reference(s) without a matching applicable source quote.",
                 rejected_steering_references));
+        }
+
+        // A blocking finding sends the author into a fix and a re-review, so
+        // one the reviewer raised without reading any code outside the patch
+        // is checked against that code before it is reported. Only when the
+        // code on disk is the version under review: a later edit there must
+        // not refute a finding about staged or committed work.
+        if (review_response.tools_run == 0 && input.worktree_is_reviewed) {
+            switch (verify_blocking_findings(*answer_runner, parsed, read_only_tools)) {
+            case Verification::Interrupted:
+                outcome.interrupted = true;
+                return;
+            case Verification::TimedOut:
+                // The findings stand unverified; the runner may still be
+                // finishing that turn.
+                if (answer_runner == &runner) outcome.retire_runner = true;
+                break;
+            case Verification::Done:
+                break;
+            }
         }
         parsed.groups_reviewed = 1;
 
@@ -463,8 +746,11 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                     stop_dispatching.store(true, std::memory_order_release);
                     return;
                 }
+                // A hedged unit's provider failure is the hedge's, not the
+                // configured reviewer's, so it says nothing about the rest.
                 if (options_.stop_after_provider_failure
                     && outcomes[i].failed
+                    && !outcomes[i].hedged
                     && outcomes[i].failure_kind == UnitFailure::Provider) {
                     stopped_after_provider_failure.store(true, std::memory_order_release);
                     stop_dispatching.store(true, std::memory_order_release);
@@ -509,9 +795,13 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         if (outcome.reviewed) {
             group_reports.push_back(outcome.report);
             files_reviewed += static_cast<int>(plan.groups[i].files.size());
+            if (outcome.hedged) {
+                hedged_files += static_cast<int>(plan.groups[i].files.size());
+                if (hedge_reason.empty()) hedge_reason = outcome.hedge_reason;
+            }
         } else if (outcome.failed) {
-            failed_groups.push_back(
-                unit_failure(plan.groups[i], outcome.failure, outcome.failure_kind));
+            failed_groups.push_back(unit_failure(
+                plan.groups[i], outcome.failure, outcome.failure_kind, outcome.hedged));
         } else {
             // Never started, or started and then stopped by the user.
             unreached.push_back(

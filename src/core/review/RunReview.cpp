@@ -4,8 +4,10 @@
 #include "Findings.hpp"
 #include "Git.hpp"
 #include "Prompt.hpp"
+#include "ReviewSteering.hpp"
 
 #include "../agent/Agent.hpp"
+#include "../context/SteeringLoader.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
 
@@ -195,6 +197,7 @@ void write_review_body(core::utils::JsonWriter& writer, const WorkspaceReview& r
     } else if (target == "staged") {
         snapshot = git.collect_staged();
         input.task = staged_task();
+        input.worktree_is_reviewed = false;
         input.user_facing_hint = "staged changes";
     } else if (target == "against") {
         if (trim_ascii_copy(against_ref).empty()) {
@@ -211,6 +214,7 @@ void write_review_body(core::utils::JsonWriter& writer, const WorkspaceReview& r
         snapshot = git.collect_range(*resolved);
         input.task = committed_range_task(*resolved);
         input.user_facing_hint = std::format("commits since {}", resolved->base);
+        input.worktree_is_reviewed = false;
         range = std::move(*resolved);
     } else {
         return "review target must be uncommitted, staged, against, or commits";
@@ -274,10 +278,14 @@ void merge_runs(const ReviewRuns& runs,
     for (const auto* run : {&runs.primary, &runs.fallback}) {
         if (run->has_value()) review.files_reviewed += (*run)->files_reviewed;
     }
-    if (runs.fallback.has_value()) {
-        review.fallback_files = runs.fallback->files_in_scope;
+    review.fallback_files = runs.files_taken_over();
+    if (runs.fallback.has_value() || review.fallback_files > 0) {
         review.fallback_reviewer = runs.fallback_reviewer;
         review.fallback_reason = runs.fallback_reason;
+        // Only hedged units: the reason is why the reviewer went quiet.
+        if (review.fallback_reason.empty() && runs.primary.has_value()) {
+            review.fallback_reason = runs.primary->hedge_reason;
+        }
     }
 
     Report merged = merged_report(runs);
@@ -346,6 +354,13 @@ WorkspaceReview review_workspace(
     const RequestedPaths requested(request.paths, root);
     input.scope_paths = requested.absolute();
     input.author_notes = request.notes;
+    // The project's instructions, scoped to the paths each unit changes, as
+    // /review loads them: the reviewer's system prompt carries none.
+    const auto workspace = session_agent->workspace_snapshot();
+    input.steering = load_review_steering_guidance(
+        input.snapshot,
+        core::context::collect_steering_roots(repository, workspace.additional()),
+        session_agent->session_context_snapshot().steering_policy);
 
     const auto runs = run_with_fallback(session_agent, root, input, {
         .on_progress = on_progress,

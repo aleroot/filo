@@ -726,15 +726,22 @@ TEST_CASE("engine reviews each file group as its own JSON turn", "[review][engin
     for (std::size_t i = 0; i < 2; ++i) {
         const auto& request = provider->requests[i];
         CHECK(request.tools.empty());
-        CHECK(request.effort == "off");
+        CHECK(request.effort == kReviewEffort);
         CHECK(request.max_tokens == kReviewMaxOutputTokens);
-        CHECK(request.response_format.type == core::llm::ResponseFormat::Type::JsonObject);
-        REQUIRE_FALSE(request.messages.empty());
+        // Every unit may read code, so the answer is the last message, not a
+        // JSON-mode response.
+        CHECK(request.response_format.type != core::llm::ResponseFormat::Type::JsonObject);
+        REQUIRE(request.messages.size() == 2);
+        // The rubric and schema open every unit's request as its system
+        // prompt; the user message carries only the unit.
+        CHECK(request.messages.front().role == "system");
+        CHECK(request.messages.front().content == review_system_prompt());
         const auto& prompt = request.messages.back().content;
         CHECK_THAT(prompt, ContainsSubstring("The relevant git context is already included"));
         CHECK_THAT(prompt, ContainsSubstring("<git_context>"));
         CHECK_THAT(prompt, ContainsSubstring("## Patch"));
-        CHECK_THAT(prompt, ContainsSubstring("Review only the git context supplied below"));
+        CHECK_THAT(prompt, ContainsSubstring("Read-only tools"));
+        CHECK(prompt.find("# Review guidelines") == std::string::npos);
     }
 
     const auto& first_prompt = provider->requests[0].messages.back().content;
@@ -743,7 +750,8 @@ TEST_CASE("engine reviews each file group as its own JSON turn", "[review][engin
     CHECK_THAT(second_prompt, ContainsSubstring("beta.cpp"));
     CHECK(first_prompt.find("beta.cpp") == std::string::npos);
     CHECK(second_prompt.find("alpha.cpp") == std::string::npos);
-    CHECK(provider->requests[2].max_tokens == 1024);
+    CHECK(provider->requests[2].max_tokens == kPlanMaxOutputTokens);
+    CHECK(provider->requests[2].effort == kSummaryEffort);
     CHECK(provider->requests[2].response_format.type
           == core::llm::ResponseFormat::Type::JsonObject);
     CHECK_THAT(provider->requests[2].messages.back().content,
@@ -807,12 +815,23 @@ TEST_CASE("engine runs a risk pass before reviewing a large file", "[review][eng
     CHECK_THAT(provider->requests.front().messages.back().content,
                ContainsSubstring("analysing risk"));
     CHECK(provider->requests.front().max_tokens == kPlanMaxOutputTokens);
-    CHECK_THAT(provider->requests[1].messages.back().content,
-               ContainsSubstring("Prior risk analysis"));
-    CHECK_THAT(provider->requests[1].messages.back().content,
-               ContainsSubstring("null deref"));
-    CHECK(provider->requests[1].messages.back().content.find("<review_evidence>")
-          == std::string::npos);
+    // The same effort as the review turn, so the review turn's request
+    // extends a prefix the provider has cached.
+    CHECK(provider->requests.front().effort == kReviewEffort);
+    // The review turn continues the risk pass's conversation: the patch and
+    // the risks it listed are its prefix, and only the instruction is new.
+    const auto& review = provider->requests[1];
+    CHECK(review.effort == kReviewEffort);
+    REQUIRE(review.messages.size() == 4);
+    CHECK(review.messages[0].role == "system");
+    CHECK(review.messages[1].content == provider->requests.front().messages.back().content);
+    CHECK(review.messages[2].role == "assistant");
+    CHECK_THAT(review.messages[2].content, ContainsSubstring("null deref"));
+    const auto& follow_up = review.messages.back().content;
+    CHECK_THAT(follow_up, ContainsSubstring("Now review this group's patch"));
+    CHECK_THAT(follow_up, ContainsSubstring("file(s): big.cpp."));
+    CHECK(follow_up.find("## Patch") == std::string::npos);
+    CHECK(follow_up.find("<review_evidence>") == std::string::npos);
 }
 
 TEST_CASE("engine reports progress for planning and each group", "[review][engine][progress]") {
@@ -1618,11 +1637,12 @@ TEST_CASE("review prompt lists changed ranges and withholds tools by default",
     CHECK_THAT(prompt, ContainsSubstring("Changed ranges"));
     CHECK_THAT(prompt, ContainsSubstring("alpha.cpp: 1-3"));
     CHECK_THAT(prompt, ContainsSubstring("Findings outside those ranges are discarded"));
-    CHECK_THAT(prompt, ContainsSubstring("Return only valid JSON"));
+    CHECK_THAT(prompt, ContainsSubstring("Return only the review JSON"));
     CHECK(prompt.find("Read-only tools") == std::string::npos);
 }
 
-TEST_CASE("engine grants read-only tools on large groups", "[review][engine]") {
+TEST_CASE("engine grants read-only tools on large groups and continues the risk pass",
+          "[review][engine]") {
     std::string large_patch =
         "diff --git a/big.cpp b/big.cpp\n"
         "--- a/big.cpp\n"
@@ -1641,8 +1661,11 @@ TEST_CASE("engine grants read-only tools on large groups", "[review][engine]") {
     const auto result = engine.run(input);
     REQUIRE(result.error.empty());
     REQUIRE(scripted->requests.size() == 2);
-    CHECK(scripted->requests.front().allowed_tools.empty());
-    CHECK(scripted->requests.front().json_object);
+    // The risk pass is offered what the review turn is offered, so the review
+    // turn's request extends a prefix the provider has cached.
+    CHECK(scripted->requests.front().allowed_tools == scripted->requests[1].allowed_tools);
+    CHECK(scripted->requests.front().effort == scripted->requests[1].effort);
+    CHECK_FALSE(scripted->requests.front().json_object);
 
     const auto& review = scripted->requests[1];
     CHECK_FALSE(review.json_object);
@@ -1652,7 +1675,29 @@ TEST_CASE("engine grants read-only tools on large groups", "[review][engine]") {
     CHECK(std::ranges::find(review.allowed_tools, std::string("file_search")) != review.allowed_tools.end());
     CHECK_THAT(review.prompt, ContainsSubstring("After any tool use"));
     CHECK_THAT(review.prompt, ContainsSubstring("Changed ranges"));
-    CHECK_THAT(review.prompt, ContainsSubstring("big.cpp: 1-60"));
+    // The risk pass's conversation already holds the git context.
+    CHECK(review.continue_conversation);
+    CHECK(review.prompt.find("<git_context>") == std::string::npos);
+    CHECK_FALSE(scripted->requests.front().continue_conversation);
+    CHECK_THAT(scripted->requests.front().prompt, ContainsSubstring("big.cpp: 1-60"));
+}
+
+TEST_CASE("engine lets a small unit read code too", "[review][engine]") {
+    auto runner = std::make_unique<ScriptedRunner>();
+    auto* scripted = runner.get();
+    Engine engine({.runner = std::move(runner), .summarize = false});
+
+    CampaignInput input;
+    input.snapshot.patch = two_file_patch();
+    const auto result = engine.run(input);
+    REQUIRE(result.error.empty());
+    REQUIRE_FALSE(scripted->requests.empty());
+    for (const auto& request : scripted->requests) {
+        CHECK(request.allowed_tools.size() == 3);
+        CHECK_FALSE(request.json_object);
+        CHECK_FALSE(request.continue_conversation);
+        CHECK_THAT(request.prompt, ContainsSubstring("<git_context>"));
+    }
 }
 
 TEST_CASE("engine drops findings that miss the diff hunks", "[review][engine]") {
@@ -1676,7 +1721,12 @@ TEST_CASE("engine drops findings that miss the diff hunks", "[review][engine]") 
 
     const auto result = engine.run(input);
     REQUIRE(result.error.empty());
-    CHECK(scripted->requests.size() == 1);
+    // The blocking finding that survives was raised without reading code, so
+    // it is checked once; a check that read no code leaves it standing.
+    REQUIRE(scripted->requests.size() == 2);
+    CHECK(scripted->requests[1].continue_conversation);
+    CHECK_THAT(scripted->requests[1].prompt, ContainsSubstring("[1] On hunk"));
+    CHECK(scripted->requests[1].prompt.find("Drift") == std::string::npos);
     REQUIRE(result.report.findings.size() == 1);
     CHECK(result.report.findings.front().title == "On hunk");
     CHECK(result.report.findings.front().line_start == 11);

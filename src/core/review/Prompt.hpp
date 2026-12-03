@@ -26,6 +26,21 @@ namespace core::review {
                                               std::span<const RiskItem> risks,
                                               bool tools_available = false);
 
+/// The review turn sent as the next message of the unit's risk-pass
+/// conversation: the git context is already there, so it is not sent again.
+[[nodiscard]] std::string build_review_followup_prompt(const CampaignInput& input,
+                                                       const ReviewGroup& group,
+                                                       bool tools_available);
+
+/// Asks the reviewer, in the conversation that produced @p findings, to
+/// confirm or refute each by reading the code it depends on. Answered by
+/// parse_verdicts; finding i is listed as [i+1].
+[[nodiscard]] std::string build_verification_prompt(std::span<const Finding> findings);
+
 [[nodiscard]] std::string_view review_rubric() noexcept;
+
+/// The review engine's system prompt: the reviewer's role, the rubric and
+/// the answer schema. The same for every unit, so it is a cached prefix.
+[[nodiscard]] std::string_view review_system_prompt() noexcept;
 
 } // namespace core::review

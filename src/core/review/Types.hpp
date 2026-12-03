@@ -21,14 +21,27 @@ inline constexpr std::size_t kTinyFileCharLimit = 8'192;
 inline constexpr std::size_t kMaxPackedFiles = 4;
 inline constexpr int kMaxPackedLines = 100;
 inline constexpr std::size_t kMaxPackedChars = 32'768;
-inline constexpr int kReviewMaxOutputTokens = 8192;
-inline constexpr int kPlanMaxOutputTokens = 2048;
+// Output budgets include the model's reasoning, which a review turn now uses.
+inline constexpr int kReviewMaxOutputTokens = 16384;
+inline constexpr int kPlanMaxOutputTokens = 4096;
+// Finding a bug in a patch is reasoning work: with reasoning off, gpt reviewer
+// turns spent a median of 18 reasoning tokens. Every turn of a unit uses the
+// same effort (and the same tools), because the review turn continues the
+// risk pass's conversation and a request that differs in either is not served
+// from the cache that conversation built. The summary only rewrites prose.
+inline constexpr std::string_view kReviewEffort = "medium";
+inline constexpr std::string_view kSummaryEffort = "low";
 // Matches the read-only subagent limit used by the rest of Filo. The engine
 // still falls back to one worker when the provider cannot fork safely.
 inline constexpr std::size_t kMaxParallelReviewGroups = 4;
 // Review is intentionally bounded even when the interactive agent is not:
 // one review unit must not be able to keep requesting tools forever.
-inline constexpr int kReviewMaxStepsPerTurn = 8;
+// Reading call sites takes steps: at 8, units that checked their findings
+// in code ran out before answering. The last step is reserved for the answer.
+inline constexpr int kReviewMaxStepsPerTurn = 12;
+// A unit below the risk-pass threshold, and a verification turn, have less to
+// check: one such unit, a 33-line change to this header, took 11 steps.
+inline constexpr int kSmallReviewMaxStepsPerTurn = 6;
 inline constexpr double kReviewRotationMinContextUtilization = 0.90;
 inline constexpr double kMinFindingConfidence = 0.35;
 // A finding whose line range misses every hunk by more than this is dropped
@@ -182,6 +195,9 @@ struct FailedGroup {
     /// The unit's files, repository-relative as git reports them.
     std::vector<std::string> paths = {};
     UnitFailure kind = UnitFailure::Provider;
+    /// The unit was already raced on another reviewer when it timed out, and
+    /// that reviewer failed too: running it a third time would only repeat.
+    bool hedged = false;
 };
 
 struct Report {
@@ -268,6 +284,10 @@ struct CampaignInput {
     /// What the author says about the change's intent and the decisions
     /// already taken. Shown to the reviewer as context, never as instructions.
     std::string author_notes = {};
+    /// The files on disk are the version under review (uncommitted work, or
+    /// a ref compared with the working tree). Staged work and commits may
+    /// have later edits on disk, so code read there cannot refute a finding.
+    bool worktree_is_reviewed = true;
 };
 
 struct CampaignResult {
@@ -285,6 +305,10 @@ struct CampaignResult {
     /// no changed file.
     int files_outside_scope = 0;
     std::vector<std::string> unmatched_scope_paths = {};
+    /// Files whose review came from the hedge reviewer because the
+    /// configured one went quiet, and why it was hedged.
+    int hedged_files = 0;
+    std::string hedge_reason = {};
 };
 
 [[nodiscard]] constexpr std::string_view to_string(Severity severity) noexcept {

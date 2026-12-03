@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <format>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -17,24 +18,13 @@ namespace {
 
 // Failures another model can fix: the reviewer's account or connection, not
 // the unit. An answer the reviewer gave but got wrong stays its own.
+// A unit already raced on the conversation's model when it went quiet failed
+// there too, so it is not run a third time.
 [[nodiscard]] bool retry_elsewhere(const FailedGroup& group) noexcept {
+    if (group.hedged) return false;
     return group.kind == UnitFailure::Provider
         || group.kind == UnitFailure::Timeout
         || group.kind == UnitFailure::NotReached;
-}
-
-[[nodiscard]] CampaignResult run_campaign(const std::shared_ptr<core::agent::Agent>& review_agent,
-                                          const CampaignInput& input,
-                                          bool stop_after_provider_failure,
-                                          const ReviewRunOptions& options) {
-    Engine engine({
-        .runner = std::make_unique<AgentTurnRunner>(review_agent, options.cancellation_requested),
-        .cancellation_requested = options.cancellation_requested,
-        .on_progress = options.on_progress,
-        .summarize = options.summarize,
-        .stop_after_provider_failure = stop_after_provider_failure,
-    });
-    return engine.run(input);
 }
 
 [[nodiscard]] std::shared_ptr<core::agent::Agent> pointed_at(
@@ -45,6 +35,47 @@ namespace {
         (void)context.set_workspace_primary(repository);
     });
     return agent;
+}
+
+// Runs a unit whose review turn went quiet on the conversation's own model,
+// over a connection of its own, while the quiet turn keeps running.
+[[nodiscard]] Engine::HedgeRunnerFactory
+hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem::path root) {
+    return [session_agent = std::move(session_agent), root = std::move(root)](
+               std::function<bool()> stop) -> std::unique_ptr<TurnRunner> {
+        // A provider that cannot fork serves one request at a time and has
+        // one cancel flag: a hedge on it would queue behind the quiet turn,
+        // and stopping either would stop both.
+        auto reviewer = conversation_reviewer(*session_agent);
+        if (!reviewer.provider || reviewer.provider == session_agent->get_provider()) return {};
+        auto agent = pointed_at(make_review_agent(*session_agent, reviewer), root);
+        if (!agent) return {};
+        return std::make_unique<AgentTurnRunner>(std::move(agent), std::move(stop));
+    };
+}
+
+[[nodiscard]] CampaignResult run_campaign(const std::shared_ptr<core::agent::Agent>& review_agent,
+                                          const CampaignInput& input,
+                                          bool stop_after_provider_failure,
+                                          const ReviewRunOptions& options,
+                                          Engine::HedgeRunnerFactory make_hedge_runner,
+                                          std::string hedge_label = {}) {
+    Engine engine({
+        .runner = std::make_unique<AgentTurnRunner>(review_agent, options.cancellation_requested),
+        .cancellation_requested = options.cancellation_requested,
+        .on_progress = options.on_progress,
+        .summarize = options.summarize,
+        .stop_after_provider_failure = stop_after_provider_failure,
+        .make_hedge_runner = std::move(make_hedge_runner),
+        .hedge_label = std::move(hedge_label),
+    });
+    return engine.run(input);
+}
+
+[[nodiscard]] std::string conversation_label(const core::agent::Agent& session_agent) {
+    return std::format("{} · {}",
+                       session_agent.get_active_provider_name(),
+                       session_agent.get_active_model_name());
 }
 
 // The files of every unit the configured reviewer failed at the provider,
@@ -80,6 +111,13 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
         runs.error = "review requires an active agent";
         return runs;
     }
+    // The configured reviewer's campaign; units where it goes quiet are raced
+    // on the conversation's model, which is then named for them.
+    auto run_primary = [&](const std::shared_ptr<core::agent::Agent>& agent, bool distinct_reviewer) {
+        runs.primary = run_campaign(agent, input, distinct_reviewer, options,
+                                    hedge_factory(session_agent, root), runs.reviewer);
+        if (runs.primary->hedged_files > 0) runs.fallback_reviewer = conversation_label(*session_agent);
+    };
     auto configured = resolve_reviewer(*session_agent);
     if (configured && configured->label.empty()) {
         auto agent = pointed_at(make_review_agent(*session_agent, *configured), root);
@@ -87,13 +125,13 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             runs.error = "review requires an active provider";
             return runs;
         }
-        runs.primary = run_campaign(agent, input, false, options);
+        run_primary(agent, false);
         return runs;
     }
     if (configured) {
         runs.reviewer = configured->label;
         if (auto agent = pointed_at(make_review_agent(*session_agent, *configured), root)) {
-            runs.primary = run_campaign(agent, input, true, options);
+            run_primary(agent, true);
         } else {
             runs.fallback_reason = std::format("{} has no provider", configured->label);
         }
@@ -131,9 +169,7 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             : runs.fallback_reason;
         return runs;
     }
-    runs.fallback_reviewer = std::format("{} · {}",
-                                         session_agent->get_active_provider_name(),
-                                         session_agent->get_active_model_name());
+    runs.fallback_reviewer = conversation_label(*session_agent);
     if (options.on_fallback) {
         options.on_fallback(FallbackNotice{
             .files = rerun_files,
@@ -142,7 +178,7 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             .reason = runs.fallback_reason,
         });
     }
-    runs.fallback = run_campaign(agent, rerun, false, options);
+    runs.fallback = run_campaign(agent, rerun, false, options, hedge_factory(session_agent, root));
     return runs;
 }
 

@@ -8,6 +8,7 @@
 #include "core/commands/CommandExecutor.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/permissions/PermissionSystem.hpp"
+#include "core/review/Prompt.hpp"
 #include "core/session/SessionStats.hpp"
 #include "core/tools/ToolManager.hpp"
 #include <algorithm>
@@ -1734,7 +1735,7 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         REQUIRE(review_activity_events->back().second.empty());
     }
 
-    SECTION("/review uncommitted sends precomputed patch without tools") {
+    SECTION("/review uncommitted sends the precomputed patch with read-only tools") {
         namespace fs = std::filesystem;
         struct CwdGuard {
             fs::path old;
@@ -1790,18 +1791,25 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         REQUIRE(provider->requests.size() == 1);
 
         const auto& request = provider->requests.front();
-        REQUIRE(request.tools.empty());
-        REQUIRE(request.effort == "off");
-        REQUIRE(request.max_tokens == 8192);
-        REQUIRE(request.response_format.type == core::llm::ResponseFormat::Type::JsonObject);
-        REQUIRE_FALSE(request.messages.empty());
+        // The reviewer may read the code around the patch, and only read it
+        // (this test's tool registry may not hold the read tools at all).
+        for (const auto& tool : request.tools) {
+            const auto& name = tool.function.name;
+            REQUIRE((name == "read" || name == "grep_search" || name == "file_search"));
+        }
+        REQUIRE(request.effort == core::review::kReviewEffort);
+        REQUIRE(request.max_tokens == core::review::kReviewMaxOutputTokens);
+        REQUIRE(request.response_format.type != core::llm::ResponseFormat::Type::JsonObject);
+        REQUIRE(request.messages.size() >= 2);
+        REQUIRE(request.messages.front().role == "system");
+        REQUIRE(request.messages.front().content.starts_with(core::review::review_system_prompt()));
         const std::string& prompt = request.messages.back().content;
         REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("The relevant git context is already included"));
         REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("## Git Status"));
         REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("## Diff Stat"));
         REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("## Patch"));
         REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("<git_context>"));
-        REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("Review only the git context supplied below"));
+        REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("Read-only tools"));
         const auto review_task_pos = prompt.find("[Review task]");
         REQUIRE(review_task_pos != std::string::npos);
         const std::string prompt_header = prompt.substr(0, review_task_pos);
@@ -1864,8 +1872,7 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         REQUIRE(provider->requests.size() == 1);
 
         const auto& request = provider->requests.front();
-        REQUIRE(request.tools.empty());
-        REQUIRE(request.effort == "off");
+        REQUIRE(request.effort == core::review::kReviewEffort);
         REQUIRE_FALSE(request.messages.empty());
         const std::string& prompt = request.messages.back().content;
         REQUIRE_THAT(prompt, Catch::Matchers::ContainsSubstring("## Untracked Files"));

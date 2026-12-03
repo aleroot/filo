@@ -408,6 +408,17 @@ struct FindingsByVisibility {
     return notes;
 }
 
+// The span from the first '{' to the last '}', for a model that wrapped its
+// JSON in prose or fences.
+[[nodiscard]] std::optional<std::string_view> embedded_json_object(std::string_view text) {
+    const auto start = text.find('{');
+    const auto end = text.rfind('}');
+    if (start == std::string_view::npos || end == std::string_view::npos || start >= end) {
+        return std::nullopt;
+    }
+    return text.substr(start, end - start + 1);
+}
+
 [[nodiscard]] std::string low_severity_label(std::size_t count) {
     return count == 1 ? std::string("1 low-severity note")
                       : std::format("{} low-severity notes", count);
@@ -420,13 +431,8 @@ std::optional<Report> parse_review_json(std::string_view text) {
         return parsed;
     }
 
-    if (const auto start = text.find('{'); start != std::string_view::npos) {
-        if (const auto end = text.rfind('}'); end != std::string_view::npos && start < end) {
-            if (auto parsed = try_parse_report_json(text.substr(start, end - start + 1));
-                parsed.has_value()) {
-                return parsed;
-            }
-        }
+    if (const auto embedded = embedded_json_object(text)) {
+        return try_parse_report_json(*embedded);
     }
     return std::nullopt;
 }
@@ -480,12 +486,48 @@ std::vector<RiskItem> parse_risk_output(std::string_view text) {
     if (auto parsed = try_parse(text); !parsed.empty()) {
         return parsed;
     }
-    if (const auto start = text.find('{'); start != std::string_view::npos) {
-        if (const auto end = text.rfind('}'); end != std::string_view::npos && start < end) {
-            return try_parse(text.substr(start, end - start + 1));
-        }
+    if (const auto embedded = embedded_json_object(text)) {
+        return try_parse(*embedded);
     }
     return {};
+}
+
+std::optional<std::vector<FindingVerdict>> parse_verdicts(std::string_view text) {
+    auto try_parse = [](std::string_view json) -> std::optional<std::vector<FindingVerdict>> {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root;
+        if (parser.parse(json).get(root) != simdjson::SUCCESS) return std::nullopt;
+        simdjson::dom::object object;
+        if (root.get(object) != simdjson::SUCCESS) return std::nullopt;
+        simdjson::dom::array verdicts;
+        if (object["verdicts"].get(verdicts) != simdjson::SUCCESS) return std::nullopt;
+        std::vector<FindingVerdict> out;
+        for (const auto value : verdicts) {
+            simdjson::dom::object item;
+            if (value.get(item) != simdjson::SUCCESS) continue;
+            // An index is a whole number: 1.5 must not be read as 1.
+            std::optional<std::int64_t> index;
+            if (std::int64_t whole = 0; item["index"].get(whole) == simdjson::SUCCESS) {
+                index = whole;
+            }
+            const auto verdict = object_string_field(item, "verdict");
+            if (!index.has_value() || *index < 1 || !verdict.has_value()) continue;
+            const auto word = to_lower_ascii_copy(trim_ascii_copy(*verdict));
+            if (word != "confirmed" && word != "refuted") continue;
+            auto reason = trim_ascii_copy(object_string_field(item, "reason").value_or(""));
+            // A refutation must say what code disproves the finding.
+            if (word == "refuted" && reason.empty()) continue;
+            out.push_back(FindingVerdict{
+                .index = static_cast<std::size_t>(*index),
+                .refuted = word == "refuted",
+                .reason = std::move(reason),
+            });
+        }
+        return out;
+    };
+    if (auto parsed = try_parse(text)) return parsed;
+    if (const auto embedded = embedded_json_object(text)) return try_parse(*embedded);
+    return std::nullopt;
 }
 
 namespace {

@@ -55,6 +55,10 @@ struct SessionContext {
     /// engine): no repository snapshot (git status + file tree) is added to
     /// the conversation before each turn.
     bool include_project_facts = true;
+    /// Replaces the framing's opening instructions (Filo's or the model's
+    /// own doctrine) for single-purpose agents whose whole job is described
+    /// here, such as the review engine's reviewer. Empty keeps the framing's.
+    std::string runtime_instructions;
     /// Subagent nesting level: 0 for a top-level session, +1 per delegation.
     int delegation_depth = 0;
     /// Empty means session_id.

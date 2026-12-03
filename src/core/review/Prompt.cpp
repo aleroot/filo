@@ -384,9 +384,52 @@ std::string build_plan_prompt(const CampaignInput& input, const ReviewGroup& gro
     prompt += std::format("This pass covers {} file(s): {}.\n",
                           group.files.size(),
                           join_group_paths(group));
-    prompt += "\nReview only the git context supplied below. No tools are available in this review turn.\n";
+    prompt += "\nAnswer from the git context supplied below. Do not call tools in this pass; "
+              "the review that follows can read code to confirm or reject each risk.\n";
     append_author_notes(prompt, input);
     prompt += git_context_block(input, group);
+    return prompt;
+}
+
+namespace {
+
+void append_tools_instructions(std::string& prompt, bool tools_available) {
+    if (tools_available) {
+        prompt += "Read-only tools (read, grep_search, file_search) are available to inspect surrounding code and call sites.\n";
+        prompt += "Use them to confirm or reject a specific suspected issue in this group's patch: read only "
+                  "what that decision needs, and stop reading once you can decide. Do not scan the repository.\n";
+        prompt += "A finding that depends on code outside the patch (a declaration, a definition, a caller, a test) "
+                  "must be checked against that code first: the other side of a change may sit in a file this pass "
+                  "does not show.\n";
+        prompt += "Do not modify files.\n";
+        prompt += "After any tool use, your final message must be the review JSON, with no markdown fences.\n";
+    } else {
+        prompt += "No tools are available in this review turn. Review only the git context supplied; "
+                  "do not report what depends on code you cannot see.\n";
+        prompt += "Return only the review JSON, with no markdown fences.\n";
+    }
+}
+
+void append_location_rules(std::string& prompt, const ReviewGroup& group) {
+    prompt += "Use the worktree root to convert diff paths into absolute_file_path values.\n";
+    prompt += "Every finding's code_location MUST overlap a changed hunk listed under Changed ranges. Findings outside those ranges are discarded.\n";
+    if (group.files.empty()) {
+        prompt += "There are no git changes in the selected review target.\n";
+    }
+}
+
+constexpr std::string_view kAnswerWithReview =
+    "\nAnswer with the review JSON defined by the output schema in your instructions.\n";
+
+} // namespace
+
+std::string_view review_system_prompt() noexcept {
+    static const std::string prompt = std::string(
+        "You are Filo's code reviewer. Each review unit hands you one part of a proposed change as "
+        "git context: the patch, the changed ranges and the author's notes. When read-only tools are "
+        "offered you may read the code around the change; you never modify files and never ask the "
+        "user anything. Every answer is JSON only, in the shape the message asks for; when it asks for "
+        "the review, that is the output schema below.\n\n") + std::string(kReviewRubric);
     return prompt;
 }
 
@@ -397,17 +440,8 @@ std::string build_review_prompt(const CampaignInput& input,
     std::string prompt;
     prompt += "You are running Filo's standalone /review task.\n";
     prompt += "The relevant git context is already included in this message.\n";
-    if (tools_available) {
-        prompt += "Read-only tools (read, grep_search, file_search) are available to inspect surrounding code and call sites.\n";
-        prompt += "Use them only to confirm a suspected issue in this group's patch. Do not scan the whole repository.\n";
-        prompt += "Do not modify files.\n";
-        prompt += "After any tool use, your final message must be valid JSON matching the schema below, with no markdown fences.\n\n";
-    } else {
-        prompt += "Do not request tools or additional repository inspection; produce the review from the supplied patch.\n";
-        prompt += "Return only valid JSON that matches the schema below.\n";
-        prompt += "Do not wrap JSON in markdown fences.\n\n";
-    }
-    prompt += "[Review task]\n";
+    append_tools_instructions(prompt, tools_available);
+    prompt += "\n[Review task]\n";
     prompt += input.task;
     if (!prompt.empty() && prompt.back() != '\n') prompt.push_back('\n');
     prompt += std::format("This pass reviews {} file(s): {}.\n",
@@ -430,22 +464,63 @@ std::string build_review_prompt(const CampaignInput& input,
         }
         prompt += "Treat these as hypotheses to confirm or reject against the patch. Do not copy them unless the diff actually supports them.\n";
     }
-    if (tools_available) {
-        prompt += "\nStart from the git context supplied below. Tools may be used to read beyond the hunks.\n";
-    } else {
-        prompt += "\nReview only the git context supplied below. No tools are available in this review turn.\n";
-    }
-    prompt += "Use the worktree root to convert diff paths into absolute_file_path values.\n";
-    prompt += "Every finding's code_location MUST overlap a changed hunk listed under Changed ranges. Findings outside those ranges are discarded.\n";
-    if (group.files.empty()) {
-        prompt += "There are no git changes in the selected review target.\n";
-    }
+    prompt += "\n";
+    append_location_rules(prompt, group);
     prompt_detail::append_steering_context(prompt, input, &group);
     append_author_notes(prompt, input);
     prompt += "\n";
     prompt += git_context_block(input, group);
+    prompt += kAnswerWithReview;
+    return prompt;
+}
+
+std::string build_review_followup_prompt(const CampaignInput& input,
+                                         const ReviewGroup& group,
+                                         bool tools_available) {
+    // The conversation already holds the task, the author's notes, the git
+    // context and the risks just listed; only what the review turn adds is
+    // sent, so the rest is read from the provider's cache.
+    std::string prompt;
+    prompt += "Now review this group's patch from the git context above.\n";
+    prompt += std::format("This pass reviews {} file(s): {}.\n",
+                          group.files.size(),
+                          join_group_paths(group));
+    prompt += "Treat the risks you listed as hypotheses to confirm or reject against the patch and the code; "
+              "report only what the code supports, and anything else you find.\n";
+    append_tools_instructions(prompt, tools_available);
     prompt += "\n";
-    prompt += kReviewRubric;
+    append_location_rules(prompt, group);
+    prompt_detail::append_steering_context(prompt, input, &group);
+    prompt += kAnswerWithReview;
+    return prompt;
+}
+
+std::string build_verification_prompt(std::span<const Finding> findings) {
+    std::string prompt;
+    prompt += "Before this review is reported, check the findings below: each would block the merge, and "
+              "you flagged them without reading any code outside the patch.\n";
+    prompt += "For each one, use the read-only tools to read the code its claim depends on (the definitions, "
+              "declarations, callers and tests outside the hunks) and try to prove it wrong. A finding the "
+              "code contradicts is refuted: for example, a declaration said to be out of step with a "
+              "definition that was in fact updated in another file. Do not modify files.\n\n";
+    for (std::size_t i = 0; i < findings.size(); ++i) {
+        const auto& finding = findings[i];
+        prompt += std::format("[{}] {} ({}:{}-{})\n", i + 1, finding.title,
+                              finding.absolute_file_path, finding.line_start, finding.line_end);
+        if (!finding.body.empty()) {
+            prompt += finding.body;
+            prompt += "\n";
+        }
+        if (!finding.rationale.empty()) {
+            prompt += "Why: ";
+            prompt += finding.rationale;
+            prompt += "\n";
+        }
+        prompt += "\n";
+    }
+    prompt += "Return only JSON, with no markdown fences: "
+              "{\"verdicts\":[{\"index\":1,\"verdict\":\"confirmed\"|\"refuted\","
+              "\"reason\":\"<one sentence naming the code you read>\"}]}\n";
     return prompt;
 }
 

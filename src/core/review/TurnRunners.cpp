@@ -1,5 +1,7 @@
 #include "TurnRunner.hpp"
 
+#include "Prompt.hpp"
+
 #include "../llm/Models.hpp"
 #include "../utils/StringUtils.hpp"
 
@@ -138,6 +140,146 @@ struct TurnSink {
 
 } // namespace
 
+namespace {
+
+// The outcome of a turn whose sink reports it ended: its answer, or why it
+// has none.
+[[nodiscard]] TurnRunner::Response finished_response(TurnSink& sink,
+                                                     core::agent::Agent& agent) {
+    TurnRunner::Response response;
+    std::string collected;
+    std::string status;
+    std::string exception;
+    bool interrupted = false;
+    {
+        std::lock_guard lock(sink.mutex);
+        collected = sink.text;
+        status = sink.status;
+        exception = sink.exception;
+        interrupted = sink.interrupted;
+        response.tools_run = sink.tools_run;
+    }
+    if (!exception.empty()) {
+        response.error = std::move(exception);
+        return response;
+    }
+
+    response.text = trim_ascii_copy(collected);
+    response.interrupted = interrupted
+        || agent.is_stop_requested()
+        || contains_stop_marker(response.text);
+    if (response.interrupted) {
+        return response;
+    }
+
+    // A provider/transport failure arrives as ordinary streamed text. Without
+    // this the error body would be parsed as a review and reported as a
+    // review finding.
+    if (agent.last_turn_failed()) {
+        response.error = response.text.empty()
+            ? first_line(trim_ascii_copy(status), "the model turn failed")
+            : response.text;
+        response.text.clear();
+        return response;
+    }
+    if (response.text.empty()) {
+        response.error = first_line(
+            trim_ascii_copy(status),
+            "the model returned an empty review response");
+    }
+    return response;
+}
+
+inline constexpr std::string_view kNothingToContinue = "there is no earlier review turn to continue";
+
+[[nodiscard]] std::string hard_cap_error(const TurnTimeouts& timeouts) {
+    return std::format("the reviewer was still working after {} minutes",
+                       std::chrono::duration_cast<std::chrono::minutes>(timeouts.hard_cap).count());
+}
+
+// Gives a stopped turn a moment to report that it ended, so its completion
+// callback (which restores the agent's history) is not raced. A broken
+// transport must not hold the review worker forever.
+void wait_for_cancellation_grace(TurnSink& sink) {
+    static constexpr auto kCancellationGrace = std::chrono::seconds(2);
+    static_cast<void>(sink.wait_for(
+        std::chrono::duration_cast<std::chrono::milliseconds>(kCancellationGrace)));
+}
+
+// A turn that went quiet past the idle limit. It keeps running until it
+// answers, reaches the hard cap, the user stops the review, or the engine
+// abandons it because another reviewer answered first.
+class PendingAgentTurn final : public PendingTurn {
+public:
+    PendingAgentTurn(std::shared_ptr<core::agent::Agent> agent,
+                     std::shared_ptr<TurnSink> sink,
+                     std::function<bool()> cancellation_requested,
+                     std::chrono::steady_clock::time_point deadline,
+                     TurnTimeouts timeouts)
+        : agent_(std::move(agent)),
+          sink_(std::move(sink)),
+          cancellation_requested_(std::move(cancellation_requested)),
+          deadline_(deadline),
+          timeouts_(timeouts) {}
+
+    ~PendingAgentTurn() override { abandon(); }
+
+    PendingAgentTurn(const PendingAgentTurn&) = delete;
+    PendingAgentTurn& operator=(const PendingAgentTurn&) = delete;
+
+    std::optional<TurnRunner::Response> wait_for(std::chrono::milliseconds timeout) override {
+        if (outcome_.has_value()) return outcome_;
+        const auto until = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto slice = std::min<std::chrono::steady_clock::duration>(
+                std::chrono::milliseconds(100),
+                std::max<std::chrono::steady_clock::duration>(until - now, std::chrono::milliseconds(0)));
+            if (sink_->wait_for(std::chrono::duration_cast<std::chrono::milliseconds>(slice))) {
+                outcome_ = finished_response(*sink_, *agent_);
+                return outcome_;
+            }
+            if (cancelled(cancellation_requested_)) {
+                abandon();
+                wait_for_cancellation_grace(*sink_);
+                TurnRunner::Response stopped;
+                stopped.interrupted = true;
+                outcome_ = std::move(stopped);
+                return outcome_;
+            }
+            if (std::chrono::steady_clock::now() >= deadline_) {
+                abandon();
+                wait_for_cancellation_grace(*sink_);
+                TurnRunner::Response capped;
+                capped.timed_out = true;
+                capped.error = hard_cap_error(timeouts_);
+                outcome_ = std::move(capped);
+                return outcome_;
+            }
+            if (std::chrono::steady_clock::now() >= until) return std::nullopt;
+        }
+    }
+
+    void abandon() override {
+        {
+            std::lock_guard lock(sink_->mutex);
+            if (sink_->done) return;
+        }
+        if (!abandoned_.exchange(true)) agent_->request_stop();
+    }
+
+private:
+    std::shared_ptr<core::agent::Agent> agent_;
+    std::shared_ptr<TurnSink> sink_;
+    std::function<bool()> cancellation_requested_;
+    std::chrono::steady_clock::time_point deadline_;
+    TurnTimeouts timeouts_;
+    std::atomic_bool abandoned_{false};
+    std::optional<TurnRunner::Response> outcome_;
+};
+
+} // namespace
+
 AgentTurnRunner::AgentTurnRunner(
     std::shared_ptr<core::agent::Agent> agent,
     std::function<bool()> cancellation_requested,
@@ -187,6 +329,21 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         previous_turn_exited_ = {};
     }
 
+    std::vector<core::llm::Message> start;
+    {
+        std::lock_guard lock(conversation_->mutex);
+        if (request.continue_conversation) {
+            if (!conversation_->complete) {
+                response.error = std::string(kNothingToContinue);
+                return response;
+            }
+            start = conversation_->messages;
+        }
+        // Until this turn completes, there is nothing to continue.
+        conversation_->complete = false;
+        conversation_->messages.clear();
+    }
+
     const auto history = agent_->get_history();
     const auto mode = agent_->get_mode();
     const auto summary = agent_->get_context_summary();
@@ -214,8 +371,14 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     callbacks.effort_override = request.effort;
     callbacks.max_tokens_override = request.max_tokens;
     callbacks.max_steps_override = request.max_steps;
-    // json_object + tool calls is rejected by several providers. Large groups
-    // that need tools emit JSON as the final assistant message instead.
+    // A unit still reading code at its step limit answers with what it has
+    // instead of ending with no answer at all.
+    callbacks.reserve_final_step = true;
+    callbacks.final_step_instruction =
+        "This is your final step: no more tools. Answer now with the JSON this conversation "
+        "asks for, from what you have already read. Leave out any finding you could not confirm.";
+    // json_object + tool calls is rejected by several providers. Turns that
+    // may use tools emit JSON as the final assistant message instead.
     if (request.json_object && request.allowed_tools.empty()) {
         callbacks.response_format_override = core::llm::ResponseFormat{
             .type = core::llm::ResponseFormat::Type::JsonObject,
@@ -230,13 +393,22 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     // A review unit is an independent request. Sending the live conversation
     // history with every group turns a 20-group review into repeated large
     // prompts and makes latency grow with unrelated chat state. Keep the
-    // session's system/tool configuration, but give the unit a clean history;
-    // the original transcript is restored after the turn below.
-    agent_->load_history({}, "", mode, core::agent::Agent::HistoryLoad::Detach);
+    // session's system/tool configuration, but give the unit its own history
+    // (empty, or the conversation it continues); the original transcript is
+    // restored after the turn below.
+    agent_->load_history(std::move(start), "", mode, core::agent::Agent::HistoryLoad::Detach);
     // Restore the host transcript from the completion callback itself. The
     // callback runs after Agent releases turn_in_progress, so a timeout can
-    // safely return without racing a late provider/tool completion.
-    auto restore_history = [agent = agent_, history, summary, mode]() mutable {
+    // safely return without racing a late provider/tool completion. The
+    // unit's own conversation is kept first, for a turn that continues it.
+    auto restore_history = [agent = agent_, history, summary, mode,
+                            conversation = conversation_]() mutable {
+        auto unit = agent->get_history();
+        {
+            std::lock_guard lock(conversation->mutex);
+            conversation->messages = std::move(unit);
+            conversation->complete = !agent->last_turn_failed();
+        }
         agent->load_history(std::move(history), summary, mode,
                             core::agent::Agent::HistoryLoad::Reattach);
     };
@@ -278,16 +450,11 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     // unit that was still reading code and had its JSON (with a P1 finding)
     // ready at 96 s, and that one timeout used to end the whole campaign. A
     // unit that keeps streaming, stepping or calling tools is working; only
-    // the hard cap bounds it.
+    // the hard cap bounds it. A unit that goes quiet is handed back still
+    // running, so the engine can race it instead of throwing its answer away.
     const auto started = std::chrono::steady_clock::now();
-    bool timed_out = false;
-    bool timed_out_quiet = false;
-    const auto wait_for_cancellation_grace = [&] {
-        static constexpr auto kCancellationGrace = std::chrono::seconds(2);
-        static_cast<void>(sink->wait_for(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                kCancellationGrace)));
-    };
+    bool went_quiet = false;
+    bool hit_hard_cap = false;
     for (;;) {
         if (sink->wait_for(std::chrono::milliseconds(100))) {
             break;
@@ -295,22 +462,18 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         if ((cancellation_requested_ && cancellation_requested_())
             || agent_->is_stop_requested()) {
             agent_->request_stop();
-            // The completion callback restores history after Agent releases
-            // its turn. Give cooperative cancellation a short grace period,
-            // but do not let a broken transport block the review forever.
-            wait_for_cancellation_grace();
+            wait_for_cancellation_grace(*sink);
             break;
         }
         const auto now = std::chrono::steady_clock::now();
-        const bool went_quiet = now - sink->last_active() >= timeouts_.idle;
-        if (went_quiet || now - started >= timeouts_.hard_cap) {
+        if (now - started >= timeouts_.hard_cap) {
             agent_->request_stop();
-            timed_out = true;
-            timed_out_quiet = went_quiet;
-            // A broken transport must not hold the review worker forever. The
-            // completion callback owns the restoration and keeps its state on
-            // the heap if the provider eventually returns.
-            wait_for_cancellation_grace();
+            hit_hard_cap = true;
+            wait_for_cancellation_grace(*sink);
+            break;
+        }
+        if (now - sink->last_active() >= timeouts_.idle) {
+            went_quiet = true;
             break;
         }
     }
@@ -335,60 +498,31 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         };
     }
 
-    std::string collected;
-    std::string status;
-    std::string exception;
-    bool interrupted = false;
-    {
-        std::lock_guard lock(sink->mutex);
-        collected = sink->text;
-        status = sink->status;
-        exception = sink->exception;
-        interrupted = sink->interrupted;
-        response.tools_run = sink->tools_run;
-    }
-    if (!exception.empty()) {
-        response.error = std::move(exception);
-        return response;
-    }
-
     const bool user_stopped = cancellation_requested_ && cancellation_requested_();
-    if (timed_out && !user_stopped) {
-        // The stop this runner requested is not the user's: report the unit
-        // as failed so the campaign carries on with the others.
+    if (went_quiet && !turn_done && !user_stopped) {
+        // Not the user's stop: the unit is failed for now so the campaign
+        // carries on, and the turn is left running in case it answers.
         response.timed_out = true;
-        response.error = timed_out_quiet
-            ? std::format("the reviewer stopped responding for {} s",
-                          std::chrono::duration_cast<std::chrono::seconds>(timeouts_.idle).count())
-            : std::format("the reviewer was still working after {} minutes",
-                          std::chrono::duration_cast<std::chrono::minutes>(timeouts_.hard_cap).count());
+        response.error = std::format(
+            "the reviewer stopped responding for {} s",
+            std::chrono::duration_cast<std::chrono::seconds>(timeouts_.idle).count());
+        response.pending = std::make_shared<PendingAgentTurn>(
+            agent_, sink, cancellation_requested_, started + timeouts_.hard_cap, timeouts_);
         return response;
     }
-
-    response.text = trim_ascii_copy(collected);
-    response.interrupted = interrupted
-        || timed_out
-        || agent_->is_stop_requested()
-        || contains_stop_marker(response.text);
-    if (response.interrupted) {
+    if (hit_hard_cap && !user_stopped) {
+        response.timed_out = true;
+        response.error = hard_cap_error(timeouts_);
         return response;
     }
-
-    // A provider/transport failure arrives as ordinary streamed text. Without
-    // this the error body would be parsed as a review and reported as a
-    if (agent_->last_turn_failed()) {
-        response.error = response.text.empty()
-            ? first_line(trim_ascii_copy(status), "the model turn failed")
-            : response.text;
-        response.text.clear();
+    if (!turn_done) {
+        // Stopped (by the user, or the agent was stopped from elsewhere) and
+        // not yet ended; its completion callback still restores history.
+        if (went_quiet) agent_->request_stop();
+        response.interrupted = true;
         return response;
     }
-    if (response.text.empty()) {
-        response.error = first_line(
-            trim_ascii_copy(status),
-            "the model returned an empty review response");
-    }
-    return response;
+    return finished_response(*sink, *agent_);
 }
 
 ProviderTurnRunner::ProviderTurnRunner(std::shared_ptr<core::llm::LLMProvider> provider,
@@ -435,6 +569,19 @@ TurnRunner::Response ProviderTurnRunner::run(const Request& request) {
     if (request.json_object) {
         chat.response_format.type = core::llm::ResponseFormat::Type::JsonObject;
     }
+    if (request.continue_conversation) {
+        if (conversation_.empty()) {
+            response.error = std::string(kNothingToContinue);
+            return response;
+        }
+        chat.messages = conversation_;
+    } else {
+        chat.messages.push_back(core::llm::Message{
+            .role = "system",
+            .content = std::string(review_system_prompt()),
+        });
+    }
+    conversation_.clear();
     chat.messages.push_back(core::llm::Message{
         .role = "user",
         .content = request.prompt,
@@ -513,6 +660,13 @@ TurnRunner::Response ProviderTurnRunner::run(const Request& request) {
         response.text = trim_ascii_copy(output);
     }
     response.interrupted = contains_stop_marker(response.text);
+    if (!response.interrupted) {
+        conversation_ = std::move(chat.messages);
+        conversation_.push_back(core::llm::Message{
+            .role = "assistant",
+            .content = response.text,
+        });
+    }
     return response;
 }
 

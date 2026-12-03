@@ -35,6 +35,16 @@ struct ReviewRuns {
         return (primary.has_value() && primary->interrupted)
             || (fallback.has_value() && fallback->interrupted);
     }
+
+    /// Files the conversation's model reviewed in the configured reviewer's
+    /// place: the rerun's, plus the units it answered first when that
+    /// reviewer went quiet. With no distinct reviewer the hedge is the same
+    /// model, so its units are not counted.
+    [[nodiscard]] int files_taken_over() const noexcept {
+        int files = fallback.has_value() ? fallback->files_in_scope : 0;
+        if (!reviewer.empty() && primary.has_value()) files += primary->hedged_files;
+        return files;
+    }
 };
 
 /// What the conversation's model is about to take over, and why.

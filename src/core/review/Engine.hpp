@@ -13,6 +13,9 @@ namespace core::review {
 
 class Engine {
 public:
+    /// Makes a runner that must stop when its argument returns true.
+    using HedgeRunnerFactory = std::function<std::unique_ptr<TurnRunner>(std::function<bool()> stop)>;
+
     struct Options {
         std::unique_ptr<TurnRunner> runner;
         std::function<bool()> cancellation_requested = {};
@@ -28,6 +31,15 @@ public:
         /// whose account is out of quota or signed out fails every unit the
         /// same way, and reaching each of them only repeats the error.
         bool stop_after_provider_failure = false;
+        /// A fresh runner on another reviewer (or another connection to the
+        /// same one) for a unit whose review turn went quiet: the quiet turn
+        /// keeps running and the unit goes to whichever answers first. The
+        /// runner must stop when @p stop returns true. Null, or a factory
+        /// that returns null, leaves a quiet unit failed as a timeout.
+        HedgeRunnerFactory make_hedge_runner = {};
+        /// Why a hedged unit's review came from the hedge runner, prefixed to
+        /// the quiet turn's error (for example the configured reviewer's name).
+        std::string hedge_label = {};
     };
 
     explicit Engine(Options options);

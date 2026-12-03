@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <ranges>
 #include <utility>
@@ -247,7 +249,9 @@ std::vector<FileChange> parse_unified_diff(std::string_view patch) {
     return files;
 }
 
-ReviewPlan plan_review(std::span<const FileChange> files, const GrouperConfig& config) {
+ReviewPlan plan_review(std::span<const FileChange> files,
+                       const GrouperConfig& config,
+                       const std::map<std::string, std::string>& family_overrides) {
     ReviewPlan plan;
     const auto skip_chars = static_cast<std::size_t>(
         static_cast<double>(config.prompt_budget_chars) * config.skip_budget_ratio);
@@ -281,7 +285,10 @@ ReviewPlan plan_review(std::span<const FileChange> files, const GrouperConfig& c
     // a 80-line .cpp plus a 40-line .hpp is exactly the unit we want together.
     std::map<std::string, std::vector<FileChange>> families;
     for (auto& file : accepted) {
-        families[file_family_key(file_display_path(file))].push_back(std::move(file));
+        const auto path = file_display_path(file);
+        const auto joined = family_overrides.find(std::string(path));
+        auto key = joined != family_overrides.end() ? joined->second : file_family_key(path);
+        families[std::move(key)].push_back(std::move(file));
     }
 
     std::vector<FileChange> leftovers;
@@ -571,6 +578,166 @@ std::size_t localize_findings(std::vector<Finding>& findings,
 
     findings = std::move(kept);
     return dropped;
+}
+
+namespace {
+
+[[nodiscard]] std::string lower_extension(std::string_view path) {
+    const auto slash = path.find_last_of('/');
+    const auto dot = path.rfind('.');
+    if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash)) return {};
+    std::string ext(path.substr(dot));
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return ext;
+}
+
+[[nodiscard]] bool is_c_family_header(std::string_view path) {
+    static constexpr std::string_view kHeaders[] = {".h", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".ipp", ".tpp"};
+    const auto ext = lower_extension(path);
+    return std::ranges::find(kHeaders, ext) != std::end(kHeaders);
+}
+
+[[nodiscard]] bool is_c_family_source(std::string_view path) {
+    static constexpr std::string_view kSources[] = {".c", ".cc", ".cpp", ".cxx", ".c++", ".m", ".mm"};
+    const auto ext = lower_extension(path);
+    return std::ranges::find(kSources, ext) != std::end(kSources);
+}
+
+struct IncludeTarget {
+    std::string path;
+    bool quoted = false;  ///< "x.h" (searched beside the includer first), not <x.h>
+};
+
+// The targets of the #include directives in a C-family file. Only a regular
+// file inside the worktree is read: a changed path may be a symlink, and one
+// to a FIFO would block the review's planning.
+[[nodiscard]] std::vector<IncludeTarget> include_targets(const std::filesystem::path& root,
+                                                         const std::filesystem::path& file) {
+    constexpr std::size_t kMaxScannedBytes = 2 * 1024 * 1024;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec) || ec) return {};
+    const auto real = std::filesystem::weakly_canonical(file, ec);
+    if (ec) return {};
+    const auto real_root = std::filesystem::weakly_canonical(root, ec);
+    if (ec) return {};
+    const auto inside = real.lexically_relative(real_root).generic_string();
+    if (inside.empty() || inside == ".." || inside.starts_with("../")) return {};
+    std::ifstream in(real, std::ios::binary);
+    if (!in) return {};
+    std::string text(kMaxScannedBytes, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(in.gcount()));
+
+    std::vector<IncludeTarget> targets;
+    std::size_t cursor = 0;
+    while (cursor < text.size()) {
+        const auto next = text.find('\n', cursor);
+        auto line = trim_ascii_view(std::string_view(text).substr(
+            cursor, (next == std::string::npos ? text.size() : next) - cursor));
+        cursor = next == std::string::npos ? text.size() : next + 1;
+        if (!line.starts_with('#')) continue;
+        line = trim_ascii_view(line.substr(1));
+        if (!line.starts_with("include") && !line.starts_with("import")) continue;
+        const auto open = line.find_first_of("\"<");
+        if (open == std::string_view::npos) continue;
+        const char closer = line[open] == '"' ? '"' : '>';
+        const auto close = line.find(closer, open + 1);
+        if (close == std::string_view::npos || close == open + 1) continue;
+        targets.push_back(IncludeTarget{
+            .path = std::string(line.substr(open + 1, close - open - 1)),
+            .quoted = closer == '"',
+        });
+    }
+    return targets;
+}
+
+// Whether @p target, included from @p source_path, is @p header_path (all
+// worktree-relative). A quoted include that names a file beside its includer
+// is that file and no other; an angle include, or a quoted one with nothing
+// beside its includer, is reached through an include directory, so its path
+// or a path suffix matches.
+[[nodiscard]] bool names_header(const std::filesystem::path& root,
+                                std::string_view source_path,
+                                const IncludeTarget& target,
+                                std::string_view header_path) {
+    const auto resolved = (std::filesystem::path(std::string(source_path)).parent_path()
+                           / target.path).lexically_normal().generic_string();
+    std::error_code ec;
+    if (target.quoted) {
+        if (resolved == header_path) return true;
+        if (std::filesystem::exists(root / resolved, ec)) return false;
+    }
+    if (target.path == header_path) return true;
+    return header_path.size() > target.path.size()
+        && header_path.ends_with(target.path)
+        && header_path[header_path.size() - target.path.size() - 1] == '/';
+}
+
+[[nodiscard]] std::size_t common_prefix(std::string_view a, std::string_view b) noexcept {
+    std::size_t n = 0;
+    while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
+    return n;
+}
+
+} // namespace
+
+std::map<std::string, std::string> header_families(std::span<const FileChange> files,
+                                                   std::string_view worktree_root,
+                                                   std::size_t max_patch_chars) {
+    std::map<std::string, std::string> joined;
+    if (worktree_root.empty()) return joined;
+
+    std::vector<const FileChange*> headers;
+    std::vector<const FileChange*> sources;
+    std::map<std::string, int> family_sizes;
+    for (const auto& file : files) {
+        const auto path = file_display_path(file);
+        // One too large to review is skipped by the planner, so it is in no
+        // family and no header's partner; a deleted file has nothing to read.
+        if (file.patch.size() > max_patch_chars) continue;
+        ++family_sizes[file_family_key(path)];
+        if (file.kind == FileChangeKind::Deleted) continue;
+        if (is_c_family_header(path)) headers.push_back(&file);
+        else if (is_c_family_source(path)) sources.push_back(&file);
+    }
+    if (headers.empty() || sources.empty()) return joined;
+
+    const std::filesystem::path root{std::string(worktree_root)};
+    // Read on first use: most sources are never named for a changed header.
+    std::map<std::string, std::vector<IncludeTarget>> scanned;
+    const auto includes_of = [&](const std::string& path) -> const std::vector<IncludeTarget>& {
+        auto it = scanned.find(path);
+        if (it == scanned.end()) it = scanned.emplace(path, include_targets(root, root / path)).first;
+        return it->second;
+    };
+
+    for (const auto* header : headers) {
+        const std::string header_path(file_display_path(*header));
+        const auto header_key = file_family_key(header_path);
+        // Already in a family by name (foo.hpp with foo.cpp).
+        if (family_sizes[header_key] > 1) continue;
+        std::string best_key;
+        std::size_t best_prefix = 0;
+        for (const auto* source : sources) {
+            const std::string source_path(file_display_path(*source));
+            // Only a source named for the header: a header every file
+            // includes (Types.hpp) is not the other half of any one of them.
+            // Checked first, as it is free and rules out most pairs.
+            const auto source_key = file_family_key(source_path);
+            const auto prefix = common_prefix(header_key, source_key);
+            const auto shorter = std::min(header_key.size(), source_key.size());
+            if (prefix < 4 || prefix * 3 < shorter * 2 || prefix <= best_prefix) continue;
+            const auto& targets = includes_of(source_path);
+            const bool includes_header = std::ranges::any_of(targets, [&](const IncludeTarget& target) {
+                return names_header(root, source_path, target, header_path);
+            });
+            if (!includes_header) continue;
+            best_prefix = prefix;
+            best_key = source_key;
+        }
+        if (!best_key.empty()) joined.emplace(header_path, std::move(best_key));
+    }
+    return joined;
 }
 
 } // namespace core::review

@@ -1,5 +1,7 @@
 #include "Reviewer.hpp"
 
+#include "Prompt.hpp"
+
 #include "../agent/Agent.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
@@ -9,6 +11,21 @@
 #include <utility>
 
 namespace core::review {
+namespace {
+
+// The review's own instance of the conversation's provider. A provider
+// instance carries one request's state (its cancel flag, the response in
+// flight, a WebSocket); a review turn that went quiet keeps running while the
+// conversation's next request starts, so the two must not share it. A
+// provider that cannot fork serves its requests one at a time anyway.
+[[nodiscard]] std::shared_ptr<core::llm::LLMProvider>
+own_instance(std::shared_ptr<core::llm::LLMProvider> provider) {
+    if (!provider) return provider;
+    if (auto fork = provider->fork_for_parallel_request()) return fork;
+    return provider;
+}
+
+} // namespace
 
 std::expected<ReviewerSelection, std::string>
 select_reviewer(const core::config::AppConfig& config,
@@ -63,7 +80,7 @@ std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& 
     };
     reviewer.label = reviewer_label(reviewer.selection, session_provider, session_model);
     if (reviewer.selection.provider == session_provider) {
-        reviewer.provider = session_agent.get_provider();
+        reviewer.provider = own_instance(session_agent.get_provider());
         return reviewer;
     }
 
@@ -91,7 +108,7 @@ std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& 
 
 Reviewer conversation_reviewer(const core::agent::Agent& session_agent) {
     return Reviewer{
-        .provider = session_agent.get_provider(),
+        .provider = own_instance(session_agent.get_provider()),
         .selection = ReviewerSelection{
             .provider = session_agent.get_active_provider_name(),
             .model = session_agent.get_active_model_name(),
@@ -113,6 +130,13 @@ make_review_agent(const core::agent::Agent& session_agent, const Reviewer& revie
     // chars), the memory-capture rules (the reviewer has no memory tool) and
     // the repository snapshot (git status + tree, ~9k chars) made up most of
     // the ~14k tokens of fixed input measured on every reviewer turn.
+    //
+    // The conversation's doctrine (Filo's working rules, or a model's own
+    // agent prompt: 23 KB of permissions, plugins and skills for gpt) is
+    // replaced by the reviewer's: the rubric and the answer schema, the same
+    // for every unit, so each request opens on a cached prefix. Project
+    // steering reaches the reviewer through the review prompt, scoped to the
+    // unit's paths, so the session's own copy is left out.
     agent->update_session_context([](core::context::SessionContext& context) {
         context.memory_policy = core::memory::MemoryThreadPolicy{
             .use_memories = false,
@@ -120,6 +144,8 @@ make_review_agent(const core::agent::Agent& session_agent, const Reviewer& revie
             .curate_skills = false,
         };
         context.include_project_facts = false;
+        context.include_project_context = false;
+        context.runtime_instructions = std::string(review_system_prompt());
     });
     return agent;
 }

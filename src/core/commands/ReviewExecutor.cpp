@@ -421,7 +421,7 @@ void run_agent_review_turn(const CommandContext& ctx,
         review_callbacks.provider_name_override = reviewer->selection.provider;
         review_callbacks.model_override = reviewer->selection.model;
     }
-    review_callbacks.effort_override = "off";
+    review_callbacks.effort_override = std::string(core::review::kReviewEffort);
     review_callbacks.max_tokens_override = core::review::kReviewMaxOutputTokens;
     review_callbacks.response_format_override = core::llm::ResponseFormat{
         .type = core::llm::ResponseFormat::Type::JsonObject,
@@ -590,14 +590,15 @@ make_progress_renderer(const CommandContext& ctx, std::string hint) {
 // Who reviewed, for the report's "Reviewed by" line: the configured reviewer,
 // and the conversation's model for whatever that reviewer could not take.
 [[nodiscard]] std::string reviewed_by(const core::review::ReviewRuns& runs) {
-    if (!runs.fallback.has_value()) return runs.reviewer;
+    const int taken = runs.files_taken_over();
+    if (!runs.fallback.has_value() && taken == 0) return runs.reviewer;
     if (!runs.primary.has_value()) {
         return std::format("{} (the configured reviewer could not run)", runs.fallback_reviewer);
     }
     return std::format("{}; {} for the {} it could not review",
                        runs.reviewer,
                        runs.fallback_reviewer,
-                       files_phrase(static_cast<std::size_t>(runs.fallback->files_in_scope)));
+                       files_phrase(static_cast<std::size_t>(taken)));
 }
 
 [[nodiscard]] std::string fallback_notice(const core::review::FallbackNotice& notice) {
@@ -768,6 +769,7 @@ void ReviewExecutor::execute(const CommandContext& ctx, std::string_view raw_arg
                 return;
             }
             input.task = core::review::staged_task();
+            input.worktree_is_reviewed = false;
             input.snapshot = std::move(*snapshot);
             break;
         }
@@ -818,6 +820,7 @@ void ReviewExecutor::execute(const CommandContext& ctx, std::string_view raw_arg
                 return;
             }
             input.task = core::review::commit_task(parsed.target.sha, parsed.target.title);
+            input.worktree_is_reviewed = false;
             input.snapshot = std::move(*snapshot);
             break;
         }

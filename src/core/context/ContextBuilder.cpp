@@ -166,7 +166,9 @@ std::vector<ContextLayer> ContextBuilder::build_layers() const
         ContextLayerKind::RuntimeInstructions,
         PromptStability::Stable,
         "runtime",
-        framing_->runtime(mode_));
+        session_context_.runtime_instructions.empty()
+            ? framing_->runtime(mode_)
+            : session_context_.runtime_instructions);
 
     append_layer(
         layers,
