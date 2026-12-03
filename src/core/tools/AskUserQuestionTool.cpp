@@ -1,5 +1,6 @@
 #include "AskUserQuestionTool.hpp"
 #include "ToolNames.hpp"
+#include "../power/WakeHold.hpp"
 #include "../utils/JsonUtils.hpp"
 #include <simdjson.h>
 #include <format>
@@ -216,12 +217,17 @@ std::string AskUserQuestionTool::execute(
         return R"({"error":"No valid questions provided. Each question needs 'question' text and at least 2 'options'."})";
     }
 
-    // Send the question to the UI
-    questionCallback_(request);
-
-    // Wait for the answer
+    // Nothing works while the question waits, so the computer may sleep
+    // until the user answers.
     auto future = request.promise->get_future();
-    auto answers = future.get();
+    std::optional<std::vector<std::pair<std::string, std::string>>> answers;
+    {
+        const core::power::Waiting waiting;
+        // Send the question to the UI
+        questionCallback_(request);
+        // Wait for the answer
+        answers = future.get();
+    }
 
     if (!answers.has_value()) {
         // User dismissed/cancelled

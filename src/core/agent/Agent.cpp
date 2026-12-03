@@ -92,21 +92,20 @@ constexpr std::string_view kTransportCutRecoveryPrompt =
 
 class TurnCompletionState final {
 public:
-    explicit TurnCompletionState(
-        std::shared_ptr<core::power::SleepInhibitionLease> inhibition) noexcept
-        : sleep_inhibition_(std::move(inhibition)) {}
+    explicit TurnCompletionState(std::shared_ptr<core::power::WakeHold> wake) noexcept
+        : wake_(std::move(wake)) {}
 
-    [[nodiscard]] std::optional<std::shared_ptr<core::power::SleepInhibitionLease>>
+    [[nodiscard]] std::optional<std::shared_ptr<core::power::WakeHold>>
     claim_completion() noexcept {
         if (completed_.exchange(true, std::memory_order_acq_rel)) {
             return std::nullopt;
         }
-        return std::move(sleep_inhibition_);
+        return std::move(wake_);
     }
 
 private:
     std::atomic_bool completed_{false};
-    std::shared_ptr<core::power::SleepInhibitionLease> sleep_inhibition_;
+    std::shared_ptr<core::power::WakeHold> wake_;
 };
 
 // Returns true if the tool result JSON looks like an error response.
@@ -2420,6 +2419,14 @@ bool Agent::is_script_harness_call(const std::string& tool_name) const {
 std::string Agent::dispatch_tool(const core::llm::ToolCall& call, const ToolCallScope& scope) {
     namespace names = core::tools::names;
     const std::string& name = call.function.name;
+    // A running tool keeps the computer awake for its turn unless it blocks on
+    // the user (AskUserQuestion). A subagent works under a hold of its own, so
+    // the thread that waits for one, an exec script's included, waits too:
+    // when the subagent asks the user, the turn behind it stands down with it.
+    const core::power::WorkingFor working(
+        scope.turn_state ? scope.turn_state->wake : std::weak_ptr<core::power::WakeHold>{});
+    std::optional<core::power::Waiting> delegating;
+    if (name == SubagentOrchestrator::kTaskToolName) delegating.emplace();
     const std::string& arguments = call.function.arguments;
     if (name == names::kExec) return run_tool_script(call, scope);
     if (name == names::kWait && is_script_harness_call(name)) {
@@ -2693,9 +2700,23 @@ bool Agent::check_permission(const std::string& tool_name, const std::string& ar
         return true;   // no gate registered → headless mode, allow all
     }
 
+    // A gate that asks the user marks the wait (core::power::Waiting),
+    // which sets this turn's wake hold aside.
+    std::weak_ptr<core::power::WakeHold> wake;
+    {
+        std::lock_guard lock(history_mutex_);
+        wake = turn_wake_;
+    }
+    const core::power::WorkingFor working(std::move(wake));
+
     // PermissionGate exposes one pending prompt at a time. Parallel read-only
     // workers may still request open-world access, so keep those prompts ordered.
-    std::lock_guard permission_lock(permission_check_mutex_);
+    // A request queued behind another waits for that one's answer.
+    std::unique_lock permission_lock(permission_check_mutex_, std::try_to_lock);
+    if (!permission_lock.owns_lock()) {
+        const core::power::Waiting queued;
+        permission_lock.lock();
+    }
     return fn(tool_name, args);
 }
 
@@ -2760,25 +2781,24 @@ void Agent::send_message(core::llm::Message user_message,
         return;
     }
 
-    std::shared_ptr<core::power::SleepInhibitionLease> sleep_inhibition;
-    try {
-        sleep_inhibition = sleep_inhibitor_->inhibit("Filo is working on an agent turn");
-    } catch (const std::exception& error) {
-        core::logging::warn("Could not prevent idle system sleep: {}", error.what());
-    } catch (...) {
-        core::logging::warn("Could not prevent idle system sleep: unknown error");
-    }
+    // Awake while the turn works; set aside while it waits for the user.
+    auto wake = std::make_shared<core::power::WakeHold>(
+        sleep_inhibitor_, "Filo is working on an agent turn");
 
     auto turn_state = std::make_shared<TurnState>();
-    auto completion = std::make_shared<TurnCompletionState>(
-        std::move(sleep_inhibition));
+    turn_state->wake = wake;
+    {
+        std::lock_guard lock(history_mutex_);
+        turn_wake_ = wake;
+    }
+    auto completion = std::make_shared<TurnCompletionState>(std::move(wake));
     auto finish_turn = [this,
                         done_callback = std::move(done_callback),
                         completion = std::move(completion),
                         turn_state,
                         on_turn_changes = turn_callbacks.on_turn_changes]() mutable {
-        auto sleep_inhibition = completion->claim_completion();
-        if (!sleep_inhibition.has_value()) {
+        auto wake = completion->claim_completion();
+        if (!wake.has_value()) {
             return;
         }
 

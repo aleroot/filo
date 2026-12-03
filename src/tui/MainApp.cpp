@@ -103,6 +103,7 @@
 #include "core/tools/SearchReplaceTool.hpp"
 #include "core/tools/DeleteFileTool.hpp"
 #include "core/tools/MoveFileTool.hpp"
+#include "core/power/WakeHold.hpp"
 #include "core/tools/AskUserQuestionTool.hpp"
 #include "core/tools/OpenDocumentTool.hpp"
 #include "core/tools/ActivateSkillTool.hpp"
@@ -6319,6 +6320,19 @@ RunResult run(RunOptions opts) {
         wake_ui();  // wake up the render loop
     });
 
+    // A dialog may wait for hours, and a session is otherwise saved only when
+    // its turn ends: save it as the wait begins, so a crash, a kill or a dead
+    // battery while nobody answers loses nothing that came before the
+    // question. The save runs on the UI thread, like every other one.
+    auto save_while_waiting = [&](std::string session_id) {
+        static_cast<void>(post_ui_task([&, session_id = std::move(session_id)] {
+            const auto runtime = thread_runtimes.find(session_id);
+            if (runtime && save_runtime_snapshot && !runtime->agent()->get_history().empty()) {
+                static_cast<void>(save_runtime_snapshot(runtime));
+            }
+        }));
+    };
+
     // Permission function given to each Agent. Capturing the owning runtime
     // keeps auto-approval annotations on the correct hidden conversation.
     auto make_permission_fn = [&](const ThreadRuntime::Ptr& runtime) {
@@ -6384,10 +6398,14 @@ RunResult run(RunOptions opts) {
 
         // One permission prompt per session. Other threads keep working; a
         // second tool on this same thread waits for the current prompt.
+        // From here the turn waits for the user: the computer may sleep, and
+        // the conversation is saved in case the wait outlasts this process.
+        const core::power::Waiting waiting;
         auto slot_guard = thread_modals.acquire_permission_slot(runtime->session_id());
         if (!slot_guard) {
             return false;
         }
+        save_while_waiting(runtime->session_id());
 
         // Block this worker thread on a promise resolved by the TUI.
         auto prom = std::make_shared<std::promise<bool>>();
@@ -6422,7 +6440,9 @@ RunResult run(RunOptions opts) {
                 request.session_id = current->session_id();
             }
         }
+        auto session = request.session_id;
         thread_modals.post_question(std::move(request));
+        save_while_waiting(std::move(session));
         wake_ui();
     });
 

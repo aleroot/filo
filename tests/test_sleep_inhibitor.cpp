@@ -3,6 +3,8 @@
 #include "core/agent/Agent.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/power/SleepInhibitor.hpp"
+#include "core/power/WakeHold.hpp"
+#include "core/tools/AskUserQuestionTool.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "TestSessionContext.hpp"
 
@@ -13,16 +15,23 @@
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 
 struct InhibitionState {
-    int acquisitions = 0;
-    int active_leases = 0;
+    // Atomic: a turn's tools take and release leases on their own threads.
+    std::atomic_int acquisitions{0};
+    std::atomic_int active_leases{0};
     std::string reason;
 };
 
@@ -250,5 +259,213 @@ TEST_CASE("Agent releases sleep inhibition deterministically after cancellation"
     // terminal event. It must not retain the power assertion or finish twice.
     provider->emit_late_terminal_chunk();
     CHECK(completion_calls == 1);
+    CHECK(state->active_leases == 0);
+}
+
+TEST_CASE("A wake hold stands down while its work waits for the user", "[power][wake]") {
+    auto state = std::make_shared<InhibitionState>();
+    auto hold = std::make_shared<core::power::WakeHold>(
+        std::make_shared<TestSleepInhibitor>(state), "working");
+    CHECK(hold->holding());
+    CHECK(state->active_leases == 1);
+    CHECK(state->reason == "working");
+
+    {
+        const core::power::WorkingFor working(hold);
+        CHECK(hold->holding());
+        {
+            const core::power::Waiting waiting;
+            CHECK_FALSE(hold->holding());
+            CHECK(state->active_leases == 0);
+            {
+                // Nested marks on one thread count once.
+                const core::power::WorkingFor nested(hold);
+                const core::power::Waiting again;
+                CHECK(state->active_leases == 0);
+            }
+            CHECK(state->active_leases == 0);
+        }
+        CHECK(hold->holding());
+    }
+    CHECK(hold->holding());
+    CHECK(state->acquisitions == 2);
+
+    SECTION("a wait that outlives its work takes nothing back") {
+        {
+            const core::power::WorkingFor working(hold);
+            const core::power::Waiting waiting;
+            hold.reset();
+            CHECK(state->active_leases == 0);
+        }
+        CHECK(state->active_leases == 0);
+        CHECK(state->acquisitions == 2);
+    }
+
+    SECTION("a wait outside any work changes nothing") {
+        const core::power::Waiting waiting;
+        CHECK(hold->holding());
+    }
+}
+
+TEST_CASE("A wake hold stays while another thread still works for it", "[power][wake]") {
+    auto state = std::make_shared<InhibitionState>();
+    const auto hold = std::make_shared<core::power::WakeHold>(
+        std::make_shared<TestSleepInhibitor>(state), "turn");
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool started = false;
+    bool finish = false;
+    std::thread worker([&] {
+        const core::power::WorkingFor working(hold);  // a command beside the prompt
+        std::unique_lock lock(mutex);
+        started = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return finish; });
+    });
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return started; });
+    }
+
+    {
+        const core::power::WorkingFor working(hold);
+        const core::power::Waiting waiting;
+        CHECK(hold->holding());
+        {
+            std::lock_guard lock(mutex);
+            finish = true;
+        }
+        cv.notify_all();
+        worker.join();
+        CHECK_FALSE(hold->holding());  // now every thread at work waits
+    }
+    CHECK(hold->holding());
+}
+
+TEST_CASE("Waiting for the user sets aside every turn the request passes through",
+          "[power][wake]") {
+    auto state = std::make_shared<InhibitionState>();
+    const auto inhibitor = std::make_shared<TestSleepInhibitor>(state);
+    const auto parent = std::make_shared<core::power::WakeHold>(inhibitor, "parent");
+    const auto child = std::make_shared<core::power::WakeHold>(inhibitor, "child");
+    const auto sibling = std::make_shared<core::power::WakeHold>(inhibitor, "sibling");
+    REQUIRE(state->active_leases == 3);
+    {
+        // A subagent's permission request passes through its own gate and then
+        // its parent's, on the subagent's thread.
+        const core::power::WorkingFor child_work(child);
+        const core::power::WorkingFor parent_work(parent);
+        const core::power::Waiting waiting;
+        CHECK_FALSE(parent->holding());
+        CHECK_FALSE(child->holding());
+        CHECK(sibling->holding());  // a sibling subagent at work keeps it awake
+    }
+    CHECK(parent->holding());
+    CHECK(child->holding());
+    CHECK(state->active_leases == 3);
+}
+
+TEST_CASE("The question tool lets the computer sleep until it is answered",
+          "[power][wake][tools]") {
+    auto state = std::make_shared<InhibitionState>();
+    const auto hold = std::make_shared<core::power::WakeHold>(
+        std::make_shared<TestSleepInhibitor>(state), "turn");
+    core::tools::AskUserQuestionTool tool;
+    int leases_while_asking = -1;
+    tool.setQuestionCallback([&](core::tools::QuestionRequest request) {
+        leases_while_asking = state->active_leases;
+        request.promise->set_value(
+            std::vector<std::pair<std::string, std::string>>{{"Proceed?", "Yes"}});
+    });
+
+    const core::power::WorkingFor working(hold);
+    const auto result = tool.execute(
+        R"({"questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]})",
+        test_support::make_workspace_session_context());
+    CHECK(result.find("Yes") != std::string::npos);
+    CHECK(leases_while_asking == 0);
+    CHECK(state->active_leases == 1);
+}
+
+TEST_CASE("A turn lets the computer sleep while a permission prompt waits",
+          "[agent][power][wake][permission]") {
+    class WriteThenStopProvider final : public core::llm::LLMProvider {
+    public:
+        void stream_response(
+            const core::llm::ChatRequest&,
+            std::function<void(const core::llm::StreamChunk&)> callback) override {
+            core::llm::StreamChunk chunk;
+            chunk.is_final = true;
+            if (++calls_ == 1) {
+                core::llm::ToolCall call;
+                call.index = 0;
+                call.id = "tc-write";
+                call.type = "function";
+                call.function.name = "write_file";
+                call.function.arguments = R"({"file_path":"tmp.txt","content":"x"})";
+                chunk.tools = {call};
+            } else {
+                chunk.content = "done";
+            }
+            callback(chunk);
+        }
+
+    private:
+        std::atomic<int> calls_{0};
+    };
+
+    // Shared with the turn's threads, which may outlive a failed wait.
+    struct Probe {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        std::atomic_int before{-1};
+        std::atomic_int during{-1};
+        std::atomic_int after{-1};
+    };
+    auto probe = std::make_shared<Probe>();
+    auto state = std::make_shared<InhibitionState>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        std::make_shared<WriteThenStopProvider>(),
+        core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context(),
+        core::agent::ToolResultStore::default_root(),
+        std::make_shared<TestSleepInhibitor>(state));
+
+    agent->set_permission_fn([probe, state](std::string_view, std::string_view) {
+        probe->before = state->active_leases.load();
+        {
+            const core::power::Waiting waiting;  // what a front end does
+            probe->during = state->active_leases.load();
+        }
+        probe->after = state->active_leases.load();
+        return false;
+    });
+
+    agent->send_message(
+        "Write the file.",
+        [](const std::string&) {},
+        [](const std::string&, const std::string&) {},
+        [probe] {
+            {
+                std::lock_guard lock(probe->mutex);
+                probe->done = true;
+            }
+            probe->cv.notify_all();
+        });
+    {
+        std::unique_lock lock(probe->mutex);
+        REQUIRE(probe->cv.wait_for(lock, std::chrono::seconds(3), [&] { return probe->done; }));
+    }
+
+    CHECK(probe->before == 1);
+    CHECK(probe->during == 0);
+    CHECK(probe->after == 1);
+    // The turn lets go right after reporting completion.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (state->active_leases != 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     CHECK(state->active_leases == 0);
 }

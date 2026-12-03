@@ -11,6 +11,7 @@
 #include "../llm/ProviderManager.hpp"
 #include "../memory/MemoryPolicy.hpp"
 #include "../power/SleepInhibitor.hpp"
+#include "../power/WakeHold.hpp"
 #include "../session/GoalManager.hpp"
 #include "../session/SessionData.hpp"
 #include "../session/ExecutionJournal.hpp"
@@ -654,6 +655,9 @@ private:
         std::string advisor_model = {};
         // Why the turn runs without the advisor the session asked for.
         std::string advisor_refusal = {};
+        // Keeps the computer awake while the turn works; owned by the turn's
+        // completion, so it ends with the turn.
+        std::weak_ptr<core::power::WakeHold> wake = {};
     };
 
     void step(std::function<void(const std::string&)> text_callback,
@@ -1029,6 +1033,9 @@ private:
     // Callbacks set by the TUI
     std::mutex permission_check_mutex_;
     std::function<bool(std::string_view, std::string_view)> permission_fn_;
+    // The running turn's wake hold, which a permission prompt sets aside.
+    // Guarded by history_mutex_; expired between turns.
+    std::weak_ptr<core::power::WakeHold> turn_wake_;
     std::function<void(int)> on_loop_break_;
 
     // Model name for budget tracking

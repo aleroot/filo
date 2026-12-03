@@ -485,6 +485,7 @@ set(FILO_CORE_SOURCES
     src/core/memory/MemorySystem.cpp
     src/core/memory/ToolRecoveryMemory.cpp
     src/core/power/SleepInhibitor.cpp
+    src/core/power/WakeHold.cpp
     src/core/power/linux/LinuxSleepInhibitor.cpp
     src/core/power/macos/MacOSSleepInhibitor.cpp
     src/core/workspace/AgentIgnore.cpp

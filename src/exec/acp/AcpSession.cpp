@@ -17,6 +17,7 @@
 #include "core/mcp/McpConnectionManager.hpp"
 #include "core/memory/MemorySystem.hpp"
 #include "core/permissions/PermissionSystem.hpp"
+#include "core/power/WakeHold.hpp"
 #include "core/session/SessionHandoff.hpp"
 #include "core/session/SessionStats.hpp"
 #include "core/session/SessionStore.hpp"
@@ -537,6 +538,8 @@ void AgentSession::install_permissions() {
                 always_name);
             core::utils::JsonValue result;
             try {
+                // The client asks its user; the computer may sleep meanwhile.
+                const core::power::Waiting waiting;
                 result = channel->request("session/request_permission", params);
             } catch (const std::exception&) {
                 return false;
