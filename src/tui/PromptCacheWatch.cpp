@@ -1,6 +1,7 @@
 #include "PromptCacheWatch.hpp"
 
 #include "core/logging/Logger.hpp"
+#include "core/utils/DeadlineScheduler.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -47,7 +48,7 @@ struct PromptCacheWatch::Shared final : std::enable_shared_from_this<Shared> {
     explicit Shared(Dependencies deps_) : deps(std::move(deps_)) {}
 
     const Dependencies deps;
-    DeadlineScheduler scheduler;
+    core::utils::DeadlineScheduler scheduler;
 
     std::mutex mutex;
     std::condition_variable idle;

@@ -30,6 +30,7 @@
 #include "../tools/read/ImageFile.hpp"
 #include "../tools/read/ReadTypes.hpp"
 #include "../tools/ToolSchema.hpp"
+#include "../utils/DeadlineScheduler.hpp"
 #include "../utils/DetachedWorkTracker.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"
@@ -2030,7 +2031,63 @@ void Agent::restore_prompt_cache_activity(
     prompt_cache_.restore(last_exchange_at, provider_, active_provider_name_, active_model_);
 }
 
-void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> done) {
+namespace {
+
+/// One timer thread for every agent's turn cache keeper. Never destroyed: an
+/// agent may be released on it, so it must outlive them all, and process
+/// exit has no renewal worth waiting for.
+[[nodiscard]] core::utils::DeadlineScheduler& turn_cache_scheduler() {
+    static auto* const scheduler = new core::utils::DeadlineScheduler();
+    return *scheduler;
+}
+
+} // namespace
+
+TurnCacheKeeper& Agent::turn_cache_keeper() {
+    std::call_once(turn_cache_keeper_once_, [this] {
+        static std::atomic<std::uint64_t> next_keeper{1};
+        auto key = std::format("turn-cache-keeper:{}", next_keeper.fetch_add(1));
+        // Weak: a timer may fire after the agent is gone.
+        const std::weak_ptr<Agent> weak = weak_from_this();
+        turn_cache_keeper_ = std::make_shared<TurnCacheKeeper>(TurnCacheKeeper::Dependencies{
+            .state = [weak] {
+                const auto agent = weak.lock();
+                // Between turns the front end's idle watch decides; a wait
+                // opened by a late answer after its turn ended stays inert.
+                return agent && agent->turn_in_progress() ? agent->prompt_cache_state()
+                                                          : PromptCacheState{};
+            },
+            .settings = [] {
+                return prompt_cache_guard_settings(
+                    core::config::ConfigManager::get_instance().get_config());
+            },
+            .renew = [weak](std::function<bool()> still_wanted,
+                            std::function<void(TurnCacheKeeper::Renewal)> done) {
+                const auto agent = weak.lock();
+                if (!agent) {
+                    done({.error = "the conversation is gone"});
+                    return;
+                }
+                agent->refresh_prompt_cache_async(
+                    [done = std::move(done)](PromptCacheRefresh refresh) {
+                        done({.refreshed = refresh.refreshed,
+                              .usage = refresh.usage,
+                              .error = std::move(refresh.error)});
+                    },
+                    std::move(still_wanted));
+            },
+            .schedule = [key](TurnCacheKeeper::Clock::time_point when, std::function<void()> task) {
+                turn_cache_scheduler().schedule(key, when, std::move(task));
+            },
+            .cancel = [key] { turn_cache_scheduler().cancel(key); },
+            .now = [] { return std::chrono::system_clock::now(); },
+        });
+    });
+    return *turn_cache_keeper_;
+}
+
+void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> done,
+                                       std::function<bool()> still_wanted) {
     std::optional<PromptCacheTracker::Replay> replay;
     std::string session_id;
     {
@@ -2052,7 +2109,13 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
 
     auto self = shared_from_this();
     auto task = [self, request = std::move(replay->request), worker,
-                 model = std::move(replay->model), session_id, done]() {
+                 model = std::move(replay->model), session_id, done,
+                 still_wanted = std::move(still_wanted)]() {
+        // Checked on this thread, the last moment before anything is paid.
+        if (still_wanted && !still_wanted()) {
+            done({.error = "no longer wanted"});
+            return;
+        }
         const auto started_at = std::chrono::system_clock::now();
         bool answered = false;
         std::string error;
@@ -2746,6 +2809,7 @@ void Agent::send_message(core::llm::Message user_message,
 
         // The winning callback now owns the assertion through completion.
         // Any callback copies that outlive the turn retain only empty state.
+        turn_cache_keeper().wait_ended();
         turn_in_progress_.store(false, std::memory_order_release);
         done_callback();
     };
@@ -2847,6 +2911,14 @@ void Agent::send_message(core::llm::Message user_message,
             turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
     }
     begin_steering(steerable);
+    // Until its first request the turn re-reads the cache the previous turn
+    // left, and planning, hooks and an auto graph may take a while. Only the
+    // user's own conversation is kept warm: a delegated worker's requests
+    // ask for the short auxiliary lifetime, which its profile does not
+    // describe.
+    if (holds_user_conversation_ && session_context.delegation_depth == 0) {
+        turn_cache_keeper().wait_began(turn_callbacks.on_status_log);
+    }
     if (auto_context.has_value()) {
       turn_state->auto_turn = auto_turn_coordinator_.start(
           objective,
@@ -3367,6 +3439,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     // request for refresh_prompt_cache_async without another copy.
     const auto shared_request =
         std::make_shared<const core::llm::ChatRequest>(std::move(request));
+    // This request reads the cache itself, so the turn stops waiting.
+    turn_cache_keeper().wait_ended();
     const auto request_started_at = std::chrono::system_clock::now();
     auto assistant_response   = std::make_shared<std::string>();
     auto tool_calls_accum     = std::make_shared<std::vector<core::llm::ToolCall>>();
@@ -3672,6 +3746,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     .usage = usage,
                     .history_size = request_history_size,
                 });
+                // Until the next request the turn waits on its tools, a
+                // subagent or the user, while this cache ages.
+                if (shared_request->prompt_cache_scope == core::llm::PromptCacheScope::Conversation
+                    && !self->is_stop_requested()) {
+                    self->turn_cache_keeper().wait_began(turn_callbacks.on_status_log);
+                }
             }
         }
 

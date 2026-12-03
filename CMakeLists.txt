@@ -265,7 +265,6 @@ set(FILO_CORE_SOURCES
     src/tui/SessionPicker.cpp
     src/tui/ThreadRuntime.cpp
     src/tui/ThreadModalHost.cpp
-    src/tui/DeadlineScheduler.cpp
     src/tui/PromptCacheDialogs.cpp
     src/tui/PromptCacheWatch.cpp
     src/tui/SessionReplay.cpp
@@ -439,6 +438,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/PromptCacheGuard.cpp
     src/core/agent/SessionUpdate.cpp
     src/core/agent/PromptCacheTracker.cpp
+    src/core/agent/TurnCacheKeeper.cpp
     src/core/agent/RequestFingerprint.cpp
     src/core/agent/HistoryCompactionPlanner.cpp
     src/core/agent/SemanticHistoryEditor.cpp
@@ -467,6 +467,7 @@ set(FILO_CORE_SOURCES
     src/core/utils/ClientPlatform.cpp
     src/core/utils/InterruptSignal.cpp
     src/core/utils/DetachedWorkTracker.cpp
+    src/core/utils/DeadlineScheduler.cpp
     src/core/utils/Gzip.cpp
     src/core/utils/Crypto.cpp
     src/core/utils/InterprocessFile.cpp
@@ -985,6 +986,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_ctrl_c_policy.cpp
     tests/test_thread_modal_host.cpp
     tests/test_prompt_cache_guard.cpp
+    tests/test_turn_cache_keeper.cpp
     tests/test_deadline_scheduler.cpp
     tests/test_prompt_cache_dialogs.cpp
     tests/test_prompt_cache_watch.cpp
@@ -1285,6 +1287,7 @@ source_group(
         tests/test_ctrl_c_policy.cpp
         tests/test_thread_modal_host.cpp
         tests/test_prompt_cache_guard.cpp
+        tests/test_turn_cache_keeper.cpp
         tests/test_deadline_scheduler.cpp
         tests/test_prompt_cache_dialogs.cpp
         tests/test_prompt_cache_watch.cpp

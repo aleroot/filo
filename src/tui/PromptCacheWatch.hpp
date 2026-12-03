@@ -20,7 +20,6 @@
 // that touches the TUI goes through Dependencies, so MainApp stays the single
 // owner of its overlays and transcript.
 
-#include "DeadlineScheduler.hpp"
 #include "PromptCacheDialogs.hpp"
 #include "QuestionDialogController.hpp"
 #include "ThreadRuntime.hpp"

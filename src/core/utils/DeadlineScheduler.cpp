@@ -1,12 +1,12 @@
 #include "DeadlineScheduler.hpp"
 
-#include "core/logging/Logger.hpp"
+#include "../logging/Logger.hpp"
 
 #include <algorithm>
 #include <exception>
 #include <utility>
 
-namespace tui {
+namespace core::utils {
 
 DeadlineScheduler::~DeadlineScheduler() {
     shutdown();
@@ -91,4 +91,4 @@ void DeadlineScheduler::run() {
     }
 }
 
-} // namespace tui
+} // namespace core::utils

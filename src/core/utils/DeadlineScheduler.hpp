@@ -10,17 +10,17 @@
 #include <thread>
 #include <unordered_map>
 
-namespace tui {
+namespace core::utils {
 
 /// Runs keyed one-shot tasks at wall-clock instants on one background thread.
 ///
-/// The TUI renders nothing while idle (see select_animation_cadence), so a
-/// reminder that must fire while the user is away needs its own wake-up.
-/// This scheduler sleeps until the earliest pending instant and not a moment
-/// before: with nothing scheduled it blocks indefinitely, so it adds no idle
-/// wake-ups. Instants are system_clock because the deadlines it serves
-/// (provider cache lifetimes) run in wall time, including while the machine
-/// sleeps.
+/// A reminder that must fire while nothing else is awake (the TUI renders
+/// nothing while idle; a turn may be blocked on a tool or a dialog) needs its
+/// own wake-up. This scheduler sleeps until the earliest pending instant and
+/// not a moment before: with nothing scheduled it blocks indefinitely, so it
+/// adds no idle wake-ups. Instants are system_clock because the deadlines it
+/// serves (provider cache lifetimes) run in wall time, including while the
+/// machine sleeps.
 ///
 /// Scheduling an existing key replaces it, so callers re-arm without first
 /// cancelling. Tasks run outside the lock, one at a time, and may schedule or
@@ -59,4 +59,4 @@ private:
     std::thread thread_;
 };
 
-} // namespace tui
+} // namespace core::utils

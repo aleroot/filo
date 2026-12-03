@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include "tui/DeadlineScheduler.hpp"
+#include "core/utils/DeadlineScheduler.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -44,9 +44,9 @@ private:
 } // namespace
 
 TEST_CASE("DeadlineScheduler fires tasks in deadline order", "[deadline-scheduler]") {
-    tui::DeadlineScheduler scheduler;
+    core::utils::DeadlineScheduler scheduler;
     FiredLog log;
-    const auto now = tui::DeadlineScheduler::Clock::now();
+    const auto now = core::utils::DeadlineScheduler::Clock::now();
 
     scheduler.schedule("late", now + 60ms, log.record("late"));
     scheduler.schedule("early", now + 20ms, log.record("early"));
@@ -58,9 +58,9 @@ TEST_CASE("DeadlineScheduler fires tasks in deadline order", "[deadline-schedule
 }
 
 TEST_CASE("DeadlineScheduler replaces and cancels by key", "[deadline-scheduler]") {
-    tui::DeadlineScheduler scheduler;
+    core::utils::DeadlineScheduler scheduler;
     FiredLog log;
-    const auto now = tui::DeadlineScheduler::Clock::now();
+    const auto now = core::utils::DeadlineScheduler::Clock::now();
 
     scheduler.schedule("notice", now + 10min, log.record("stale"));
     scheduler.schedule("notice", now + 20ms, log.record("fresh"));
@@ -75,9 +75,9 @@ TEST_CASE("DeadlineScheduler replaces and cancels by key", "[deadline-scheduler]
 
 TEST_CASE("DeadlineScheduler shutdown drops pending work and refuses more",
           "[deadline-scheduler]") {
-    tui::DeadlineScheduler scheduler;
+    core::utils::DeadlineScheduler scheduler;
     FiredLog log;
-    const auto now = tui::DeadlineScheduler::Clock::now();
+    const auto now = core::utils::DeadlineScheduler::Clock::now();
     REQUIRE(scheduler.schedule("later", now + 1h, log.record("later")));
 
     scheduler.shutdown();
@@ -88,12 +88,12 @@ TEST_CASE("DeadlineScheduler shutdown drops pending work and refuses more",
 }
 
 TEST_CASE("A task may re-arm itself", "[deadline-scheduler]") {
-    tui::DeadlineScheduler scheduler;
+    core::utils::DeadlineScheduler scheduler;
     FiredLog log;
     auto second = log.record("second");
-    scheduler.schedule("tick", tui::DeadlineScheduler::Clock::now(), [&]() {
+    scheduler.schedule("tick", core::utils::DeadlineScheduler::Clock::now(), [&]() {
         log.record("first")();
-        scheduler.schedule("tick", tui::DeadlineScheduler::Clock::now() + 10ms, second);
+        scheduler.schedule("tick", core::utils::DeadlineScheduler::Clock::now() + 10ms, second);
     });
     REQUIRE(log.wait_for(2));
     CHECK(log.keys() == std::vector<std::string>{"first", "second"});

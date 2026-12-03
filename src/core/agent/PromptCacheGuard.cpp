@@ -52,22 +52,36 @@ bool PromptCacheGuard::should_confirm_send(
     return assessment.expired() && is_heavy(assessment.context_tokens);
 }
 
-std::optional<PromptCacheDeadlines> PromptCacheGuard::deadlines(
-    const PromptCacheState& state) const noexcept {
+std::optional<std::chrono::system_clock::time_point> PromptCacheGuard::before_expiry(
+    const PromptCacheState& state, std::chrono::seconds lead) const noexcept {
     if (!state.profile.remote()
         || !state.last_exchange_at.has_value()
-        || !is_heavy(state.context_tokens)) {
+        || !is_heavy(state.context_tokens)
+        || lead <= std::chrono::seconds::zero()
+        || lead >= state.profile.ttl) {
         return std::nullopt;
     }
-    const auto lead = settings_.notice_lead_for(state.profile.ttl);
-    if (lead <= std::chrono::seconds::zero() || lead >= state.profile.ttl) {
+    return *state.last_exchange_at + state.profile.ttl - lead;
+}
+
+std::optional<PromptCacheDeadlines> PromptCacheGuard::deadlines(
+    const PromptCacheState& state) const noexcept {
+    const auto notice = before_expiry(state, settings_.notice_lead_for(state.profile.ttl));
+    if (!notice.has_value()) {
         return std::nullopt;
     }
-    const auto expiry = *state.last_exchange_at + state.profile.ttl;
     return PromptCacheDeadlines{
-        .notice = expiry - lead,
-        .expiry = expiry,
+        .notice = *notice,
+        .expiry = *state.last_exchange_at + state.profile.ttl,
     };
+}
+
+std::optional<std::chrono::system_clock::time_point> PromptCacheGuard::in_turn_renewal_at(
+    const PromptCacheState& state) const noexcept {
+    if (in_turn_renewal_budget(state.profile) <= 0) {
+        return std::nullopt;
+    }
+    return before_expiry(state, automatic_notice_lead(state.profile.ttl));
 }
 
 SwitchCacheEstimate estimate_switch(

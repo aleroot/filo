@@ -36,6 +36,7 @@
 #include "ToolApproval.hpp"
 #include "ToolCallDeduplicator.hpp"
 #include "ToolResultStore.hpp"
+#include "TurnCacheKeeper.hpp"
 
 namespace core::budget {
 class BudgetTracker;
@@ -330,8 +331,11 @@ public:
     /// it at the first output, which renews the provider's cache lifetime
     /// for the price of a cache read. Only possible when the provider's
     /// profile says a replay renews the cache (PromptCacheGuard::can_keep_warm).
+    /// `still_wanted`, when set, is asked on the worker right before the
+    /// request goes out; false sends nothing and reports an error.
     /// `done` runs on a worker thread.
-    void refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> done);
+    void refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> done,
+                                    std::function<bool()> still_wanted = {});
 
     /// Writes a compaction summary as a continuation of the last request,
     /// so it re-reads the warm prompt cache, and keeps it aside without
@@ -917,6 +921,9 @@ private:
     /// cannot compact natively or did not serve the last request.
     [[nodiscard]] std::shared_ptr<const core::llm::ChatRequest>
     native_compaction_request_unlocked() const;
+    /// The keeper of the conversation's cache while its turn waits, made on
+    /// first use (it holds the agent weakly, which a constructor cannot).
+    [[nodiscard]] TurnCacheKeeper& turn_cache_keeper();
     /// A summary written as a continuation of the conversation's last
     /// request, so the provider reads the conversation from its warm cache:
     /// that request, and the final answer that followed it.
@@ -1004,6 +1011,8 @@ private:
     IdleSummary idle_summary_;
     // Guarded by history_mutex_.
     PromptCacheTracker prompt_cache_;
+    std::once_flag turn_cache_keeper_once_;
+    std::shared_ptr<TurnCacheKeeper> turn_cache_keeper_;
     AgentMode current_mode_ = AgentMode::Build;
     AutoTurnCoordinator auto_turn_coordinator_;
     PermissionProfile permission_profile_ = PermissionProfile::Interactive;

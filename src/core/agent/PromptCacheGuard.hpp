@@ -47,6 +47,15 @@ inline constexpr std::string_view kPromptCacheKeepWarmCompact = "compact";
 /// read the notice and answer it before the cache is gone.
 inline constexpr std::chrono::seconds kMinAutomaticNoticeLead{std::chrono::minutes{1}};
 
+/// How long before a cache living @p ttl expires Filo acts on its own: a
+/// tenth of the lifetime and at least kMinAutomaticNoticeLead. That keeps the
+/// minute a 5-minute cache always had, and gives a 1-hour cache 54 minutes,
+/// where Claude Code compacts idle conversations (90% of the lifetime).
+[[nodiscard]] constexpr std::chrono::seconds automatic_notice_lead(
+    std::chrono::seconds ttl) noexcept {
+    return std::max(kMinAutomaticNoticeLead, ttl / 10);
+}
+
 /// User-tunable thresholds for cold-cache protection. Pure data: the policy
 /// below never reads configuration or clocks on its own.
 struct PromptCacheGuardSettings {
@@ -65,14 +74,11 @@ struct PromptCacheGuardSettings {
     }
 
     /// The lead before a cache living @p ttl expires: the configured one, or
-    /// else a tenth of the lifetime and at least kMinAutomaticNoticeLead. That
-    /// keeps the minute a 5-minute cache always had, and gives a 1-hour cache
-    /// its notice at 54 minutes idle, where Claude Code compacts idle
-    /// conversations (90% of the lifetime).
+    /// else automatic_notice_lead.
     [[nodiscard]] constexpr std::chrono::seconds notice_lead_for(
         std::chrono::seconds ttl) const noexcept {
         if (notice_lead.has_value()) return *notice_lead;
-        return std::max(kMinAutomaticNoticeLead, ttl / 10);
+        return automatic_notice_lead(ttl);
     }
 };
 
@@ -231,6 +237,26 @@ public:
         return std::min(worth, break_even_replays(profile));
     }
 
+    /// When a turn waiting between two of its own requests — tools running,
+    /// a subagent working, a permission or question dialog open — should
+    /// renew the cache its next request will read, or nullopt where that
+    /// cannot or need not happen (no replayable cache, a light session, the
+    /// guard off). Unlike the idle notice this asks nobody and ignores
+    /// `prompt_cache_keep_warm`: that setting weighs whether the user will
+    /// come back, while a turn resumes on its own. The lead is
+    /// automatic_notice_lead, not `prompt_cache_notice_seconds`, which only
+    /// times the question.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> in_turn_renewal_at(
+        const PromptCacheState& state) const noexcept;
+
+    /// How many renewals one wait may spend: the break-even count, so a turn
+    /// that is abandoned while waiting (a dialog nobody answers) never costs
+    /// more than the cold write the renewals were protecting against.
+    [[nodiscard]] static constexpr int in_turn_renewal_budget(
+        const core::llm::PromptCacheProfile& profile) noexcept {
+        return break_even_replays(profile);
+    }
+
     /// True when the cache should be renewed without asking, @p replays
     /// automatic renewals having already run since the user last sent.
     [[nodiscard]] constexpr bool should_keep_warm(
@@ -251,6 +277,11 @@ private:
     [[nodiscard]] bool is_heavy(std::int64_t context_tokens) const noexcept {
         return settings_.enabled() && context_tokens >= settings_.min_context_tokens;
     }
+
+    /// @p lead before a tracked heavy cache expires, or nullopt when there is
+    /// no such cache or the lead does not fit inside its lifetime.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> before_expiry(
+        const PromptCacheState& state, std::chrono::seconds lead) const noexcept;
 
     PromptCacheGuardSettings settings_;
 };
