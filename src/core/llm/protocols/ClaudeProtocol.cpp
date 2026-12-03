@@ -762,7 +762,7 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
     options.system_as_text = true;
     // Messages validates the encoded source length, including base64 expansion.
     options.max_base64_image_bytes = 10 * 1024 * 1024;
-    options.cache_control = true;
+    options.cache_control = req.cache_prefix;
     options.cache_ttl = cache_ttl;
     options.tool_schema_dialect = configured_strict_tool_dialect(ToolSchemaWire::Anthropic, req.model);
     ClaudeSchemaBudget schema_budget;

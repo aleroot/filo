@@ -23,6 +23,12 @@ class TurnChangeTracker;
 
 namespace core::tools {
 
+/// True when a tool result looks like an error response. All Filo tools
+/// return {"error": "..."} on failure, and a denied call is answered so too.
+[[nodiscard]] inline bool is_tool_error(std::string_view result) noexcept {
+    return result.find("\"error\"") != std::string_view::npos;
+}
+
 /**
  * @brief Per-call metadata available to provider-aware tools.
  *

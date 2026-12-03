@@ -25,6 +25,7 @@
 #include "../verification/Verification.hpp"
 #include "AgentMode.hpp"
 #include "AutoTurnCoordinator.hpp"
+#include "CompactionFiles.hpp"
 #include "HistoryCompactionPlanner.hpp"
 #include "HistoryCompactor.hpp"
 #include "IdleSummary.hpp"
@@ -770,8 +771,11 @@ private:
     /// script model is shown instead of the tools its script calls.
     [[nodiscard]] bool is_script_harness_call(const std::string& tool_name) const;
     /// Runs one call that already cleared every gate.
+    /// Runs @p call and notes the files it used when it succeeded.
     [[nodiscard]] std::string dispatch_tool(const core::llm::ToolCall& call,
                                             const ToolCallScope& scope);
+    [[nodiscard]] std::string execute_tool_call(const core::llm::ToolCall& call,
+                                                const ToolCallScope& scope);
     /// AUTO's observation of a finished call, direct or nested in a script,
     /// and the prompt refresh after a memory write. Reads the raw result.
     void note_tool_result(const core::llm::ToolCall& call,
@@ -960,11 +964,15 @@ private:
     struct CachedCompaction {
         std::shared_ptr<const core::llm::ChatRequest> request;
         std::vector<core::llm::Message> answer;
+        /// Whether the provider still holds request's prefix.
+        bool warm = false;
     };
     /// The cached continuation a compaction can take now, or nullopt when
     /// the last request is not this provider and model's, or more than its
     /// final answer followed it.
     [[nodiscard]] std::optional<CachedCompaction> cached_compaction_unlocked() const;
+    /// The cache the next request would read, without the turn count.
+    [[nodiscard]] PromptCacheState prompt_cache_state_unlocked() const;
     void launch_compaction_transaction(
         HistoryCompactionPlan plan,
         std::uint64_t base_revision,
@@ -1059,6 +1067,8 @@ private:
     // Callbacks set by the TUI
     std::mutex permission_check_mutex_;
     std::function<bool(std::string_view, std::string_view)> permission_fn_;
+    /// The files this conversation's tool calls used, for compaction.
+    RecentFiles recent_files_;
     // The running turn's wake hold, which a permission prompt sets aside.
     // Guarded by history_mutex_; expired between turns.
     std::weak_ptr<core::power::WakeHold> turn_wake_;

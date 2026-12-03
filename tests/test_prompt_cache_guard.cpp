@@ -31,6 +31,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -713,7 +714,27 @@ TEST_CASE("A manual compaction between turns reads the conversation from the war
     CHECK(summary.messages[cached.messages.size()].content == "ok");
     CHECK(summary.tools.size() == cached.tools.size());
     CHECK(summary.continuation_scope.empty());
+    CHECK(summary.cache_prefix);  // it reads the warm prefix back
     CHECK(agent->get_context_summary().find("ok") != std::string::npos);
+}
+
+TEST_CASE("A summary of an expired cache continues the conversation without writing it",
+          "[prompt-cache][agent][compaction]") {
+    // A one-second cache that this process saw expire: a resumed session's
+    // seeded age has no request to continue.
+    auto provider = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(1s, true));
+    auto agent = test_support::make_prompt_cache_agent(provider);
+    test_support::send_prompt_and_wait(agent, "hello");
+    std::this_thread::sleep_for(1100ms);
+    REQUIRE(PromptCacheGuard::assess(agent->prompt_cache_state(), Clock::now()).expired());
+
+    REQUIRE(agent->compact_before_send({}) == core::agent::Agent::SendCompaction::Compacted);
+    const auto requests = provider->requests();
+    REQUIRE(requests.size() == 2);
+    // Still the conversation as it ran, so the summary sees all of it...
+    CHECK(requests[1].messages.size() == requests[0].messages.size() + 2);
+    // ...but a prefix nothing will read again is not paid for as a cache write.
+    CHECK_FALSE(requests[1].cache_prefix);
 }
 
 namespace {

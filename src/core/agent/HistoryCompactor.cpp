@@ -279,6 +279,7 @@ core::llm::ChatRequest HistoryCompactor::build_request(
         // conversation, it must not consume its server-side thread.
         core::llm::ChatRequest llm_request = *request.cached_request;
         llm_request.continuation_scope.clear();
+        llm_request.cache_prefix = request.cache_prefix;
         llm_request.messages.insert(
             llm_request.messages.end(), request.history.begin(), request.history.end());
         llm_request.messages.push_back({
@@ -293,6 +294,7 @@ core::llm::ChatRequest HistoryCompactor::build_request(
     }
     core::llm::ChatRequest llm_request;
     llm_request.model = request.model;
+    llm_request.cache_prefix = request.cache_prefix;
     llm_request.messages.push_back({
         "system",
         "You create loss-minimizing conversation checkpoints for another agent. "

@@ -434,6 +434,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/AutoQualityLedger.cpp
     src/core/agent/AutoTurnCoordinator.cpp
     src/core/agent/DelegatedAgentRunner.cpp
+    src/core/agent/CompactionFiles.cpp
     src/core/agent/HistoryCompactor.cpp
     src/core/agent/PromptCacheGuard.cpp
     src/core/agent/SessionUpdate.cpp
@@ -988,6 +989,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_thread_modal_host.cpp
     tests/test_prompt_cache_guard.cpp
     tests/test_turn_cache_keeper.cpp
+    tests/test_compaction_files.cpp
     tests/test_deadline_scheduler.cpp
     tests/test_prompt_cache_dialogs.cpp
     tests/test_prompt_cache_watch.cpp
@@ -1289,6 +1291,7 @@ source_group(
         tests/test_thread_modal_host.cpp
         tests/test_prompt_cache_guard.cpp
         tests/test_turn_cache_keeper.cpp
+        tests/test_compaction_files.cpp
         tests/test_deadline_scheduler.cpp
         tests/test_prompt_cache_dialogs.cpp
         tests/test_prompt_cache_watch.cpp

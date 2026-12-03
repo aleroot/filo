@@ -696,6 +696,22 @@ TEST_CASE("ClaudeSerializer - automatic prompt caching enabled for tool-capable 
         R"("cache_control":{"type":"ephemeral"})"));
 }
 
+TEST_CASE("ClaudeSerializer - a prefix sent once carries no cache breakpoint",
+          "[claude][serializer][cache]") {
+    // The summary of a conversation whose cache expired: a write would cost
+    // more than plain input, and nothing reads that prefix again.
+    ChatRequest req = make_simple_request();
+    Tool t;
+    t.function.name = "read";
+    req.tools.push_back(t);
+    req.messages.push_back({"assistant", "earlier answer"});
+    req.messages.push_back({"user", "summarize"});
+    req.cache_prefix = false;
+
+    REQUIRE_THAT(ClaudeSerializer::serialize(req),
+                 !Catch::Matchers::ContainsSubstring(R"("cache_control")"));
+}
+
 TEST_CASE("ClaudeSerializer - caches the stable prompt-plan prefix explicitly",
           "[claude][serializer][cache]") {
     ChatRequest req = make_simple_request();

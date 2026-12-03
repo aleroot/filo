@@ -34,6 +34,11 @@ struct HistoryCompactionRequest {
     /// instruction. The summary then re-reads the warm cache instead of
     /// sending the conversation again under a new prefix.
     std::shared_ptr<const core::llm::ChatRequest> cached_request;
+    /// Whether the summary request marks cache breakpoints. Only a
+    /// continuation of a cached request that is still warm reads anything
+    /// back; any other summary request is a prefix sent once, and writing it
+    /// to the cache would only cost more (see ChatRequest::cache_prefix).
+    bool cache_prefix = false;
     /// The conversation exactly as `provider` reads it: its last request
     /// followed by the messages that answered it. When set and the provider
     /// supports native compaction, its own checkpoint of this conversation is

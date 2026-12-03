@@ -257,7 +257,7 @@ std::string MiniMaxProtocol::serialize(const ChatRequest& req) const {
         }
     };
     auto payload = AnthropicSerializer::serialize(req, kMiniMaxOutputLimit, options);
-    add_minimax_cache_breakpoints(payload);
+    if (req.cache_prefix) add_minimax_cache_breakpoints(payload);
     if (payload.size() > kMiniMaxRequestBodyLimit) throw std::invalid_argument("MiniMax request exceeds the 64 MiB body limit.");
     return payload;
 }

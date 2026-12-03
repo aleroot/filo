@@ -739,6 +739,11 @@ struct ChatRequest {
     /// PromptCacheTtlPolicy). Only an agent's own top-level step loop marks
     /// its requests Conversation; a keep-warm replay copies the mark.
     PromptCacheScope prompt_cache_scope = PromptCacheScope::Auxiliary;
+    /// False when nothing will read this request's prompt prefix again (the
+    /// summary of a conversation whose cache has expired): wires that mark
+    /// cache breakpoints then send none, since a cache write costs more than
+    /// plain input on Anthropic and is pure overhead for a prefix used once.
+    bool cache_prefix = true;
     bool stream_include_usage = false;      ///< Per-request stream usage request (OpenAI-compatible APIs)
     std::unordered_map<std::string, std::string> auth_properties = {}; ///< Provider auth metadata projected into the request lifecycle
     core::context::PromptPlan prompt_plan = {}; ///< Structured stable-to-dynamic system prompt.

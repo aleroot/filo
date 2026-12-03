@@ -171,6 +171,32 @@ TEST_CASE("The official OpenAI API asks GPT-5.6+ for the 12-hour prompt cache wh
     CHECK(parse_prompt_cache_ttl("12h") == PromptCacheTtl::Extended);
 }
 
+TEST_CASE("A prefix sent once asks the official OpenAI API not to write it",
+          "[openai][responses][serializer][cache]") {
+    // The summary of a conversation whose cache expired: GPT-5.6+ bill a
+    // write above plain input, and explicit mode without a breakpoint writes
+    // nothing (developers.openai.com/api/docs/guides/prompt-caching).
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+    req.messages.push_back(Message{.role = "user", .content = "Summarize."});
+    req.cache_prefix = false;
+    constexpr std::string_view kNoWrite = R"("prompt_cache_options":{"mode":"explicit"})";
+
+    for (const auto ttl : {PromptCacheTtl::Standard, PromptCacheTtl::Extended}) {
+        const OpenAIResponsesProtocol official(true, {}, ttl);
+        const auto payload = official.serialize(req);
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(std::string(kNoWrite)));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("prompt_cache_breakpoint"));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("ttl")"));
+    }
+    // No such field where the endpoint never said it accepts one, or on a
+    // model with no write charge.
+    CHECK_THAT(CodexResponsesProtocol{}.serialize(req), !Catch::Matchers::ContainsSubstring("prompt_cache_options"));
+    req.model = "gpt-5.4";
+    CHECK_THAT(OpenAIResponsesProtocol(true, {}, PromptCacheTtl::Standard).serialize(req),
+               !Catch::Matchers::ContainsSubstring("prompt_cache_options"));
+}
+
 TEST_CASE("A refused reasoning effort is read from OpenAI-style errors",
           "[openai][responses][reasoning][rejection]") {
     const auto error = [](std::string_view message, std::string_view param = "reasoning.effort") {

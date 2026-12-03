@@ -290,6 +290,9 @@ HistoryCompactionPolicy HistoryCompactionPlanner::policy_for_context_window(
     policy.execution_checkpoint_tokens = std::min<std::size_t>(
         policy.execution_checkpoint_tokens,
         std::max<std::size_t>(256, context / 20));
+    // Five files take an eighth of a 200k window; a small window names them.
+    policy.restored_file_tokens = std::min<std::size_t>(
+        policy.restored_file_tokens, context / 40);
     return policy;
 }
 

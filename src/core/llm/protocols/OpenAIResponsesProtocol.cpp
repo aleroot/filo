@@ -1969,10 +1969,17 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         payload += core::utils::escape_json_string(req.prompt_cache_key);
         payload += '"';
     }
-    // The 30-minute default needs no field; implicit mode keeps the server's
-    // own breakpoint.
-    if (cache_lifetime_ == PromptCacheTtl::Extended && cache_lifetime_selectable(req.model)) {
-        payload += R"(,"prompt_cache_options":{"mode":"implicit","ttl":"12h"})";
+    if (cache_lifetime_ && cache_lifetime_selectable(req.model)) {
+        if (!req.cache_prefix) {
+            // Explicit mode without a breakpoint writes nothing: a prefix sent
+            // once is processed at the plain input rate instead of the 1.25x
+            // (30 min) or 2.5x (12 h) a cache write costs.
+            payload += R"(,"prompt_cache_options":{"mode":"explicit"})";
+        } else if (*cache_lifetime_ == PromptCacheTtl::Extended) {
+            // The 30-minute default needs no field; implicit mode keeps the
+            // server's own breakpoint.
+            payload += R"(,"prompt_cache_options":{"mode":"implicit","ttl":"12h"})";
+        }
     }
 
     if (options.include_response_include) {

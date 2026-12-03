@@ -15,6 +15,10 @@ struct HistoryCompactionPolicy {
     std::size_t retained_user_tokens = 20'000;
     std::size_t retained_head_user_tokens = 2'000;
     std::size_t execution_checkpoint_tokens = 8'000;
+    /// Files whose current text follows the summary (see CompactionFiles),
+    /// each up to restored_file_tokens; larger ones are named only.
+    std::size_t restored_files = 5;
+    std::size_t restored_file_tokens = 5'000;
 };
 
 struct HistoryCompactionPlan {

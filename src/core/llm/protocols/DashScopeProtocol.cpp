@@ -529,7 +529,7 @@ std::string DashScopeProtocol::serialize(const ChatRequest& req) const {
         qwen_model_requires_nonnull_assistant_content(req.model)
         ? Serializer::EmptyAssistantContentPolicy::EmptyString
         : Serializer::EmptyAssistantContentPolicy::EmptyStringWhenReasoning;
-    if (supports_dashscope_structured_cache_content(req)) {
+    if (req.cache_prefix && supports_dashscope_structured_cache_content(req)) {
         options.prompt_cache = {
             .first_system_message = true,
             .latest_message = req.stream,
