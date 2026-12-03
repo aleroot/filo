@@ -59,30 +59,28 @@ bool succeeded(simdjson::dom::element doc) {
     return doc["code"].get(code) == simdjson::SUCCESS && code == 200 && flag(doc, "success");
 }
 
-std::optional<UsageResetOffer> offer_of(simdjson::dom::element data, std::string_view key,
-                                        std::string_view kind, int64_t now) {
+/// The live cards of @p key, the first to expire first (ZCode spends it first).
+void append_cards(std::vector<UsageResetOffer>& offers, simdjson::dom::element data,
+                  std::string_view key, std::string_view kind, int64_t now) {
     simdjson::dom::array cards;
-    if (data[key].get(cards) != simdjson::SUCCESS) return std::nullopt;
-    UsageResetOffer offer{.kind = std::string(kind)};
+    if (data[key].get(cards) != simdjson::SUCCESS) return;
+    const bool weekly = kind == kWeeklyCard;
+    const auto first = offers.size();
     for (const auto card : cards) {
         if (!card.is_object() || !flag(card, "available")) continue;
-        const std::string id = record_id(card);
+        std::string id = record_id(card);
         const int64_t expires = expiry(card);
         if (!is_record_id(id) || expires <= now) continue;
-        offer.available = std::min(offer.available + 1, kMaxResets);
-        // ZCode spends the card that expires first.
-        if (offer.claim_id.empty() || expires < offer.next_expires_at) {
-            offer.claim_id = id;
-            offer.next_expires_at = expires;
-        }
+        // The server decides whether a card applies now; ZCode offers every one.
+        offers.push_back({
+            .kind = std::string(kind),
+            .claim_id = std::move(id),
+            .label = weekly ? "Weekly reset card" : "5-hour reset card",
+            .expires_at = expires,
+            .clears = weekly ? "5h, 7d" : "5h",
+        });
     }
-    if (offer.available == 0) return std::nullopt;
-    // The server decides whether a card applies now; ZCode offers every one.
-    offer.usable_now = offer.available;
-    const bool weekly = kind == kWeeklyCard;
-    offer.label = weekly ? "Weekly reset card" : "5-hour reset card";
-    offer.clears = weekly ? "5h, 7d" : "5h";
-    return offer;
+    keep_offers(offers, true, first);
 }
 
 class ResetCards final : public IUsageResets {
@@ -157,7 +155,7 @@ std::vector<UsageResetOffer> parse_reset_cards(std::string_view list_body) {
     std::vector<UsageResetOffer> offers;
     for (const auto& [key, kind] : {std::pair{"fiveHourResets", kFiveHourCard},
                                     std::pair{"weekResets", kWeeklyCard}}) {
-        if (auto offer = offer_of(data, key, kind, now)) offers.push_back(std::move(*offer));
+        append_cards(offers, data, key, kind, now);
     }
     return offers;
 }

@@ -9544,8 +9544,9 @@ RunResult run(RunOptions opts) {
             std::lock_guard lock(ui_mutex);
             usage_panel_open = usage_details_panel_active;
         }
-        // The resets section takes its keys first: Esc cancels a pending
-        // confirmation before it would close the popover.
+        // The resets section takes its keys and clicks first: its dialog
+        // claims every event, so Esc cancels it before it would close the
+        // popover.
         if (usage_panel_open && usage_resets.handle_event(event)) {
             wake_ui();
             return true;
@@ -11873,7 +11874,8 @@ RunResult run(RunOptions opts) {
                 cost,
                 ctx_pct,
                 plan_credits,
-                &reset_view);
+                &reset_view,
+                &usage_resets.hitboxes());
         } else if (review_details_panel_visible) {
             auto review_view = review_view_snapshot;
             if (review_view.elapsed.empty()

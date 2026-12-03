@@ -259,15 +259,15 @@ public:
         const auto usage = transport_({.method = "GET", .url = backend_api_ + "/wham/usage",
                                        .headers = *headers});
         if (usage.status != 200) return {};
-        auto offer = parse_reset_credits(usage.body);
-        if (!offer || offer->available <= 0) return {};
-        // The detail read only adds expiry and which credit to spend; the
-        // summary stands when it fails, as it does in Codex.
+        const auto summary = parse_reset_credits(usage.body);
+        if (!summary || summary->available <= 0) return {};
+        // The detail read only names each credit and its expiry; the summary
+        // stands when it fails, as it does in Codex.
         const auto details = transport_({.method = "GET",
                                          .url = backend_api_ + "/wham/rate-limit-reset-credits",
                                          .headers = *headers});
-        if (details.status == 200) apply_reset_credit_details(*offer, details.body);
-        return {std::move(*offer)};
+        return reset_credit_offers(*summary,
+                                   details.status == 200 ? details.body : std::string_view{});
     }
 
     UsageResetOutcome redeem(const UsageResetOffer& offer, std::string_view request_id) override {
@@ -313,7 +313,7 @@ private:
 
 } // namespace
 
-std::optional<UsageResetOffer> parse_reset_credits(std::string_view usage_body) {
+std::optional<ResetCreditSummary> parse_reset_credits(std::string_view usage_body) {
     simdjson::dom::parser parser;
     const auto doc = wire::parse_object(parser, usage_body);
     if (!doc) return std::nullopt;
@@ -322,41 +322,51 @@ std::optional<UsageResetOffer> parse_reset_credits(std::string_view usage_body) 
         || !credits.is_object()) {
         return std::nullopt;
     }
-    UsageResetOffer offer;
-    offer.available = wire::count(credits, "available_count");
-    offer.usable_now = number(credits, "applicable_available_count")
-        ? std::min(offer.available, wire::count(credits, "applicable_available_count"))
-        : offer.available;
-    if (offer.available > 0 && offer.usable_now == 0) {
-        offer.note = "none applies to the current limits";
+    ResetCreditSummary summary{.available = wire::count(credits, "available_count")};
+    // A missing count is not a zero: only a sent one is reported.
+    if (number(credits, "applicable_available_count")) {
+        summary.applicable = wire::count(credits, "applicable_available_count");
     }
-    return offer;
+    return summary;
 }
 
-void apply_reset_credit_details(UsageResetOffer& offer, std::string_view details_body) {
+std::vector<UsageResetOffer> reset_credit_offers(const ResetCreditSummary& summary,
+                                                 std::string_view details_body) {
+    std::vector<UsageResetOffer> offers;
     simdjson::dom::parser parser;
-    const auto doc = wire::parse_object(parser, details_body);
-    if (!doc) return;
     simdjson::dom::array credits;
-    if ((*doc)["credits"].get(credits) != simdjson::SUCCESS) return;
-    // The first to expire is spent first; one without an expiry waits.
-    std::optional<simdjson::dom::element> next;
-    int64_t next_expiry = 0;
-    for (const auto credit : credits) {
-        if (!credit.is_object() || text(credit, "status") != "available"
-            || text(credit, "id").empty()) {
-            continue;
-        }
-        const int64_t expires = wire::instant(credit, "expires_at");
-        if (!next || (expires > 0 && (next_expiry == 0 || expires < next_expiry))) {
-            next = credit;
-            next_expiry = expires;
+    if (const auto doc = wire::parse_object(parser, details_body);
+        doc && (*doc)["credits"].get(credits) == simdjson::SUCCESS) {
+        for (const auto credit : credits) {
+            if (!credit.is_object() || text(credit, "status") != "available"
+                || text(credit, "id").empty()) {
+                continue;
+            }
+            UsageResetOffer offer{
+                .claim_id = std::string(text(credit, "id")),
+                .label = std::string(text(credit, "title")),
+                .expires_at = wire::instant(credit, "expires_at"),
+            };
+            bool supported = true;
+            if (credit["is_supported_by_plan"].get(supported) == simdjson::SUCCESS && !supported) {
+                offer.claimable = false;
+                offer.note = "not covered by your current plan";
+            }
+            offers.push_back(std::move(offer));
         }
     }
-    if (!next) return;
-    offer.claim_id = std::string(text(*next, "id"));
-    offer.next_expires_at = next_expiry;
-    offer.label = std::string(text(*next, "title"));
+    // The first to expire is spent first; one without an expiry waits.
+    wire::keep_offers(offers, true);
+    if (offers.empty()) {
+        if (summary.available <= 0) return {};
+        offers.push_back({.count = summary.available});
+    }
+    if (summary.applicable == 0) {
+        for (auto& offer : offers) {
+            if (offer.claimable) offer.note = "OpenAI reports no limit that needs a reset right now.";
+        }
+    }
+    return offers;
 }
 
 UsageResetOutcome parse_reset_consume(long status, std::string_view body) {

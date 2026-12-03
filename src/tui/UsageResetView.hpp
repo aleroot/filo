@@ -2,8 +2,12 @@
 
 #include "core/llm/UsageResets.hpp"
 
+#include <ftxui/screen/box.hpp>
+
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace tui {
@@ -15,16 +19,24 @@ struct UsageResetView {
         Hidden,     ///< The provider has no resets, or nothing was read yet.
         Loading,    ///< Reading the account.
         Ready,      ///< `offers` is the account's answer.
-        Confirming, ///< Waiting for the user to confirm spending one.
-        Redeeming,  ///< The claim is in flight.
+        Confirming, ///< The confirmation dialog asks about `pending`.
+        Redeeming,  ///< The claim of `pending` is in flight.
     };
     Phase phase = Phase::Hidden;
-    /// Each kind of reset the account holds (Z.ai has two: 5-hour, weekly).
+    /// Every reset the account holds, the one to spend first first.
     std::vector<core::llm::UsageResetOffer> offers;
-    /// The offer being confirmed or spent.
+    /// The list of resets is disclosed (the heading alone otherwise).
+    bool expanded = false;
+    /// The highlighted reset in the list.
     std::size_t selected = 0;
-    /// A claim failed without the provider settling it; `r` retries that
-    /// same claim, which cannot spend a second reset.
+    /// The reset being confirmed or spent.
+    core::llm::UsageResetOffer pending;
+    /// The dialog's focus is on "Use reset"; it opens on "Cancel".
+    bool confirm_focused = false;
+    /// A count is being read again while `offers` shows the last one.
+    bool refreshing = false;
+    /// A claim failed without the provider settling it; only its retry is
+    /// offered, which cannot spend a second reset.
     bool retry_pending = false;
     /// What that claim spends, e.g. "Weekly reset card"; empty when unnamed.
     std::string retry_label;
@@ -32,13 +44,31 @@ struct UsageResetView {
     std::optional<core::llm::UsageResetOutcome> outcome;
 };
 
-/// The key that spends offer @p index of @p count: `r` when there is one,
-/// else its number, `1` to `9`; nothing past the ninth.
-[[nodiscard]] constexpr std::optional<char> usage_reset_key(std::size_t index,
-                                                            std::size_t count) noexcept {
-    if (count == 1 && index == 0) return 'r';
-    if (index < count && index < 9) return static_cast<char>('1' + index);
-    return std::nullopt;
-}
+/// What @p offers add up to: resets held, how many can be spent now, and
+/// when the first of them expires (0 = none reports an expiry).
+struct UsageResetTotals {
+    int held = 0;
+    int claimable = 0;
+    int64_t next_expiry = 0;
+};
+[[nodiscard]] UsageResetTotals usage_reset_totals(
+    const std::vector<core::llm::UsageResetOffer>& offers);
+
+/// Where the resets section drew what can be clicked; written by the
+/// render, read by the controller's mouse handling. A box left at
+/// kUndrawn was not drawn this frame and contains no cell.
+struct UsageResetHitboxes {
+    static constexpr ftxui::Box kUndrawn{0, -1, 0, -1};
+    ftxui::Box heading = kUndrawn;   ///< The disclosure heading.
+    std::vector<ftxui::Box> rows;    ///< Each listed reset, by offer index.
+    std::vector<ftxui::Box> use;     ///< Each reset's "Use" button, by offer index.
+    ftxui::Box retry = kUndrawn;     ///< "Retry" of an unanswered claim.
+    ftxui::Box confirm = kUndrawn;   ///< The dialog's "Use reset".
+    ftxui::Box cancel = kUndrawn;    ///< The dialog's "Cancel".
+};
+
+/// The list shows at most this many resets, scrolled to keep the
+/// highlighted one in sight.
+inline constexpr std::size_t kUsageResetVisibleRows = 6;
 
 } // namespace tui

@@ -7,6 +7,9 @@
 #include "tui/UsageResetController.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <ftxui/component/event.hpp>
+#include <ftxui/component/mouse.hpp>
+#include <ftxui/dom/elements.hpp>
 #include <ftxui/dom/node.hpp>
 #include <ftxui/screen/screen.hpp>
 
@@ -101,29 +104,59 @@ TEST_CASE("Codex reset credits are read from the usage summary", "[usage_resets]
     const auto all = parse_reset_credits(R"({"rate_limit_reset_credits":{"available_count":3}})");
     REQUIRE(all.has_value());
     CHECK(all->available == 3);
-    CHECK(all->usable_now == 3);
-    CHECK(all->note.empty());
+    CHECK_FALSE(all->applicable.has_value());
 
     const auto none_applicable = parse_reset_credits(
         R"({"rate_limit_reset_credits":{"available_count":1,"applicable_available_count":0}})");
     REQUIRE(none_applicable.has_value());
     CHECK(none_applicable->available == 1);
-    CHECK(none_applicable->usable_now == 0);
-    CHECK_FALSE(none_applicable->note.empty());
+    CHECK(none_applicable->applicable == 0);
 }
 
-TEST_CASE("Codex reset credit details pick the available credit that expires first",
+TEST_CASE("Codex lists every available credit, the first to expire first",
           "[usage_resets][codex]") {
-    UsageResetOffer offer{.available = 3, .usable_now = 3};
-    core::llm::codex::apply_reset_credit_details(offer, kCodexDetails);
-    CHECK(offer.claim_id == "credit-1");
-    CHECK(offer.label == "Full reset (Weekly + 5 hr)");
-    CHECK(offer.next_expires_at
+    using core::llm::codex::reset_credit_offers;
+    const auto offers = reset_credit_offers({.available = 3}, kCodexDetails);
+    REQUIRE(offers.size() == 3); // The redeemed credit drops out.
+    CHECK(offers[0].claim_id == "credit-1");
+    CHECK(offers[0].label == "Full reset (Weekly + 5 hr)");
+    CHECK(offers[0].expires_at
           == core::utils::time::parse_timestamp_or_duration("2026-07-17T00:00:00Z"));
+    CHECK(offers[1].claim_id == "credit-late");
+    CHECK(offers[2].claim_id == "credit-forever"); // No expiry waits.
+    for (const auto& offer : offers) {
+        CHECK(offer.count == 1);
+        CHECK(offer.claimable);
+        CHECK(offer.note.empty());
+    }
 
-    UsageResetOffer untouched{.available = 1};
-    core::llm::codex::apply_reset_credit_details(untouched, R"({"credits":[]})");
-    CHECK(untouched.claim_id.empty());
+    // Without details, one offer stands for every credit; the backend picks.
+    const auto counted = reset_credit_offers({.available = 2}, R"({"credits":[]})");
+    REQUIRE(counted.size() == 1);
+    CHECK(counted[0].count == 2);
+    CHECK(counted[0].claim_id.empty());
+    CHECK(counted[0].claimable);
+    CHECK(reset_credit_offers({.available = 0}, "").empty());
+
+    // A credit the plan does not cover is listed, not offered.
+    const auto unsupported = reset_credit_offers({.available = 1}, R"({"credits":[
+        {"id":"c1","status":"available","is_supported_by_plan":false}]})");
+    REQUIRE(unsupported.size() == 1);
+    CHECK_FALSE(unsupported[0].claimable);
+    CHECK_FALSE(unsupported[0].note.empty());
+}
+
+TEST_CASE("Codex offers its credits even when none counts as applicable",
+          "[usage_resets][codex][regression]") {
+    // A live Plus account answers {available_count: 1, applicable_available_count: 0}
+    // whenever no limit is reached. Codex still offers "Redeem reset" and lets
+    // the consume answer decide; Filo showed "0 usable now" and no way to use it.
+    const auto offers = core::llm::codex::reset_credit_offers(
+        {.available = 1, .applicable = 0}, kCodexDetails);
+    REQUIRE_FALSE(offers.empty());
+    CHECK(offers[0].claimable);
+    CHECK(offers[0].note.find("no limit that needs a reset") != std::string::npos);
+    CHECK(tui::usage_reset_totals(offers).claimable == tui::usage_reset_totals(offers).held);
 }
 
 TEST_CASE("Codex consume answers map to outcomes", "[usage_resets][codex]") {
@@ -169,7 +202,7 @@ TEST_CASE("Codex reset credits talk only to the ChatGPT backend", "[usage_resets
         {.status = 200, .body = std::string(kCodexDetails)},
     };
     const auto offers = resets->read();
-    REQUIRE(offers.size() == 1);
+    REQUIRE(offers.size() == 3);
     const auto* offer = &offers.front();
     CHECK(offer->claim_id == "credit-1");
     REQUIRE(transport.requests.size() == 2);
@@ -199,62 +232,69 @@ TEST_CASE("Codex reset credits talk only to the ChatGPT backend", "[usage_resets
 
 TEST_CASE("Claude reset grants are read from the cedar_ember block", "[usage_resets][claude]") {
     using core::llm::claude::parse_reset_grants;
-    CHECK_FALSE(parse_reset_grants(R"({"five_hour":{"utilization":1}})").has_value());
+    CHECK(parse_reset_grants(R"({"five_hour":{"utilization":1}})").empty());
 
-    const auto offer = parse_reset_grants(kClaudeUsage);
-    REQUIRE(offer.has_value());
-    CHECK(offer->available == 1);
-    CHECK(offer->usable_now == 1);
-    CHECK(offer->claim_id == "opus55-launch-promax-20260921");
-    CHECK(offer->label == "Claude Opus 5.5 launch: one usage-limit reset for Pro and Max");
-    CHECK(offer->clears == "5h, 7d, 7d incl. extra usage");
-    CHECK(offer->next_expires_at
+    const auto offers = parse_reset_grants(kClaudeUsage);
+    REQUIRE(offers.size() == 1);
+    CHECK(offers[0].count == 1);
+    CHECK(offers[0].claimable);
+    CHECK(offers[0].claim_id == "opus55-launch-promax-20260921");
+    CHECK(offers[0].label == "Claude Opus 5.5 launch: one usage-limit reset for Pro and Max");
+    CHECK(offers[0].clears == "5h, 7d, 7d incl. extra usage");
+    CHECK(offers[0].expires_at
           == core::utils::time::parse_timestamp_or_duration("2026-10-22T16:00:00+00:00"));
 
     const auto at_limit_only = parse_reset_grants(R"({"cedar_ember":{"eligible":true,
         "grants":[{"id":"g1","resets_left":2,"usable_now":false,"use_requires_limit":true}],
         "next_grant_id":"g1"}})");
-    REQUIRE(at_limit_only.has_value());
-    CHECK(at_limit_only->available == 2);
-    CHECK(at_limit_only->usable_now == 0);
-    CHECK(at_limit_only->note == "usable once you hit a limit");
+    REQUIRE(at_limit_only.size() == 1);
+    CHECK(at_limit_only[0].count == 2);
+    CHECK_FALSE(at_limit_only[0].claimable);
+    CHECK(at_limit_only[0].note == "usable once you hit a limit");
 
-    const auto ineligible = parse_reset_grants(R"({"cedar_ember":{"eligible":false,
-        "ineligible_reason":"surface","grants":[]}})");
-    REQUIRE(ineligible.has_value());
-    CHECK(ineligible->available == 0);
+    CHECK(parse_reset_grants(R"({"cedar_ember":{"eligible":false,
+        "ineligible_reason":"surface","grants":[]}})").empty());
 
     const auto cooling = parse_reset_grants(R"({"cedar_ember":{"eligible":true,
         "cooldown_until":"2099-01-01T00:00:00+00:00",
         "grants":[{"id":"g1","resets_left":1,"usable_now":true}],"next_grant_id":"g1"}})");
-    REQUIRE(cooling.has_value());
-    CHECK(cooling->usable_now == 0);
-    CHECK(cooling->note == "cooling down");
+    REQUIRE(cooling.size() == 1);
+    CHECK_FALSE(cooling[0].claimable);
+    CHECK(cooling[0].note == "cooling down");
 
     const auto cooled = parse_reset_grants(R"({"cedar_ember":{"eligible":true,
         "cooldown_until":"2020-01-01T00:00:00+00:00",
         "grants":[{"id":"g1","resets_left":1,"usable_now":true}],"next_grant_id":"g1"}})");
-    REQUIRE(cooled.has_value());
-    CHECK(cooled->usable_now == 1);
+    REQUIRE(cooled.size() == 1);
+    CHECK(cooled[0].claimable);
 
-    // A claim spends next_grant_id only: another grant's usability does not count.
+    // Every grant is listed, next_grant_id first; only it can be claimed.
+    const auto queued = parse_reset_grants(R"({"cedar_ember":{"eligible":true,
+        "grants":[{"id":"g2","resets_left":1,"usable_now":true},
+                  {"id":"g1","resets_left":1,"usable_now":true}],
+        "next_grant_id":"g1"}})");
+    REQUIRE(queued.size() == 2);
+    CHECK(queued[0].claim_id == "g1");
+    CHECK(queued[0].claimable);
+    CHECK(queued[1].claim_id == "g2");
+    CHECK_FALSE(queued[1].claimable);
+    CHECK(queued[1].note == "Claude spends another grant first");
+
     const auto paused_next = parse_reset_grants(R"({"cedar_ember":{"eligible":true,
         "grants":[{"id":"g2","resets_left":1,"usable_now":true},
                   {"id":"g1","resets_left":1,"usable_now":true,"paused":true}],
         "next_grant_id":"g1"}})");
-    REQUIRE(paused_next.has_value());
-    CHECK(paused_next->available == 2);
-    CHECK(paused_next->usable_now == 0);
-    CHECK(paused_next->claim_id == "g1");
-    CHECK(paused_next->note == "paused");
+    REQUIRE(paused_next.size() == 2);
+    CHECK(paused_next[0].claim_id == "g1");
+    CHECK(paused_next[0].note == "paused");
+    CHECK(tui::usage_reset_totals(paused_next).held == 2);
+    CHECK(tui::usage_reset_totals(paused_next).claimable == 0);
 
     // A next_grant_id with no resets left is never swapped for another grant.
     const auto gone_next = parse_reset_grants(R"({"cedar_ember":{"eligible":true,
         "grants":[{"id":"g2","resets_left":1,"usable_now":true}],"next_grant_id":"g1"}})");
-    REQUIRE(gone_next.has_value());
-    CHECK(gone_next->available == 1);
-    CHECK(gone_next->usable_now == 0);
-    CHECK(gone_next->claim_id.empty());
+    REQUIRE(gone_next.size() == 1);
+    CHECK_FALSE(gone_next[0].claimable);
 }
 
 TEST_CASE("Claude reset claims map to outcomes", "[usage_resets][claude]") {
@@ -386,30 +426,45 @@ TEST_CASE("The reset controller confirms before spending and reuses the key of a
           "[usage_resets][controller]") {
     using Phase = tui::UsageResetView::Phase;
     auto resets = std::make_shared<FakeResets>();
-    resets->offers = {UsageResetOffer{.available = 1, .usable_now = 1, .claim_id = "g1"}};
+    resets->offers = {UsageResetOffer{.claim_id = "g1"}};
     Waker waker;
     tui::UsageResetController controller({.wake_ui = [&] { waker.wake(); }});
 
     controller.open(resets, "claude");
     REQUIRE(waker.wait_for(1));
     CHECK(controller.view().phase == Phase::Ready);
+    CHECK_FALSE(controller.view().expanded);
     CHECK(resets->reads == 1);
 
     // A second look within a minute does not read again.
     controller.open(resets, "claude");
     CHECK(resets->reads == 1);
 
+    // `r` discloses the list; Enter on a reset opens the dialog on "Cancel".
     CHECK_FALSE(controller.handle_event(ftxui::Event::Character('y')));
     CHECK(controller.handle_event(ftxui::Event::Character('r')));
+    CHECK(controller.view().expanded);
+    CHECK(controller.handle_event(ftxui::Event::Return));
+    CHECK(controller.view().phase == Phase::Confirming);
+    CHECK(controller.view().pending.claim_id == "g1");
+    CHECK_FALSE(controller.view().confirm_focused);
+    // The dialog takes every event: `q` does not reach the popover.
+    CHECK(controller.handle_event(ftxui::Event::Character('q')));
     CHECK(controller.view().phase == Phase::Confirming);
     CHECK(controller.handle_event(ftxui::Event::Escape));
+    CHECK(controller.view().phase == Phase::Ready);
+    // Enter, Enter cancels: the focus starts on "Cancel".
+    CHECK(controller.handle_event(ftxui::Event::Return));
+    CHECK(controller.handle_event(ftxui::Event::Return));
     CHECK(controller.view().phase == Phase::Ready);
     CHECK(resets->request_ids.empty());
 
     // A claim that got no answer keeps its key for the retry.
     resets->next = UsageResetOutcome{.detail = "timeout"};
-    CHECK(controller.handle_event(ftxui::Event::Character('r')));
-    CHECK(controller.handle_event(ftxui::Event::Character('y')));
+    CHECK(controller.handle_event(ftxui::Event::Return));
+    CHECK(controller.handle_event(ftxui::Event::ArrowRight));
+    CHECK(controller.view().confirm_focused);
+    CHECK(controller.handle_event(ftxui::Event::Return));
     REQUIRE(waker.wait_for(4)); // Redeeming, finished, then the re-read.
     CHECK(controller.view().phase == Phase::Ready);
     REQUIRE(controller.view().outcome.has_value());
@@ -427,8 +482,10 @@ TEST_CASE("The reset controller confirms before spending and reuses the key of a
     CHECK(controller.view().retry_pending);
 
     resets->next = UsageResetOutcome{.result = UsageResetResult::Reset};
-    CHECK(controller.handle_event(ftxui::Event::Character('r')));
-    CHECK(controller.handle_event(ftxui::Event::Return));
+    CHECK(controller.handle_event(ftxui::Event::Return)); // Retry, even with the list closed.
+    CHECK(controller.view().phase == Phase::Confirming);
+    CHECK(controller.view().pending.claim_id == "g1");
+    CHECK(controller.handle_event(ftxui::Event::Character('y')));
     REQUIRE(waker.wait_for(8)); // Redeeming, finished, then the re-read.
     REQUIRE(resets->request_ids.size() == 2);
     CHECK(resets->request_ids[0] == resets->request_ids[1]);
@@ -462,46 +519,167 @@ TEST_CASE("Reset outcomes read as one sentence for the user", "[usage_resets][pa
               .starts_with("Resets are cooling down; try again at"));
 }
 
-TEST_CASE("The usage popover lists banked resets and how to use one", "[usage_resets][panel]") {
-    tui::UsageResetView view{
-        .phase = tui::UsageResetView::Phase::Ready,
-        .offers = {UsageResetOffer{.available = 2, .usable_now = 2,
-                                   .label = "Launch reset", .clears = "5h, 7d"}},
-    };
+namespace {
+
+/// The text of @p element drawn @p width cells wide, styles stripped.
+std::string render_plain(ftxui::Element element, int width = 140) {
+    // Fit is capped at the terminal's height, which a test run may not have.
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(width), ftxui::Dimension::Fixed(80));
+    ftxui::Render(screen, element);
+    std::string plain;
+    const std::string styled = screen.ToString();
+    for (std::size_t i = 0; i < styled.size(); ++i) {
+        if (styled[i] == '\x1b') {
+            while (i < styled.size() && styled[i] != 'm') ++i;
+        } else {
+            plain += styled[i];
+        }
+    }
+    return plain;
+}
+
+bool contains(const std::string& haystack, std::string_view needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+} // namespace
+
+TEST_CASE("The usage popover discloses each reset, with a button and a confirmation dialog",
+          "[usage_resets][panel]") {
+    using Phase = tui::UsageResetView::Phase;
+    const UsageResetOffer launch{.claim_id = "g1", .label = "Launch reset", .count = 2,
+                                 .clears = "5h, 7d"};
+    tui::UsageResetView view{.phase = Phase::Ready, .offers = {launch}};
     const auto render = [](const tui::UsageResetView* resets) {
         core::llm::protocols::RateLimitInfo info;
         info.usage_windows.push_back({"5h", 0.4f});
-        auto element = tui::render_usage_details_panel(info, "Claude", "claude-opus-5", "", true,
-                                                       {}, 0.0, 80, 0.0, resets);
-        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(140),
-                                            ftxui::Dimension::Fit(element));
-        ftxui::Render(screen, element);
-        return screen.ToString();
+        return render_plain(tui::render_usage_details_panel(
+            info, "Claude", "claude-opus-5", "", true, {}, 0.0, 80, 0.0, resets));
     };
-    const auto ready = render(&view);
-    CHECK(ready.find("2 available") != std::string::npos);
-    CHECK(ready.find("Launch reset · refills 5h, 7d") != std::string::npos);
-    CHECK(ready.find("to use one now") != std::string::npos);
 
-    view.phase = tui::UsageResetView::Phase::Confirming;
+    // Collapsed: a heading that counts them.
+    const auto collapsed = render(&view);
+    CHECK(contains(collapsed, "▸ Usage-Limit Resets: 2 available"));
+    CHECK(contains(collapsed, "r show"));
+    CHECK_FALSE(contains(collapsed, "Launch reset"));
+
+    // Disclosed: every reset on its own row, each with its button.
+    view.expanded = true;
+    view.offers.push_back({.claim_id = "g2", .label = "Later reset", .claimable = false,
+                           .note = "Claude spends another grant first"});
+    const auto listed = render(&view);
+    CHECK(contains(listed, "▾ Usage-Limit Resets: 3 available · 2 usable now"));
+    CHECK(contains(listed, "❯ Launch reset ×2 · refills 5h, 7d"));
+    CHECK(contains(listed, "[ Use ]"));
+    CHECK(contains(listed, "Later reset · not usable now: Claude spends another grant first"));
+    CHECK(contains(listed, "↑↓ choose"));
+    view.offers.pop_back();
+
+    // The dialog names the reset and how used the limits are, on "Cancel".
+    view.phase = Phase::Confirming;
+    view.pending = launch;
+    view.pending.note = "OpenAI reports no limit that needs a reset right now.";
     const auto confirming = render(&view);
-    CHECK(confirming.find("cannot be undone") != std::string::npos);
-    CHECK(confirming.find("most-used limit is at 40%") != std::string::npos);
+    CHECK(contains(confirming, "Use this reset?"));
+    CHECK(contains(confirming, "Refills 5h, 7d"));
+    CHECK(contains(confirming, "most-used limit is at 40%"));
+    CHECK(contains(confirming, "no limit that needs a reset"));
+    CHECK(contains(confirming, "cannot be given back"));
+    CHECK(contains(confirming, "[ Use reset ]"));
+    CHECK(contains(confirming, "[ Cancel ]"));
+    CHECK_FALSE(contains(confirming, "[ Use ]")); // The list makes room for the dialog.
 
-    view.phase = tui::UsageResetView::Phase::Ready;
+    view.phase = Phase::Redeeming;
+    CHECK(contains(render(&view), "Using the reset…"));
+
+    // A re-read that empties the list leaves an open dialog on screen.
+    view.phase = Phase::Confirming;
+    view.offers.clear();
+    CHECK(contains(render(&view), "[ Use reset ]"));
+    view.offers = {launch};
+
+    view.phase = Phase::Ready;
     view.outcome = UsageResetOutcome{.result = UsageResetResult::Reset};
-    CHECK(render(&view).find("Usage limits reset.") != std::string::npos);
+    CHECK(contains(render(&view), "Usage limits reset."));
     view.outcome.reset();
 
     view.retry_pending = true;
     view.retry_label = "Launch reset";
-    CHECK(render(&view).find("to retry the last claim (Launch reset)") != std::string::npos);
+    const auto retry = render(&view);
+    CHECK(contains(retry, "The last claim (Launch reset) got no answer"));
+    CHECK(contains(retry, "[ Retry ]"));
+    CHECK_FALSE(contains(retry, "[ Use ]")); // Only the retry is offered.
     view.retry_pending = false;
 
     view.offers.clear();
-    view.phase = tui::UsageResetView::Phase::Ready;
-    CHECK(render(&view).find("Usage-Limit Resets") == std::string::npos);
-    CHECK(render(nullptr).find("Usage-Limit Resets") == std::string::npos);
+    CHECK_FALSE(contains(render(&view), "Usage-Limit Resets"));
+    CHECK_FALSE(contains(render(nullptr), "Usage-Limit Resets"));
+}
+
+TEST_CASE("Resets are claimed with the mouse: disclose, Use, then the dialog's buttons",
+          "[usage_resets][controller][panel]") {
+    using Phase = tui::UsageResetView::Phase;
+    auto resets = std::make_shared<FakeResets>();
+    resets->offers = {
+        UsageResetOffer{.kind = "FIVE_HOUR", .claim_id = "11", .label = "5-hour reset card",
+                        .clears = "5h"},
+        UsageResetOffer{.kind = "FIVE_HOUR", .claim_id = "12", .label = "5-hour reset card",
+                        .clears = "5h"},
+        UsageResetOffer{.kind = "WEEK", .claim_id = "22", .label = "Weekly reset card",
+                        .clears = "5h, 7d"},
+    };
+    resets->next = UsageResetOutcome{.result = UsageResetResult::Reset};
+    Waker waker;
+    tui::UsageResetController controller({.wake_ui = [&] { waker.wake(); }});
+    controller.open(resets, "zai-coding");
+    REQUIRE(waker.wait_for(1));
+
+    // Draws the section the way the popover does, filling the hitboxes.
+    const auto draw = [&] {
+        return render_plain(ftxui::vbox(tui::render_usage_resets_section(
+                                controller.view(), {}, &controller.hitboxes())),
+                            120);
+    };
+    const auto click = [&](const ftxui::Box& box) {
+        REQUIRE(box.x_min <= box.x_max);
+        return controller.handle_event(ftxui::Event::Mouse(
+            "", ftxui::Mouse{.button = ftxui::Mouse::Left, .motion = ftxui::Mouse::Pressed,
+                             .x = box.x_min, .y = box.y_min}));
+    };
+
+    CHECK(contains(draw(), "3 available"));
+    CHECK(controller.hitboxes().use[2].x_min > controller.hitboxes().use[2].x_max); // Hidden.
+    CHECK(click(controller.hitboxes().heading));
+    CHECK(controller.view().expanded);
+
+    const auto listed = draw();
+    CHECK(contains(listed, "Weekly reset card · refills 5h, 7d"));
+    // A click elsewhere is not the section's.
+    CHECK_FALSE(controller.handle_event(ftxui::Event::Mouse(
+        "", ftxui::Mouse{.button = ftxui::Mouse::Left, .motion = ftxui::Mouse::Pressed,
+                         .x = 0, .y = 500})));
+
+    // The third reset's own button opens the dialog for that reset.
+    CHECK(click(controller.hitboxes().use[2]));
+    CHECK(controller.view().phase == Phase::Confirming);
+    CHECK(controller.view().selected == 2);
+    CHECK(controller.view().pending.claim_id == "22");
+
+    static_cast<void>(draw());
+    CHECK(click(controller.hitboxes().cancel));
+    CHECK(controller.view().phase == Phase::Ready);
+    CHECK(resets->claim_ids.empty());
+
+    // Arrow keys pick another; its button spends that one.
+    CHECK(controller.handle_event(ftxui::Event::ArrowUp));
+    CHECK(controller.view().selected == 1);
+    static_cast<void>(draw());
+    CHECK(click(controller.hitboxes().use[1]));
+    static_cast<void>(draw());
+    CHECK(click(controller.hitboxes().confirm));
+    REQUIRE(waker.wait_for(4)); // Redeeming, finished, then the re-read.
+    REQUIRE(resets->claim_ids.size() == 1);
+    CHECK(resets->claim_ids.front() == "12");
 }
 
 namespace {
@@ -527,24 +705,30 @@ constexpr std::string_view kZaiCards = R"json({
 
 } // namespace
 
-TEST_CASE("Z.ai reset cards: one offer per kind, earliest live card first",
+TEST_CASE("Z.ai reset cards: one offer per live card, 5-hour first, earliest first",
           "[usage_resets][zai]") {
     using core::llm::zai::parse_reset_cards;
     const auto offers = parse_reset_cards(kZaiCards);
-    REQUIRE(offers.size() == 2);
+    // Unavailable, expired and malformed cards drop out.
+    REQUIRE(offers.size() == 4);
 
     CHECK(offers[0].kind == "FIVE_HOUR");
-    CHECK(offers[0].available == 2); // Unavailable, expired and malformed cards drop out.
-    CHECK(offers[0].usable_now == 2);
     CHECK(offers[0].claim_id == "11");
-    CHECK(offers[0].next_expires_at
+    CHECK(offers[0].expires_at
           == core::utils::time::parse_timestamp_or_duration("2099-02-01T00:00:00Z"));
     CHECK(offers[0].clears == "5h");
+    CHECK(offers[0].label == "5-hour reset card");
+    CHECK(offers[1].kind == "FIVE_HOUR");
+    CHECK(offers[1].claim_id == "12");
 
-    CHECK(offers[1].kind == "WEEK");
-    CHECK(offers[1].available == 2);
-    CHECK(offers[1].claim_id == "22");
-    CHECK(offers[1].clears == "5h, 7d");
+    CHECK(offers[2].kind == "WEEK");
+    CHECK(offers[2].claim_id == "22");
+    CHECK(offers[2].clears == "5h, 7d");
+    CHECK(offers[3].claim_id == "1000000000000000");
+    for (const auto& offer : offers) {
+        CHECK(offer.count == 1);
+        CHECK(offer.claimable);
+    }
 
     CHECK(parse_reset_cards(R"({"code":200,"success":true,"data":{"fiveHourResets":[],"weekResets":[]}})")
               .empty());
@@ -589,8 +773,8 @@ TEST_CASE("Z.ai reset cards go only to Z.ai's hosts, with the plan key alone",
     REQUIRE(resets);
     transport.answers = {{.status = 200, .body = std::string(kZaiCards)}};
     const auto offers = resets->read();
-    REQUIRE(offers.size() == 2);
-    CHECK(offers[1].claim_id == "22");
+    REQUIRE(offers.size() == 4);
+    CHECK(offers[2].claim_id == "22");
     REQUIRE(transport.requests.size() == 1);
     CHECK(transport.requests[0].url
           == "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL");
@@ -598,7 +782,7 @@ TEST_CASE("Z.ai reset cards go only to Z.ai's hosts, with the plan key alone",
     CHECK(header(transport.requests[0].headers, "x-api-key").empty());
 
     transport.answers = {{.status = 200, .body = R"({"code":200,"success":true})"}};
-    CHECK(resets->redeem(offers[1], "req-1").result == UsageResetResult::Reset);
+    CHECK(resets->redeem(offers[2], "req-1").result == UsageResetResult::Reset);
     REQUIRE(transport.requests.size() == 2);
     CHECK(transport.requests[1].method == "POST");
     CHECK(transport.requests[1].url == "https://api.z.ai/api/biz/customer-package-reset/use");
@@ -610,54 +794,4 @@ TEST_CASE("Z.ai reset cards go only to Z.ai's hosts, with the plan key alone",
     forged.claim_id = "11,\"x\":1";
     CHECK(resets->redeem(forged, "req-2").result == UsageResetResult::Failed);
     CHECK(transport.requests.size() == 2);
-}
-
-TEST_CASE("Several kinds of reset are spent with their own number key",
-          "[usage_resets][controller][panel]") {
-    using Phase = tui::UsageResetView::Phase;
-    auto resets = std::make_shared<FakeResets>();
-    resets->offers = {
-        UsageResetOffer{.kind = "FIVE_HOUR", .available = 2, .usable_now = 2,
-                        .label = "5-hour reset card", .claim_id = "11", .clears = "5h"},
-        UsageResetOffer{.kind = "WEEK", .available = 1, .usable_now = 1,
-                        .label = "Weekly reset card", .claim_id = "22", .clears = "5h, 7d"},
-    };
-    resets->next = UsageResetOutcome{.result = UsageResetResult::Reset};
-    Waker waker;
-    tui::UsageResetController controller({.wake_ui = [&] { waker.wake(); }});
-    controller.open(resets, "zai-coding");
-    REQUIRE(waker.wait_for(1));
-
-    const auto render = [](const tui::UsageResetView& view) {
-        auto rows = tui::render_usage_resets_section(view, {});
-        auto element = ftxui::vbox(std::move(rows));
-        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(120),
-                                            ftxui::Dimension::Fit(element));
-        ftxui::Render(screen, element);
-        // Styled segments are separated by escape sequences; compare the text.
-        std::string plain;
-        const std::string styled = screen.ToString();
-        for (std::size_t i = 0; i < styled.size(); ++i) {
-            if (styled[i] == '\x1b') {
-                while (i < styled.size() && styled[i] != 'm') ++i;
-            } else {
-                plain += styled[i];
-            }
-        }
-        return plain;
-    };
-    const auto ready = render(controller.view());
-    CHECK(ready.find("Press 1 to use one now") != std::string::npos);
-    CHECK(ready.find("Press 2 to use one now") != std::string::npos);
-    CHECK(ready.find("Weekly reset card · refills 5h, 7d") != std::string::npos);
-
-    // With several kinds, `r` names none of them.
-    CHECK_FALSE(controller.handle_event(ftxui::Event::Character('r')));
-    CHECK(controller.handle_event(ftxui::Event::Character('2')));
-    CHECK(controller.view().phase == Phase::Confirming);
-    CHECK(controller.view().selected == 1);
-    CHECK(controller.handle_event(ftxui::Event::Character('y')));
-    REQUIRE(waker.wait_for(4)); // Redeeming, finished, then the re-read.
-    REQUIRE(resets->claim_ids.size() == 1);
-    CHECK(resets->claim_ids.front() == "22");
 }

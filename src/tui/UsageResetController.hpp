@@ -37,18 +37,28 @@ public:
     /// dropped; a claim in flight keeps its outcome for the next look.
     void close();
 
-    /// An offer's key (`r`, or `1`..`9` when there are several kinds) asks
-    /// to spend one, then `y`/Enter confirms and `n`/Esc cancels.
-    /// True when the event was consumed.
+    /// Keys and clicks of the resets section, true when consumed. `r` or
+    /// Enter (or a click on the heading) discloses the list; ↑/↓ pick a
+    /// reset; Enter or its "Use" button opens the confirmation dialog, which
+    /// takes every event until answered: `y`, or Enter on "Use reset", spends
+    /// it; `n`, Esc, or Enter on "Cancel" closes it; ←/→/Tab move the focus.
     bool handle_event(const ftxui::Event& event);
 
     [[nodiscard]] UsageResetView view() const;
 
+    /// Where the last frame drew the section's buttons. UI thread only: the
+    /// render writes it, handle_event reads it.
+    [[nodiscard]] UsageResetHitboxes& hitboxes() noexcept { return hitboxes_; }
+
 private:
     struct State;
     static void launch_read(const std::shared_ptr<State>& state);
-    void start_redeem();
+    static void launch_redeem(const std::shared_ptr<State>& state);
+    bool handle_ready(UsageResetView& view, const ftxui::Event& event);
+    /// True when the user answered "Use reset".
+    bool handle_confirming(UsageResetView& view, const ftxui::Event& event);
 
+    UsageResetHitboxes hitboxes_;
     std::shared_ptr<State> state_;
 };
 

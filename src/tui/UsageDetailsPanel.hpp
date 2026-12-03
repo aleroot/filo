@@ -46,13 +46,16 @@ namespace tui {
 [[nodiscard]] std::string describe_reset_outcome(const core::llm::UsageResetOutcome& outcome);
 
 /**
- * @brief Rows of the popover's banked-resets section: count, expiry, what one
- *        refills, the `r` / confirm prompt and the last claim's answer. Empty
- *        when there is nothing to show. @p limits feeds the confirmation's
- *        reminder of how used the current limits are.
+ * @brief Rows of the popover's banked-resets section: a disclosure heading
+ *        (how many, the next expiry), the list of resets each with its "Use"
+ *        button, the confirmation dialog and the last claim's answer. Empty
+ *        when there is nothing to show. @p limits feeds the dialog's reminder
+ *        of how used the current limits are; @p boxes, when given, receives
+ *        where the clickable parts were drawn.
  */
 [[nodiscard]] ftxui::Elements render_usage_resets_section(
-    const UsageResetView& view, const core::llm::protocols::RateLimitInfo& limits);
+    const UsageResetView& view, const core::llm::protocols::RateLimitInfo& limits,
+    UsageResetHitboxes* boxes = nullptr);
 
 /**
  * @brief Renders the complete usage details popover panel for active provider quotas and rate limits.
@@ -60,6 +63,7 @@ namespace tui {
  *                     that meter in credits rather than requests; 0 hides it.
  * @param resets The account's banked usage-limit resets; null or Hidden
  *               shows no section.
+ * @param reset_boxes Receives where that section's buttons were drawn.
  */
 [[nodiscard]] ftxui::Element render_usage_details_panel(
     const core::llm::protocols::RateLimitInfo& rate_limit_info,
@@ -71,6 +75,7 @@ namespace tui {
     double session_cost_usd,
     int context_pct,
     double plan_credits = 0.0,
-    const UsageResetView* resets = nullptr);
+    const UsageResetView* resets = nullptr,
+    UsageResetHitboxes* reset_boxes = nullptr);
 
 } // namespace tui

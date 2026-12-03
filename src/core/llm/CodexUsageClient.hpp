@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace core::llm::codex {
 
@@ -45,15 +46,26 @@ using UsageTransport = std::function<std::optional<std::string>(
 
 // ── Rate-limit reset credits (codex-rs backend-client rate_limit_resets.rs) ──
 
-/// The `rate_limit_reset_credits` summary of a `/wham/usage` body: nothing
-/// when the field is absent or null. `applicable_available_count`, when the
-/// backend sends it, is how many apply now; otherwise every one is offered
-/// and the backend decides.
-[[nodiscard]] std::optional<UsageResetOffer> parse_reset_credits(std::string_view usage_body);
+/// The `rate_limit_reset_credits` summary of a `/wham/usage` body.
+struct ResetCreditSummary {
+    int available = 0; ///< `available_count`: the credits the account holds.
+    /// `applicable_available_count`, when sent: how many the backend counts as
+    /// clearing a limit now. Advisory only: Codex never reads it, offers a
+    /// claim whenever `available_count` is positive and lets the consume
+    /// answer decide (it is 0 whenever no limit is reached).
+    std::optional<int> applicable;
+};
 
-/// Narrows @p offer with `GET /wham/rate-limit-reset-credits`: the
-/// `available` credit that expires first becomes the one a claim spends.
-void apply_reset_credit_details(UsageResetOffer& offer, std::string_view details_body);
+/// Nothing when the field is absent or null.
+[[nodiscard]] std::optional<ResetCreditSummary> parse_reset_credits(std::string_view usage_body);
+
+/// The offers of an account with @p summary: one per `available` credit of
+/// `GET /wham/rate-limit-reset-credits` (@p details_body), the first to expire
+/// first; a credit `is_supported_by_plan: false` is listed but not claimable.
+/// Without readable details, one offer for all `summary.available` credits,
+/// the backend choosing which one a claim spends.
+[[nodiscard]] std::vector<UsageResetOffer> reset_credit_offers(const ResetCreditSummary& summary,
+                                                               std::string_view details_body);
 
 /// The answer of `POST /wham/rate-limit-reset-credits/consume`.
 [[nodiscard]] UsageResetOutcome parse_reset_consume(long status, std::string_view body);

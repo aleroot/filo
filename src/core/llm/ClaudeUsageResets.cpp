@@ -54,9 +54,7 @@ public:
             .headers = headers(*credentials),
         });
         if (response.status != 200) return {};
-        auto offer = parse_reset_grants(response.body);
-        if (!offer || offer->available <= 0) return {};
-        return {std::move(*offer)};
+        return parse_reset_grants(response.body);
     }
 
     UsageResetOutcome redeem(const UsageResetOffer& offer, std::string_view request_id) override {
@@ -127,47 +125,33 @@ private:
 
 } // namespace
 
-std::optional<UsageResetOffer> parse_reset_grants(std::string_view usage_body) {
+std::vector<UsageResetOffer> parse_reset_grants(std::string_view usage_body) {
     simdjson::dom::parser parser;
     const auto doc = parse_object(parser, usage_body);
-    if (!doc) return std::nullopt;
+    if (!doc) return {};
     simdjson::dom::element program;
-    if ((*doc)[kProgram].get(program) != simdjson::SUCCESS || !program.is_object()) {
-        return std::nullopt;
+    simdjson::dom::array grants;
+    if ((*doc)[kProgram].get(program) != simdjson::SUCCESS || !program.is_object()
+        || program["grants"].get(grants) != simdjson::SUCCESS) {
+        return {};
     }
 
-    UsageResetOffer offer;
     const bool eligible = flag(program, "eligible");
     const bool cooling_down = instant(program, "cooldown_until") > now_seconds();
     const std::string_view next_id = text(program, "next_grant_id");
-    std::optional<simdjson::dom::element> next;
-
-    simdjson::dom::array grants;
-    if (program["grants"].get(grants) == simdjson::SUCCESS) {
-        for (const auto grant : grants) {
-            if (!grant.is_object()) continue;
-            const int left = count(grant, "resets_left");
-            if (left <= 0) continue;
-            offer.available = std::min(offer.available + left, kMaxResets);
-            // Claude Code spends next_grant_id and the server refuses any
-            // other; without one, the first grant with resets left.
-            if (next_id.empty() ? !next : text(grant, "id") == next_id) next = grant;
-        }
-    }
-    bool requires_limit = false;
-    bool paused = false;
-    if (next) {
-        // A claim spends this grant only, so only its resets are usable now.
-        requires_limit = flag(*next, "use_requires_limit");
-        paused = flag(*next, "paused");
-        if (eligible && !cooling_down && !paused && flag(*next, "usable_now")) {
-            offer.usable_now = count(*next, "resets_left");
-        }
-        offer.claim_id = std::string(text(*next, "id"));
-        offer.label = std::string(text(*next, "label"));
-        offer.next_expires_at = instant(*next, "ends_at");
+    std::vector<UsageResetOffer> offers;
+    for (const auto grant : grants) {
+        if (!grant.is_object()) continue;
+        const int left = count(grant, "resets_left");
+        if (left <= 0) continue;
+        UsageResetOffer offer{
+            .claim_id = std::string(text(grant, "id")),
+            .label = std::string(text(grant, "label")),
+            .count = left,
+            .expires_at = instant(grant, "ends_at"),
+        };
         simdjson::dom::array clears;
-        if ((*next)["clears"].get(clears) == simdjson::SUCCESS) {
+        if (grant["clears"].get(clears) == simdjson::SUCCESS) {
             for (const auto window : clears) {
                 std::string_view name;
                 if (window.get(name) != simdjson::SUCCESS) continue;
@@ -175,22 +159,33 @@ std::optional<UsageResetOffer> parse_reset_grants(std::string_view usage_body) {
                 offer.clears += window_name(name);
             }
         }
-    }
-    if (offer.available > 0 && offer.usable_now == 0) {
-        if (!eligible) {
-            const auto reason = text(program, "ineligible_reason");
-            offer.note = reason.empty() ? "not eligible" : std::format("not eligible ({})", reason);
-        } else if (cooling_down) {
-            offer.note = "cooling down";
-        } else if (paused) {
-            offer.note = "paused";
-        } else if (requires_limit) {
-            offer.note = "usable once you hit a limit";
-        } else {
-            offer.note = "not usable right now";
+        // Claude Code spends next_grant_id and the server refuses any other;
+        // without one, the first grant with resets left.
+        const bool next = next_id.empty() ? offers.empty() : offer.claim_id == next_id;
+        const bool paused = flag(grant, "paused");
+        offer.claimable = next && eligible && !cooling_down && !paused && flag(grant, "usable_now");
+        if (!offer.claimable) {
+            if (!eligible) {
+                const auto reason = text(program, "ineligible_reason");
+                offer.note = reason.empty() ? "not eligible"
+                                            : std::format("not eligible ({})", reason);
+            } else if (cooling_down) {
+                offer.note = "cooling down";
+            } else if (paused) {
+                offer.note = "paused";
+            } else if (!next) {
+                offer.note = "Claude spends another grant first";
+            } else if (flag(grant, "use_requires_limit")) {
+                offer.note = "usable once you hit a limit";
+            } else {
+                offer.note = "not usable right now";
+            }
         }
+        // The grant a claim spends is shown first.
+        offers.insert(next ? offers.begin() : offers.end(), std::move(offer));
     }
-    return offer;
+    keep_offers(offers, false);
+    return offers;
 }
 
 std::string parse_profile_organization(std::string_view profile_body) {

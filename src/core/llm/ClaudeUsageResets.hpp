@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /// Claude's usage-limit reset grants (Claude Code's `cedar_ember` program):
 /// read with `GET /api/oauth/usage?cedar_ember=1`, spent with
@@ -13,8 +14,9 @@
 /// only to a Claude Code client, so requests carry its User-Agent.
 namespace core::llm::claude {
 
-/// The `cedar_ember` block of a usage body; nothing when it is absent.
-[[nodiscard]] std::optional<UsageResetOffer> parse_reset_grants(std::string_view usage_body);
+/// The grants of a usage body's `cedar_ember` block with resets left, the one
+/// a claim spends (`next_grant_id`) first; only that one can be claimable.
+[[nodiscard]] std::vector<UsageResetOffer> parse_reset_grants(std::string_view usage_body);
 
 /// `organization.uuid` of a `GET /api/oauth/profile` body; empty when absent.
 [[nodiscard]] std::string parse_profile_organization(std::string_view profile_body);

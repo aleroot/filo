@@ -19,16 +19,20 @@
 /// Claude Code `/limit-reset`, ZCode) are the reference.
 namespace core::llm {
 
-/// One kind of reset the account holds, as the provider reported it.
+/// One reset the account holds, as the provider reported it. A provider that
+/// lists its resets one by one gets one offer each; one that only counts them
+/// gets a single offer whose `count` stands for all of them.
 struct UsageResetOffer {
-    std::string kind;            ///< The provider's name for this kind; empty when it has one.
-    int available = 0;           ///< Resets the account holds.
-    int usable_now = 0;          ///< Of those, how many the provider would apply now.
-    int64_t next_expires_at = 0; ///< Unix seconds the next reset expires; 0 = unknown or never.
-    std::string label;           ///< The provider's title for the next reset.
-    std::string claim_id;        ///< The reset a claim spends; empty lets the provider choose.
-    std::string clears;          ///< The windows one refills, e.g. "5h, 7d"; empty = unknown.
-    std::string note;            ///< Why none is usable now, when the provider says.
+    std::string kind;       ///< The provider's name for this kind of reset; empty when it has one kind.
+    std::string claim_id;   ///< The reset a claim spends; empty lets the provider choose.
+    std::string label;      ///< The provider's title for it; empty when unnamed.
+    int count = 1;          ///< Resets this entry holds (a Claude grant may hold several).
+    int64_t expires_at = 0; ///< Unix seconds it expires; 0 = unknown or never.
+    std::string clears;     ///< The windows it refills, e.g. "5h, 7d"; empty = unknown.
+    bool claimable = true;  ///< Filo offers to spend it now.
+    /// Unclaimable: why. Claimable: what the provider says that the user
+    /// should read before spending it (e.g. no limit needs a reset now).
+    std::string note;
 };
 
 enum class UsageResetResult {
@@ -77,10 +81,10 @@ using UsageResetTransport = std::function<UsageResetResponse(const UsageResetReq
 class IUsageResets {
 public:
     virtual ~IUsageResets() = default;
-    /// Every kind of reset the account holds, in the order to show them;
-    /// empty when it holds none or the read fails. Blocks on the network.
+    /// Every reset the account holds, the one to spend first first; empty
+    /// when it holds none or the read fails. Blocks on the network.
     [[nodiscard]] virtual std::vector<UsageResetOffer> read() = 0;
-    /// Spends one reset of @p offer. @p request_id is the idempotency key:
+    /// Spends @p offer (one reset of it when its count is larger). @p request_id is the idempotency key:
     /// a retry of the same claim must reuse it so it cannot spend twice.
     [[nodiscard]] virtual UsageResetOutcome redeem(const UsageResetOffer& offer,
                                                    std::string_view request_id) = 0;

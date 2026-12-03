@@ -12,14 +12,15 @@
 /// `POST /api/biz/customer-package-reset/use`, on api.z.ai or
 /// open.bigmodel.cn with the plan's API key as a Bearer token. A 5-hour card
 /// refills the 5-hour limit; a weekly card refills the weekly and the 5-hour
-/// one. Each kind is its own offer, and the card that expires first is spent.
+/// one. Each card is its own offer.
 namespace core::llm::zai {
 
 inline constexpr std::string_view kFiveHourCard = "FIVE_HOUR";
 inline constexpr std::string_view kWeeklyCard = "WEEK";
 
-/// The cards of a list body that can still be spent, one offer per kind
-/// that has any; empty when the body is not a successful answer.
+/// The cards of a list body that can still be spent, one offer each: the
+/// 5-hour cards, then the weekly ones, each the first to expire first; empty
+/// when the body is not a successful answer.
 [[nodiscard]] std::vector<UsageResetOffer> parse_reset_cards(std::string_view list_body);
 
 /// The answer of a `use` request.

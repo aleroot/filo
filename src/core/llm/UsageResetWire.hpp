@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 /// Wire helpers shared by the providers' usage-reset clients. Internal to
 /// core/llm: the public contract is UsageResets.hpp.
@@ -30,6 +31,11 @@ inline constexpr std::chrono::milliseconds kClaimTimeout = std::chrono::seconds(
 /// A timestamp field as unix seconds; 0 when absent or unparseable.
 [[nodiscard]] int64_t instant(simdjson::dom::element node, std::string_view key);
 [[nodiscard]] int64_t now_seconds();
+
+/// Keeps at most kMaxResets offers from @p first on: with @p by_expiry, the
+/// ones that expire first, sorted so (one with no expiry last); otherwise the
+/// first ones in their given order.
+void keep_offers(std::vector<UsageResetOffer>& offers, bool by_expiry, std::size_t first = 0);
 
 /// A claim answered with a non-success HTTP status (@p code: its error
 /// code). A 4xx settles it (Refused); 429, 5xx and no status leave it open.

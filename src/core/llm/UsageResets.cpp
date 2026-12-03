@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <functional>
+#include <limits>
 
 namespace core::llm {
 
@@ -71,6 +73,19 @@ int64_t instant(simdjson::dom::element node, std::string_view key) {
 int64_t now_seconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void keep_offers(std::vector<UsageResetOffer>& offers, bool by_expiry, std::size_t first) {
+    const auto begin = offers.begin() + static_cast<std::ptrdiff_t>(first);
+    if (by_expiry) {
+        constexpr auto kNever = std::numeric_limits<int64_t>::max();
+        std::ranges::stable_sort(begin, offers.end(), std::less{}, [](const UsageResetOffer& offer) {
+            return offer.expires_at > 0 ? offer.expires_at : kNever;
+        });
+    }
+    if (offers.size() - first > static_cast<std::size_t>(kMaxResets)) {
+        offers.resize(first + static_cast<std::size_t>(kMaxResets));
+    }
 }
 
 UsageResetOutcome http_failure(long status, std::string_view code) {
