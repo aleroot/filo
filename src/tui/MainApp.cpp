@@ -8440,13 +8440,20 @@ RunResult run(RunOptions opts) {
                 return;
             case prompt_cache::SendChoice::CompactThenSend: {
                 const auto& status_log = effective_callbacks.on_status_log;
-                std::promise<bool> compaction;
-                auto compacted = compaction.get_future();
-                agent->compact_history_then(
-                    status_log,
-                    [&compaction](bool applied) { compaction.set_value(applied); });
-                if (!compacted.get() && status_log) {
-                    status_log(prompt_cache::compaction_skipped_notice());
+                switch (agent->compact_before_send(status_log)) {
+                case core::agent::Agent::SendCompaction::Compacted:
+                    break;
+                case core::agent::Agent::SendCompaction::NotCompacted:
+                    if (status_log) status_log(prompt_cache::compaction_skipped_notice());
+                    break;
+                case core::agent::Agent::SendCompaction::Stopped:
+                    runtime->return_prompt(text);
+                    settle_unstarted_turn(
+                        runtime,
+                        live_timeline,
+                        user_message_id,
+                        make_system_message(prompt_cache::compaction_stopped_notice()));
+                    return;
                 }
                 break;
             }

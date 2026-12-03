@@ -605,6 +605,38 @@ TEST_CASE("Compact-then continues either way and leaves no cache to track",
     CHECK_FALSE(agent->prompt_cache_state().last_exchange_at.has_value());
 }
 
+TEST_CASE("Compacting before a send reports whether the prompt may go out",
+          "[prompt-cache][agent][compaction]") {
+    using SendCompaction = core::agent::Agent::SendCompaction;
+    auto provider = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true));
+    auto agent = test_support::make_prompt_cache_agent(provider);
+    test_support::send_prompt_and_wait(agent, "hello");
+
+    SECTION("a stop left over from an earlier turn is not one for this prompt") {
+        agent->request_stop();
+        CHECK(agent->compact_before_send({}) == SendCompaction::Compacted);
+        CHECK(agent->get_context_summary().find("ok") != std::string::npos);
+    }
+    SECTION("a stop while the summary is written withholds the prompt and keeps the summary") {
+        // The first status line is emitted on the compaction's own thread,
+        // before its request: the user presses Esc while it compacts.
+        bool stopped = false;
+        const auto result = agent->compact_before_send([&](const std::string&) {
+            if (!stopped) {
+                stopped = true;
+                agent->request_stop();
+            }
+        });
+        CHECK(result == SendCompaction::Stopped);
+        CHECK(agent->get_context_summary().find("ok") != std::string::npos);
+    }
+    SECTION("a summary that cannot be written leaves the conversation as it was") {
+        provider->reply_with_tool_call();
+        CHECK(agent->compact_before_send({}) == SendCompaction::NotCompacted);
+        CHECK(agent->get_context_summary().empty());
+    }
+}
+
 TEST_CASE("A manual compaction between turns reads the conversation from the warm cache",
           "[prompt-cache][agent][compaction]") {
     auto provider = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true));

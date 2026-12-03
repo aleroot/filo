@@ -300,6 +300,21 @@ public:
         std::function<void(const std::string&)> status_callback,
         std::function<void(bool compacted)> finished_callback);
 
+    /// What compact_before_send() did.
+    enum class SendCompaction {
+        Compacted,
+        NotCompacted,
+        Stopped,
+    };
+
+    /// Compacts the conversation ahead of a prompt the caller is about to
+    /// send, and waits for it. Stopped when request_stop() came while it ran
+    /// (Esc, or a newer prompt queued behind this one): the prompt must not
+    /// be sent then, and send_message() would clear that stop. A stop left
+    /// over from an earlier turn does not count.
+    [[nodiscard]] SendCompaction compact_before_send(
+        std::function<void(const std::string&)> status_callback);
+
     // -----------------------------------------------------------------------
     // Prompt cache — what the provider still holds of this conversation.
     // -----------------------------------------------------------------------

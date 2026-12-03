@@ -1849,6 +1849,23 @@ void Agent::compact_history_then(
         HistoryCompactionReason::Manual);
 }
 
+Agent::SendCompaction Agent::compact_before_send(
+    std::function<void(const std::string&)> status_callback) {
+    // No turn runs here, so a stop still set belongs to the last one.
+    clear_stop_request();
+    // Shared: the compaction thread may still hold its callback once the
+    // answer has woken this one.
+    auto finished = std::make_shared<std::promise<bool>>();
+    auto applied = finished->get_future();
+    compact_history_then(std::move(status_callback),
+                         [finished](bool compacted) { finished->set_value(compacted); });
+    const bool compacted = applied.get();
+    // The summary runs on its own request, which a stop does not cancel: it
+    // is paid for by now and kept. The prompt is what the stop withholds.
+    if (is_stop_requested()) return SendCompaction::Stopped;
+    return compacted ? SendCompaction::Compacted : SendCompaction::NotCompacted;
+}
+
 void Agent::start_manual_compaction(
     std::function<void(const std::string&)> text_callback,
     std::function<void()> done_callback,
