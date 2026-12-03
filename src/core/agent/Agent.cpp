@@ -108,6 +108,33 @@ private:
     std::shared_ptr<core::power::WakeHold> wake_;
 };
 
+/// The token counts of one request, as every journal event spells them.
+void write_token_usage(core::utils::JsonWriter& event, const core::llm::TokenUsage& usage) {
+    event.kv_num("prompt_tokens", usage.prompt_tokens).comma();
+    event.kv_num("completion_tokens", usage.completion_tokens).comma();
+    event.kv_num("cached_prompt_tokens", usage.cached_prompt_tokens).comma();
+    event.kv_num("cache_creation_prompt_tokens", usage.cache_creation_prompt_tokens).comma();
+    event.kv_num("reasoning_tokens", usage.reasoning_tokens);
+}
+
+[[nodiscard]] std::string_view compaction_reason_name(HistoryCompactionReason reason) {
+    switch (reason) {
+    case HistoryCompactionReason::Manual: return "manual";
+    case HistoryCompactionReason::Idle: return "idle";
+    case HistoryCompactionReason::Auto: break;
+    }
+    return "auto";
+}
+
+[[nodiscard]] std::string_view compaction_outcome_name(HistoryCompactionOutcome outcome) {
+    switch (outcome) {
+    case HistoryCompactionOutcome::Applied: return "applied";
+    case HistoryCompactionOutcome::Stale: return "stale";
+    case HistoryCompactionOutcome::Failed: break;
+    }
+    return "failed";
+}
+
 // Returns true if the tool result JSON looks like an error response.
 // All Filo tools return {"error": "..."} on failure.
 [[nodiscard]] bool is_tool_error(const std::string& result) noexcept {
@@ -1866,6 +1893,43 @@ Agent::SendCompaction Agent::compact_before_send(
     return compacted ? SendCompaction::Compacted : SendCompaction::NotCompacted;
 }
 
+void Agent::record_cold_cache_decision(const PromptCacheAssessment& assessment,
+                                       std::string_view question,
+                                       std::string_view choice,
+                                       std::chrono::milliseconds decided_after) {
+    std::lock_guard lock(history_mutex_);
+    if (!execution_journal_) return;
+    core::utils::JsonWriter event;
+    {
+        auto object = event.object();
+        event.kv_str("question", question).comma();
+        event.kv_str("choice", choice).comma();
+        event.kv_num("context_tokens", assessment.context_tokens).comma();
+        event.kv_num("idle_seconds", assessment.idle.count()).comma();
+        event.kv_num("decided_after_ms", decided_after.count());
+    }
+    journal_unlocked("cold_cache_decision", event.view());
+}
+
+void Agent::journal_compaction_attempt(const HistoryCompactionReport& report) const noexcept {
+    try {
+        std::lock_guard lock(history_mutex_);
+        if (!execution_journal_) return;
+        core::utils::JsonWriter event;
+        {
+            auto object = event.object();
+            event.kv_str("reason", compaction_reason_name(report.reason)).comma();
+            event.kv_str("outcome", compaction_outcome_name(report.outcome)).comma();
+            event.kv_str("error", report.error).comma();
+            event.kv_bool("continued_cached_request", report.continued_cached_request).comma();
+            write_token_usage(event, report.usage);
+        }
+        journal_unlocked("compaction_attempt", event.view());
+    } catch (...) {
+        // The record is best-effort.
+    }
+}
+
 void Agent::start_manual_compaction(
     std::function<void(const std::string&)> text_callback,
     std::function<void()> done_callback,
@@ -1987,6 +2051,9 @@ void Agent::launch_compaction_transaction(
                 return applied
                     ? HistoryCompactionApplyStatus::Applied
                     : HistoryCompactionApplyStatus::Stale;
+            },
+            .on_report = [self](const HistoryCompactionReport& report) {
+                self->journal_compaction_attempt(report);
             },
             .on_finished = [self,
                             applied_flag,
@@ -2304,6 +2371,9 @@ void Agent::summarize_idle_async(std::function<void(const std::string&)> status_
                 self->idle_summary_.keep(base_revision, std::move(draft));
                 kept->store(true, std::memory_order_release);
                 return HistoryCompactionApplyStatus::Applied;
+            },
+            .on_report = [self](const HistoryCompactionReport& report) {
+                self->journal_compaction_attempt(report);
             },
             .on_finished = [self, kept, finished_callback = std::move(finished_callback)]() {
                 {
@@ -3711,11 +3781,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                         auto object = event.object();
                         event.kv_str("provider", provider_name_snapshot).comma();
                         event.kv_str("model", model).comma();
-                        event.kv_num("prompt_tokens", usage.prompt_tokens).comma();
-                        event.kv_num("completion_tokens", usage.completion_tokens).comma();
-                        event.kv_num("cached_prompt_tokens", usage.cached_prompt_tokens).comma();
-                        event.kv_num("cache_creation_prompt_tokens", usage.cache_creation_prompt_tokens).comma();
-                        event.kv_num("reasoning_tokens", usage.reasoning_tokens).comma();
+                        write_token_usage(event, usage);
+                        event.comma();
                         event.kv_bool("failed", chunk.is_error).comma();
                         event.kv_str("stop_reason", chunk.stop_reason).comma();
                         event.kv_bool("incomplete_tool_call", chunk.incomplete_tool_call).comma();

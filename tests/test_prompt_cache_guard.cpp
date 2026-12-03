@@ -17,6 +17,7 @@
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
 #include "core/llm/protocols/OpenAIUsage.hpp"
+#include "core/session/ExecutionJournal.hpp"
 #include "core/tools/ToolManager.hpp"
 
 #include <simdjson.h>
@@ -24,12 +25,16 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
+#include <format>
 #include <future>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
 using namespace std::chrono_literals;
+using Catch::Matchers::ContainsSubstring;
 using core::agent::PromptCacheAssessment;
 using core::agent::PromptCacheGuard;
 using core::agent::PromptCacheGuardSettings;
@@ -635,6 +640,51 @@ TEST_CASE("Compacting before a send reports whether the prompt may go out",
         CHECK(agent->compact_before_send({}) == SendCompaction::NotCompacted);
         CHECK(agent->get_context_summary().empty());
     }
+}
+
+TEST_CASE("Every compaction attempt is journaled with its outcome and cost",
+          "[prompt-cache][agent][compaction][journal]") {
+    using SendCompaction = core::agent::Agent::SendCompaction;
+    const auto root = std::filesystem::temp_directory_path()
+        / std::format("filo-compaction-journal-{}", std::random_device{}());
+    auto journal = std::make_shared<core::session::ExecutionJournal>(root);
+    auto provider = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true));
+    auto agent = test_support::make_prompt_cache_agent(provider);
+    agent->set_execution_journal(journal);
+    test_support::send_prompt_and_wait(agent, "hello");
+
+    const auto attempts = [&] {
+        std::vector<std::string> found;
+        for (const auto& record : journal->records("prompt-cache-session")) {
+            if (record.find(R"("event":"compaction_attempt")") != std::string::npos) found.push_back(record);
+        }
+        return found;
+    };
+
+    provider->reply_with_tool_call();
+    REQUIRE(agent->compact_before_send({}) == SendCompaction::NotCompacted);
+    auto recorded = attempts();
+    REQUIRE(recorded.size() == 1);
+    CHECK_THAT(recorded[0], ContainsSubstring(R"("reason":"manual")"));
+    CHECK_THAT(recorded[0], ContainsSubstring(R"("outcome":"failed")"));
+    CHECK_THAT(recorded[0], ContainsSubstring("called a tool"));
+    CHECK_THAT(recorded[0], ContainsSubstring(R"("continued_cached_request":true)"));
+    CHECK_THAT(recorded[0], ContainsSubstring(R"("prompt_tokens":2000)"));
+
+    agent->record_cold_cache_decision(
+        PromptCacheGuard::assess(agent->prompt_cache_state(), Clock::now()),
+        "not_compacted", "cancel", 1500ms);
+    bool decision = false;
+    for (const auto& record : journal->records("prompt-cache-session")) {
+        if (record.find(R"("event":"cold_cache_decision")") == std::string::npos) continue;
+        decision = true;
+        CHECK_THAT(record, ContainsSubstring(R"("question":"not_compacted")"));
+        CHECK_THAT(record, ContainsSubstring(R"("choice":"cancel")"));
+        CHECK_THAT(record, ContainsSubstring(R"("decided_after_ms":1500)"));
+    }
+    CHECK(decision);
+
+    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("A manual compaction between turns reads the conversation from the warm cache",

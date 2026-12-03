@@ -315,6 +315,15 @@ public:
     [[nodiscard]] SendCompaction compact_before_send(
         std::function<void(const std::string&)> status_callback);
 
+    /// Records in the execution journal the answer to a question asked when
+    /// a prompt met an expired prompt cache (@p question names it, @p choice
+    /// the answer, e.g. "compact_then_send") and how long it took, so what
+    /// the choice cost can be audited later.
+    void record_cold_cache_decision(const PromptCacheAssessment& assessment,
+                                    std::string_view question,
+                                    std::string_view choice,
+                                    std::chrono::milliseconds decided_after);
+
     // -----------------------------------------------------------------------
     // Prompt cache — what the provider still holds of this conversation.
     // -----------------------------------------------------------------------
@@ -877,6 +886,8 @@ private:
                             const core::llm::Message& message,
                             std::string_view parent_tool_call_id = {}) const noexcept;
     void journal_message_unlocked(const core::llm::Message& message) const noexcept;
+    /// One compaction attempt: how it ended and what its summary cost.
+    void journal_compaction_attempt(const HistoryCompactionReport& report) const noexcept;
     std::shared_ptr<core::session::ExecutionJournal> execution_journal_;
     std::string journal_actor_ = "agent";
     std::string journal_parent_tool_call_id_;

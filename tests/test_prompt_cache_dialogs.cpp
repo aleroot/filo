@@ -55,15 +55,31 @@ TEST_CASE("The cold-send question states the size, the idle time and the evidenc
     CHECK_THAT(documented.question, ContainsSubstring("486k-token"));
     CHECK_THAT(documented.question, ContainsSubstring("2h 5m"));
     CHECK_THAT(documented.question, ContainsSubstring("has expired"));
+    // Compacting comes first: it is also what the countdown picks.
     CHECK(labels(documented) == std::vector<std::string>{
-        std::string(prompt_cache::kSendAnywayLabel),
         std::string(prompt_cache::kCompactThenSendLabel),
+        std::string(prompt_cache::kSendAnywayLabel),
         std::string(prompt_cache::kCancelLabel)});
 
     const auto estimated = prompt_cache::send_question(
         expired(PromptCacheProfile::estimated(5min)));
     CHECK_THAT(estimated.question, ContainsSubstring("has likely expired"));
-    CHECK_THAT(estimated.options[0].description, ContainsSubstring("about 5m"));
+    CHECK_THAT(estimated.options[1].description, ContainsSubstring("about 5m"));
+}
+
+TEST_CASE("A failed compaction asks before sending the whole context",
+          "[prompt-cache][dialogs]") {
+    const auto item = prompt_cache::uncompacted_send_question(
+        expired(PromptCacheProfile::documented(5min, true)));
+    CHECK_THAT(item.question, ContainsSubstring("could not be compacted"));
+    CHECK_THAT(item.question, ContainsSubstring("486k"));
+    CHECK(labels(item) == std::vector<std::string>{
+        std::string(prompt_cache::kSendAnywayLabel),
+        std::string(prompt_cache::kCancelLabel)});
+    CHECK(prompt_cache::send_choice(answer(item, prompt_cache::kSendAnywayLabel))
+          == prompt_cache::SendChoice::Send);
+    CHECK(prompt_cache::send_choice(std::nullopt) == prompt_cache::SendChoice::Cancel);
+    CHECK(prompt_cache::to_string(prompt_cache::SendChoice::CompactThenSend) == "compact_then_send");
 }
 
 TEST_CASE("Every cold-send answer maps back to its action, and silence cancels",

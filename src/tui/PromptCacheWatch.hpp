@@ -79,6 +79,10 @@ public:
     /// user answers, so call it from the turn's worker thread, never the UI.
     [[nodiscard]] prompt_cache::SendChoice confirm_send(const ThreadRuntime::Ptr& runtime);
 
+    /// Asks whether to send the prompt uncompacted after "Compact, then send"
+    /// could not compact. Never times out; blocks like confirm_send.
+    [[nodiscard]] prompt_cache::SendChoice confirm_uncompacted_send(const ThreadRuntime::Ptr& runtime);
+
     /// Stops timers and detaches from Dependencies. Call after the modal host
     /// has released its waiters and before anything Dependencies captures is
     /// destroyed. Idempotent.
@@ -86,6 +90,14 @@ public:
 
 private:
     struct Shared;
+
+    /// Asks @p item, records the answer in the journal under @p question,
+    /// and returns it.
+    [[nodiscard]] prompt_cache::SendChoice decide(const ThreadRuntime::Ptr& runtime,
+                                                  const core::agent::PromptCacheAssessment& assessment,
+                                                  std::string_view question,
+                                                  core::tools::QuestionItem item,
+                                                  std::optional<int> countdown);
 
     std::shared_ptr<Shared> shared_;
 };

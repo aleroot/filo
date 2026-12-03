@@ -41,12 +41,35 @@ struct HistoryCompactionRequest {
     std::shared_ptr<const core::llm::ChatRequest> native_request;
 };
 
+/// How one compaction attempt ended.
+enum class HistoryCompactionOutcome {
+    Applied,
+    /// A summary was written but the conversation had moved on.
+    Stale,
+    Failed,
+};
+
+/// What one attempt did and cost, for the record.
+struct HistoryCompactionReport {
+    HistoryCompactionReason reason = HistoryCompactionReason::Auto;
+    HistoryCompactionOutcome outcome = HistoryCompactionOutcome::Failed;
+    /// Why a failed attempt failed; empty otherwise.
+    std::string error = {};
+    /// The summary request's usage, when the provider reported one.
+    core::llm::TokenUsage usage = {};
+    /// Whether the summary continued the conversation's cached request.
+    bool continued_cached_request = false;
+};
+
 struct HistoryCompactionCallbacks {
     std::function<void(const std::string&)> on_status;
     /// The portable summary, and the provider's own checkpoint when one was
     /// requested and produced. A checkpoint never arrives without a summary.
     std::function<HistoryCompactionApplyStatus(
         std::string, std::optional<core::llm::ContinuationItem>)> on_summary;
+    /// Called once per attempt that started, whatever its outcome, before
+    /// on_finished.
+    std::function<void(const HistoryCompactionReport&)> on_report;
     std::function<void()> on_finished;
 };
 

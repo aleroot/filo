@@ -53,6 +53,17 @@ namespace {
     return answers->front().second;
 }
 
+[[nodiscard]] core::tools::QuestionOption send_anyway_option(
+    const core::agent::PromptCacheAssessment& assessment) {
+    return option(kSendAnywayLabel,
+                  std::format("Re-send all {} tokens uncached; they stay cached for {} after each request",
+                              tokens(assessment.context_tokens), lifetime(assessment.profile)));
+}
+
+[[nodiscard]] core::tools::QuestionOption cancel_option() {
+    return option(kCancelLabel, "Send nothing and put the prompt back in the composer");
+}
+
 } // namespace
 
 core::tools::QuestionItem send_question(
@@ -63,14 +74,35 @@ core::tools::QuestionItem send_question(
             "This {}-token session sat idle {}, so its prompt cache {}. Send this prompt?",
             size, duration(assessment.idle), has_expired(assessment.profile)),
         .header = "Cold cache",
+        // First, so it is also what the countdown picks for a user who is
+        // away: on Filo's recorded sessions compacting a cold heavy cache
+        // paid for itself in 54 of 57 cases.
         .options = {
-            option(kSendAnywayLabel,
-                   std::format("Re-send all {} tokens uncached; they stay cached for {} after each request",
-                               size, lifetime(assessment.profile))),
             option(kCompactThenSendLabel,
                    "Summarize the conversation first, so this and every later prompt re-read far less"),
-            option(kCancelLabel, "Send nothing and put the prompt back in the composer"),
+            send_anyway_option(assessment),
+            cancel_option(),
         },
+    };
+}
+
+std::string_view to_string(SendChoice choice) {
+    switch (choice) {
+    case SendChoice::Send: return "send";
+    case SendChoice::CompactThenSend: return "compact_then_send";
+    case SendChoice::Cancel: break;
+    }
+    return "cancel";
+}
+
+core::tools::QuestionItem uncompacted_send_question(
+    const core::agent::PromptCacheAssessment& assessment) {
+    return core::tools::QuestionItem{
+        .question = std::format(
+            "The conversation could not be compacted. Send this prompt with all {} tokens?",
+            tokens(assessment.context_tokens)),
+        .header = "Not compacted",
+        .options = {send_anyway_option(assessment), cancel_option()},
     };
 }
 
@@ -155,8 +187,8 @@ std::string keep_warm_notice(const core::agent::Agent::PromptCacheRefresh& refre
                        lifetime(profile), automatic);
 }
 
-std::string compaction_skipped_notice() {
-    return "\n\xe2\x84\xb9  The conversation was not compacted; sending the prompt as it is.\n";
+std::string not_sent_notice() {
+    return "\n\xe2\x84\xb9  Not sent: the prompt is back in the composer.\n";
 }
 
 std::string compaction_stopped_notice() {

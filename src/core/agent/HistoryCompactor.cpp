@@ -22,12 +22,18 @@ void emit(
     }
 }
 
+/// Reports the attempt, then finishes it, on every way out of the task.
 class FinishGuard final {
 public:
     explicit FinishGuard(const HistoryCompactionCallbacks& callbacks) noexcept
         : callbacks_(callbacks) {}
 
     ~FinishGuard() {
+        try {
+            if (report.has_value() && callbacks_.on_report) callbacks_.on_report(*report);
+        } catch (...) {
+            // The record is best-effort; finishing is not.
+        }
         try {
             if (callbacks_.on_finished) callbacks_.on_finished();
         } catch (...) {
@@ -38,6 +44,9 @@ public:
 
     FinishGuard(const FinishGuard&) = delete;
     FinishGuard& operator=(const FinishGuard&) = delete;
+
+    /// Set once the attempt has started.
+    std::optional<HistoryCompactionReport> report;
 
 private:
     const HistoryCompactionCallbacks& callbacks_;
@@ -133,11 +142,22 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
     auto task = [request = std::move(request), callbacks = std::move(callbacks)]() mutable {
         const core::utils::DetachedWorkTracker::Guard detached_guard{
             core::utils::DetachedWorkTracker::instance()};
-        const FinishGuard finish_guard(callbacks);
+        FinishGuard finish_guard(callbacks);
+        finish_guard.report = HistoryCompactionReport{
+            .reason = request.reason,
+            .continued_cached_request = request.cached_request != nullptr,
+        };
+        auto& report = *finish_guard.report;
+        // Tells the user and records why; @p status is the whole line shown.
+        const auto fail = [&](std::string why, const std::string& status) {
+            report.outcome = HistoryCompactionOutcome::Failed;
+            report.error = std::move(why);
+            emit(callbacks, status);
+        };
         emit(callbacks, start_status(request.reason));
 
         if (!request.provider) {
-            emit(callbacks, "\xe2\x9c\x97  History compaction skipped: no active provider.\n\n");
+            fail("no active provider", "\xe2\x9c\x97  History compaction skipped: no active provider.\n\n");
             return;
         }
 
@@ -159,8 +179,12 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
                 }
             }
         }
+        // Only a fork's usage is this request's alone; the shared provider's
+        // may still be the last turn's.
+        bool own_usage = false;
         if (auto isolated = provider->fork_for_parallel_request()) {
             provider = std::move(isolated);
+            own_usage = true;
         }
 
         std::string summary;
@@ -185,25 +209,28 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
                     completed = true;
                     failed = chunk.is_error;
                 });
+            if (own_usage) report.usage = provider->get_last_usage();
 
             if (!completed) {
-                emit(callbacks, "\xe2\x9c\x97  History compaction failed: stream ended without a final response.\n\n");
+                fail("stream ended without a final response",
+                     "\xe2\x9c\x97  History compaction failed: stream ended without a final response.\n\n");
                 return;
             }
             if (failed) {
-                emit(callbacks, "\xe2\x9c\x97  History compaction failed.\n\n");
+                fail("the provider returned an error", "\xe2\x9c\x97  History compaction failed.\n\n");
                 return;
             }
             // A continuation of a cached request still offers its tools; a
             // call instead of a checkpoint is no summary to keep.
             if (called_tool) {
-                emit(callbacks, "\xe2\x9c\x97  History compaction failed: the model called a tool instead of summarizing.\n\n");
+                fail("the model called a tool instead of summarizing",
+                     "\xe2\x9c\x97  History compaction failed: the model called a tool instead of summarizing.\n\n");
                 return;
             }
 
             const std::string compacted = core::utils::str::trim_ascii_copy(summary);
             if (compacted.empty()) {
-                emit(callbacks, "\xe2\x9c\x97  History compaction failed: empty summary.\n\n");
+                fail("empty summary", "\xe2\x9c\x97  History compaction failed: empty summary.\n\n");
                 return;
             }
 
@@ -212,17 +239,15 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
             const auto status = callbacks.on_summary
                 ? callbacks.on_summary(compacted, std::move(checkpoint))
                 : HistoryCompactionApplyStatus::Applied;
-            emit(
-                callbacks,
-                status == HistoryCompactionApplyStatus::Applied
-                    ? success_status(reason)
-                    : stale_status(reason));
+            const bool applied = status == HistoryCompactionApplyStatus::Applied;
+            report.outcome = applied ? HistoryCompactionOutcome::Applied
+                                     : HistoryCompactionOutcome::Stale;
+            emit(callbacks, applied ? success_status(reason) : stale_status(reason));
         } catch (const std::exception& e) {
-            emit(callbacks, std::format(
-                "\xe2\x9c\x97  History compaction failed: {}\n\n",
-                e.what()));
+            fail(e.what(), std::format("\xe2\x9c\x97  History compaction failed: {}\n\n", e.what()));
         } catch (...) {
-            emit(callbacks, "\xe2\x9c\x97  History compaction failed: unknown provider error.\n\n");
+            fail("unknown provider error",
+                 "\xe2\x9c\x97  History compaction failed: unknown provider error.\n\n");
         }
     };
 

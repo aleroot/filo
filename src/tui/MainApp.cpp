@@ -8424,40 +8424,43 @@ RunResult run(RunOptions opts) {
             } worker_completion{runtime};
             auto agent = runtime->agent();
 
+            // Puts the prompt back in the composer instead of sending it.
+            const auto withhold = [&](std::string note) {
+                runtime->return_prompt(text);
+                settle_unstarted_turn(runtime, live_timeline, user_message_id,
+                                      make_system_message(std::move(note)));
+            };
             // A prompt over a heavy, expired prompt cache re-sends the whole
             // context at full price; ask first. Blocks only this worker.
-            switch (prompt_cache_watch.confirm_send(runtime)) {
-            case prompt_cache::SendChoice::Send:
-                break;
-            case prompt_cache::SendChoice::Cancel:
-                runtime->return_prompt(text);
-                settle_unstarted_turn(
-                    runtime,
-                    live_timeline,
-                    user_message_id,
-                    make_system_message(
-                        "\n\xe2\x84\xb9  Not sent: the prompt is back in the composer.\n"));
-                return;
-            case prompt_cache::SendChoice::CompactThenSend: {
-                const auto& status_log = effective_callbacks.on_status_log;
-                switch (agent->compact_before_send(status_log)) {
-                case core::agent::Agent::SendCompaction::Compacted:
+            const bool send = [&] {
+                using SendCompaction = core::agent::Agent::SendCompaction;
+                switch (prompt_cache_watch.confirm_send(runtime)) {
+                case prompt_cache::SendChoice::Send:
+                    return true;
+                case prompt_cache::SendChoice::Cancel:
                     break;
-                case core::agent::Agent::SendCompaction::NotCompacted:
-                    if (status_log) status_log(prompt_cache::compaction_skipped_notice());
+                case prompt_cache::SendChoice::CompactThenSend:
+                    switch (agent->compact_before_send(effective_callbacks.on_status_log)) {
+                    case SendCompaction::Compacted:
+                        return true;
+                    case SendCompaction::Stopped:
+                        withhold(prompt_cache::compaction_stopped_notice());
+                        return false;
+                    case SendCompaction::NotCompacted:
+                        // The user chose not to pay for the whole context;
+                        // a failed summary must not pay for it on their behalf.
+                        if (prompt_cache_watch.confirm_uncompacted_send(runtime)
+                            == prompt_cache::SendChoice::Send) {
+                            return true;
+                        }
+                        break;
+                    }
                     break;
-                case core::agent::Agent::SendCompaction::Stopped:
-                    runtime->return_prompt(text);
-                    settle_unstarted_turn(
-                        runtime,
-                        live_timeline,
-                        user_message_id,
-                        make_system_message(prompt_cache::compaction_stopped_notice()));
-                    return;
                 }
-                break;
-            }
-            }
+                withhold(prompt_cache::not_sent_notice());
+                return false;
+            }();
+            if (!send) return;
             // The Agent applies an `ultrathink` floor against the live session
             // effort; this only reports what the turn will do.
             if (effective_callbacks.effort_override.empty()

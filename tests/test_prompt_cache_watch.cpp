@@ -126,6 +126,26 @@ TEST_CASE("The send question carries the session and maps every answer",
     }
 }
 
+TEST_CASE("After a failed compaction the watch asks without a countdown",
+          "[prompt-cache][watch]") {
+    auto agent = test_support::make_prompt_cache_agent(
+        std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true)));
+    test_support::send_prompt_and_wait(agent, "hello");
+    agent->restore_prompt_cache_activity(Clock::now() - 2h, "caching", "cache-model");
+    auto runtime = make_runtime(agent);
+
+    for (const auto& [label, expected] : std::vector<std::pair<std::string_view, prompt_cache::SendChoice>>{
+             {prompt_cache::kSendAnywayLabel, prompt_cache::SendChoice::Send},
+             {prompt_cache::kCancelLabel, prompt_cache::SendChoice::Cancel}}) {
+        FakeTui fake{std::string(label)};
+        tui::PromptCacheWatch watch(fake.dependencies({.min_context_tokens = 1}));
+        CHECK(watch.confirm_uncompacted_send(runtime) == expected);
+        REQUIRE(fake.questions_.size() == 1);
+        CHECK_THAT(fake.questions_.front().question, ContainsSubstring("could not be compacted"));
+        CHECK(fake.countdowns_.empty());
+    }
+}
+
 TEST_CASE("A warm or light cache sends without asking", "[prompt-cache][watch]") {
     auto agent = test_support::make_prompt_cache_agent(
         std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true)));

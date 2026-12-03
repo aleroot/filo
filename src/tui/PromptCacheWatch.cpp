@@ -429,10 +429,33 @@ prompt_cache::SendChoice PromptCacheWatch::confirm_send(const ThreadRuntime::Ptr
     if (!shared_->guard().should_confirm_send(assessment)) {
         return prompt_cache::SendChoice::Send;
     }
-    const auto promise = make_promise();
-    return prompt_cache::send_choice(
-        shared_->ask(session_id, prompt_cache::send_question(assessment), promise,
-                     /*countdown=*/30));
+    return decide(runtime, assessment, "cold_cache", prompt_cache::send_question(assessment),
+                  /*countdown=*/30);
+}
+
+prompt_cache::SendChoice PromptCacheWatch::confirm_uncompacted_send(const ThreadRuntime::Ptr& runtime) {
+    if (!runtime) return prompt_cache::SendChoice::Cancel;
+    const auto assessment = core::agent::PromptCacheGuard::assess(
+        runtime->agent()->prompt_cache_state(), Clock::now());
+    // No countdown: the user already chose to compact, so sending the whole
+    // conversation after all is theirs to decide, however long that takes.
+    return decide(runtime, assessment, "not_compacted",
+                  prompt_cache::uncompacted_send_question(assessment), std::nullopt);
+}
+
+prompt_cache::SendChoice PromptCacheWatch::decide(const ThreadRuntime::Ptr& runtime,
+                                                  const core::agent::PromptCacheAssessment& assessment,
+                                                  std::string_view question,
+                                                  core::tools::QuestionItem item,
+                                                  std::optional<int> countdown) {
+    const auto asked_at = std::chrono::steady_clock::now();
+    const auto choice = prompt_cache::send_choice(
+        shared_->ask(runtime->session_id(), std::move(item), make_promise(), countdown));
+    runtime->agent()->record_cold_cache_decision(
+        assessment, question, prompt_cache::to_string(choice),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - asked_at));
+    return choice;
 }
 
 void PromptCacheWatch::shutdown() {

@@ -41,6 +41,14 @@ inline constexpr std::string_view kLetExpireLabel = "Let it expire";
 [[nodiscard]] core::tools::QuestionItem send_question(
     const core::agent::PromptCacheAssessment& assessment);
 
+/// The journal's name for @p choice.
+[[nodiscard]] std::string_view to_string(SendChoice choice);
+
+/// Asked when "Compact, then send" could not compact, before the prompt
+/// re-writes the whole cache after all. Answered with send_choice.
+[[nodiscard]] core::tools::QuestionItem uncompacted_send_question(
+    const core::agent::PromptCacheAssessment& assessment);
+
 /// Dismissing the question cancels: nothing is sent without an answer.
 [[nodiscard]] SendChoice send_choice(
     const std::optional<QuestionDialogAnswers>& answers);
@@ -72,8 +80,8 @@ struct AutoRenewal {
     const core::llm::PromptCacheProfile& profile,
     std::optional<AutoRenewal> renewal = std::nullopt);
 
-/// Transcript line when "Compact, then send" could not compact.
-[[nodiscard]] std::string compaction_skipped_notice();
+/// Transcript line when a prompt was cancelled before it was sent.
+[[nodiscard]] std::string not_sent_notice();
 
 /// Transcript line when the user stopped "Compact, then send" while it
 /// compacted: the prompt was not sent.
