@@ -91,18 +91,24 @@ public:
      *                         (low/medium/high/xhigh/max), as Qwen Code's
      *                         presets declare. QwenCloud hosts offer only
      *                         low/medium/xhigh.
+     * @param tool_stream      The endpoint streams tool arguments on request
+     *                         (is_dashscope_tool_stream_endpoint). Streaming
+     *                         requests with tools then ask for it on the
+     *                         models that support it, like Qwen Code.
      */
     explicit DashScopeProtocol(int thinking_budget = 0,
                                std::string default_effort = {},
                                DashScopeDeployment deployment = DashScopeDeployment::Standard,
                                DashScopeRequestLifecycle lifecycle = {},
-                               bool full_effort_ladder = false)
+                               bool full_effort_ladder = false,
+                               bool tool_stream = false)
         : OpenAIProtocol(/*stream_usage=*/true)  // DashScope supports usage in stream
         , thinking_budget_(thinking_budget)
         , default_effort_(std::move(default_effort))
         , deployment_(deployment)
         , lifecycle_(std::move(lifecycle))
-        , full_effort_ladder_(full_effort_ladder) {}
+        , full_effort_ladder_(full_effort_ladder)
+        , tool_stream_(tool_stream) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "dashscope"; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
@@ -110,7 +116,8 @@ public:
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<DashScopeProtocol>(
-            thinking_budget_, default_effort_, deployment_, lifecycle_, full_effort_ladder_);
+            thinking_budget_, default_effort_, deployment_, lifecycle_, full_effort_ladder_,
+            tool_stream_);
     }
 
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
@@ -190,6 +197,7 @@ private:
     RateLimitInfo last_rate_limit_;  ///< Populated by on_response()
     DashScopeRequestLifecycle lifecycle_;
     bool full_effort_ladder_ = false;
+    bool tool_stream_ = false;
 };
 
 /**
@@ -273,6 +281,7 @@ public:
         std::string default_effort = "high";
         DashScopeRequestLifecycle lifecycle = {};
         bool full_effort_ladder = false; ///< See DashScopeProtocol.
+        bool tool_stream = false;        ///< See DashScopeProtocol.
     };
 
     DashScopeTokenPlanProtocol();

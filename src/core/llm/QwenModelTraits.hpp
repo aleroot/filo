@@ -38,4 +38,14 @@ namespace core::llm {
 [[nodiscard]] bool is_qwencloud_endpoint(std::string_view base_url);
 [[nodiscard]] bool is_qwen_standard_endpoint(std::string_view base_url);
 
+/// Model Studio's OpenAI-compatible endpoints that stream tool arguments as
+/// they are generated when asked with `tool_stream:true`: an https regional
+/// DashScope host or any *.maas.aliyuncs.com host (Token Plan, workspace,
+/// trial), at /compatible-mode/v1. Qwen Code 0.29 sends it nowhere else.
+[[nodiscard]] bool is_dashscope_tool_stream_endpoint(std::string_view base_url);
+/// Models that switched from buffered to incremental tool arguments in Model
+/// Studio's streaming tests: qwen4-max, qwen3.8-max, qwen3.8-flash and
+/// qwen3.7-plus, plus their dated snapshots.
+[[nodiscard]] bool qwen_model_streams_tool_arguments(std::string_view model);
+
 } // namespace core::llm

@@ -74,7 +74,8 @@ private:
     /// Request input, not stream state, so reset_state() keeps it.
     std::string quota_model_;
     /// The quota reading started with the request, so that it overlaps
-    /// generation instead of following it.
+    /// generation instead of following it. Fed by a detached worker, so
+    /// dropping it never blocks.
     std::future<std::optional<RateLimitInfo>> quota_prefetch_;
     /// Set once this stream's `message_start` arrives. A later `message_stop`
     /// with no `stop_reason` is a truncated reply, not a success.

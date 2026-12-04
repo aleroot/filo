@@ -213,6 +213,34 @@ bool is_qwen_standard_endpoint(std::string_view url) {
         "maas.qwencloudapi.com", "maas.qianwenaiapi.com"});
 }
 
+bool is_dashscope_tool_stream_endpoint(std::string_view url) {
+    if (!core::utils::ascii::istarts_with(url, "https://")) return false;
+    const auto host = core::utils::uri::extract_http_host(url);
+    if (!host) return false;
+    const auto lowered = core::utils::str::to_lower_ascii_copy(*host);
+    if (!matches_host(url, std::array<std::string_view, 4>{
+            "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+            "cn-hongkong.dashscope.aliyuncs.com"})
+        && !lowered.ends_with(".maas.aliyuncs.com")) {
+        return false;
+    }
+    const auto rest = url.substr(std::string_view("https://").size());
+    const auto path_start = rest.find_first_of("/?#");
+    if (path_start == std::string_view::npos || rest[path_start] != '/') return false;
+    auto path = rest.substr(path_start, rest.find_first_of("?#", path_start) - path_start);
+    if (path.ends_with('/')) path.remove_suffix(1);
+    return path == "/compatible-mode/v1";
+}
+
+bool qwen_model_streams_tool_arguments(std::string_view model) {
+    const auto id = wire_id(model);
+    for (const std::string_view family : {"qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus"}) {
+        if (id == family || (id.starts_with(family) && id.size() > family.size()
+                             && id[family.size()] == '-')) return true;
+    }
+    return false;
+}
+
 bool qwen_model_supports_preserve_thinking(std::string_view model_id) {
     // Qwen Code stamps preserve_thinking on every DashScope chat request for
     // the Qwen family (including coder-model). Restricting it to 3.6+/3.7+

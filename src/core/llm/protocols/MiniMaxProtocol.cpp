@@ -8,6 +8,7 @@
 #include "../transport/HttpHeaderUtils.hpp"
 #include "../providers/MiniMaxRequestBudget.hpp"
 #include "core/auth/MiniMaxClientIdentity.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/JsonUtils.hpp"
 #include "core/utils/StringUtils.hpp"
 #include <simdjson.h>
@@ -15,6 +16,8 @@
 #include <stdexcept>
 #include <charconv>
 #include <future>
+#include <memory>
+#include <thread>
 #include <limits>
 
 namespace core::llm::protocols {
@@ -293,12 +296,26 @@ void MiniMaxProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& r
     // The quota reading is shown after the reply, and an expired one costs a
     // 0.6-1 s round trip. Taken while the model generates, it no longer
     // delays the turn's tool calls.
-    if (subscription_ && usage_ && !quota_prefetch_.valid()) {
+    // Every attempt starts its own reading: a retry may come after up to 30 s
+    // of backoff, and the reading must describe the reply it accompanies. The
+    // worker is detached and reports through a promise, so a request that is
+    // cancelled or fails never waits for the quota endpoint.
+    if (subscription_ && usage_) {
+        quota_prefetch_ = {};
         try {
-            quota_prefetch_ = std::async(std::launch::async,
-                [usage = usage_, base = std::string(base_url), headers, model = quota_model_] {
-                    return usage->read(base, headers, model);
-                });
+            auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
+            auto future = reading->get_future();
+            std::thread([reading, usage = usage_, base = std::string(base_url), headers,
+                         model = quota_model_] {
+                const core::utils::DetachedWorkTracker::Guard detached_guard{
+                    core::utils::DetachedWorkTracker::instance()};
+                try {
+                    reading->set_value(usage->read(base, headers, model));
+                } catch (...) {
+                    reading->set_exception(std::current_exception());
+                }
+            }).detach();
+            quota_prefetch_ = std::move(future);
         } catch (...) { /* enrich_rate_limit reads it instead. */ }
     }
 }

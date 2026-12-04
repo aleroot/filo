@@ -114,6 +114,7 @@ std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
     const bool full_effort_ladder = !is_qwencloud_endpoint(options.base_url)
         && (is_qwen_standard_endpoint(options.base_url)
             || is_qwen_token_plan_endpoint(options.base_url));
+    const bool tool_stream = is_dashscope_tool_stream_endpoint(options.base_url);
     if (options.responses) {
         return std::make_unique<DashScopeResponsesProtocol>(DashScopeResponsesProtocol::Options{
             .default_effort = effort,
@@ -129,11 +130,12 @@ std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
             .default_effort = effort,
             .lifecycle = lifecycle,
             .full_effort_ladder = full_effort_ladder,
+            .tool_stream = tool_stream,
         });
     }
     return std::make_unique<DashScopeProtocol>(options.thinking_budget, effort,
                                              DashScopeDeployment::Standard, lifecycle,
-                                             full_effort_ladder);
+                                             full_effort_ladder, tool_stream);
 }
 
 void QwenProvider::stream_response(const ChatRequest& request,

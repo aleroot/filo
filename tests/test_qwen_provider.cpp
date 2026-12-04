@@ -280,6 +280,71 @@ TEST_CASE("Tiered Qwen models disable thinking with reasoning_effort",
     CHECK_THAT(legacy, !Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"none")"));
 }
 
+TEST_CASE("Model Studio streams tool arguments where Qwen Code asks for it",
+          "[qwen][tool-stream]") {
+    for (const auto* url : {
+             "https://dashscope.aliyuncs.com/compatible-mode/v1",
+             "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/",
+             "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+             "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/",
+             "https://workspace.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"}) {
+        INFO(url);
+        CHECK(is_dashscope_tool_stream_endpoint(url));
+    }
+    for (const auto* url : {
+             "http://dashscope.aliyuncs.com/compatible-mode/v1",
+             "https://coding.dashscope.aliyuncs.com/v1",
+             "https://coding-intl.dashscope.aliyuncs.com/v1",
+             "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+             "https://api.qwen.ai/compatible-mode/v1",
+             "https://gateway.example.com/compatible-mode/v1",
+             "https://maas.aliyuncs.com.example.com/compatible-mode/v1",
+             "https://dashscope.aliyuncs.com?next=/compatible-mode/v1",
+             "https://dashscope.aliyuncs.com/api/v1"}) {
+        INFO(url);
+        CHECK_FALSE(is_dashscope_tool_stream_endpoint(url));
+    }
+    for (const auto* model : {"qwen4-max", "qwen3.8-max", "qwen3.8-max-0902", "qwen3.8-flash",
+                              "qwen3.7-plus", "Qwen3.7-Plus"}) {
+        INFO(model);
+        CHECK(qwen_model_streams_tool_arguments(model));
+    }
+    for (const auto* model : {"qwen3-coder-plus", "qwen3.6-plus", "qwen3.8-maximal",
+                              "vanchin/deepseek-v4-pro", "glm-5.3"}) {
+        INFO(model);
+        CHECK_FALSE(qwen_model_streams_tool_arguments(model));
+    }
+
+    ChatRequest request;
+    request.model = "qwen3.8-max";
+    request.stream = true;
+    request.messages = {{.role = "user", .content = "hi"}};
+    Tool tool;
+    tool.function.name = "submit";
+    request.tools = {tool};
+    const auto asks = [](const ApiProtocolBase& protocol, const ChatRequest& req) {
+        return protocol.serialize(req).find(R"("tool_stream":true)") != std::string::npos;
+    };
+
+    DashScopeProtocol endpoint(0, {}, DashScopeDeployment::Standard, {}, true, true);
+    CHECK(asks(endpoint, request));
+    CHECK(asks(*endpoint.clone(), request));
+    DashScopeTokenPlanProtocol plan({.tool_stream = true});
+    CHECK(asks(plan, request));
+    CHECK(asks(*plan.clone(), request));
+    CHECK_FALSE(asks(DashScopeProtocol{}, request));
+
+    auto buffered = request;
+    buffered.stream = false;
+    CHECK_FALSE(asks(endpoint, buffered));
+    auto tool_less = request;
+    tool_less.tools.clear();
+    CHECK_FALSE(asks(endpoint, tool_less));
+    auto other_model = request;
+    other_model.model = "qwen3-coder-plus";
+    CHECK_FALSE(asks(endpoint, other_model));
+}
+
 TEST_CASE("DashScope names the client the way the endpoint expects",
           "[qwen][headers][identity]") {
     DashScopeProtocol protocol;

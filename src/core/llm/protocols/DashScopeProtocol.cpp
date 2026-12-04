@@ -581,6 +581,11 @@ std::string DashScopeProtocol::serialize(const ChatRequest& req) const {
         }
         if (req.stream) {
             payload += R"(,"stream_options":{"include_usage":true})";
+            // Arguments then arrive as they are generated instead of in one
+            // piece at the end of the call, as Qwen Code 0.29 asks for.
+            if (tool_stream_ && !req.tools.empty() && qwen_model_streams_tool_arguments(req.model)) {
+                payload += R"(,"tool_stream":true)";
+            }
         }
         payload += '}';
     }
@@ -839,7 +844,8 @@ DashScopeTokenPlanProtocol::DashScopeTokenPlanProtocol()
 DashScopeTokenPlanProtocol::DashScopeTokenPlanProtocol(Options options)
     : DashScopeTokenPlanProtocol(options, std::make_unique<DashScopeProtocol>(
           options.thinking_budget, options.default_effort,
-          DashScopeDeployment::TokenPlan, options.lifecycle, options.full_effort_ladder)) {}
+          DashScopeDeployment::TokenPlan, options.lifecycle, options.full_effort_ladder,
+          options.tool_stream)) {}
 
 DashScopeTokenPlanProtocol::DashScopeTokenPlanProtocol(
     Options options,

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <atomic>
 #include <future>
+#include <thread>
 #include <charconv>
 #include <cmath>
 #include "core/tools/WebBackendAdapters.hpp"
@@ -312,6 +313,50 @@ TEST_CASE("MiniMax M4 quota ignores the 5-hour window it does not consume", "[mi
     plan.prepare_request(req);
     plan.enrich_rate_limit(kMiniMaxBaseUrl, key, {200, {}, key});
     CHECK(usage->model == "MiniMax-M4");
+}
+
+TEST_CASE("MiniMax quota readings follow each attempt and never hold up a failed request", "[minimax][usage]") {
+    struct SlowUsage final : IMiniMaxUsageSource {
+        std::atomic<int> reads{0};
+        std::atomic<bool> done{false};
+        std::chrono::milliseconds delay;
+        explicit SlowUsage(std::chrono::milliseconds d) : delay(d) {}
+        std::optional<RateLimitInfo> read(std::string_view, const cpr::Header&, std::string_view) override {
+            const int n = ++reads;
+            std::this_thread::sleep_for(delay);
+            done = true;
+            RateLimitInfo info; info.requests_remaining = n;
+            return info;
+        }
+    };
+    const cpr::Header key{{"x-api-key", "sk-cp-fixture"}};
+    auto req = request("MiniMax-M4");
+
+    SECTION("a retry reports the reading taken for it, not the first attempt's") {
+        auto usage = std::make_shared<SlowUsage>(std::chrono::milliseconds(0));
+        MiniMaxProtocol plan(true, {}, usage);
+        cpr::Header headers = key;
+        plan.prepare_headers(headers, req, kMiniMaxBaseUrl);
+        for (int i = 0; i < 400 && usage->reads == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        plan.prepare_headers(headers, req, kMiniMaxBaseUrl);
+        plan.enrich_rate_limit(kMiniMaxBaseUrl, headers, {200, {}, headers});
+        CHECK(usage->reads == 2);
+        CHECK(plan.last_rate_limit().requests_remaining == 2);
+    }
+    SECTION("dropping a request leaves its reading to finish on its own") {
+        auto usage = std::make_shared<SlowUsage>(std::chrono::milliseconds(1500));
+        const auto started = std::chrono::steady_clock::now();
+        {
+            MiniMaxProtocol plan(true, {}, usage);
+            cpr::Header headers = key;
+            plan.prepare_headers(headers, req, kMiniMaxBaseUrl);
+        }
+        CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(500));
+        // The worker owns the source and still finishes its reading.
+        for (int i = 0; i < 1000 && !usage->done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(usage->done.load());
+        CHECK(usage->reads == 1);
+    }
 }
 
 TEST_CASE("MiniMax marks MiniMax Code's prompt-cache breakpoints", "[minimax][cache]") {
