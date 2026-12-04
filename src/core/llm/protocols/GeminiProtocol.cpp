@@ -575,12 +575,19 @@ GeminiUsageMetadata extract_gemini_usage_metadata(std::string_view json_sv) {
             doc["usageMetadata"]["outputTokenCount"].get(completion);
     }
 
+    int64_t thoughts = 0;
+    [[maybe_unused]] auto thoughts_err =
+        doc["usageMetadata"]["thoughtsTokenCount"].get(thoughts);
+    if (thoughts < 0) thoughts = 0;
+    if (completion < 0) completion = 0;
+
     int64_t cached = 0;
     [[maybe_unused]] auto cached_err =
         doc["usageMetadata"]["cachedContentTokenCount"].get(cached);
 
     usage.prompt_tokens = prompt > 0 ? static_cast<int32_t>(prompt) : 0;
-    usage.completion_tokens = completion > 0 ? static_cast<int32_t>(completion) : 0;
+    usage.completion_tokens = static_cast<int32_t>(completion + thoughts);
+    usage.reasoning_tokens = static_cast<int32_t>(thoughts);
     usage.cached_prompt_tokens = cached > 0 ? static_cast<int32_t>(cached) : 0;
     return usage;
 }
@@ -636,6 +643,7 @@ ParseResult GeminiProtocol::parse_event(std::string_view raw_event) {
     const GeminiUsageMetadata usage = extract_gemini_usage_metadata(json_sv);
     result.prompt_tokens = usage.prompt_tokens;
     result.completion_tokens = usage.completion_tokens;
+    result.reasoning_tokens = usage.reasoning_tokens;
     result.cached_prompt_tokens = usage.cached_prompt_tokens;
     if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()) {
         StreamChunk chunk;

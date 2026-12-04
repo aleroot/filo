@@ -18,7 +18,9 @@ namespace core::llm::antigravity {
 struct QuotaBucket {
     std::string model;
     double remaining_fraction = 1.0; ///< 1 = untouched, 0 = exhausted.
-    int64_t resets_at = 0;           ///< Unix seconds; 0 while the window is untouched.
+    /// Unix seconds; 0 when absent. An untouched window may instead report a
+    /// full period from the moment of the read.
+    int64_t resets_at = 0;
 };
 
 /// One limit of a `retrieveUserQuotaSummary` group.

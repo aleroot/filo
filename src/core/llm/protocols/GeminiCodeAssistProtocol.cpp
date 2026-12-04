@@ -88,6 +88,7 @@ ParseResult GeminiCodeAssistProtocol::parse_event(std::string_view raw_event) {
     const GeminiUsageMetadata usage = extract_gemini_usage_metadata(response_json);
     result.prompt_tokens = usage.prompt_tokens;
     result.completion_tokens = usage.completion_tokens;
+    result.reasoning_tokens = usage.reasoning_tokens;
     result.cached_prompt_tokens = usage.cached_prompt_tokens;
 
     if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()) {

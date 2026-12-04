@@ -454,6 +454,16 @@ TEST_CASE("extract_gemini_usage_metadata - prompt and completion tokens", "[gemi
         R"({"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":34}})");
     REQUIRE(usage.prompt_tokens == 12);
     REQUIRE(usage.completion_tokens == 34);
+    CHECK(usage.reasoning_tokens == 0);
+}
+
+TEST_CASE("extract_gemini_usage_metadata - thinking counts as output", "[gemini][usage]") {
+    // Live Antigravity usageMetadata, 2026-12-04: thoughts are not in the candidates.
+    const auto usage = extract_gemini_usage_metadata(
+        R"({"usageMetadata":{"promptTokenCount":51,"candidatesTokenCount":4,"totalTokenCount":203,"thoughtsTokenCount":148}})");
+    CHECK(usage.prompt_tokens == 51);
+    CHECK(usage.completion_tokens == 152);
+    CHECK(usage.reasoning_tokens == 148);
 }
 
 TEST_CASE("GeminiProtocol parse_event - accepts data prefix without a space",
@@ -1442,6 +1452,24 @@ TEST_CASE("Antigravity quota shows every limit of the SKU's group", "[gemini][an
         REQUIRE(ambiguous);
         REQUIRE(ambiguous->usage_windows.size() == 1);
         CHECK(ambiguous->usage_windows[0].label == "quota");
+    }
+    SECTION("an untouched window's rolling reset matches across the two reads") {
+        // Shape served live on 2026-12-04: untouched buckets carry a reset one
+        // period from the read, and the summary read lands a second later.
+        const std::vector<antigravity::QuotaBucket> fresh{{"gemini-4-hydrogen-high", 1.0, 1796989028}};
+        std::vector<antigravity::QuotaGroup> weekly{
+            {"Gemini Models", {{"weekly", 1.0, 1796989029}}}};
+        const auto info = antigravity::quota_for_model(fresh, weekly, "gemini-4-hydrogen-high");
+        REQUIRE(info);
+        REQUIRE(info->usage_windows.size() == 1);
+        CHECK(info->usage_windows[0].label == "7d");
+        CHECK(info->unified_representative_claim == "7d");
+
+        // Two groups that would render the same are not ambiguous.
+        weekly.push_back({"Claude Models", {{"weekly", 1.0, 1796989030}}});
+        const auto twin = antigravity::quota_for_model(fresh, weekly, "gemini-4-hydrogen-high");
+        REQUIRE(twin);
+        CHECK(twin->usage_windows[0].label == "7d");
     }
     SECTION("a model the account is not metered for has no quota") {
         CHECK_FALSE(antigravity::quota_for_model(buckets, groups, "unmetered-model"));

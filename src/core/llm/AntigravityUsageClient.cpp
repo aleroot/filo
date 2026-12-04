@@ -87,22 +87,43 @@ const QuotaBucket* bucket_for(std::span<const QuotaBucket> buckets, std::string_
     return sibling != buckets.end() ? &*sibling : nullptr;
 }
 
+/// Whether two reset times name the same window. An untouched window is now
+/// reported as resetting one full period after the moment it is read (observed
+/// 2026-12-04), and the bucket and summary reads are separate calls, so the
+/// same window can differ by a second or so between them.
+bool same_reset(int64_t a, int64_t b) {
+    constexpr int64_t kReadSkewSeconds = 120;
+    return a - b <= kReadSkewSeconds && b - a <= kReadSkewSeconds;
+}
+
+/// Whether two groups would render identically: same windows, same usage.
+bool same_windows(const QuotaGroup& a, const QuotaGroup& b) {
+    return std::ranges::equal(a.windows, b.windows, [](const QuotaWindow& x, const QuotaWindow& y) {
+        return x.window == y.window && x.remaining_fraction == y.remaining_fraction
+            && same_reset(x.resets_at, y.resets_at);
+    });
+}
+
 /// The group `bucket` is the tightest window of. A touched bucket carries that
 /// window's reset time; an untouched one can only come from a group no request
-/// has touched. Two candidates mean the reading cannot tell, so none is chosen.
+/// has touched. Two candidates mean the reading cannot tell, so none is chosen,
+/// unless they are indistinguishable anyway (e.g. two untouched weekly groups).
 const QuotaGroup* group_of(std::span<const QuotaGroup> groups, const QuotaBucket& bucket) {
     const QuotaGroup* found = nullptr;
     for (const auto& group : groups) {
         const bool member = !group.windows.empty()
             && (bucket.resets_at != 0
                     ? std::ranges::any_of(group.windows, [&](const QuotaWindow& window) {
-                          return window.resets_at == bucket.resets_at;
+                          return same_reset(window.resets_at, bucket.resets_at);
                       })
                     : std::ranges::all_of(group.windows, [](const QuotaWindow& window) {
                           return window.resets_at == 0;
                       }));
         if (!member) continue;
-        if (found) return nullptr;
+        if (found) {
+            if (same_windows(*found, group)) continue;
+            return nullptr;
+        }
         found = &group;
     }
     return found;
@@ -270,7 +291,7 @@ std::optional<RateLimitInfo> quota_for_model(std::span<const QuotaBucket> bucket
         info.usage_windows.push_back(
             {window_label(window.window), utilization(window.remaining_fraction), window.resets_at});
         info.is_rate_limited |= window.remaining_fraction <= 0.0;
-        if (bucket->resets_at != 0 && window.resets_at == bucket->resets_at
+        if (bucket->resets_at != 0 && same_reset(window.resets_at, bucket->resets_at)
             && info.unified_representative_claim.empty()) {
             info.unified_representative_claim = info.usage_windows.back().label;
         }
