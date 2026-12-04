@@ -459,11 +459,11 @@ const RouteCandidate* RouterEngine::choose_smart(const std::vector<RouteCandidat
                                                   const RouteContext& context,
                                                   std::string& reason) {
     // ── Classify the request ──────────────────────────────────────────────────
-    ClassificationInput input = AutoClassifier::extract_signals(
-        context.prompt,
-        context.history_tokens,
-        context.turn_count,
-        context.has_tool_messages);
+    // Only the prompt is judged. Conversation size, turn count and tool
+    // history describe the session, not the task: the size alone rated
+    // 98-100% of recorded agent requests Powerful, and against the work each
+    // turn actually took, each of the three made the ranking worse.
+    const ClassificationInput input = AutoClassifier::extract_signals(context.prompt);
 
     const ClassificationResult cr = auto_classifier_.classify(input);
 

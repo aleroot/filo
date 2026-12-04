@@ -72,6 +72,21 @@ TEST_CASE("AutoClassifier: debugging error request classifies as Debugging", "[a
     REQUIRE(r.task_type == TaskType::Debugging);
 }
 
+TEST_CASE("AutoClassifier: keywords match at the start of a word", "[auto_classifier]") {
+    // "hang" sits inside "changes"; before word matching, 143 of 233 recorded
+    // prompts labelled Debugging were labelled for that alone.
+    CHECK(classify("review the current changes").task_type != TaskType::Debugging);
+    // An inflected keyword still counts.
+    CHECK(classify("the app hangs on launch").task_type == TaskType::Debugging);
+    CHECK(classify("it crashed again").task_type == TaskType::Debugging);
+}
+
+TEST_CASE("AutoClassifier: a greeting must be a whole word to make a prompt trivial", "[auto_classifier]") {
+    CHECK(classify("show this file").task_type != TaskType::Trivial); // "hi" in "this"
+    CHECK(classify("now rename it").task_type != TaskType::Trivial);  // "no" in "now"
+    CHECK(classify("ok, proceed").task_type == TaskType::Trivial);
+}
+
 TEST_CASE("AutoClassifier: stack trace in prompt classifies as Debugging", "[auto_classifier]") {
     const auto input = AutoClassifier::extract_signals(
         "Why is this failing?\n  at Foo.bar(Foo.java:12)\n  at Main.main(Main.java:5)");

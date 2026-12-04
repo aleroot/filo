@@ -3623,7 +3623,8 @@ TEST_CASE("AUTO enforces fresh verification after a successful mutation",
       [](std::string_view, std::string_view) { return true; });
 
   std::string statuses;
-  send_and_wait(agent, "Implement the file change and verify it.",
+  // Debugging work takes the orchestrated path, so the turn is planned first.
+  send_and_wait(agent, "Debug the file change and verify it.",
                 core::agent::Agent::TurnCallbacks{
                     .on_status_log =
                         [&](const std::string &status) { statuses += status; },

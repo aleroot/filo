@@ -33,30 +33,6 @@ namespace {
     return false;
 }
 
-// Rough token count for the full message history excluding the last user turn.
-// GPT-style estimate: 1 token ≈ 4 characters.
-[[nodiscard]] std::size_t estimate_history_tokens(const ChatRequest& request) {
-    std::size_t chars = 0;
-    bool first_user_from_end = true;
-    for (auto it = request.messages.rbegin(); it != request.messages.rend(); ++it) {
-        if (it->role == "user" && first_user_from_end) {
-            first_user_from_end = false;
-            continue; // skip latest user turn — that's the prompt itself
-        }
-        chars += it->content.size();
-    }
-    return chars / 4 + 1;
-}
-
-// Count the number of turns (user messages) in the conversation.
-[[nodiscard]] int count_turns(const ChatRequest& request) {
-    int turns = 0;
-    for (const auto& msg : request.messages) {
-        if (msg.role == "user") ++turns;
-    }
-    return turns;
-}
-
 // Classify failures as retryable (rate-limit, network, timeout) vs
 // non-retryable (auth failure, invalid request).  Providers surface errors
 // both as thrown exceptions and as terminal error chunks whose text is the
@@ -246,8 +222,6 @@ void RouterProvider::stream_response(
     const core::llm::routing::RouteContext route_context{
         .prompt            = extract_latest_user_prompt(request),
         .has_tool_messages = has_tool_history(request),
-        .turn_count        = count_turns(request),
-        .history_tokens    = estimate_history_tokens(request),
     };
 
     const auto failover = router_engine_->failover_config();

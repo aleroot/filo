@@ -1052,3 +1052,33 @@ TEST_CASE("RouterProvider: a turn stays on its provider when tool results change
         CHECK(text == "other");
     }
 }
+
+TEST_CASE("RouterProvider: smart routing judges the prompt, not the size of the conversation",
+          "[router_provider][smart]") {
+    auto fast = std::make_shared<MockProvider>(0, true, "fast");
+    auto powerful = std::make_shared<MockProvider>(0, true, "powerful");
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "strategy": "smart",
+            "defaults": [{ "provider": "rp_smart_powerful", "model": "p", "tier": "powerful" },
+                         { "provider": "rp_smart_fast", "model": "f", "tier": "fast" }]
+        }}
+    })", {{"rp_smart_fast", fast}, {"rp_smart_powerful", powerful}});
+    auto router = f.make_router();
+
+    // A long agent session: a large system prompt, many turns, tool results.
+    ChatRequest request;
+    request.messages.push_back({.role = "system", .content = std::string(40'000, 's')});
+    for (int turn = 0; turn < 12; ++turn) {
+        request.messages.push_back({.role = "user", .content = "look at the parser"});
+        request.messages.push_back({.role = "assistant", .tool_calls = {
+            {.index = 0, .id = "c", .function = {.name = "read", .arguments = "{}"}}}});
+        request.messages.push_back({.role = "tool", .content = std::string(8'000, 't'), .tool_call_id = "c"});
+    }
+    request.messages.push_back({.role = "user", .content = "ok, thanks"});
+
+    std::string text;
+    router.stream_response(request, [&](const StreamChunk& chunk) { text += chunk.content; });
+    CHECK(text == "fast");
+    CHECK(powerful->call_count() == 0);
+}

@@ -131,12 +131,10 @@ struct RouterConfig {
 };
 
 struct RouteContext {
+    /// The latest user prompt: the smart strategy classifies only this.
     std::string prompt;
+    /// Matched by rules with `needs_tool_history`.
     bool has_tool_messages = false;
-
-    // Enriched signals forwarded by RouterProvider.
-    int         turn_count     = 0;  // number of conversation turns so far
-    std::size_t history_tokens = 0;  // rough token count of prior messages
 };
 
 struct RouteDecision {

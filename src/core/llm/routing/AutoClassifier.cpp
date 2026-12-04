@@ -27,16 +27,37 @@ namespace {
     return out;
 }
 
-[[nodiscard]] bool contains(std::string_view haystack, std::string_view needle) noexcept {
-    return haystack.find(needle) != std::string_view::npos;
+[[nodiscard]] bool is_word_char(char ch) noexcept {
+    return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+}
+
+// Where a keyword may sit in the text. A keyword always starts a word, so
+// "hang" no longer fires inside "change" nor "hi" inside "this".
+enum class Match {
+    WordStart, // inflections still count: "crash" matches "crashed"
+    WholeWord, // "no" must not match "now"
+};
+
+[[nodiscard]] bool contains_term(std::string_view text, std::string_view term, Match match) noexcept {
+    if (term.empty()) return false;
+    const bool check_start = is_word_char(term.front());
+    const bool check_end = match == Match::WholeWord && is_word_char(term.back());
+    for (auto at = text.find(term); at != std::string_view::npos; at = text.find(term, at + 1)) {
+        const std::size_t end = at + term.size();
+        if (check_start && at > 0 && is_word_char(text[at - 1])) continue;
+        if (check_end && end < text.size() && is_word_char(text[end])) continue;
+        return true;
+    }
+    return false;
 }
 
 // Count how many of the given keywords appear in the lowercase text.
 [[nodiscard]] int count_matches(std::string_view lower,
-                                 std::initializer_list<std::string_view> keywords) noexcept {
+                                std::initializer_list<std::string_view> keywords,
+                                Match match = Match::WordStart) noexcept {
     int n = 0;
     for (const auto kw : keywords) {
-        if (contains(lower, kw)) ++n;
+        if (contains_term(lower, kw, match)) ++n;
     }
     return n;
 }
@@ -173,7 +194,7 @@ TaskType AutoClassifier::classify_task_type(std::string_view prompt_lower,
     if (prompt_lower.size() < 30
         && count_matches(prompt_lower, {"hello", "hi", "hey", "thanks", "thank you",
                                         "ok", "okay", "sure", "yes", "no", "great",
-                                        "bye", "goodbye", "cool", "nice"}) >= 1) {
+                                        "bye", "goodbye", "cool", "nice"}, Match::WholeWord) >= 1) {
         return TaskType::Trivial;
     }
 
