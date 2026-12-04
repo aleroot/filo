@@ -241,20 +241,11 @@ std::vector<RouteDecision> RouterEngine::route_chain(const RouteContext& context
     return chain;
 }
 
-void RouterEngine::record_latency(const RouteDecision& decision, int latency_ms) {
-    if (latency_ms <= 0 || decision.provider.empty()) {
-        return;
-    }
+void RouterEngine::record_response(const RouteDecision& decision, const ResponseTiming& timing) {
+    if (decision.provider.empty()) return;
 
     std::unique_lock lock(rwmutex_);
-    auto& stat = latency_stats_[decision_key(decision)];
-    const double sample = static_cast<double>(latency_ms);
-    if (stat.samples == 0) {
-        stat.ema_ms = sample;
-    } else {
-        stat.ema_ms = (stat.ema_ms * 0.75) + (sample * 0.25);
-    }
-    ++stat.samples;
+    response_speeds_[decision_key(decision)].observe(timing);
 }
 
 const PolicyDefinition* RouterEngine::get_active_policy_shared() const {
@@ -416,10 +407,16 @@ const RouteCandidate* RouterEngine::choose_latency(const std::vector<RouteCandid
 
     const std::uint64_t counter = routing_counter_.fetch_add(1, std::memory_order_relaxed);
 
+    const auto predicted_ms = [&](const RouteCandidate& candidate) -> std::optional<double> {
+        const auto it = response_speeds_.find(candidate_key(candidate));
+        if (it == response_speeds_.end()) return std::nullopt;
+        return it->second.predicted_ms();
+    };
+
     std::vector<const RouteCandidate*> unknown;
     unknown.reserve(available.size());
     for (const auto* candidate : available) {
-        if (!latency_stats_.contains(candidate_key(*candidate))) {
+        if (!predicted_ms(*candidate)) {
             unknown.push_back(candidate);
         }
     }
@@ -435,12 +432,12 @@ const RouteCandidate* RouterEngine::choose_latency(const std::vector<RouteCandid
     double best_score = std::numeric_limits<double>::infinity();
 
     for (const auto* candidate : available) {
-        const auto it = latency_stats_.find(candidate_key(*candidate));
-        if (it == latency_stats_.end()) {
+        const auto predicted = predicted_ms(*candidate);
+        if (!predicted) {
             continue;
         }
 
-        const double score = it->second.ema_ms + static_cast<double>(candidate->latency_bias_ms);
+        const double score = *predicted + static_cast<double>(candidate->latency_bias_ms);
         if (score < best_score) {
             best_score = score;
             best = candidate;
@@ -448,7 +445,8 @@ const RouteCandidate* RouterEngine::choose_latency(const std::vector<RouteCandid
     }
 
     if (best != nullptr) {
-        reason = std::format("latency picked '{}' with EMA {:.1f}ms", best->provider, best_score);
+        reason = std::format("latency picked '{}' at {:.0f}ms predicted for a typical reply",
+                             best->provider, best_score);
         return best;
     }
 

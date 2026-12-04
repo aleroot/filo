@@ -2,10 +2,12 @@
 #include <catch2/catch_approx.hpp>
 
 #include "core/llm/routing/PolicyLoader.hpp"
+#include "core/llm/routing/ResponseSpeed.hpp"
 #include "core/llm/routing/RouterEngine.hpp"
 
 #include <simdjson.h>
 
+#include <chrono>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -41,6 +43,16 @@ core::llm::ProviderDescriptorSet providers_with_locality(
         descriptors.insert({std::string(name), is_local});
     }
     return descriptors;
+}
+
+/// A reply whose first output came after @p first_ms and that streamed
+/// @p tokens output tokens until @p total_ms.
+core::llm::routing::ResponseTiming reply(int first_ms, int total_ms, int tokens) {
+    return {
+        .first_output = std::chrono::milliseconds{first_ms},
+        .total = std::chrono::milliseconds{total_ms},
+        .output_tokens = tokens,
+    };
 }
 
 } // namespace
@@ -674,11 +686,83 @@ TEST_CASE("Router latency strategy prefers lower-latency candidate", "[routing][
         std::move(config),
         providers({"slow", "fast"}));
 
-    engine.record_latency({.policy = "lat", .provider = "slow", .model = "slow-model"}, 240);
-    engine.record_latency({.policy = "lat", .provider = "fast", .model = "fast-model"}, 45);
+    engine.record_response({.policy = "lat", .provider = "slow", .model = "slow-model"}, reply(80, 2080, 100));
+    engine.record_response({.policy = "lat", .provider = "fast", .model = "fast-model"}, reply(40, 1040, 100));
 
     const auto decision = engine.route({.prompt = "quick check", .has_tool_messages = false});
     REQUIRE(decision.provider == "fast");
+}
+
+TEST_CASE("Router latency strategy does not mistake a long reply for a slow provider", "[routing][engine][speed]") {
+    const std::string json = R"({
+        "enabled": true,
+        "default_policy": "lat",
+        "policies": {
+            "lat": {
+                "strategy": "latency",
+                "defaults": [
+                    { "provider": "slow", "model": "slow-model" },
+                    { "provider": "fast", "model": "fast-model" }
+                ]
+            }
+        }
+    })";
+
+    core::llm::routing::RouterEngine engine(
+        parse_router_from_json(json),
+        providers({"slow", "fast"}));
+
+    // "fast" waits less and writes twice as fast, but its last reply was a
+    // long patch (41s); "slow" last answered with a short tool call (2.8s).
+    engine.record_response({.policy = "lat", .provider = "fast", .model = "fast-model"},
+                           reply(600, 600 + 2000 * 20, 2000));
+    engine.record_response({.policy = "lat", .provider = "slow", .model = "slow-model"},
+                           reply(800, 800 + 50 * 40, 50));
+
+    const auto decision = engine.route({.prompt = "quick check", .has_tool_messages = false});
+    REQUIRE(decision.provider == "fast");
+    REQUIRE(decision.reason.find("predicted for a typical reply") != std::string::npos);
+}
+
+TEST_CASE("ResponseSpeed predicts a typical reply from first output and generation rate", "[routing][speed]") {
+    using core::llm::routing::ResponseSpeed;
+
+    ResponseSpeed speed;
+    speed.observe(reply(100, 1100, 100)); // 10 ms per token after 100 ms
+
+    REQUIRE(speed.predicted_ms() == Catch::Approx(100.0 + ResponseSpeed::kTypicalOutputTokens * 10.0));
+}
+
+TEST_CASE("ResponseSpeed has no prediction until a rate was streamed", "[routing][speed]") {
+    using core::llm::routing::ResponseSpeed;
+
+    SECTION("the provider reported no output tokens") {
+        ResponseSpeed speed;
+        speed.observe(reply(100, 1100, 0));
+        REQUIRE_FALSE(speed.predicted_ms().has_value());
+    }
+    SECTION("the reply arrived in one piece") {
+        ResponseSpeed speed;
+        speed.observe(reply(900, 900, 300));
+        REQUIRE_FALSE(speed.predicted_ms().has_value());
+    }
+    SECTION("the request took no measurable time") {
+        ResponseSpeed speed;
+        speed.observe(reply(0, 0, 300));
+        REQUIRE_FALSE(speed.predicted_ms().has_value());
+    }
+}
+
+TEST_CASE("ResponseSpeed weighs its rate by tokens, so a burst barely moves it", "[routing][speed]") {
+    using core::llm::routing::ResponseSpeed;
+
+    ResponseSpeed speed;
+    speed.observe(reply(0, 2000 * 20, 2000)); // 20 ms per token
+    speed.observe(reply(0, 10, 40));          // a tool call flushed in one burst
+
+    // Averaging per-reply rates would report ~15 ms per token.
+    const double ms_per_token = *speed.predicted_ms() / ResponseSpeed::kTypicalOutputTokens;
+    REQUIRE(ms_per_token == Catch::Approx(20.0).epsilon(0.01));
 }
 
 TEST_CASE("Router smart strategy: complex prompt routes to quality model", "[routing][engine]") {
@@ -732,8 +816,8 @@ TEST_CASE("Router smart strategy: simple prompt routes to fast model via latency
         providers({"nano", "pro"}));
 
     // Seed latency: nano is faster
-    engine.record_latency({.policy = "sm", .provider = "nano", .model = "nano-mini"}, 80);
-    engine.record_latency({.policy = "sm", .provider = "pro",  .model = "pro-reasoning"}, 600);
+    engine.record_response({.policy = "sm", .provider = "nano", .model = "nano-mini"}, reply(40, 840, 100));
+    engine.record_response({.policy = "sm", .provider = "pro",  .model = "pro-reasoning"}, reply(400, 4400, 100));
 
     // Short, simple prompt → iterative path → picks lowest latency
     const auto r = engine.route({.prompt = "rename this variable", .has_tool_messages = false});
@@ -761,8 +845,8 @@ TEST_CASE("Router smart strategy: fast-tier prompts prefer local candidates", "[
         providers_with_locality({{"local", true}, {"remote", false}}));
 
     // Even if remote has better measured latency, fast-tier requests should stay local.
-    engine.record_latency({.policy = "sm", .provider = "local",  .model = "qwen-local"}, 450);
-    engine.record_latency({.policy = "sm", .provider = "remote", .model = "gpt-5.4"}, 30);
+    engine.record_response({.policy = "sm", .provider = "local",  .model = "qwen-local"}, reply(200, 4200, 100));
+    engine.record_response({.policy = "sm", .provider = "remote", .model = "gpt-5.4"}, reply(30, 530, 100));
 
     const auto decision = engine.route({.prompt = "hi", .has_tool_messages = false});
     REQUIRE(decision.provider == "local");
@@ -915,9 +999,9 @@ TEST_CASE("route_chain: selected candidate is first, rest are fallback tail", "[
         std::move(config),
         providers({"slow", "medium", "fast"}));
 
-    engine.record_latency({.policy = "p", .provider = "slow",   .model = "slow-model"}, 500);
-    engine.record_latency({.policy = "p", .provider = "medium", .model = "med-model"},  200);
-    engine.record_latency({.policy = "p", .provider = "fast",   .model = "fast-model"}, 50);
+    engine.record_response({.policy = "p", .provider = "slow",   .model = "slow-model"}, reply(200, 5200, 100));
+    engine.record_response({.policy = "p", .provider = "medium", .model = "med-model"},  reply(100, 2100, 100));
+    engine.record_response({.policy = "p", .provider = "fast",   .model = "fast-model"}, reply(50, 1050, 100));
 
     const auto chain = engine.route_chain({.prompt = "any", .has_tool_messages = false});
     REQUIRE(!chain.empty());

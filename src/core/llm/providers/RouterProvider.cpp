@@ -398,6 +398,7 @@ void RouterProvider::stream_response(
             bool auth_recovery = false;
             std::string terminal_error_text;
             const auto started_at = std::chrono::steady_clock::now();
+            std::optional<std::chrono::steady_clock::time_point> first_output_at;
 
             try {
                 target_provider->stream_response(
@@ -412,7 +413,10 @@ void RouterProvider::stream_response(
                             && (!inner_chunk.content.empty()
                                 || !inner_chunk.reasoning_content.empty()
                                 || !inner_chunk.tools.empty());
-                        if (is_output) saw_output = true;
+                        if (is_output) {
+                            saw_output = true;
+                            if (!first_output_at) first_output_at = std::chrono::steady_clock::now();
+                        }
 
                         // Authentication recovery drives the re-auth flow in
                         // the agent loop; pass it through untouched.
@@ -452,10 +456,15 @@ void RouterProvider::stream_response(
                             set_last_rate_limit_info(tp->get_last_rate_limit_info());
 
                             if (router_engine_) {
-                                const auto elapsed =
-                                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - started_at);
-                                router_engine_->record_latency(dec, static_cast<int>(elapsed.count()));
+                                using std::chrono::duration_cast;
+                                using std::chrono::milliseconds;
+                                const auto now = std::chrono::steady_clock::now();
+                                router_engine_->record_response(dec, core::llm::routing::ResponseTiming{
+                                    .first_output = duration_cast<milliseconds>(
+                                        first_output_at.value_or(now) - started_at),
+                                    .total = duration_cast<milliseconds>(now - started_at),
+                                    .output_tokens = usage.completion_tokens,
+                                });
                             }
 
                             std::lock_guard lock(state_mutex_);

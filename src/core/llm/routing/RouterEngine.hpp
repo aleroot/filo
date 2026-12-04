@@ -2,6 +2,7 @@
 
 #include "AutoClassifier.hpp"
 #include "PolicyConfig.hpp"
+#include "ResponseSpeed.hpp"
 #include "../ProviderDescriptor.hpp"
 
 #include <atomic>
@@ -20,7 +21,7 @@ namespace core::llm::routing {
 //
 //  - Zero network round-trips:  all routing decisions are in-process.
 //  - Read concurrency:          route() acquires a shared lock so many agent
-//    threads can make decisions concurrently.  Only record_latency() and
+//    threads can make decisions concurrently.  Only record_response() and
 //    set_active_policy() take an exclusive write lock.
 //  - O(1) rule iteration:       rules are pre-sorted by priority in the
 //    constructor so select_matching_rule never allocates or sorts at runtime.
@@ -56,14 +57,9 @@ public:
     // that specific candidate before moving on.
     [[nodiscard]] std::vector<RouteDecision> route_chain(const RouteContext& context);
 
-    void record_latency(const RouteDecision& decision, int latency_ms);
+    void record_response(const RouteDecision& decision, const ResponseTiming& timing);
 
 private:
-    struct LatencyStat {
-        double ema_ms = 0.0;
-        std::uint64_t samples = 0;
-    };
-
     [[nodiscard]] const PolicyDefinition* get_active_policy_shared() const;
     [[nodiscard]] const RouteRule* select_matching_rule(const PolicyDefinition& policy,
                                                         std::string_view prompt_lower,
@@ -95,14 +91,14 @@ private:
     [[nodiscard]] double candidate_quality_score(std::string_view model_name) const;
 
     // shared_mutex: route() = shared lock (many concurrent readers OK)
-    //               record_latency() / set_active_policy() = exclusive lock
+    //               record_response() / set_active_policy() = exclusive lock
     mutable std::shared_mutex rwmutex_;
 
     AutoClassifier auto_classifier_;                // stateless — no lock required; init before config_ move
     RouterConfig config_;                            // rules pre-sorted by priority in ctor
     core::llm::ProviderDescriptorSet providers_;
     std::string active_policy_;
-    std::unordered_map<std::string, LatencyStat> latency_stats_;
+    std::unordered_map<std::string, ResponseSpeed> response_speeds_;
 
     // Atomic so it can be incremented under a shared lock without UB.
     std::atomic<std::uint64_t> routing_counter_{0};
