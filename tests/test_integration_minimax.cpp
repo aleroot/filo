@@ -6,6 +6,7 @@
 #include "core/llm/ModelCatalogDiscovery.hpp"
 #include "core/llm/protocols/MiniMaxProtocol.hpp"
 #include "core/llm/protocols/ClaudeProtocol.hpp"
+#include "core/llm/transport/ConnectionReuse.hpp"
 #include "core/auth/ApiKeyCredentialSource.hpp"
 #include "core/tools/WebBackendAdapters.hpp"
 #include "core/tools/Tool.hpp"
@@ -212,22 +213,87 @@ TEST_CASE("MiniMax native counting caps generation using the actual input footpr
     }
     std::atomic<int> counts{0};
     std::string count_body, generation_body;
+    int count_port = 0, generation_port = 0;
     fixture.server.Post("/anthropic/v1/messages/count_tokens", [&](const auto& req, auto& response) {
-        ++counts; count_body = req.body;
+        ++counts; count_body = req.body; count_port = req.remote_port;
         response.set_content("{\"input_tokens\":" + std::to_string(input_tokens) + "}", "application/json");
     });
     fixture.server.Post("/anthropic/v1/messages", [&](const auto& req, auto& response) {
-        generation_body = req.body;
+        generation_body = req.body; generation_port = req.remote_port;
         response.set_content(end_turn(), "text/event-stream");
     });
     ChatRequest req;
     req.messages = {{.role = "user", .content = std::string(history_bytes, 'a')}};
     req.max_tokens = requested_max;
+    Tool read; read.function.name = "read";
+    req.tools = {read};
     fixture.provider()->stream_response(req, [&](const auto& chunk) { CHECK_FALSE(chunk.is_error); });
     CHECK(counts == 1);
     CHECK_THAT(count_body, !ContainsSubstring("max_tokens"));
     CHECK_THAT(count_body, !ContainsSubstring("output_config"));
+    // The count endpoint takes input fields only; generation streams tool input.
+    CHECK_THAT(count_body, ContainsSubstring(R"("name":"read")"));
+    CHECK_THAT(count_body, !ContainsSubstring("eager_input_streaming"));
+    CHECK_THAT(generation_body, ContainsSubstring(R"("eager_input_streaming":true)"));
     CHECK(generation_body.find(expected_max) != std::string::npos);
+    // The count's connection carries the generation too.
+    CHECK(count_port != 0);
+    CHECK(generation_port == count_port);
+}
+
+TEST_CASE("MiniMax requests of one session reuse their connection", "[integration][minimax][http]") {
+    // Earlier origins (other providers, other test servers) must not use up
+    // the room a new origin needs to keep its connections.
+    for (int origin = 0; origin < 64; ++origin) {
+        transport::ConnectionLease lease("http://origin-" + std::to_string(origin) + ".invalid/v1");
+    }
+    MiniMaxServer fixture;
+    std::vector<int> ports;
+    fixture.server.Post("/anthropic/v1/messages", [&](const auto& req, auto& response) {
+        ports.push_back(req.remote_port);
+        response.set_content(end_turn(), "text/event-stream");
+    });
+    auto provider = fixture.provider(); REQUIRE(provider);
+    ChatRequest req; req.messages = {{.role = "user", .content = "Hello"}};
+    for (int turn = 0; turn < 3; ++turn) {
+        provider->stream_response(req, [&](const auto& chunk) { CHECK_FALSE(chunk.is_error); });
+    }
+    REQUIRE(ports.size() == 3);
+    CHECK(ports[1] == ports[0]);
+    CHECK(ports[2] == ports[0]);
+}
+
+namespace {
+struct RecordingUsage final : IMiniMaxUsageSource {
+    std::atomic<int> reads{0};
+    std::optional<RateLimitInfo> read(std::string_view, const cpr::Header&, std::string_view) override {
+        ++reads;
+        RateLimitInfo info; info.requests_remaining = 42;
+        return info;
+    }
+};
+}
+
+TEST_CASE("MiniMax M Plan reads its quota while the model generates", "[integration][minimax][usage]") {
+    MiniMaxServer fixture;
+    auto usage = std::make_shared<RecordingUsage>();
+    std::atomic<bool> overlapped{false};
+    fixture.server.Post("/anthropic/v1/messages", [&](const auto&, auto& response) {
+        // Before the change the reading followed the response, so it never
+        // arrived while the reply was still being produced.
+        for (int i = 0; i < 400 && usage->reads == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        overlapped = usage->reads > 0;
+        response.set_content(end_turn(), "text/event-stream");
+    });
+    auto provider = std::make_shared<HttpLLMProvider>(
+        fixture.url(), core::auth::ApiKeyCredentialSource::as_custom_header("sk-cp-fixture", "x-api-key"),
+        "MiniMax-M4", std::make_unique<MiniMaxProtocol>(true, std::string{}, usage),
+        core::config::ApiType::Anthropic, "minimax-m-plan");
+    ChatRequest req; req.messages = {{.role = "user", .content = "Hello"}};
+    provider->stream_response(req, [&](const auto& chunk) { CHECK_FALSE(chunk.is_error); });
+    CHECK(overlapped.load());
+    CHECK(usage->reads == 1);
+    CHECK(provider->get_last_rate_limit_info().requests_remaining == 42);
 }
 
 TEST_CASE("MiniMax failed native counting keeps conservative context admission", "[integration][minimax][budget]") {

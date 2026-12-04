@@ -255,7 +255,9 @@ std::string AnthropicSerializer::serialize(
             payload += core::utils::escape_json_string(def.name);
             payload += R"(","description":")";
             payload += core::utils::escape_json_string(def.description);
-            payload += R"(","input_schema":)";
+            payload += options.eager_tool_input
+                ? R"(","eager_input_streaming":true,"input_schema":)"
+                : R"(","input_schema":)";
             const std::string canonical_schema =
                 core::tools::schema::canonical_input_schema(def);
             const auto strict_schema = strict_dialect.has_value()

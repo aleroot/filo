@@ -342,6 +342,12 @@ TEST_CASE("MiniMax marks MiniMax Code's prompt-cache breakpoints", "[minimax][ca
     CHECK(marked(doc["system"].at(0)));
     CHECK_FALSE(marked(doc["tools"].at(0)));
     CHECK(marked(doc["tools"].at(1)));
+    // As in MiniMax Code, tool arguments stream as they are generated.
+    for (const auto tool : doc["tools"].get_array()) {
+        bool eager = false;
+        CHECK(tool["eager_input_streaming"].get(eager) == simdjson::SUCCESS);
+        CHECK(eager);
+    }
     CHECK_FALSE(marked(doc["messages"].at(0)));
     CHECK_FALSE(marked(doc["messages"].at(2)["content"].at(0)));
     CHECK(marked(doc["messages"].at(2)["content"].at(1)));

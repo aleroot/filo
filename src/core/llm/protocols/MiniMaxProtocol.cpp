@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <charconv>
+#include <future>
 #include <limits>
 
 namespace core::llm::protocols {
@@ -174,7 +175,8 @@ void MiniMaxProtocol::prepare_context(ChatRequest& req, std::string_view base_ur
     std::size_t counted = 0;
     if (providers::MiniMaxRequestBudget::estimate_request(req) >= static_cast<std::size_t>(context_window / 3)) {
         try {
-            const auto payload = serialize(req);
+            // Request-only tool flags are refused by the count endpoint.
+            const auto payload = serialize_payload(req, /*eager_tool_input=*/false);
             simdjson::dom::parser parser;
             simdjson::padded_string padded(payload);
             simdjson::dom::object document;
@@ -220,7 +222,14 @@ void MiniMaxProtocol::prepare_context(ChatRequest& req, std::string_view base_ur
 }
 
 std::string MiniMaxProtocol::serialize(const ChatRequest& req) const {
+    return serialize_payload(req, /*eager_tool_input=*/true);
+}
+
+std::string MiniMaxProtocol::serialize_payload(const ChatRequest& req, bool eager_tool_input) const {
     AnthropicSerializationOptions options;
+    // MiniMax Code streams tool arguments as generated (pi-ai
+    // `supportsEagerToolInputStreaming`, on for MiniMax).
+    options.eager_tool_input = eager_tool_input;
     options.image_urls = true;
     options.videos = true;
     options.max_inline_video_bytes = kMiniMaxVideoMaxBytes;
@@ -277,9 +286,20 @@ cpr::Header MiniMaxProtocol::build_headers(const core::auth::AuthInfo& auth) con
 }
 
 void MiniMaxProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& request,
-                                      std::string_view) {
+                                      std::string_view base_url) {
     if (!request.session_id.empty()) {
         headers[std::string(core::auth::minimax_code::kSessionIdHeader)] = request.session_id;
+    }
+    // The quota reading is shown after the reply, and an expired one costs a
+    // 0.6-1 s round trip. Taken while the model generates, it no longer
+    // delays the turn's tool calls.
+    if (subscription_ && usage_ && !quota_prefetch_.valid()) {
+        try {
+            quota_prefetch_ = std::async(std::launch::async,
+                [usage = usage_, base = std::string(base_url), headers, model = quota_model_] {
+                    return usage->read(base, headers, model);
+                });
+        } catch (...) { /* enrich_rate_limit reads it instead. */ }
     }
 }
 
@@ -353,7 +373,8 @@ void MiniMaxProtocol::on_response(const HttpResponse& response) {
 void MiniMaxProtocol::enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                                       const HttpResponse&) {
     if (subscription_ && usage_) {
-        try { if (auto snapshot = usage_->read(base_url, headers, quota_model_)) {
+        try { if (auto snapshot = quota_prefetch_.valid() ? quota_prefetch_.get()
+                                                          : usage_->read(base_url, headers, quota_model_)) {
             snapshot->is_rate_limited |= rate_limit_.is_rate_limited;
             snapshot->retry_after = rate_limit_.retry_after;
             rate_limit_ = std::move(*snapshot);

@@ -123,6 +123,9 @@ struct AnthropicSerializationOptions {
     bool videos = false;
     /// Inline video ceiling used when `videos` is set. 0 keeps the shared cap.
     std::uintmax_t max_inline_video_bytes = 0;
+    /// Marks every client tool `eager_input_streaming`, so its arguments are
+    /// streamed as generated rather than buffered and validated first.
+    bool eager_tool_input = false;
     std::optional<core::tools::schema::StrictDialect> tool_schema_dialect;
     std::function<bool(std::string_view)> admit_strict_tool;
     bool omit_historical_thinking = false;

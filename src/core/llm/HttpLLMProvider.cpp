@@ -1247,7 +1247,11 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                 // emit a usage chunk.
                 self->set_last_usage(0, 0);
 
+                // Declared first: the session must release the connections
+                // before the lease hands them to the next request.
+                const auto connections = egress.connections(url);
                 cpr::Session session;
+                connections.attach(session);
                 session.SetUrl(cpr::Url{url});
                 session.SetHeader(headers);
                 if (protocol->stream_over_http1()) {

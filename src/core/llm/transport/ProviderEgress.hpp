@@ -3,6 +3,7 @@
 #include "../../net/EgressScope.hpp"
 #include "../../policy/ApprovalChannel.hpp"
 #include "../protocols/ProtocolRequest.hpp"
+#include "ConnectionReuse.hpp"
 
 #include <atomic>
 #include <optional>
@@ -41,6 +42,12 @@ public:
     /// @return Why it must not be performed, or nullopt when it may be.
     [[nodiscard]] std::optional<std::string> admit(cpr::Session& session) {
         return scope_.admit(session);
+    }
+
+    /// Open connections for a session to @p url, kept apart from those of
+    /// requests the policy does not bind. Declare it before the session.
+    [[nodiscard]] ConnectionLease connections(std::string_view url) const {
+        return ConnectionLease(url, scope_.enforcing() ? "policy" : "");
     }
 
     /**
