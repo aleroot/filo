@@ -629,6 +629,7 @@ bool parse_router_config(simdjson::dom::object router_obj,
                 error = std::format("router.enabled: {}", error);
                 return false;
             }
+            out.has_enabled_override = true;
         }
 
         simdjson::dom::element default_policy_el;
@@ -762,7 +763,10 @@ bool parse_router_config(simdjson::dom::object router_obj,
 }
 
 void merge_router_config(RouterConfig& base, const RouterConfig& overlay) {
-    base.enabled = overlay.enabled;
+    if (overlay.has_enabled_override) {
+        base.enabled = overlay.enabled;
+        base.has_enabled_override = true;
+    }
 
     if (!overlay.default_policy.empty()) {
         base.default_policy = overlay.default_policy;

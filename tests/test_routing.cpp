@@ -198,6 +198,7 @@ TEST_CASE("merge_router_config overlays policies and toggles enabled", "[routing
 
     RouterConfig overlay;
     overlay.enabled = true;
+    overlay.has_enabled_override = true;
     overlay.default_policy = "new-policy";
     PolicyDefinition new_pol;
     new_pol.name = "new-policy";
@@ -209,6 +210,32 @@ TEST_CASE("merge_router_config overlays policies and toggles enabled", "[routing
     REQUIRE(base.default_policy == "new-policy");
     REQUIRE(base.policies.contains("base-policy")); // original kept
     REQUIRE(base.policies.contains("new-policy"));  // new one added
+}
+
+TEST_CASE("A router layer that does not mention enabled keeps the base setting", "[routing][config]") {
+    using namespace core::llm::routing;
+
+    // How ConfigManager reads a user layer: parsed on an empty config, then
+    // merged onto the built-in one.
+    const auto layer = [](const std::string& json) {
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc = parser.parse(json);
+        simdjson::dom::object router_obj;
+        REQUIRE(doc.get(router_obj) == simdjson::SUCCESS);
+        RouterConfig overlay;
+        std::string error;
+        REQUIRE(parse_router_config(router_obj, overlay, error, RouterConfig{}));
+        return overlay;
+    };
+    const std::string policy = R"("policies": { "mine": { "defaults": [{ "provider": "x" }] } })";
+
+    RouterConfig base = make_default_router_config();
+    merge_router_config(base, layer("{ \"default_policy\": \"mine\", " + policy + " }"));
+    CHECK(base.enabled);
+    CHECK(base.default_policy == "mine");
+
+    merge_router_config(base, layer("{ \"enabled\": false }"));
+    CHECK_FALSE(base.enabled);
 }
 
 TEST_CASE("merge_router_config overlays auto classifier only when explicitly configured", "[routing][config]") {

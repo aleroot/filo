@@ -103,6 +103,9 @@ struct RouterFailover {
 
 struct RouterConfig {
     bool enabled = false;
+    // True when this config instance explicitly set `enabled`, so an overlay
+    // that only adds policies keeps the base's setting.
+    bool has_enabled_override = false;
     std::string default_policy;
     std::unordered_map<std::string, PolicyDefinition> policies;
     std::optional<RouterGuardrails> guardrails;
