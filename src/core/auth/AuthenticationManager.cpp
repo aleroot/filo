@@ -396,7 +396,7 @@ AuthenticationManager AuthenticationManager::create_with_defaults(std::string co
             "This key uses subscription quota and available credit packs.",
         .profiles = {ApiKeyLoginProfile{
             .provider_name = "minimax-m-plan",
-            .default_model = "MiniMax-M3.1-Flash",
+            .default_model = "MiniMax-M4",
             .key_prompt = "Subscription Key:",
             .rejected_key_prefixes = {"sk-api-"},
             .invalid_key_message = "Use the M Plan Subscription Key; this is a pay-as-you-go key.",

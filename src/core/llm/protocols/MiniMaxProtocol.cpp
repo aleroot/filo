@@ -133,11 +133,10 @@ MiniMaxProtocol::MiniMaxProtocol(bool subscription, std::string default_effort,
     : AnthropicProtocol(kMiniMaxOutputLimit, nullptr), context_window_(context_window), subscription_(subscription),
       default_effort_(std::move(default_effort)),
       usage_(usage ? std::move(usage) : make_minimax_usage_source()) {
-    // 0 keeps each model's working default. The only explicit choices are the
-    // two windows MiniMax Code offers.
-    if (context_window_ != 0 && context_window_ != kMiniMaxContextWindow
-        && context_window_ != kMiniMaxConservativeContextWindow) {
-        throw std::invalid_argument("MiniMax context_window must be 512000 or 1000000.");
+    // 0 keeps each model's working default. The explicit choices are the
+    // windows MiniMax Code offers.
+    if (context_window_ != 0 && !is_minimax_context_window_choice(context_window_)) {
+        throw std::invalid_argument("MiniMax context_window must be 400000, 512000 or 1000000.");
     }
 }
 
@@ -150,6 +149,7 @@ void MiniMaxProtocol::prepare_request(ChatRequest& req) {
         throw std::invalid_argument("Select a supported MiniMax model for this provider.");
     }
     if (req.effort.empty()) req.effort = default_effort_;
+    quota_model_ = req.model;
     // JSON-object callers (reader, review) instruct and validate JSON
     // themselves, as with every other Messages endpoint. A schema is a
     // guarantee MiniMax does not document, so it is refused rather than faked.
@@ -230,14 +230,18 @@ std::string MiniMaxProtocol::serialize(const ChatRequest& req) const {
         if (info->wire.thinking_always_on) {
             const auto configured = core::utils::str::to_lower_ascii_copy(
                 core::utils::str::trim_ascii_copy(request.effort.empty() ? default_effort_ : request.effort));
-            // No selection leaves the effort to the server, as MiniMax Code
-            // does by default (`defaultEffort: 'default'` sends no
-            // output_config). A short output budget still caps it.
-            const bool server_default = configured.empty() || configured == "auto" || configured == "default";
+            // No selection uses the catalog default as MiniMax Code does: M4
+            // sends its `default_effort` (max) explicitly, while Flash's
+            // `default` sends no output_config and leaves it to the server.
+            // A short output budget still caps either.
+            const bool unselected = configured.empty() || configured == "auto" || configured == "default";
+            const auto& catalog_default = info->reasoning.catalog_default_effort;
+            const bool server_default = unselected && !catalog_default;
             const auto effective = server_default
                 ? std::string(request.max_tokens ? minimax_effort_ceiling(*request.max_tokens) : std::string_view{})
                 : budgeted_effort(info->reasoning.supported_efforts,
-                                  resolve_reasoning_effort(configured, info->reasoning.effort).effective,
+                                  unselected ? *catalog_default
+                                             : resolve_reasoning_effort(configured, info->reasoning.effort).effective,
                                   request.max_tokens);
             payload += R"(,"thinking":{"type":"adaptive"})";
             if (!effective.empty()) {
@@ -349,7 +353,7 @@ void MiniMaxProtocol::on_response(const HttpResponse& response) {
 void MiniMaxProtocol::enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                                       const HttpResponse&) {
     if (subscription_ && usage_) {
-        try { if (auto snapshot = usage_->read(base_url, headers)) {
+        try { if (auto snapshot = usage_->read(base_url, headers, quota_model_)) {
             snapshot->is_rate_limited |= rate_limit_.is_rate_limited;
             snapshot->retry_after = rate_limit_.retry_after;
             rate_limit_ = std::move(*snapshot);

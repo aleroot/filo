@@ -1285,7 +1285,10 @@ TEST_CASE("MiniMax auth directly configures the selected billing relationship",
             ? R"("default_provider":"minimax")" : R"("default_provider":"minimax-m-plan")"));
         CHECK_THAT(overlay, Catch::Matchers::ContainsSubstring(api
             ? R"("api_key":"sk-api-fixture")" : R"("api_key":"sk-cp-fixture")"));
-        CHECK_THAT(overlay, Catch::Matchers::ContainsSubstring(R"("model":"MiniMax-M3.1-Flash")"));
+        // M Plan starts on the flagship (MiniMax Code's delivered default);
+        // pay-as-you-go keys start on Flash, as mmx-cli configures them.
+        CHECK_THAT(overlay, Catch::Matchers::ContainsSubstring(api
+            ? R"("model":"MiniMax-M3.1-Flash")" : R"("model":"MiniMax-M4")"));
     }
 }
 

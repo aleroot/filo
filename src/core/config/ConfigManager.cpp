@@ -457,7 +457,7 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
         };
     }
     if (normalized == "minimax" || normalized == "minimax-m-plan") {
-        return LoginProfileMapping{.provider_name = "minimax-m-plan", .auth_type = "", .default_model = "MiniMax-M3.1-Flash"};
+        return LoginProfileMapping{.provider_name = "minimax-m-plan", .auth_type = "", .default_model = "MiniMax-M4"};
     }
     if (normalized == "minimax-api") {
         return LoginProfileMapping{.provider_name = "minimax", .auth_type = "", .default_model = "MiniMax-M3.1-Flash"};
@@ -723,7 +723,7 @@ AppConfig make_default_config() {
     add_provider("zai",            "glm-5.1");
     add_provider("zai-coding",     "glm-5.3");
     add_provider("minimax", "MiniMax-M3.1-Flash");
-    add_provider("minimax-m-plan", "MiniMax-M3.1-Flash");
+    add_provider("minimax-m-plan", "MiniMax-M4");
     add_provider("mimo",                "mimo-v2.6-pro");
     add_provider("mimo-token-plan",     "mimo-v2.6-pro");
     add_provider("mimo-token-plan-sgp", "mimo-v2.6-pro");
@@ -786,7 +786,7 @@ std::string default_config_json() {
         "qwen-coding":    { "model": "qwen3-coder-plus", "reasoning_effort": "high" },
         "qwen-token-plan":{ "reasoning_effort": "high" },
         "minimax":        { "model": "MiniMax-M3.1-Flash" },
-        "minimax-m-plan": { "model": "MiniMax-M3.1-Flash" },
+        "minimax-m-plan": { "model": "MiniMax-M4" },
         "zai":            { "model": "glm-5.1" },
         "zai-coding":     { "model": "glm-5.3" },
         "mimo":                { "model": "mimo-v2.6-pro" },

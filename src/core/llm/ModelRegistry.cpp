@@ -1964,7 +1964,7 @@ void ModelRegistry::load_defaults() {
     register_all(build_grok_catalog());
     register_all(build_qwen_catalog());
     register_all(build_local_catalog());
-    for (const auto id : {"MiniMax-M3.1-Flash", "MiniMax-M3"}) {
+    for (const auto id : {"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"}) {
         if (auto model = minimax_model_info(id)) register_model(std::move(*model));
     }
 }

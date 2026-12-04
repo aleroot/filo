@@ -89,10 +89,13 @@ void append_window(RateLimitInfo& info, simdjson::dom::element node, const Windo
 }
 
 /// The windows of one quota entry, or nothing when it carries none.
-std::optional<RateLimitInfo> quota_from(simdjson::dom::element node) {
+std::optional<RateLimitInfo> quota_from(simdjson::dom::element node, bool weekly_only = false) {
     RateLimitInfo info;
     info.subscription.tier_label = "M Plan";
-    for (const auto& spec : kWindows) append_window(info, node, spec);
+    for (const auto& spec : kWindows) {
+        if (weekly_only && spec.prefix == "current_interval") continue;
+        append_window(info, node, spec);
+    }
     if (info.usage_windows.empty()) return std::nullopt;
     // A boost enlarges the weekly allowance; remaining percentages stay
     // relative to it, so it is reported rather than folded into usage.
@@ -102,13 +105,13 @@ std::optional<RateLimitInfo> quota_from(simdjson::dom::element node) {
     return info;
 }
 
-/// Preference among `model_remains` entries for the text-model quota, lower
+/// Preference among `model_remains` entries for one model's text quota, lower
 /// first; nothing for entries that meter something else (image, speech, video,
 /// music). The server has labelled the text bucket `general`, `MiniMax-M*` and
-/// a concrete `MiniMax-M<n>` id, so the flagship model's own entry wins, then
-/// the shared buckets, then any other text-model entry.
-std::optional<int> text_quota_rank(std::string_view name) {
-    if (canonical_minimax_model(name) == kMiniMaxDefaultModel) return 0;
+/// a concrete `MiniMax-M<n>` id, so the model's own entry wins, then the
+/// shared buckets, then any other text-model entry.
+std::optional<int> text_quota_rank(std::string_view name, std::string_view model) {
+    if (canonical_minimax_model(name) == canonical_minimax_model(model)) return 0;
     if (name == "general") return 1;
     if (name == "MiniMax-M*") return 2;
     constexpr std::string_view kTextFamily = "MiniMax-M";
@@ -119,7 +122,7 @@ std::optional<int> text_quota_rank(std::string_view name) {
     return std::nullopt;
 }
 
-std::optional<RateLimitInfo> fetch_quota(std::string_view key) {
+std::optional<RateLimitInfo> fetch_quota(std::string_view key, std::string_view model) {
     std::string body;
     cpr::Header headers{{"Authorization", "Bearer " + std::string(key)}};
     core::auth::minimax_cli::apply_identity_headers(headers);
@@ -134,7 +137,7 @@ std::optional<RateLimitInfo> fetch_quota(std::string_view key) {
     if (response.status_code != 200 || response.error.code != cpr::ErrorCode::OK) {
         return std::nullopt;
     }
-    return parse_minimax_quota(body);
+    return parse_minimax_quota(body, model);
 }
 
 class MiniMaxUsageClient final : public IMiniMaxUsageSource {
@@ -144,17 +147,22 @@ class MiniMaxUsageClient final : public IMiniMaxUsageSource {
 public:
     explicit MiniMaxUsageClient(MiniMaxQuotaFetcher fetcher) : fetcher_(std::move(fetcher)) {}
 
-    std::optional<RateLimitInfo> read(std::string_view base_url, const cpr::Header& headers) override {
+    std::optional<RateLimitInfo> read(std::string_view base_url, const cpr::Header& headers,
+                                      std::string_view model) override {
         // A custom proxy must never cause its credential to be forwarded to MiniMax.
         if (!is_official_minimax_base_url(base_url)) return std::nullopt;
         auto key = transport::find_header(headers, "x-api-key");
         if (!key || key->empty()) return std::nullopt;
-        return cache_.get(core::utils::crypto::sha256_hex(*key), [&] { return fetcher_(*key); });
+        const auto view = canonical_minimax_model(model.empty() ? kMiniMaxDefaultModel : model);
+        return cache_.get(core::utils::crypto::sha256_hex(*key) + "|" + view,
+                          [&] { return fetcher_(*key, view); });
     }
 };
 } // namespace
 
-std::optional<RateLimitInfo> parse_minimax_quota(std::string_view body) {
+std::optional<RateLimitInfo> parse_minimax_quota(std::string_view body, std::string_view model) {
+    if (model.empty()) model = kMiniMaxDefaultModel;
+    const bool weekly_only = is_minimax_weekly_only_model(model);
     if (body.size() > kMaxQuotaBodyBytes) return std::nullopt;
     simdjson::dom::parser parser;
     simdjson::padded_string padded(body);
@@ -167,18 +175,19 @@ std::optional<RateLimitInfo> parse_minimax_quota(std::string_view body) {
     simdjson::dom::array models;
     if (doc["model_remains"].get(models) == simdjson::SUCCESS) {
         std::vector<std::pair<int, simdjson::dom::element>> candidates;
-        for (const auto model : models) {
+        for (const auto entry : models) {
             std::string_view name;
-            if (model["model_name"].get(name) != simdjson::SUCCESS) continue;
-            if (const auto rank = text_quota_rank(name)) candidates.emplace_back(*rank, model);
+            if (entry["model_name"].get(name) != simdjson::SUCCESS) continue;
+            if (const auto rank = text_quota_rank(name, model)) candidates.emplace_back(*rank, entry);
         }
         std::ranges::stable_sort(candidates, {}, &std::pair<int, simdjson::dom::element>::first);
-        // An entry without a limited window (e.g. "not in plan") yields to the next.
-        for (const auto& candidate : candidates) {
-            if (auto info = quota_from(candidate.second)) return info;
+        // An entry without a limited window (e.g. "not in plan") yields to the
+        // next. The model's own entry is the server's word on its windows.
+        for (const auto& [rank, candidate] : candidates) {
+            if (auto info = quota_from(candidate, weekly_only && rank != 0)) return info;
         }
     }
-    return quota_from(doc);
+    return quota_from(doc, weekly_only);
 }
 
 std::shared_ptr<IMiniMaxUsageSource> make_minimax_usage_source(MiniMaxQuotaFetcher fetcher) {

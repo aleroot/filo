@@ -218,7 +218,7 @@ constexpr std::array<std::string_view, 7> kQwenTokenPlanTextModels{{
         source.category_label = plan ? "M Plan subscription." : "MiniMax API.";
         if (plan) {
             source.registry_model_filter = {ProviderCatalogModelRule::Include,
-                                            {"MiniMax-M3.1-Flash", "MiniMax-M3"}};
+                                            {"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"}};
             source.api_model_filter = source.registry_model_filter;
         }
         source.api_model_policy = ProviderCatalogApiModelPolicy::TextGeneration;

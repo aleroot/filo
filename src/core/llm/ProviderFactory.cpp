@@ -367,12 +367,15 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
         // continuation provenance, using the wire protocol's URL construction.
         base_url = protocols::AnthropicProtocol().build_url(base_url, {});
         base_url.resize(base_url.size() - std::string_view("/v1/messages").size());
+        const bool subscription = billing_kind == core::auth::BillingKind::Subscription;
         return std::make_shared<providers::MiniMaxProvider>(providers::MiniMaxProvider::Options{
             .base_url = base_url,
             .credentials = std::move(cred),
-            .model = config.model.empty() ? std::string(kMiniMaxDefaultModel) : config.model,
+            .model = config.model.empty()
+                ? std::string(subscription ? kMiniMaxPlanDefaultModel : kMiniMaxDefaultModel)
+                : config.model,
             .provider_name = std::string(name),
-            .subscription = billing_kind == core::auth::BillingKind::Subscription,
+            .subscription = subscription,
             .default_effort = config.reasoning_effort,
             .context_window = config.context_window,
         });

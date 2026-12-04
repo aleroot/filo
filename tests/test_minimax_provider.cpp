@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <catch2/catch_approx.hpp>
 #include <simdjson.h>
 #include <algorithm>
 #include <cstdlib>
@@ -64,8 +65,10 @@ void valid_json(std::string_view payload) {
 class UsageFixture final : public IMiniMaxUsageSource {
 public:
     int reads = 0;
-    std::optional<RateLimitInfo> read(std::string_view, const cpr::Header&) override {
+    std::string model;
+    std::optional<RateLimitInfo> read(std::string_view, const cpr::Header&, std::string_view requested) override {
         ++reads;
+        model = requested;
         RateLimitInfo info;
         info.usage_windows.push_back({"5h", 0.25F, 100});
         return info;
@@ -105,7 +108,9 @@ TEST_CASE("Provider factory selects vendor policy independently of Messages wire
     REQUIRE(plan); REQUIRE(api);
     CHECK_FALSE(plan->should_estimate_cost());
     CHECK(api->should_estimate_cost());
-    CHECK(plan->max_context_size() == kMiniMaxContextWindow);
+    // M Plan starts on M4 (400k working window); the API key on Flash (1M).
+    CHECK(plan->max_context_size() == kMiniMaxM4ContextWindow);
+    CHECK(api->max_context_size() == kMiniMaxContextWindow);
     CHECK(plan->reasoning_capabilities(kMiniMaxDefaultModel).supports(ReasoningCapability::Required));
     const auto fork = plan->fork_for_parallel_request();
     REQUIRE(fork);
@@ -175,6 +180,138 @@ TEST_CASE("MiniMax keeps required thinking and all supported effort levels", "[m
     }
     // M Plan serves both curated models; only their thinking policies differ.
     CHECK_NOTHROW(protocol.prepare_request(m3));
+}
+
+TEST_CASE("MiniMax M4 always thinks and sends max effort unless another is chosen", "[minimax][m4][reasoning]") {
+    // MiniMax Code's delivered catalog: forced_on, effort_options low..max,
+    // default_effort max. The docs ask for the default to be sent explicitly.
+    for (const bool subscription : {true, false}) {
+        CAPTURE(subscription);
+        MiniMaxProtocol protocol(subscription);
+        for (const auto effort : {"", "auto", "default"}) {
+            CAPTURE(effort);
+            auto req = request("minimax-m4"); req.effort = effort;
+            protocol.prepare_request(req);
+            CHECK(req.model == "MiniMax-M4");
+            const auto payload = protocol.serialize(req);
+            valid_json(payload);
+            CHECK_THAT(payload, ContainsSubstring(R"("thinking":{"type":"adaptive"})"));
+            CHECK_THAT(payload, ContainsSubstring(R"("output_config":{"effort":"max"})"));
+            for (const auto field : {"temperature", "budget_tokens", "disabled"}) CHECK_THAT(payload, !ContainsSubstring(field));
+        }
+        for (const auto effort : {"low", "medium", "high", "xhigh", "max"}) {
+            auto req = request("MiniMax-M4"); req.effort = effort;
+            protocol.prepare_request(req);
+            CHECK_THAT(protocol.serialize(req), ContainsSubstring("\"effort\":\"" + std::string(effort) + "\""));
+        }
+        // Disabling returns 400 ("requires adaptive thinking"): never send it.
+        for (const auto effort : {"off", "none"}) {
+            auto req = request("MiniMax-M4"); req.effort = effort;
+            protocol.prepare_request(req);
+            const auto payload = protocol.serialize(req);
+            CHECK_THAT(payload, ContainsSubstring(R"("thinking":{"type":"adaptive"})"));
+            CHECK_THAT(payload, ContainsSubstring(R"("effort":"low")"));
+        }
+    }
+    // A provider-level default still wins over the catalog default.
+    MiniMaxProtocol configured(true, "high");
+    auto req = request("MiniMax-M4");
+    configured.prepare_request(req);
+    CHECK_THAT(configured.serialize(req), ContainsSubstring(R"("effort":"high")"));
+    // Thinking counts toward max_tokens, so a short budget lowers the default.
+    MiniMaxProtocol plan(true);
+    auto small = request("MiniMax-M4"); small.max_tokens = 4096;
+    plan.prepare_request(small);
+    CHECK_THAT(plan.serialize(small), ContainsSubstring(R"("effort":"low")"));
+    const auto caps = plan.reasoning_capabilities("MiniMax-M4");
+    CHECK(caps.supports(ReasoningCapability::Required));
+    CHECK(caps.supports(ReasoningCapability::MaxEffort));
+    CHECK(caps.supports(ReasoningCapability::XHighEffort));
+    CHECK_FALSE(caps.supports(ReasoningCapability::Disable));
+}
+
+TEST_CASE("MiniMax M4 works at 400k and opts into 1M like MiniMax Code", "[minimax][m4][catalog]") {
+    const auto info = minimax_model_info("MiniMax-M4");
+    REQUIRE(info);
+    CHECK(info->context_window == kMiniMaxM4ContextWindow);
+    CHECK(info->max_context_window == kMiniMaxContextWindow);
+    CHECK(info->max_output_tokens == kMiniMaxOutputLimit);
+    CHECK(info->supports(ModelCapability::Vision));
+    CHECK(info->reasoning.catalog_default_effort == std::optional<std::string>("max"));
+    CHECK(is_minimax_plan_model("MiniMax-M4"));
+    CHECK(is_minimax_weekly_only_model("minimax-m4"));
+    CHECK_FALSE(is_minimax_weekly_only_model(kMiniMaxDefaultModel));
+    CHECK(minimax_working_context_window("MiniMax-M4") == 400000);
+    CHECK(minimax_working_context_window("MiniMax-M4", 1000000) == 1000000);
+    // MiniMax's 512K guidance for M4 in other tools stays selectable.
+    CHECK(minimax_working_context_window("MiniMax-M4", 512000) == 512000);
+    CHECK(minimax_working_context_window("MiniMax-M3", 400000) == 400000);
+    CHECK(minimax_working_context_window("MiniMax-M4", 300000) == 400000);
+    CHECK_NOTHROW(MiniMaxProtocol(true, {}, {}, 400000));
+    CHECK_THROWS(MiniMaxProtocol(true, {}, {}, 300000));
+    MiniMaxProtocol plan(true);
+    const auto result = plan.model_catalog("minimax-m-plan")->parse_models_response(
+        R"({"data":[{"id":"MiniMax-M4"},{"id":"MiniMax-M3.1-Flash"}]})");
+    REQUIRE(result.ok());
+    const auto m4 = std::ranges::find_if(result.models, [](const auto& model) {
+        return model.canonical_id == "MiniMax-M4";
+    });
+    REQUIRE(m4 != result.models.end());
+    CHECK(m4->context_window == kMiniMaxM4ContextWindow);
+    CHECK(m4->provider == "minimax-m-plan");
+    const auto wide = MiniMaxProtocol(true, {}, {}, kMiniMaxContextWindow).model_catalog("minimax-m-plan")
+        ->parse_models_response(R"({"data":[{"id":"MiniMax-M4"}]})");
+    REQUIRE(wide.models.size() == 1);
+    CHECK(wide.models.front().context_window == kMiniMaxContextWindow);
+    auto registry = ModelRegistry::instance().lookup("MiniMax-M4");
+    REQUIRE(registry);
+    CHECK(registry->provider == "minimax");
+}
+
+TEST_CASE("MiniMax pay-as-you-go cost estimates use the list prices and cache reads", "[minimax][accounting]") {
+    const TokenUsage cold{.prompt_tokens = 1'000'000, .completion_tokens = 1'000'000};
+    const TokenUsage warm{.prompt_tokens = 1'000'000, .completion_tokens = 0, .cached_prompt_tokens = 1'000'000};
+    CHECK(core::budget::estimate_usage_cost(cold, "MiniMax-M4") == Catch::Approx(3.90));
+    CHECK(core::budget::estimate_usage_cost(warm, "MiniMax-M4") == Catch::Approx(0.05));
+    CHECK(core::budget::estimate_usage_cost(cold, "MiniMax-M3.1-Flash") == Catch::Approx(0.75));
+    CHECK(core::budget::estimate_usage_cost(warm, "MiniMax-M3.1-Flash") == Catch::Approx(0.015));
+    CHECK(core::budget::context_window_for_model("MiniMax-M4") == kMiniMaxM4ContextWindow);
+}
+
+TEST_CASE("MiniMax M4 quota ignores the 5-hour window it does not consume", "[minimax][m4][quota]") {
+    // Go, Explore and Build meter M4 on the weekly window only.
+    constexpr std::string_view shared = R"({"model_remains":[{"model_name":"general","current_interval_remaining_percent":0,"current_interval_status":2,"current_weekly_remaining_percent":60}]})";
+    const auto m4 = parse_minimax_quota(shared, "MiniMax-M4");
+    REQUIRE(m4); REQUIRE(m4->usage_windows.size() == 1);
+    CHECK(m4->usage_windows.front().label == "7d");
+    CHECK_FALSE(m4->is_rate_limited);
+    const auto flash = parse_minimax_quota(shared, kMiniMaxDefaultModel);
+    REQUIRE(flash); CHECK(flash->usage_windows.size() == 2); CHECK(flash->is_rate_limited);
+    CHECK(parse_minimax_quota(shared)->is_rate_limited);
+    // The model's own entry is the server's word, ahead of the shared bucket.
+    const auto own = parse_minimax_quota(R"({"model_remains":[{"model_name":"general","current_weekly_remaining_percent":10},{"model_name":"MiniMax-M4","current_weekly_remaining_percent":80}]})", "MiniMax-M4");
+    REQUIRE(own); REQUIRE(own->usage_windows.size() == 1);
+    CHECK(own->usage_windows.front().utilization < 0.21F);
+    // A shared bucket with only a 5-hour window says nothing about M4.
+    CHECK_FALSE(parse_minimax_quota(R"({"model_remains":[{"model_name":"general","current_interval_remaining_percent":50}]})", "MiniMax-M4"));
+
+    // Reads are cached per account and model; the protocol asks for the model in flight.
+    std::vector<std::string> fetched;
+    const auto source = make_minimax_usage_source([&](std::string_view, std::string_view model) {
+        fetched.emplace_back(model);
+        return parse_minimax_quota(shared, model);
+    });
+    const cpr::Header key{{"x-api-key", "account"}};
+    REQUIRE(source->read(kMiniMaxBaseUrl, key, "minimax-m4"));
+    REQUIRE(source->read(kMiniMaxBaseUrl, key, "MiniMax-M4"));
+    REQUIRE(source->read(kMiniMaxBaseUrl, key, {}));
+    CHECK(fetched == std::vector<std::string>{"MiniMax-M4", std::string(kMiniMaxDefaultModel)});
+    auto usage = std::make_shared<UsageFixture>();
+    MiniMaxProtocol plan(true, {}, usage);
+    auto req = request("MiniMax-M4");
+    plan.prepare_request(req);
+    plan.enrich_rate_limit(kMiniMaxBaseUrl, key, {200, {}, key});
+    CHECK(usage->model == "MiniMax-M4");
 }
 
 TEST_CASE("MiniMax marks MiniMax Code's prompt-cache breakpoints", "[minimax][cache]") {
@@ -704,11 +841,11 @@ TEST_CASE("MiniMax plan endpoints accept the official base URL with trailing sla
     CHECK_FALSE(is_official_minimax_base_url("https://proxy.example/anthropic"));
     CHECK_FALSE(is_official_minimax_base_url(""));
     int reads = 0;
-    const auto source = make_minimax_usage_source([&](std::string_view) -> std::optional<RateLimitInfo> {
+    const auto source = make_minimax_usage_source([&](std::string_view, std::string_view) -> std::optional<RateLimitInfo> {
         ++reads;
         return RateLimitInfo{};
     });
-    CHECK(source->read("https://api.minimax.io/anthropic/", {{"x-api-key", "account"}}));
+    CHECK(source->read("https://api.minimax.io/anthropic/", {{"x-api-key", "account"}}, {}));
     CHECK(reads == 1);
 }
 
@@ -725,7 +862,7 @@ TEST_CASE("MiniMax usage enrichment is subscription-only and shared across clone
     CHECK(plan.last_rate_limit().usage_windows.empty());
     clone->reset_state();
     CHECK(clone->last_rate_limit().usage_windows.empty());
-    CHECK_FALSE(make_minimax_usage_source()->read("https://proxy.example/anthropic", {{"x-api-key", "fixture"}}));
+    CHECK_FALSE(make_minimax_usage_source()->read("https://proxy.example/anthropic", {{"x-api-key", "fixture"}}, {}));
 }
 
 TEST_CASE("MiniMax quota reads coalesce per account without blocking other accounts", "[minimax][quota][parallel]") {
@@ -733,7 +870,7 @@ TEST_CASE("MiniMax quota reads coalesce per account without blocking other accou
     auto entered_future = entered.get_future();
     auto released = release.get_future().share();
     std::atomic<int> reads_a{0}, reads_b{0};
-    const auto source = make_minimax_usage_source([&](std::string_view key) -> std::optional<RateLimitInfo> {
+    const auto source = make_minimax_usage_source([&](std::string_view key, std::string_view) -> std::optional<RateLimitInfo> {
         if (key == "account-a") {
             if (reads_a.fetch_add(1) == 0) entered.set_value();
             released.wait();
@@ -745,7 +882,7 @@ TEST_CASE("MiniMax quota reads coalesce per account without blocking other accou
         return info;
     });
     const auto read = [&](std::string_view account) {
-        return source->read(kMiniMaxBaseUrl, {{"x-api-key", std::string(account)}});
+        return source->read(kMiniMaxBaseUrl, {{"x-api-key", std::string(account)}}, {});
     };
     auto first = std::async(std::launch::async, [&] { return read("account-a"); });
     CHECK(entered_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
@@ -762,21 +899,21 @@ TEST_CASE("MiniMax quota reads coalesce per account without blocking other accou
     CHECK(read("account-a").has_value());
     CHECK(reads_a == 1);
     CHECK(reads_b == 1);
-    CHECK_FALSE(source->read("https://proxy.example/anthropic", {{"x-api-key", "account-c"}}));
+    CHECK_FALSE(source->read("https://proxy.example/anthropic", {{"x-api-key", "account-c"}}, {}));
     CHECK(reads_b == 1);
 }
 
 TEST_CASE("MiniMax quota failures stay unknown and are cached", "[minimax][quota]") {
     int reads = 0;
-    const auto source = make_minimax_usage_source([&](std::string_view) -> std::optional<RateLimitInfo> {
+    const auto source = make_minimax_usage_source([&](std::string_view, std::string_view) -> std::optional<RateLimitInfo> {
         ++reads;
         throw std::runtime_error("Quota unavailable");
     });
     for (int attempt = 0; attempt < 2; ++attempt) {
-        CHECK_FALSE(source->read(kMiniMaxBaseUrl, {{"x-api-key", "account"}}));
+        CHECK_FALSE(source->read(kMiniMaxBaseUrl, {{"x-api-key", "account"}}, {}));
     }
     CHECK(reads == 1);
-    CHECK_FALSE(source->read(kMiniMaxBaseUrl, {}));
+    CHECK_FALSE(source->read(kMiniMaxBaseUrl, {}, {}));
     CHECK(reads == 1);
 }
 

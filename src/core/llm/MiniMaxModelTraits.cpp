@@ -8,26 +8,32 @@ std::string canonical_minimax_model(std::string_view model) {
     const auto id = core::utils::str::to_lower_ascii_copy(core::utils::str::trim_ascii_copy(model));
     if (id == "minimax-m3.1-flash" || id == "minimax-m3.1-flash-preview") return std::string(kMiniMaxDefaultModel);
     if (id == "minimax-m3") return "MiniMax-M3";
+    if (id == "minimax-m4") return std::string(kMiniMaxM4Model);
     return std::string(model);
 }
 
-/// Both curated models are served on M Plan subscription keys (verified
-/// against the live endpoint). The retired M2.x names are deliberately not
-/// offered: the service reroutes them to M3.1-Flash server-side, so selecting
-/// one would misreport what actually runs.
+/// The curated models are served on M Plan subscription keys. The retired
+/// M2.x names are deliberately not offered: the service reroutes them to
+/// M3.1-Flash server-side, so selecting one would misreport what actually runs.
 bool is_minimax_plan_model(std::string_view model) {
     const auto id = canonical_minimax_model(model);
-    return id == kMiniMaxDefaultModel || id == "MiniMax-M3";
+    return id == kMiniMaxM4Model || id == kMiniMaxDefaultModel || id == "MiniMax-M3";
+}
+
+bool is_minimax_weekly_only_model(std::string_view model) {
+    return canonical_minimax_model(model) == kMiniMaxM4Model;
+}
+
+bool is_minimax_context_window_choice(int configured) noexcept {
+    return configured == kMiniMaxContextWindow || configured == kMiniMaxConservativeContextWindow
+        || configured == kMiniMaxM4ContextWindow;
 }
 
 int minimax_working_context_window(std::string_view model, int configured) noexcept {
+    if (is_minimax_context_window_choice(configured)) return std::min(configured, kMiniMaxContextWindow);
     const auto id = canonical_minimax_model(model);
-    const int model_default = id == "MiniMax-M3"
-        ? kMiniMaxConservativeContextWindow : kMiniMaxContextWindow;
-    if (configured != kMiniMaxContextWindow && configured != kMiniMaxConservativeContextWindow) {
-        return model_default;
-    }
-    return std::min(configured, kMiniMaxContextWindow);
+    if (id == kMiniMaxM4Model) return kMiniMaxM4ContextWindow;
+    return id == "MiniMax-M3" ? kMiniMaxConservativeContextWindow : kMiniMaxContextWindow;
 }
 
 std::string_view minimax_effort_ceiling(int max_tokens) noexcept {
@@ -39,8 +45,11 @@ std::string_view minimax_effort_ceiling(int max_tokens) noexcept {
 
 std::optional<ModelInfo> minimax_model_info(std::string_view model) {
     const auto id = canonical_minimax_model(model);
-    if (id != kMiniMaxDefaultModel && id != "MiniMax-M3") return std::nullopt;
+    const bool m4 = id == kMiniMaxM4Model;
     const bool flash = id == kMiniMaxDefaultModel;
+    if (!m4 && !flash && id != "MiniMax-M3") return std::nullopt;
+    // M4 and Flash always think and take an effort; M3 only toggles thinking.
+    const bool tunable = m4 || flash;
     ModelInfo info;
     info.canonical_id = id;
     info.display_name = id;
@@ -64,17 +73,31 @@ std::optional<ModelInfo> minimax_model_info(std::string_view model) {
     info.capabilities_complete = true;
     info.reasoning.complete = true;
     info.reasoning.adaptive_thinking = true;
-    info.reasoning.effort = flash
+    info.reasoning.effort = tunable
         ? ReasoningCapability::Effort | ReasoningCapability::MaxEffort
             | ReasoningCapability::XHighEffort | ReasoningCapability::Required
         : ReasoningCapabilities(ReasoningCapability::ToggleOnly) | ReasoningCapability::Disable;
-    // Flash leaves its effort to the server unless one is selected.
-    if (!flash) info.reasoning.catalog_default_effort = "on";
-    if (flash) info.reasoning.supported_efforts = {"low", "medium", "high", "xhigh", "max"};
-    info.wire.thinking_always_on = flash;
+    if (tunable) info.reasoning.supported_efforts = {"low", "medium", "high", "xhigh", "max"};
+    // MiniMax Code's catalog: M4 `default_effort: max` (sent explicitly),
+    // Flash `default` (left to the server), M3 starts with thinking on.
+    if (m4) info.reasoning.catalog_default_effort = "max";
+    else if (!flash) info.reasoning.catalog_default_effort = "on";
+    info.wire.thinking_always_on = tunable;
     info.wire.fixed_sampling = true;
     info.wire.forced_tool_choice_rejected = true;
     info.tier = flash ? ModelTier::Fast : ModelTier::Powerful;
+    // Pay-as-you-go list prices (USD per 1M tokens: input, output, cache
+    // read). Caching is automatic and has no write surcharge. M3 is legacy and
+    // doubles above 512k input tokens.
+    if (m4) {
+        info.pricing = {.input_per_mtok = 0.80, .output_per_mtok = 3.10, .cached_input_per_mtok = 0.05};
+    } else if (flash) {
+        info.pricing = {.input_per_mtok = 0.15, .output_per_mtok = 0.60, .cached_input_per_mtok = 0.015};
+    } else {
+        info.pricing = {.input_per_mtok = 0.30, .output_per_mtok = 1.20, .cached_input_per_mtok = 0.06};
+        info.pricing.long_context = ModelPricing::LongContext{
+            .threshold = kMiniMaxConservativeContextWindow, .input = 0.60, .output = 2.40, .cache_read = 0.12};
+    }
     return info;
 }
 } // namespace core::llm

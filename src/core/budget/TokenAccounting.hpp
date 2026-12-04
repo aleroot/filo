@@ -110,7 +110,7 @@ struct ModelRates {
 };
 
 /// Registry entry whose pricing is maintained as the authoritative rate card.
-/// Anthropic and MiMo cards carry cache rates the flat table cannot. A card
+/// Anthropic, MiMo and MiniMax cards carry cache rates the flat table cannot. A card
 /// with a long-context schedule does too: the table below is the short rate
 /// only, so a priced schedule wins (GPT-6.2 bills the whole request at the
 /// long rate once input passes 272k). An unpriced card does not, so a model
@@ -121,7 +121,7 @@ struct ModelRates {
         auto info = core::llm::ModelRegistry::instance().lookup(model);
         if (!info || info->pricing.input_per_mtok <= 0.0) return nullptr;
         if (info->provider == "anthropic" || info->provider == "mimo"
-            || info->pricing.long_context) {
+            || info->provider == "minimax" || info->pricing.long_context) {
             return info;
         }
     } catch (...) {}

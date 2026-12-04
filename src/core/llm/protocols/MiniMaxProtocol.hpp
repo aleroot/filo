@@ -68,6 +68,9 @@ private:
     std::string default_effort_;
     std::shared_ptr<IMiniMaxUsageSource> usage_;
     RateLimitInfo rate_limit_;
+    /// Model of the request in flight; M Plan quota windows depend on it.
+    /// Request input, not stream state, so reset_state() keeps it.
+    std::string quota_model_;
     /// Set once this stream's `message_start` arrives. A later `message_stop`
     /// with no `stop_reason` is a truncated reply, not a success.
     bool saw_message_start_ = false;

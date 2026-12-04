@@ -7,15 +7,24 @@
 #include <string_view>
 
 namespace core::llm {
+/// Pay-as-you-go default (mmx-cli defaults own API keys to Flash).
 inline constexpr std::string_view kMiniMaxDefaultModel = "MiniMax-M3.1-Flash";
-// Documented context ceiling for both curated models. Discovery keeps the
+/// The flagship. MiniMax Code's delivered `model_order` lists it first, so it
+/// is the M Plan default; on Go, Explore and Build it draws on the weekly
+/// quota only.
+inline constexpr std::string_view kMiniMaxM4Model = "MiniMax-M4";
+inline constexpr std::string_view kMiniMaxPlanDefaultModel = kMiniMaxM4Model;
+// Documented context ceiling for every curated model. Discovery keeps the
 // tighter of this and any API-reported `max_input_tokens`.
 inline constexpr int kMiniMaxContextWindow = 1000000;
-// Working window MiniMax Code uses unless the user opts into 1M
-// (`higher_usage`). For pay-as-you-go M3 this is also the price boundary:
+// Working window MiniMax Code uses for M3 and Flash unless the user opts into
+// 1M (`higher_usage`). For pay-as-you-go M3 this is also the price boundary:
 // input above 512k tokens is billed at twice the rate. Flash's list price is
 // flat, so its working default stays at the ceiling.
 inline constexpr int kMiniMaxConservativeContextWindow = 512000;
+// M4's working window in MiniMax Code's delivered catalog (`limit.context`,
+// with `context_window_options` [400000, 1000000]).
+inline constexpr int kMiniMaxM4ContextWindow = 400000;
 inline constexpr int kMiniMaxOutputLimit = 128000;
 // MiniMax Code's `max_request_body_bytes` for the Messages endpoint.
 inline constexpr std::size_t kMiniMaxRequestBodyLimit = 64 * 1024 * 1024;
@@ -23,8 +32,14 @@ inline constexpr std::size_t kMiniMaxRequestBodyLimit = 64 * 1024 * 1024;
 [[nodiscard]] std::string canonical_minimax_model(std::string_view model);
 [[nodiscard]] std::optional<ModelInfo> minimax_model_info(std::string_view model);
 [[nodiscard]] bool is_minimax_plan_model(std::string_view model);
+/// On Go, Explore and Build, M4 consumes only the weekly M Plan quota; the
+/// 5-hour window does not apply to it.
+[[nodiscard]] bool is_minimax_weekly_only_model(std::string_view model);
+/// Explicit provider `context_window` values: the working windows MiniMax
+/// Code offers (400000, 512000) and the 1M ceiling. 0 means model default.
+[[nodiscard]] bool is_minimax_context_window_choice(int configured) noexcept;
 /// Working context for admission and compaction. `configured` 0 keeps the
-/// model default (M3 at 512k, Flash at 1M). An explicit 512000 or 1000000
+/// model default (M4 at 400k, M3 at 512k, Flash at 1M). An explicit choice
 /// replaces that default and is still capped at the 1M ceiling.
 [[nodiscard]] int minimax_working_context_window(std::string_view model,
                                                  int configured = 0) noexcept;
