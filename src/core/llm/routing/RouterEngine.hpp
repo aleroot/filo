@@ -38,6 +38,10 @@ public:
     [[nodiscard]] std::string active_policy() const;
     [[nodiscard]] std::optional<RouterGuardrails> guardrails() const;
     [[nodiscard]] RouterFailover failover_config() const;
+    [[nodiscard]] std::optional<ModelClassifierConfig> model_classifier() const;
+    /// True when a request under the active policy may reach the smart
+    /// strategy, the only one that reads a tier.
+    [[nodiscard]] bool active_policy_uses_smart() const;
 
     [[nodiscard]] bool set_active_policy(std::string policy_name);
 

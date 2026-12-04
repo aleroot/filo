@@ -81,6 +81,21 @@ RouterFailover RouterEngine::failover_config() const {
     return config_.failover;
 }
 
+std::optional<ModelClassifierConfig> RouterEngine::model_classifier() const {
+    std::shared_lock lock(rwmutex_);
+    return config_.classifier;
+}
+
+bool RouterEngine::active_policy_uses_smart() const {
+    std::shared_lock lock(rwmutex_);
+    const PolicyDefinition* policy = get_active_policy_shared();
+    if (policy == nullptr) return false;
+    return policy->strategy == Strategy::Smart
+        || std::ranges::any_of(policy->rules, [](const RouteRule& rule) {
+               return rule.strategy == Strategy::Smart;
+           });
+}
+
 bool RouterEngine::set_active_policy(std::string policy_name) {
     std::unique_lock lock(rwmutex_);
     if (!config_.policies.contains(policy_name)) {
@@ -459,13 +474,24 @@ const RouteCandidate* RouterEngine::choose_smart(const std::vector<RouteCandidat
                                                   const RouteContext& context,
                                                   std::string& reason) {
     // ── Classify the request ──────────────────────────────────────────────────
-    // Only the prompt is judged. Conversation size, turn count and tool
-    // history describe the session, not the task: the size alone rated
+    // A classifier model's tier wins when the provider obtained one.
+    // Otherwise only the prompt is judged. Conversation size, turn count and
+    // tool history describe the session, not the task: the size alone rated
     // 98-100% of recorded agent requests Powerful, and against the work each
     // turn actually took, each of the three made the ranking worse.
-    const ClassificationInput input = AutoClassifier::extract_signals(context.prompt);
-
-    const ClassificationResult cr = auto_classifier_.classify(input);
+    struct TierChoice {
+        Tier tier;
+        std::string reason;
+    };
+    const TierChoice cr = [&] {
+        if (context.classified) {
+            return TierChoice{context.classified->tier,
+                              std::format("{}: {}", context.classified->by,
+                                          to_string(context.classified->tier))};
+        }
+        auto classified = auto_classifier_.classify(AutoClassifier::extract_signals(context.prompt));
+        return TierChoice{classified.tier, std::move(classified.reason)};
+    }();
 
     auto tier_pin_matches = [](const RouteCandidate& c, Tier target) {
         // An unpinned candidate (empty tier) accepts any tier.

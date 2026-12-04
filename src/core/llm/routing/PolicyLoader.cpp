@@ -347,6 +347,51 @@ void normalize_policy(PolicyDefinition& policy) {
     return true;
 }
 
+[[nodiscard]] bool parse_classifier_object(simdjson::dom::object classifier_obj,
+                                           ModelClassifierConfig& out,
+                                           std::string& error) {
+    constexpr std::int64_t kMaxTimeoutMs = 60'000;
+    constexpr std::int64_t kMaxTokens = 32'768;
+    for (const auto field : classifier_obj) {
+        if (field.key == "provider" || field.key == "model") {
+            std::string_view value;
+            if (field.value.get(value) != simdjson::SUCCESS) {
+                error = std::format("field '{}': expected string", field.key);
+                return false;
+            }
+            (field.key == "provider" ? out.provider : out.model) = std::string(value);
+        } else if (field.key == "timeout_ms") {
+            std::int64_t value = 0;
+            if (field.value.get(value) != simdjson::SUCCESS || value <= 0 || value > kMaxTimeoutMs) {
+                error = std::format("field 'timeout_ms': expected an integer from 1 to {}",
+                                    kMaxTimeoutMs);
+                return false;
+            }
+            out.timeout = std::chrono::milliseconds{value};
+        } else if (field.key == "max_tokens") {
+            std::int64_t value = 0;
+            if (field.value.get(value) != simdjson::SUCCESS || value <= 0 || value > kMaxTokens) {
+                error = std::format("field 'max_tokens': expected an integer from 1 to {}",
+                                    kMaxTokens);
+                return false;
+            }
+            out.max_tokens = static_cast<int>(value);
+        } else {
+            error = std::format("unknown field '{}'", field.key);
+            return false;
+        }
+    }
+    if (out.provider.empty()) {
+        error = "field 'provider' is required";
+        return false;
+    }
+    if (out.provider == "router") {
+        error = "field 'provider': the router cannot classify for itself";
+        return false;
+    }
+    return true;
+}
+
 [[nodiscard]] bool parse_failover_object(simdjson::dom::object failover_obj,
                                          RouterFailover& out,
                                          std::string& error) {
@@ -688,6 +733,22 @@ bool parse_router_config(simdjson::dom::object router_obj,
         }
     }
 
+    {
+        simdjson::dom::object classifier_obj;
+        const auto ec = router_obj["classifier"].get(classifier_obj);
+        if (ec == simdjson::SUCCESS) {
+            ModelClassifierConfig parsed_classifier;
+            if (!parse_classifier_object(classifier_obj, parsed_classifier, error)) {
+                error = std::format("router.classifier: {}", error);
+                return false;
+            }
+            out.classifier = std::move(parsed_classifier);
+        } else if (ec != simdjson::NO_SUCH_FIELD) {
+            error = "router.classifier must be an object";
+            return false;
+        }
+    }
+
     for (const auto section_name : {"guardrails", "spend_limits", "limits"}) {
         simdjson::dom::object guardrails_obj;
         const auto ec = router_obj[section_name].get(guardrails_obj);
@@ -773,6 +834,9 @@ void merge_router_config(RouterConfig& base, const RouterConfig& overlay) {
     }
     if (overlay.guardrails.has_value()) {
         base.guardrails = overlay.guardrails;
+    }
+    if (overlay.classifier.has_value()) {
+        base.classifier = overlay.classifier;
     }
     if (overlay.has_failover_overrides) {
         base.failover = overlay.failover;

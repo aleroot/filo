@@ -1,4 +1,5 @@
 #include "RouterProvider.hpp"
+#include "../routing/ModelTierClassifier.hpp"
 #include "../../budget/BudgetTracker.hpp"
 #include "../../logging/Logger.hpp"
 
@@ -18,6 +19,19 @@ namespace {
 [[nodiscard]] std::string extract_latest_user_prompt(const ChatRequest& request) {
     for (auto it = request.messages.rbegin(); it != request.messages.rend(); ++it) {
         if (it->role == "user" && !it->content.empty()) {
+            return it->content;
+        }
+    }
+    return {};
+}
+
+// The assistant reply the latest user prompt answers.
+[[nodiscard]] std::string_view previous_assistant_reply(const ChatRequest& request) {
+    bool past_prompt = false;
+    for (auto it = request.messages.rbegin(); it != request.messages.rend(); ++it) {
+        if (!past_prompt) {
+            past_prompt = it->role == "user" && !it->content.empty();
+        } else if (it->role == "assistant" && !it->content.empty()) {
             return it->content;
         }
     }
@@ -219,16 +233,23 @@ void RouterProvider::stream_response(
         return;
     }
 
+    const std::string conversation = !request.conversation_scope.empty()
+        ? request.conversation_scope
+        : request.session_id;
+    std::string prompt = extract_latest_user_prompt(request);
+    auto classified = classify_turn(request, conversation, prompt);
+    if (wait_aborted_.load(std::memory_order_acquire)) {
+        callback(StreamChunk::make_final()); // cancelled while classifying
+        return;
+    }
     const core::llm::routing::RouteContext route_context{
-        .prompt            = extract_latest_user_prompt(request),
+        .prompt            = std::move(prompt),
         .has_tool_messages = has_tool_history(request),
+        .classified        = std::move(classified),
     };
 
     const auto failover = router_engine_->failover_config();
     const auto wait_started_at = std::chrono::steady_clock::now();
-    const std::string conversation = !request.conversation_scope.empty()
-        ? request.conversation_scope
-        : request.session_id;
     const auto request_started_at = std::chrono::system_clock::now();
 
     // Outer loop: one iteration per routing attempt.  With the wait-for-reset
@@ -689,6 +710,60 @@ void RouterProvider::remember_route_unlocked(const std::string& conversation,
         });
     }
     cache_affinity_[conversation] = std::move(route);
+}
+
+std::optional<core::llm::routing::ClassifiedTier> RouterProvider::classify_turn(
+    const ChatRequest& request, const std::string& conversation, std::string_view prompt) {
+    const auto config = router_engine_->model_classifier();
+    if (!config || prompt.empty() || !router_engine_->active_policy_uses_smart()) {
+        return std::nullopt;
+    }
+    if (!request.transport_turn_id.empty() && !conversation.empty()) {
+        std::lock_guard lock(state_mutex_);
+        const auto it = cache_affinity_.find(conversation);
+        if (it != cache_affinity_.end() && it->second.turn == request.transport_turn_id) {
+            return std::nullopt;
+        }
+    }
+
+    std::shared_ptr<LLMProvider> classifier;
+    try {
+        classifier = provider_manager_.get_provider(config->provider);
+    } catch (const std::exception& e) {
+        core::logging::warn("Router classifier unavailable: {}", e.what());
+        return std::nullopt;
+    }
+    // Its own instance, so giving up can cancel it without stopping anyone else.
+    bool owns_classifier = false;
+    if (auto isolated = classifier->fork_for_parallel_request()) {
+        classifier = std::move(isolated);
+        owns_classifier = true;
+    }
+
+    auto classification = core::llm::routing::tier_classification_request(
+        prompt, previous_assistant_reply(request));
+    classification.model = config->model;
+    if (classification.model.empty()) {
+        if (const auto it = provider_default_models_.find(config->provider);
+            it != provider_default_models_.end()) {
+            classification.model = it->second;
+        }
+    }
+    classification.session_id = request.session_id;
+    classification.max_tokens = config->max_tokens;
+    std::string by = classification.model.empty()
+        ? config->provider
+        : std::format("{}/{}", config->provider, classification.model);
+
+    const auto tier = core::llm::routing::classify_tier_with_model(
+        std::move(classifier), owns_classifier, std::move(classification), config->timeout,
+        wait_aborted_);
+
+    if (!tier) {
+        core::logging::warn("Router classifier {} gave no tier; using the keyword classifier", by);
+        return std::nullopt;
+    }
+    return core::llm::routing::ClassifiedTier{.tier = *tier, .by = std::move(by)};
 }
 
 int RouterProvider::max_context_size_for(std::string_view) const noexcept {

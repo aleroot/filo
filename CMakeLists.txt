@@ -388,6 +388,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/routing/RouterEngine.cpp
     src/core/llm/routing/CacheAffinity.cpp
     src/core/llm/routing/ResponseSpeed.cpp
+    src/core/llm/routing/ModelTierClassifier.cpp
     src/core/llm/CodexRateCard.cpp
     src/core/llm/PlanCreditPricing.cpp
     src/core/llm/routing/AutoClassifier.cpp

@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include "core/llm/routing/ModelTierClassifier.hpp"
 #include "core/llm/routing/PolicyLoader.hpp"
 #include "core/llm/routing/ResponseSpeed.hpp"
 #include "core/llm/routing/RouterEngine.hpp"
@@ -1211,4 +1212,125 @@ TEST_CASE("merge_router_config preserves failover when overlay omits it", "[rout
     merge_router_config(base2, overlay2);
     CHECK(base2.failover.wait_on_exhaustion);
     CHECK(base2.failover.max_wait_seconds == 600);
+}
+
+// ─── Classifier model ─────────────────────────────────────────────────────────
+
+namespace {
+
+/// The error parse_router_config reports for @p classifier_json, or empty.
+std::string classifier_config_error(const std::string& classifier_json) {
+    const std::string json = R"({ "enabled": true, "default_policy": "p",
+        "policies": { "p": { "defaults": [{ "provider": "x" }] } },
+        "classifier": )" + classifier_json + "}";
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc = parser.parse(json);
+    simdjson::dom::object router_obj;
+    REQUIRE(doc.get(router_obj) == simdjson::SUCCESS);
+    core::llm::routing::RouterConfig config;
+    std::string error;
+    if (core::llm::routing::parse_router_config(router_obj, config, error)) return {};
+    return error;
+}
+
+} // namespace
+
+TEST_CASE("Router policy loader reads the classifier model", "[routing][config][classifier]") {
+    const auto config = parse_router_from_json(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "defaults": [{ "provider": "x" }] } },
+        "classifier": { "provider": "openai", "model": "gpt-6-luna", "timeout_ms": 4000 }
+    })");
+    REQUIRE(config.classifier.has_value());
+    CHECK(config.classifier->provider == "openai");
+    CHECK(config.classifier->model == "gpt-6-luna");
+    CHECK(config.classifier->timeout == std::chrono::milliseconds{4000});
+    CHECK_FALSE(config.classifier->max_tokens.has_value());
+
+    // A local model: its configured provider name, a cap on the answer.
+    const auto local = parse_router_from_json(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "defaults": [{ "provider": "x" }] } },
+        "classifier": { "provider": "local-qwen", "max_tokens": 8 }
+    })");
+    REQUIRE(local.classifier.has_value());
+    CHECK(local.classifier->model.empty());
+    CHECK(local.classifier->max_tokens == 8);
+    CHECK(classifier_config_error(R"({ "provider": "p", "max_tokens": 0 })").find("max_tokens") != std::string::npos);
+
+    CHECK(classifier_config_error(R"({ "model": "m" })").find("'provider' is required") != std::string::npos);
+    CHECK(classifier_config_error(R"({ "provider": "router" })").find("cannot classify for itself") != std::string::npos);
+    CHECK(classifier_config_error(R"({ "provider": "p", "timeout_ms": 0 })").find("timeout_ms") != std::string::npos);
+    CHECK(classifier_config_error(R"({ "provider": "p", "modle": "m" })").find("unknown field 'modle'") != std::string::npos);
+    CHECK(classifier_config_error(R"("openai")").find("must be an object") != std::string::npos);
+}
+
+TEST_CASE("merge_router_config keeps the classifier unless the overlay sets one", "[routing][config][classifier]") {
+    core::llm::routing::RouterConfig base;
+    base.classifier = core::llm::routing::ModelClassifierConfig{.provider = "openai"};
+    core::llm::routing::merge_router_config(base, core::llm::routing::RouterConfig{});
+    REQUIRE(base.classifier.has_value());
+    CHECK(base.classifier->provider == "openai");
+
+    core::llm::routing::RouterConfig overlay;
+    overlay.classifier = core::llm::routing::ModelClassifierConfig{.provider = "claude"};
+    core::llm::routing::merge_router_config(base, overlay);
+    CHECK(base.classifier->provider == "claude");
+}
+
+TEST_CASE("A classifier answer routes only when it is exactly one tier", "[routing][classifier]") {
+    using core::llm::routing::parse_tier_answer;
+    using core::llm::routing::Tier;
+
+    CHECK(parse_tier_answer("powerful") == Tier::Powerful);
+    CHECK(parse_tier_answer(" Fast.\n") == Tier::Fast);
+    CHECK(parse_tier_answer("**`balanced`**") == Tier::Balanced);
+    // Recorded: the model answered the user's message instead.
+    CHECK_FALSE(parse_tier_answer("yes. for apple/xcode-specific questions, try the forums").has_value());
+    CHECK_FALSE(parse_tier_answer("fast or balanced").has_value());
+    CHECK_FALSE(parse_tier_answer("").has_value());
+}
+
+TEST_CASE("The classifier request shows the prompt and the reply it answers, bounded", "[routing][classifier]") {
+    const auto request = core::llm::routing::tier_classification_request(
+        "ok, proceed", std::string(5000, 'x') + "Plan: refactor the router.");
+    REQUIRE(request.messages.size() == 2);
+    CHECK(request.messages[0].role == "system");
+    const std::string& user = request.messages[1].content;
+    CHECK(user.find("Plan: refactor the router.") != std::string::npos);
+    CHECK(user.find("User message:\nok, proceed") != std::string::npos);
+    CHECK(user.size() < 2000); // only the end of the previous reply
+
+    // A cut never splits a character: three-byte euro signs against a
+    // 4000-byte cap, which a plain byte cut would end one byte into a sign.
+    std::string euros;
+    for (int i = 0; i < 2000; ++i) euros += "\xE2\x82\xAC";
+    const auto bounded = core::llm::routing::tier_classification_request(euros, "");
+    const std::string& text = bounded.messages[1].content;
+    const std::string body = text.substr(text.find('\n') + 1);
+    CHECK(body.size() == 3999);
+    CHECK(static_cast<unsigned char>(body.back()) == 0xAC);
+}
+
+TEST_CASE("The smart strategy follows the classifier model's tier", "[routing][engine][classifier]") {
+    core::llm::routing::RouterEngine engine(
+        parse_router_from_json(R"({
+            "enabled": true, "default_policy": "sm",
+            "policies": { "sm": { "strategy": "smart", "defaults": [
+                { "provider": "big", "model": "big-model", "tier": "powerful" },
+                { "provider": "small", "model": "small-model", "tier": "fast" } ] } }
+        })"),
+        providers({"big", "small"}));
+
+    // The keyword classifier rates this prompt Powerful.
+    const std::string prompt = "Design the architecture of a distributed system and do a root cause analysis";
+    CHECK(engine.route({.prompt = prompt}).provider == "big");
+
+    const auto decision = engine.route({
+        .prompt = prompt,
+        .classified = core::llm::routing::ClassifiedTier{
+            .tier = core::llm::routing::Tier::Fast, .by = "openai/gpt-6-luna"},
+    });
+    CHECK(decision.provider == "small");
+    CHECK(decision.reason.find("openai/gpt-6-luna: fast") != std::string::npos);
 }

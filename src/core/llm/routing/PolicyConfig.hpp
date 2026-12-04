@@ -2,6 +2,7 @@
 
 #include "AutoClassifier.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -101,10 +102,25 @@ struct RouterFailover {
     int reset_margin_seconds = 60;
 };
 
+/// A model that picks the smart strategy's tier once per turn, in place of
+/// the keyword classifier. The keyword classifier stays the fallback when
+/// the model fails, times out or answers anything but a tier.
+struct ModelClassifierConfig {
+    std::string provider;
+    /// Empty: the provider's default model.
+    std::string model = {};
+    std::chrono::milliseconds timeout{10'000};
+    /// Cap on the answer's tokens. Worth setting for a local model: one that
+    /// cannot be forked keeps generating after a timeout, and later requests
+    /// to it wait. Leave unset for a reasoning model, whose reasoning counts
+    /// against the same cap.
+    std::optional<int> max_tokens = {};
+};
+
 struct RouterConfig {
     bool enabled = false;
     // True when this config instance explicitly set `enabled`, so an overlay
-    // that only adds policies keeps the base's setting.
+    // that only adds policies or a classifier keeps the base's setting.
     bool has_enabled_override = false;
     std::string default_policy;
     std::unordered_map<std::string, PolicyDefinition> policies;
@@ -122,6 +138,9 @@ struct RouterConfig {
     // The Smart strategy uses this to choose the right tier per request.
     AutoClassifierConfig auto_classifier;
 
+    // Optional model that replaces the auto-classifier's tier choice.
+    std::optional<ModelClassifierConfig> classifier;
+
     // True when this config instance explicitly set auto_classifier fields.
     // Needed so merge_router_config can avoid clobbering an existing classifier
     // config when an overlay omits the section.
@@ -133,11 +152,21 @@ struct RouterConfig {
     bool has_scoring_overrides = false;
 };
 
+/// The tier a classifier model chose for a turn.
+struct ClassifiedTier {
+    Tier tier = Tier::Balanced;
+    /// Who chose it, for the route reason (e.g. "openai/gpt-6-luna").
+    std::string by;
+};
+
 struct RouteContext {
     /// The latest user prompt: the smart strategy classifies only this.
     std::string prompt;
     /// Matched by rules with `needs_tool_history`.
     bool has_tool_messages = false;
+    /// Set when a classifier model chose the tier; the smart strategy then
+    /// skips its keyword classifier.
+    std::optional<ClassifiedTier> classified = {};
 };
 
 struct RouteDecision {

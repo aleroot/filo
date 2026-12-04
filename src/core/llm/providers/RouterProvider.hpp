@@ -10,7 +10,9 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -73,6 +75,12 @@ private:
     /// Records @p route as @p conversation's cached route; state_mutex_ held.
     void remember_route_unlocked(const std::string& conversation,
                                  core::llm::routing::CacheAffinity route);
+    /// The tier the configured classifier model gives this request's turn.
+    /// Asked only by a turn's first request: later steps stay on the route
+    /// the first one took. Empty when no classifier is configured or it gave
+    /// no tier, so the smart strategy falls back to its keyword classifier.
+    [[nodiscard]] std::optional<core::llm::routing::ClassifiedTier> classify_turn(
+        const ChatRequest& request, const std::string& conversation, std::string_view prompt);
 
     core::llm::ProviderManager& provider_manager_;
     std::shared_ptr<core::llm::routing::RouterEngine> router_engine_;
@@ -82,7 +90,8 @@ private:
     // Shared with forked instances so parallel requests pool their knowledge.
     std::shared_ptr<core::llm::routing::ProviderHealthRegistry> health_;
 
-    // Set by cancel() to abort an active wait_for_reset park.
+    // Set by cancel(): stops the turn's classification and an active
+    // wait_for_reset park.
     std::atomic<bool> wait_aborted_{false};
 
     mutable std::mutex state_mutex_;

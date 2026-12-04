@@ -10,9 +10,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <format>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -1081,4 +1085,232 @@ TEST_CASE("RouterProvider: smart routing judges the prompt, not the size of the 
     router.stream_response(request, [&](const StreamChunk& chunk) { text += chunk.content; });
     CHECK(text == "fast");
     CHECK(powerful->call_count() == 0);
+}
+
+// ─── Classifier model ─────────────────────────────────────────────────────────
+
+namespace {
+
+/// A classifier model: answers every request with @p answer, or, when told
+/// to stall, waits until cancelled. A forkable one forks into itself, so a
+/// test sees what the router does to the instance it owns.
+class ClassifierMock final : public LLMProvider,
+                             public std::enable_shared_from_this<ClassifierMock> {
+public:
+    explicit ClassifierMock(std::string answer, bool stall = false, bool forkable = false)
+        : answer_(std::move(answer)), stall_(stall), forkable_(forkable) {}
+
+    void stream_response(const ChatRequest& request,
+                         std::function<void(const StreamChunk&)> callback) override {
+        std::unique_lock lock(mutex_);
+        requests_.push_back(request);
+        asked_.notify_all();
+        if (stall_) {
+            cancelled_signal_.wait(lock, [&] { return cancels_ > 0; });
+            lock.unlock();
+            callback(StreamChunk::make_error("cancelled"));
+            return;
+        }
+        lock.unlock();
+        callback(StreamChunk::make_content(answer_));
+        callback(StreamChunk::make_final());
+    }
+
+    void cancel() override {
+        std::lock_guard lock(mutex_);
+        ++cancels_;
+        cancelled_signal_.notify_all();
+    }
+
+    [[nodiscard]] std::shared_ptr<LLMProvider> fork_for_parallel_request() const override {
+        if (!forkable_) return {};
+        return std::const_pointer_cast<ClassifierMock>(shared_from_this());
+    }
+
+    [[nodiscard]] std::vector<ChatRequest> requests() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+    [[nodiscard]] int cancels() const {
+        std::lock_guard lock(mutex_);
+        return cancels_;
+    }
+
+    void wait_until_asked() {
+        std::unique_lock lock(mutex_);
+        asked_.wait(lock, [&] { return !requests_.empty(); });
+    }
+
+private:
+    std::string answer_;
+    bool stall_;
+    bool forkable_;
+    mutable std::mutex mutex_;
+    std::condition_variable cancelled_signal_;
+    std::condition_variable asked_;
+    int cancels_ = 0;
+    std::vector<ChatRequest> requests_;
+};
+
+/// A policy with a powerful and a fast candidate, all named after @p prefix,
+/// whose classifier model is "<prefix>_classifier".
+std::string smart_policy_with_classifier(std::string_view prefix,
+                                         std::string_view strategy = "smart",
+                                         int timeout_ms = 10'000) {
+    return std::format(R"({{
+        "enabled": true, "default_policy": "p",
+        "classifier": {{ "provider": "{0}_classifier", "model": "judge", "timeout_ms": {2},
+                         "max_tokens": 8 }},
+        "policies": {{ "p": {{ "strategy": "{1}", "defaults": [
+            {{ "provider": "{0}_powerful", "model": "p", "tier": "powerful" }},
+            {{ "provider": "{0}_fast", "model": "f", "tier": "fast" }} ] }} }}
+    }})", prefix, strategy, timeout_ms);
+}
+
+// The keyword classifier rates this prompt Powerful.
+constexpr std::string_view kHardLookingPrompt =
+    "Design the architecture of a distributed system and do a root cause analysis";
+
+} // namespace
+
+TEST_CASE("RouterProvider: the classifier model picks the tier once per turn",
+          "[router_provider][classifier]") {
+    auto fast = std::make_shared<MockProvider>(0, true, "fast");
+    auto powerful = std::make_shared<MockProvider>(0, true, "powerful");
+    auto classifier = std::make_shared<ClassifierMock>("fast");
+    ProviderManager::get_instance().register_provider("rp_cls_classifier", classifier);
+    RouterFixture f(smart_policy_with_classifier("rp_cls"),
+                    {{"rp_cls_fast", fast}, {"rp_cls_powerful", powerful}});
+    auto router = f.make_router();
+
+    ChatRequest request;
+    request.conversation_scope = "conversation";
+    request.transport_turn_id = "turn-1";
+    request.messages.push_back({.role = "user", .content = "start"});
+    request.messages.push_back({.role = "assistant", .content = "Plan: rename one variable."});
+    request.messages.push_back({.role = "user", .content = std::string(kHardLookingPrompt)});
+    const auto send = [&] {
+        std::string text;
+        router.stream_response(request, [&](const StreamChunk& chunk) { text += chunk.content; });
+        return text;
+    };
+
+    CHECK(send() == "fast");
+    CHECK(router.last_route_summary().find("rp_cls_classifier/judge: fast") != std::string::npos);
+    // A tool step of the same turn does not ask again.
+    request.messages.push_back({.role = "assistant", .tool_calls = {
+        {.index = 0, .id = "c1", .function = {.name = "read", .arguments = "{}"}}}});
+    request.messages.push_back({.role = "tool", .content = "{}", .tool_call_id = "c1"});
+    CHECK(send() == "fast");
+
+    const auto asked = classifier->requests();
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0].model == "judge");
+    CHECK(asked[0].max_tokens == 8);
+    const std::string& shown = asked[0].messages.back().content;
+    CHECK(shown.find("Plan: rename one variable.") != std::string::npos);
+    CHECK(shown.find(kHardLookingPrompt) != std::string::npos);
+
+    // The next turn asks again.
+    request.transport_turn_id = "turn-2";
+    CHECK(send() == "fast");
+    CHECK(classifier->requests().size() == 2);
+}
+
+TEST_CASE("RouterProvider: without a usable classifier answer the keyword classifier routes",
+          "[router_provider][classifier]") {
+    auto fast = std::make_shared<MockProvider>(0, true, "fast");
+    auto powerful = std::make_shared<MockProvider>(0, true, "powerful");
+
+    SECTION("the classifier answers the user instead of naming a tier") {
+        auto classifier = std::make_shared<ClassifierMock>("Sure! Here is the design...");
+        ProviderManager::get_instance().register_provider("rp_clsbad_classifier", classifier);
+        RouterFixture f(smart_policy_with_classifier("rp_clsbad"),
+                        {{"rp_clsbad_fast", fast}, {"rp_clsbad_powerful", powerful}});
+        auto router = f.make_router();
+        CHECK(collect(router, std::string(kHardLookingPrompt)) == "powerful");
+        CHECK(classifier->requests().size() == 1);
+    }
+
+    SECTION("a classifier instance the router made is cancelled when it is too slow") {
+        auto classifier = std::make_shared<ClassifierMock>("fast", /*stall=*/true, /*forkable=*/true);
+        ProviderManager::get_instance().register_provider("rp_clsslow_classifier", classifier);
+        RouterFixture f(smart_policy_with_classifier("rp_clsslow", "smart", 50),
+                        {{"rp_clsslow_fast", fast}, {"rp_clsslow_powerful", powerful}});
+        auto router = f.make_router();
+        const auto started = std::chrono::steady_clock::now();
+        CHECK(collect(router, std::string(kHardLookingPrompt)) == "powerful");
+        CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{5});
+        CHECK(classifier->cancels() == 1);
+    }
+
+    SECTION("a shared classifier instance is never cancelled: others may be using it") {
+        auto classifier = std::make_shared<ClassifierMock>("fast", /*stall=*/true);
+        ProviderManager::get_instance().register_provider("rp_clsshared_classifier", classifier);
+        RouterFixture f(smart_policy_with_classifier("rp_clsshared", "smart", 50),
+                        {{"rp_clsshared_fast", fast}, {"rp_clsshared_powerful", powerful}});
+        auto router = f.make_router();
+        CHECK(collect(router, std::string(kHardLookingPrompt)) == "powerful");
+        CHECK(classifier->cancels() == 0);
+        classifier->cancel(); // let the abandoned request finish
+    }
+
+    SECTION("the policy never reads a tier, so the classifier is not asked") {
+        auto classifier = std::make_shared<ClassifierMock>("fast");
+        ProviderManager::get_instance().register_provider("rp_clsfb_classifier", classifier);
+        RouterFixture f(smart_policy_with_classifier("rp_clsfb", "fallback"),
+                        {{"rp_clsfb_fast", fast}, {"rp_clsfb_powerful", powerful}});
+        auto router = f.make_router();
+        CHECK(collect(router, "anything") == "powerful");
+        CHECK(classifier->requests().empty());
+    }
+}
+
+TEST_CASE("RouterProvider: a stop during classification ends the turn without a request",
+          "[router_provider][classifier]") {
+    auto fast = std::make_shared<MockProvider>(0, true, "fast");
+    auto powerful = std::make_shared<MockProvider>(0, true, "powerful");
+    auto classifier = std::make_shared<ClassifierMock>("fast", /*stall=*/true, /*forkable=*/true);
+    ProviderManager::get_instance().register_provider("rp_clsstop_classifier", classifier);
+    RouterFixture f(smart_policy_with_classifier("rp_clsstop", "smart", 30'000),
+                    {{"rp_clsstop_fast", fast}, {"rp_clsstop_powerful", powerful}});
+    auto router = f.make_router();
+
+    std::string text;
+    std::thread turn([&] { text = collect(router, "hello there"); });
+    classifier->wait_until_asked();
+    router.cancel();
+    turn.join(); // well before the 30 s classifier timeout
+
+    CHECK(text.empty());
+    CHECK(fast->call_count() == 0);
+    CHECK(powerful->call_count() == 0);
+}
+
+TEST_CASE("RouterProvider: a classifier named only by its provider asks that provider's model",
+          "[router_provider][classifier]") {
+    // The shape of a local llama.cpp classifier: a configured provider name,
+    // no model, a small answer cap, and an instance that cannot be forked.
+    auto fast = std::make_shared<MockProvider>(0, true, "fast");
+    auto powerful = std::make_shared<MockProvider>(0, true, "powerful");
+    auto local = std::make_shared<ClassifierMock>("fast");
+    ProviderManager::get_instance().register_provider("rp_clslocal_qwen", local);
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "classifier": { "provider": "rp_clslocal_qwen", "max_tokens": 8 },
+        "policies": { "p": { "strategy": "smart", "defaults": [
+            { "provider": "rp_clslocal_powerful", "model": "p", "tier": "powerful" },
+            { "provider": "rp_clslocal_fast", "model": "f", "tier": "fast" } ] } }
+    })", {{"rp_clslocal_fast", fast}, {"rp_clslocal_powerful", powerful}});
+    f.default_models["rp_clslocal_qwen"] = "qwen2.5-coder-7b-instruct";
+    auto router = f.make_router();
+
+    CHECK(collect(router, std::string(kHardLookingPrompt)) == "fast");
+    const auto asked = local->requests();
+    REQUIRE(asked.size() == 1);
+    CHECK(asked[0].model == "qwen2.5-coder-7b-instruct");
+    CHECK(asked[0].max_tokens == 8);
+    CHECK(router.last_route_summary().find("rp_clslocal_qwen/qwen2.5-coder-7b-instruct: fast")
+          != std::string::npos);
 }
