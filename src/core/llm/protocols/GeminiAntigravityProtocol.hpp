@@ -33,6 +33,24 @@ struct AntigravityModelWireProfile {
 [[nodiscard]] std::optional<AntigravityModelWireProfile>
 antigravity_wire_profile(std::string_view model);
 
+/// Longest server-suggested wait (`RetryInfo.retryDelay`) a retry honours;
+/// gemini-cli gives up beyond its 30 s maximum backoff the same way.
+inline constexpr int32_t kMaxHonouredRetryDelaySeconds = 30;
+
+/// What a Google API error body (`{"error":{"details":[…]}}`, possibly
+/// wrapped in an array) says about retrying: the `google.rpc.ErrorInfo`
+/// reason (`MODEL_CAPACITY_EXHAUSTED`, `QUOTA_EXHAUSTED`, …) and the
+/// `google.rpc.RetryInfo` delay, rounded up to whole seconds.
+struct GoogleErrorVerdict {
+    std::string reason;
+    int32_t retry_delay_seconds = 0;
+    /// A spent quota or a delay past kMaxHonouredRetryDelaySeconds.
+    [[nodiscard]] bool terminal() const noexcept;
+};
+
+/// Empty verdict for a body that is not a Google error.
+[[nodiscard]] GoogleErrorVerdict classify_google_error(std::string_view body);
+
 /**
  * @brief Cloud Code Assist protocol variant used by the unofficial
  *        "Antigravity" OAuth strategy (see core::auth::GoogleAntigravityOAuthFlow).
@@ -62,6 +80,9 @@ antigravity_wire_profile(std::string_view model);
  *  - `User-Agent` identifying the Antigravity hub and nothing else: the real
  *    client sends no `X-Goog-Api-Client` / `Client-Metadata` on these calls,
  *    so neither does Filo;
+ *  - retries: capacity shortages (`MODEL_CAPACITY_EXHAUSTED`) and other
+ *    429/5xx are retried on a ~1.5 min ladder that honours a short
+ *    `RetryInfo` delay; a spent quota (`QUOTA_EXHAUSTED`) fails at once;
  *  - host rotation: each failed attempt (transport error, 408, 429, 5xx) moves
  *    the next retry to the following host of daily -> sandbox -> daily ...
  *    `build_url` reflects that, so HttpLLMProvider needs no endpoint logic;
@@ -88,7 +109,11 @@ public:
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
     [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override { return rate_limit_; }
+    /// Transport errors, 408, and 429/5xx unless the body says the quota is
+    /// spent (see GoogleErrorVerdict::terminal).
     [[nodiscard]] bool is_retryable(const HttpResponse& response) const noexcept override;
+    /// Long enough to ride out a model's capacity shortage.
+    [[nodiscard]] transport::RetryPolicy stream_retry_policy() const noexcept override;
     [[nodiscard]] std::string_view name() const noexcept override { return "gemini_antigravity"; }
     /// An effort ladder for a family the wire-profile snapshot sells at several
     /// thinking levels; empty for single SKUs.

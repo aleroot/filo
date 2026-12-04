@@ -15,6 +15,29 @@ namespace {
 
 std::atomic_uint64_t g_gemini_call_counter{0};
 
+/// (call id, signature) pairs this assistant turn recorded; only items that
+/// survived HttpLLMProvider's provenance filter (same model and endpoint)
+/// are still on the message.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>>
+recorded_thought_signatures(const Message& msg) {
+    std::vector<std::pair<std::string, std::string>> signatures;
+    for (const auto& item : msg.continuation_items) {
+        if (item.provider != "gemini" || item.kind != kThoughtSignatureContinuationKind) continue;
+        simdjson::dom::parser parser;
+        simdjson::padded_string padded(item.payload);
+        simdjson::dom::object object;
+        std::string_view call_id;
+        std::string_view signature;
+        if (parser.parse(padded).get(object) == simdjson::SUCCESS
+            && object["call_id"].get(call_id) == simdjson::SUCCESS
+            && object["signature"].get(signature) == simdjson::SUCCESS
+            && !signature.empty()) {
+            signatures.emplace_back(call_id, signature);
+        }
+    }
+    return signatures;
+}
+
 [[nodiscard]] bool gemini_model_requires_property_ordering(std::string_view model) {
     return model.starts_with("gemini-2.0");
 }
@@ -421,12 +444,19 @@ std::string serialize_gemini_request(const ChatRequest& req,
             }
             payload += "}}}";
         } else if (!msg.tool_calls.empty()) {
+            const auto signatures = recorded_thought_signatures(msg);
             for (size_t j = 0; j < msg.tool_calls.size(); ++j) {
                 const auto& tc = msg.tool_calls[j];
                 payload += '{';
+                const auto recorded = std::find_if(signatures.begin(), signatures.end(),
+                    [&](const auto& entry) { return entry.first == tc.id; });
                 const bool sign_call = extras && (extras->skip_thought_signature_on_all_calls
                     || (j == 0 && extras->skip_thought_signature_on_first_call));
-                if (sign_call) {
+                if (recorded != signatures.end()) {
+                    payload += R"("thoughtSignature":")";
+                    payload += core::utils::escape_json_string(recorded->second);
+                    payload += R"(",)";
+                } else if (sign_call) {
                     payload += R"("thoughtSignature":")";
                     payload += kSkipThoughtSignatureValidator;
                     payload += R"(",)";
@@ -534,7 +564,12 @@ GeminiChunkParts parse_gemini_sse_chunk(std::string_view json_sv) {
             simdjson::dom::object function_call;
             if (part["functionCall"].get(function_call) == simdjson::SUCCESS) {
                 ToolCall call;
-                call.id   = "call_gemini_" + std::to_string(++g_gemini_call_counter);
+                // Cloud Code Assist names each call; the matching
+                // `functionResponse` echoes that id back.
+                std::string_view id_v;
+                call.id = function_call["id"].get(id_v) == simdjson::SUCCESS && !id_v.empty()
+                    ? std::string(id_v)
+                    : "call_gemini_" + std::to_string(++g_gemini_call_counter);
                 call.type = "function";
 
                 std::string_view name_v;
@@ -544,6 +579,18 @@ GeminiChunkParts parse_gemini_sse_chunk(std::string_view json_sv) {
                 simdjson::dom::element args_el;
                 if (function_call["args"].get(args_el) == simdjson::SUCCESS)
                     call.function.arguments = simdjson::minify(args_el);
+
+                std::string_view signature_v;
+                if (part["thoughtSignature"].get(signature_v) == simdjson::SUCCESS
+                    && !signature_v.empty()) {
+                    parsed.signatures.push_back(ContinuationItem{
+                        .provider = "gemini",
+                        .kind = std::string(kThoughtSignatureContinuationKind),
+                        .payload = R"({"call_id":")" + core::utils::escape_json_string(call.id)
+                            + R"(","signature":")"
+                            + core::utils::escape_json_string(signature_v) + "\"}",
+                    });
+                }
 
                 parsed.tools.push_back(std::move(call));
             }
@@ -645,7 +692,8 @@ ParseResult GeminiProtocol::parse_event(std::string_view raw_event) {
     result.completion_tokens = usage.completion_tokens;
     result.reasoning_tokens = usage.reasoning_tokens;
     result.cached_prompt_tokens = usage.cached_prompt_tokens;
-    if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()) {
+    if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()
+        || !parts.signatures.empty()) {
         StreamChunk chunk;
         chunk.content = std::move(parts.content);
         if (!parts.reasoning.empty()) {
@@ -653,6 +701,7 @@ ParseResult GeminiProtocol::parse_event(std::string_view raw_event) {
             chunk.reasoning_protocol = "gemini";
         }
         chunk.tools   = std::move(parts.tools);
+        chunk.continuation_items = std::move(parts.signatures);
         result.chunks.push_back(std::move(chunk));
     }
     return result;

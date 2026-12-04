@@ -91,7 +91,8 @@ ParseResult GeminiCodeAssistProtocol::parse_event(std::string_view raw_event) {
     result.reasoning_tokens = usage.reasoning_tokens;
     result.cached_prompt_tokens = usage.cached_prompt_tokens;
 
-    if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()) {
+    if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()
+        || !parts.signatures.empty()) {
         StreamChunk chunk;
         chunk.content = std::move(parts.content);
         if (!parts.reasoning.empty()) {
@@ -99,6 +100,7 @@ ParseResult GeminiCodeAssistProtocol::parse_event(std::string_view raw_event) {
             chunk.reasoning_protocol = "gemini";
         }
         chunk.tools = std::move(parts.tools);
+        chunk.continuation_items = std::move(parts.signatures);
         result.chunks.push_back(std::move(chunk));
     }
     return result;

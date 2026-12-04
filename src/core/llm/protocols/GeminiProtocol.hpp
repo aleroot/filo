@@ -60,12 +60,13 @@ struct GeminiRequestExtras {
     /// Role stamped on `systemInstruction` (empty = omit the field).
     std::string system_instruction_role;
     /// Tag the first `functionCall` of every model turn with the bypass
-    /// signature (Gemini 3+ rejects unsigned first calls; Filo does not
-    /// round-trip thought signatures).
+    /// signature when it has no recorded one (Gemini 3+ rejects unsigned
+    /// first calls).
     bool skip_thought_signature_on_first_call = false;
-    /// Tag *every* replayed `functionCall` part with the bypass signature.
-    /// The Antigravity hub carries one `thoughtSignature` per part, so a turn
-    /// that issued several calls has all of them signed.
+    /// Tag *every* replayed `functionCall` part without a recorded signature
+    /// with the bypass signature. The Antigravity hub carries one
+    /// `thoughtSignature` per part, so a turn that issued several calls has
+    /// all of them signed.
     bool skip_thought_signature_on_all_calls = false;
     /// Emit one `{"functionDeclarations":[…]}` element per tool instead of a
     /// single element holding every declaration (the Antigravity hub shape).
@@ -90,8 +91,16 @@ struct GeminiRequestExtras {
 };
 
 /// Value of `thoughtSignature` that makes Cloud Code Assist skip validation.
+/// Only a fallback: it drops the model's own prior reasoning from the replay.
 inline constexpr std::string_view kSkipThoughtSignatureValidator =
     "skip_thought_signature_validator";
+
+/// ContinuationItem kind carrying the `thoughtSignature` Gemini attached to
+/// one `functionCall`; payload `{"call_id":…,"signature":…}`. Replayed on
+/// that call so the model gets its own reasoning back (verified 2026-12-04:
+/// the prompt grows by the thought tokens, which the bypass value drops).
+inline constexpr std::string_view kThoughtSignatureContinuationKind =
+    "thought_signature";
 
 [[nodiscard]] std::string
 serialize_gemini_request(const ChatRequest& req, const std::string& default_model,
@@ -105,6 +114,8 @@ struct GeminiChunkParts {
     /// thinking summary, which must never be mixed into the answer.
     std::string reasoning;
     std::vector<ToolCall> tools;
+    /// One kThoughtSignatureContinuationKind item per signed `functionCall`.
+    std::vector<ContinuationItem> signatures;
 };
 
 /**

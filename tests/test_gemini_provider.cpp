@@ -414,6 +414,46 @@ TEST_CASE("parse_gemini_sse_chunk - function call extracted with auto id", "[gem
     // ID is auto-generated as "call_gemini_N"
     REQUIRE_THAT(parts.tools[0].id, Catch::Matchers::StartsWith("call_gemini_"));
     REQUIRE(parts.tools[0].type == "function");
+    REQUIRE(parts.signatures.empty());
+}
+
+TEST_CASE("Gemini thought signatures round-trip on the call they signed",
+          "[gemini][sse][tools][signature]") {
+    // Shape observed live on gemini-4-hydrogen-low (2026-12-04).
+    const auto parts = parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"role":"model","parts":[)"
+        R"({"thoughtSignature":"EvACsig1","functionCall":{"name":"read_file","args":{"path":"a"},"id":"call_111"}},)"
+        R"({"functionCall":{"name":"read_file","args":{"path":"b"},"id":"call_222"}}]}}]})");
+    REQUIRE(parts.tools.size() == 2);
+    CHECK(parts.tools[0].id == "call_111"); // the server's id, echoed by functionResponse
+    CHECK(parts.tools[1].id == "call_222");
+    REQUIRE(parts.signatures.size() == 1);
+    CHECK(parts.signatures[0].provider == "gemini");
+    CHECK(parts.signatures[0].kind == kThoughtSignatureContinuationKind);
+    CHECK(has_valid_continuation_payload(parts.signatures[0]));
+
+    Message turn{.role = "assistant"};
+    turn.tool_calls = parts.tools;
+    turn.continuation_items = parts.signatures;
+    ChatRequest req;
+    req.model = "gemini-3-flash";
+    req.messages = {Message{.role = "user", .content = "read a and b"}, turn};
+
+    SECTION("plain Gemini replays the recorded signature") {
+        const std::string payload = GeminiProtocol{}.serialize(req);
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+            R"({"thoughtSignature":"EvACsig1","functionCall":{"id":"call_111")"));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(R"({"functionCall":{"id":"call_222")"));
+    }
+    SECTION("an unsigned call still gets the bypass where the hub needs one") {
+        GeminiRequestExtras extras;
+        extras.skip_thought_signature_on_all_calls = true;
+        const std::string payload = serialize_gemini_request(req, req.model, &extras);
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+            R"({"thoughtSignature":"EvACsig1","functionCall":{"id":"call_111")"));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+            R"({"thoughtSignature":"skip_thought_signature_validator","functionCall":{"id":"call_222")"));
+    }
 }
 
 TEST_CASE("parse_gemini_sse_chunk - function call args are stringified", "[gemini][sse][tools]") {
@@ -673,6 +713,60 @@ TEST_CASE("GeminiAntigravityProtocol retries only transient failures",
     }
     for (const int status : {400, 401, 403, 404}) {
         CHECK_FALSE(protocol.is_retryable(HttpResponse{status, {}, headers}));
+    }
+}
+
+TEST_CASE("GeminiAntigravityProtocol reads the Google error body before retrying",
+          "[gemini][antigravity][failover]") {
+    GeminiAntigravityProtocol protocol;
+    cpr::Header headers;
+    const auto error_body = [](int code, std::string_view reason, std::string_view delay) {
+        std::string body = R"({"error":{"code":)" + std::to_string(code)
+            + R"(,"message":"m","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":")"
+            + std::string(reason) + R"(","domain":"cloudcode-pa.googleapis.com"})";
+        if (!delay.empty()) {
+            body += R"(,{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":")"
+                + std::string(delay) + R"("})";
+        }
+        return body + "]}}";
+    };
+
+    SECTION("a capacity shortage is retried and paced by RetryInfo") {
+        const std::string body = error_body(503, "MODEL_CAPACITY_EXHAUSTED", "4.2s");
+        const auto verdict = classify_google_error(body);
+        CHECK(verdict.reason == "MODEL_CAPACITY_EXHAUSTED");
+        CHECK(verdict.retry_delay_seconds == 5);
+        CHECK_FALSE(verdict.terminal());
+        protocol.on_response(HttpResponse{503, body, headers});
+        CHECK(protocol.is_retryable(HttpResponse{503, body, headers}));
+        CHECK(protocol.last_rate_limit().retry_after == 5);
+    }
+    SECTION("the streaming endpoint's array wrapper and millisecond delays parse") {
+        const auto verdict = classify_google_error("[" + error_body(429, "RATE_LIMIT_EXCEEDED", "900ms") + "]");
+        CHECK(verdict.reason == "RATE_LIMIT_EXCEEDED");
+        CHECK(verdict.retry_delay_seconds == 1);
+    }
+    SECTION("a spent quota fails at once") {
+        const std::string body = error_body(429, "QUOTA_EXHAUSTED", "");
+        CHECK_FALSE(protocol.is_retryable(HttpResponse{429, body, headers}));
+        protocol.on_response(HttpResponse{429, body, headers});
+        CHECK(protocol.last_rate_limit().is_rate_limited);
+        CHECK(protocol.last_rate_limit().retry_after == 0);
+        // Not an endpoint failure either, so the host stays put.
+        CHECK(protocol.build_url(kAntigravityEndpoint, "m").starts_with(kAntigravityEndpoint));
+    }
+    SECTION("a server delay longer than a retry would wait fails at once") {
+        const std::string body = error_body(429, "RATE_LIMIT_EXCEEDED", "3600s");
+        CHECK_FALSE(protocol.is_retryable(HttpResponse{429, body, headers}));
+    }
+    SECTION("a body that is not a Google error keeps the status rule") {
+        CHECK(protocol.is_retryable(HttpResponse{503, "upstream connect error", headers}));
+        CHECK(classify_google_error("").reason.empty());
+    }
+    SECTION("the retry ladder outlasts a short capacity dip") {
+        const auto policy = protocol.stream_retry_policy();
+        CHECK(policy.max_retries >= 6);
+        CHECK(policy.maximum_backoff >= std::chrono::seconds(30));
     }
 }
 

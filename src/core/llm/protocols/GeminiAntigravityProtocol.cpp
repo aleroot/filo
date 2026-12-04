@@ -4,11 +4,13 @@
 #include "../AntigravityModelTraits.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/StringUtils.hpp"
+#include <simdjson.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -414,14 +416,73 @@ ParseResult GeminiAntigravityProtocol::parse_event(std::string_view raw_event) {
     return result;
 }
 
+GoogleErrorVerdict classify_google_error(std::string_view body) {
+    GoogleErrorVerdict verdict;
+    if (body.empty()) return verdict;
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(body.data(), body.size());
+    simdjson::dom::element root;
+    if (parser.parse(padded).get(root) != simdjson::SUCCESS) return verdict;
+    // The streaming endpoint wraps the error in a one-element array.
+    if (simdjson::dom::array wrapped; root.get(wrapped) == simdjson::SUCCESS) {
+        if (wrapped.at(0).get(root) != simdjson::SUCCESS) return verdict;
+    }
+    simdjson::dom::array details;
+    if (root["error"]["details"].get(details) != simdjson::SUCCESS) return verdict;
+    for (simdjson::dom::element detail : details) {
+        std::string_view type;
+        if (detail["@type"].get(type) != simdjson::SUCCESS) continue;
+        if (type.ends_with("google.rpc.ErrorInfo")) {
+            std::string_view reason;
+            if (detail["reason"].get(reason) == simdjson::SUCCESS) verdict.reason = reason;
+        } else if (type.ends_with("google.rpc.RetryInfo")) {
+            // A protobuf Duration in JSON: "34.07s" (gemini-cli also accepts "900ms").
+            std::string_view delay;
+            if (detail["retryDelay"].get(delay) != simdjson::SUCCESS) continue;
+            const bool millis = delay.ends_with("ms");
+            delay.remove_suffix(millis ? 2 : (delay.ends_with('s') ? 1 : delay.size()));
+            const double value = std::strtod(std::string(delay).c_str(), nullptr);
+            if (value > 0.0) {
+                verdict.retry_delay_seconds = static_cast<int32_t>(
+                    std::ceil(std::min(millis ? value / 1000.0 : value, 86400.0)));
+            }
+        }
+    }
+    return verdict;
+}
+
+bool GoogleErrorVerdict::terminal() const noexcept {
+    // Mirrors gemini-cli's classifyGoogleError + retryWithBackoff: a spent
+    // quota, or a server delay longer than a retry would wait, is the user's
+    // to see now rather than after a ladder of doomed attempts.
+    return reason == "QUOTA_EXHAUSTED" || reason == "INSUFFICIENT_G1_CREDITS_BALANCE"
+        || retry_delay_seconds > kMaxHonouredRetryDelaySeconds;
+}
+
 void GeminiAntigravityProtocol::on_response(const HttpResponse& response) {
-    // Status 0 is a transport failure.
-    if (response.status_code != 200 && is_retryable(response)) ++failed_attempts_;
-    // No `retry_after`: every 429 is retryable here, so a server delay (an
-    // exhausted quota's reset) would hold the request instead of failing it,
-    // and the retry goes to the next host anyway.
     rate_limit_ = {};
     rate_limit_.is_rate_limited = response.status_code == 429;
+    if (response.status_code == 200) return;
+    // Status 0 is a transport failure.
+    if (is_retryable(response)) {
+        ++failed_attempts_;
+        // A short server delay (RetryInfo) paces the retry; a long one made
+        // the error terminal above, so it never holds the request.
+        rate_limit_.retry_after = classify_google_error(response.body).retry_delay_seconds;
+    }
+}
+
+transport::RetryPolicy GeminiAntigravityProtocol::stream_retry_policy() const noexcept {
+    // "No capacity available for model …" (503/429 MODEL_CAPACITY_EXHAUSTED)
+    // is routine on the shared Antigravity pool, and the hub client retries
+    // it (`enable-model-capacity-exhausted-retries`). The generic three tries
+    // within ~3.5 s surfaced it to the user; this ladder spans ~1.5 min
+    // across both hosts, in the spirit of gemini-cli's 5 s → 30 s backoff.
+    transport::RetryPolicy policy;
+    policy.max_retries = 6;
+    policy.initial_backoff = std::chrono::seconds(2);
+    policy.maximum_backoff = std::chrono::seconds(30);
+    return policy;
 }
 
 void GeminiAntigravityProtocol::enrich_rate_limit(std::string_view base_url,
@@ -440,7 +501,13 @@ void GeminiAntigravityProtocol::enrich_rate_limit(std::string_view base_url,
 
 bool GeminiAntigravityProtocol::is_retryable(const HttpResponse& response) const noexcept {
     const int status = response.status_code;
-    return status == 0 || status == 408 || status == 429 || status >= 500;
+    if (status == 0 || status == 408) return true;
+    if (status != 429 && status < 500) return false;
+    try {
+        return !classify_google_error(response.body).terminal();
+    } catch (...) {
+        return true;
+    }
 }
 
 } // namespace core::llm::protocols
