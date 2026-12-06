@@ -243,6 +243,8 @@ TEST_CASE("Session search ranks this project's conversations by what they said",
                                     .session_id = "CCCCCCCC", .current_session_id = "cccccccc"});
     REQUIRE_FALSE(one.empty());
     CHECK(std::ranges::all_of(one, [](const auto& hit) { return hit.session_id == "cccccccc" && hit.current; }));
+    // Limited to one conversation, every matching entry is returned.
+    CHECK(search.search({.query = "jitter", .session_id = "aaaaaaaa"}).size() == 5);
     CHECK(search.search({.query = "kubernetes", .project_dir = project.string()}).empty());
     CHECK(search.search({.query = "  ", .project_dir = project.string()}).empty());
     CHECK(search.search({.query = "jitter", .project_dir = project.string(), .limit = 1}).size() == 1);

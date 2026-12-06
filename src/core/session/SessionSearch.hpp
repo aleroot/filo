@@ -44,7 +44,9 @@ struct SessionSearchRequest {
  *
  * Ranking is BM25 over the transcript entries of every searched conversation.
  * A conversation ranks by the sum of its three best entries, and contributes
- * at most two of them, so one long conversation cannot fill the result list.
+ * at most two of them, so one long conversation cannot fill the result list
+ * (all of them when the search is limited to that conversation). The first
+ * hits carry longer snippets, enough to answer from; the rest only point.
  * Measured on the 18 real prompts whose user had to name an earlier
  * conversation by hand (`#<id>`), using the prompt itself as the query (an
  * agent writes a sharper one): that conversation came first 7 times, in the

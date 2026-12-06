@@ -31,7 +31,10 @@ constexpr std::string_view kIndexEnd = "end\n";
 /// most kHitsPerSession of them (see the class comment for the measurement).
 constexpr std::size_t kRankingEntries = 3;
 constexpr std::size_t kHitsPerSession = 2;
-constexpr std::size_t kSnippetBytes = 320;
+/// The best hits carry enough text to answer from; the rest only point.
+constexpr std::size_t kLeadingHits = 3;
+constexpr std::size_t kLeadingSnippetBytes = 1200;
+constexpr std::size_t kSnippetBytes = 400;
 constexpr std::size_t kMaxTitleBytes = 80;
 
 struct IndexedEntry {
@@ -259,10 +262,13 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
         return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second < rhs.second;
     });
 
+    // Within one named conversation every match is wanted: a long one holds
+    // the parts of an answer in different places.
+    const std::size_t per_session = wanted_id.empty() ? kHitsPerSession : request.limit;
     std::vector<SessionSearchHit> hits;
     for (const auto& [aggregate, s] : ranked) {
         const auto& info = sessions[s];
-        for (std::size_t i = 0; i < std::min(kHitsPerSession, matches[s].size()); ++i) {
+        for (std::size_t i = 0; i < std::min(per_session, matches[s].size()); ++i) {
             if (hits.size() == request.limit) return hits;
             const auto& entry = transcripts[s][matches[s][i].second];
             hits.push_back({
@@ -270,7 +276,8 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
                 .title = title_of(info),
                 .last_active_at = info.last_active_at,
                 .message = entry.number,
-                .snippet = query.snippet(entry.text, kSnippetBytes),
+                .snippet = query.snippet(
+                    entry.text, hits.size() < kLeadingHits ? kLeadingSnippetBytes : kSnippetBytes),
                 .current = info.session_id == request.current_session_id,
             });
         }
