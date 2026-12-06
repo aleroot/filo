@@ -84,7 +84,13 @@ struct MemoryState {
 
 // Only new automatic captures/revisions are bounded. Existing entries and
 // explicit manual/imported memories remain readable without truncation.
+/// The size automatic memories are asked to stay within.
 inline constexpr std::size_t kMaxAutoMemoryBytes = 1200;
+/// The size above which one is refused. A model cannot count bytes exactly:
+/// of 839 recorded memory writes, 30 were refused at the budget itself, 27 of
+/// them within 300 bytes of it, and two sessions gave up and lost the memory.
+/// Models are still asked for kMaxAutoMemoryBytes.
+inline constexpr std::size_t kAutoMemoryRefusalBytes = kMaxAutoMemoryBytes + 300;
 
 struct MemoryRevisionTarget {
     std::string id;

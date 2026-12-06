@@ -168,7 +168,7 @@ TEST_CASE("Memory revisions reject invalid or unavailable targets without partia
         view = store.for_context(context);
     }
     SECTION("oversized revision") {
-        const auto result = scoped.revise(targets, std::string(core::memory::kMaxAutoMemoryBytes + 1, 'x'));
+        const auto result = scoped.revise(targets, std::string(core::memory::kAutoMemoryRefusalBytes + 1, 'x'));
         CHECK(result.code == "memory_content_too_long");
         CHECK(scoped.load().entries.size() == 2);
         return;
@@ -234,18 +234,77 @@ TEST_CASE("Memory revisions preserve case-sensitive identifier corrections", "[m
 TEST_CASE("Automatic capture limits bytes while preserving manual and existing long memories", "[memory][maintenance]") {
     TempDir dir{"filo_memory_capture_size"};
     core::memory::MemoryStore store{dir.path / "memory.json"};
-    const auto at_limit = std::string(core::memory::kMaxAutoMemoryBytes, 'x');
+    // Asked for 1200 bytes, a model lands near it: a small overshoot is kept.
+    const auto at_limit = std::string(core::memory::kAutoMemoryRefusalBytes, 'x');
     REQUIRE(store.remember(at_limit, {}, {}, "agent").ok);
-    CHECK(store.remember(at_limit + "x", {}, {}, "agent").code == "memory_content_too_long");
+    const auto refused = store.remember(at_limit + "x", {}, {}, "agent");
+    CHECK(refused.code == "memory_content_too_long");
+    CHECK_THAT(refused.message, Catch::Matchers::ContainsSubstring(
+        std::format("keep it within {} bytes", core::memory::kMaxAutoMemoryBytes)));
     CHECK(store.remember(at_limit + "x", {}, {}, "background_review").code == "memory_content_too_long");
     const auto manual = store.remember(at_limit + "x");
     REQUIRE(manual.ok);
     CHECK(store.remember(manual.entry->content, {}, {}, "agent").ok);
     CHECK(store.list().size() == 2);
     std::string unicode;
-    for (int i = 0; i < 401; ++i) unicode += "界";
+    for (int i = 0; i < 501; ++i) unicode += "界";
     CHECK(store.remember(unicode, {}, {}, "agent").code == "memory_content_too_long");
     CHECK(store.list().size() == 2);
+}
+
+TEST_CASE("Memory revisions accept the text models actually send back", "[memory][maintenance]") {
+    TempDir dir{"filo_memory_quoting"};
+    core::memory::MemoryStore store{dir.path / "memory.json"};
+    const auto context = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = dir.path},
+        core::context::SessionTransport::cli, "f36f6098");
+    const auto scoped = store.for_context(context);
+    const auto remember = [&](std::string_view content) {
+        const auto result = scoped.remember(content, "project", {}, "agent");
+        REQUIRE(result.ok);
+        return *result.entry;
+    };
+
+    // The prompt block prints the label before the text, so the text is
+    // exactly the memory and the label is never mistaken for part of it.
+    const auto naming = remember("File naming: area-prefixed grouping files.");
+    const auto block = core::memory::build_memory_prompt_block(scoped.load_for_prompt(), 24, false);
+    const auto line = std::format("- {{{} · project · updated {} · from #f36f6098}} {}\n", naming.id,
+                                  core::memory::MemoryStore::now_iso8601().substr(0, 10), naming.content);
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring(line));
+
+    // A copy of that whole line, or of the old " (scope: project)" form, still names it.
+    const auto quoted_line = line.substr(0, line.size() - 1);
+    REQUIRE(scoped.revise({{naming.id, quoted_line}}, "File naming: area-prefixed files.").ok);
+    const auto legacy = remember("Run the suite with ctest.");
+    REQUIRE(scoped.revise({{legacy.id, legacy.content + " (scope: project)"}}, "Run ctest -j8.").ok);
+
+    // An extra layer of JSON escapes and re-wrapped whitespace still name it.
+    const auto escaped = remember("Placeholder \"pending\" until the user approves.\nAPI: prefill().");
+    REQUIRE(scoped.revise({{escaped.id, "Placeholder \\\"pending\\\" until the user approves.\\n API: prefill()."}},
+                          "Placeholder \"pending\"; API: prefill(toolResults:).").ok);
+
+    // The label as the id names the memory too.
+    const auto by_label = remember("Use the m1 preset for releases.");
+    REQUIRE(scoped.revise({{std::format("{{{} · project · updated 2026-12-06}}", by_label.id), by_label.content}},
+                          "Use the m1 preset for release builds.").ok);
+
+    // Text that only looks like a label, a literal backslash sequence and a
+    // paraphrase are still different texts.
+    const auto braces = remember("{important} keep the lock order.");
+    REQUIRE(scoped.revise({{braces.id, braces.content}}, "keep the lock order.").ok);
+    const auto current = scoped.list().front();
+    CHECK(scoped.revise({{current.id, "{important} keep the lock order."}}, "y").code == "memory_conflict");
+    const auto path = remember(R"(Logs go to C:\new\logs.)");
+    CHECK(scoped.revise({{path.id, "Logs go to C: ew logs."}}, "y").code == "memory_conflict");
+    const auto advisor = remember("Advisor.cpp owns the wire + the executor->advisor pairing table.");
+    CHECK(scoped.revise({{advisor.id, "Advisor.cpp owns the wire and Anthropic's executor->advisor pairing table."}},
+                        "x").code == "memory_conflict");
+
+    // A revision without new text says which field is missing.
+    const auto missing = scoped.revise({{advisor.id, advisor.content}}, "");
+    CHECK(missing.code == "invalid_revision");
+    CHECK_THAT(missing.message, Catch::Matchers::ContainsSubstring("content is missing"));
 }
 
 TEST_CASE("Capacity warnings count all scoped entries before recall selection", "[memory][maintenance]") {
@@ -1381,7 +1440,7 @@ TEST_CASE("Recalled memories carry their age, their source conversation and what
     const auto block = core::memory::build_memory_prompt_block(state, 24, false);
     const auto today = core::memory::MemoryStore::now_iso8601().substr(0, 10);
     CHECK_THAT(block, Catch::Matchers::ContainsSubstring(
-        std::format("(scope: project; updated {}; from #f36f6098)", today)));
+        std::format(" · project · updated {} · from #f36f6098}} ", today)));
     CHECK_THAT(block, Catch::Matchers::ContainsSubstring(
         "1 more memory for this project is not shown here"));
     CHECK_THAT(core::memory::build_memory_prompt_block(scoped.load_for_prompt(), 24, false),
@@ -1408,5 +1467,5 @@ TEST_CASE("Recalled memories carry their age, their source conversation and what
     REQUIRE(store.for_context(anonymous).remember("Docs live in docs/.", "project").ok);
     const auto all = core::memory::build_memory_prompt_block(scoped.load_for_prompt(), 24, false);
     CHECK_THAT(all, Catch::Matchers::ContainsSubstring(
-        std::format("Docs live in docs/. (scope: project; updated {})", today)));
+        std::format(" · project · updated {}}} Docs live in docs/.\n", today)));
 }

@@ -122,12 +122,65 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
     return entry;
 }
 
+/// The id in "m12", "{m12}" or a label copied from the prompt block,
+/// "{m12 · project · updated 2026-10-02}".
 [[nodiscard]] std::string selector_id(std::string_view selector) {
     std::string id = core::utils::str::trim_ascii_copy(selector);
     if (id.starts_with('{') && id.ends_with('}') && id.size() > 2) {
         id = id.substr(1, id.size() - 2);
     }
-    return id;
+    return id.substr(0, id.find_first_of(" \t"));
+}
+
+/// Text with whitespace runs collapsed.
+[[nodiscard]] std::string spaced(std::string_view text) {
+    return core::utils::str::collapse_ascii_whitespace_copy(core::utils::str::trim_ascii_copy(text));
+}
+
+/// A model's copy with the escapes an extra JSON layer leaves behind undone
+/// (`\"` for `"`, `\\` for `\`, `\n` for a line break).
+[[nodiscard]] std::string unescaped(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            const char next = text[i + 1];
+            if (next == '"' || next == '\\') { out += next; ++i; continue; }
+            if (next == 'n' || next == 't') { out += ' '; ++i; continue; }
+        }
+        out += text[i];
+    }
+    return out;
+}
+
+/// Whether @p expected, a model's copy of memory @p id, names its @p stored text.
+///
+/// expected_content guards against revising a memory that changed since the
+/// model read it, so it must still tell different texts apart, but not
+/// refuse the same text quoted imperfectly. Recorded refusals included a copy
+/// carrying the label the prompt block prints around a memory, and one
+/// carrying an extra layer of JSON escapes; a paraphrase is still refused.
+/// Only the copy is normalized beyond whitespace: the stored text is what it is.
+[[nodiscard]] bool names_memory(std::string_view id, std::string_view stored, std::string_view expected) {
+    if (stored == expected) return true;
+    std::string copy = core::utils::str::trim_ascii_copy(expected);
+    // "- {m12 · project · updated …} text", as printed in the prompt block;
+    // only a label naming this memory is taken for one.
+    if (copy.starts_with("- {")) copy.erase(0, 2);
+    const std::string label = "{" + std::string(id);
+    if (copy.starts_with(label) && copy.size() > label.size()
+        && (copy[label.size()] == '}' || copy[label.size()] == ' ')) {
+        if (const auto close = copy.find('}'); close != std::string::npos) copy.erase(0, close + 1);
+    }
+    // " (scope: project)", the suffix earlier prompt blocks printed after it.
+    if (copy.ends_with(')')) {
+        if (const auto open = copy.rfind(" (scope: "); open != std::string::npos
+            && copy.find(')', open) == copy.size() - 1) {
+            copy.erase(open);
+        }
+    }
+    const auto text = spaced(stored);
+    return text == spaced(copy) || text == spaced(unescaped(copy));
 }
 
 [[nodiscard]] bool is_markdown_rule(std::string_view value) {
@@ -295,11 +348,11 @@ std::size_t retain_active_bucket(MemoryState& state,
 [[nodiscard]] std::optional<MemoryMutationResult> automatic_content_error(
     std::string_view content, std::string_view source) {
     if ((source == "agent" || source == "background_review")
-        && content.size() > kMaxAutoMemoryBytes) {
+        && content.size() > kAutoMemoryRefusalBytes) {
         return MemoryMutationResult{
             .ok = false,
             .message = std::format(
-                "Automatic memory is {} bytes; maximum is {} bytes. "
+                "Automatic memory is {} bytes; keep it within {} bytes. "
                 "Rewrite as one concise durable fact with a reference to canonical files "
                 "for details. Do not truncate blindly or split a long task summary into many entries.",
                 content.size(), kMaxAutoMemoryBytes),
@@ -796,8 +849,13 @@ MemoryMutationResult MemoryStore::revise(
     std::string_view content,
     std::string_view source) const {
     const auto clean_content = core::utils::str::trim_ascii_copy(content);
-    if (targets.empty() || clean_content.empty()) {
-        return {.ok = false, .message = "Revision requires targets and non-empty content.",
+    if (targets.empty()) {
+        return {.ok = false, .message = "Name the memory to revise: id and expected_content.",
+                .code = "invalid_revision"};
+    }
+    if (clean_content.empty()) {
+        return {.ok = false,
+                .message = "content is missing: pass the complete new text of the memory as content.",
                 .code = "invalid_revision"};
     }
     // Maintenance rewrites facts that already exist: it may keep a memory as
@@ -825,7 +883,7 @@ MemoryMutationResult MemoryStore::revise(
         }
         auto it = std::ranges::find(state.entries, id, &MemoryEntry::id);
         if (it == state.entries.end() || !visible(*it) || it->archived
-            || it->content != target.expected_content) {
+            || !names_memory(id, it->content, target.expected_content)) {
             return {.ok = false,
                     .message = "Memory changed, was archived, or is unavailable in this scope. List again before revising; no changes were saved.",
                     .code = "memory_conflict"};
@@ -1184,28 +1242,23 @@ std::string MemoryStore::next_id(const std::vector<MemoryEntry>& entries) {
 
 namespace {
 
-/// " (scope: project; updated 2026-10-02; from #f36f6098)": how old a memory
-/// is and which conversation holds the evidence behind it, so the reader can
-/// weigh it and open that conversation instead of trusting it blindly.
-[[nodiscard]] std::string provenance(const MemoryEntry& entry) {
-    std::vector<std::string> parts;
-    if (!entry.scope.empty() && entry.scope != "global") parts.push_back("scope: " + entry.scope);
+/// "m12 · project · updated 2026-10-02 · from #f36f6098": the id, how old a
+/// memory is and which conversation holds the evidence behind it, so the
+/// reader can weigh it and open that conversation instead of trusting it
+/// blindly. It goes before the text, in the braces, so the text a model copies
+/// for expected_content is exactly the memory.
+[[nodiscard]] std::string memory_label(const MemoryEntry& entry) {
+    std::string label = entry.id;
+    if (!entry.scope.empty() && entry.scope != "global") label += " · " + entry.scope;
     const auto& changed = entry.updated_at.empty() ? entry.created_at : entry.updated_at;
-    if (changed.size() >= 10) parts.push_back("updated " + changed.substr(0, 10));
+    if (changed.size() >= 10) label += " · updated " + changed.substr(0, 10);
     const auto& origin = entry.origin_session_id;
     if (origin.size() == 8 && std::ranges::all_of(origin, [](char c) {
             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
         })) {
-        parts.push_back("from #" + origin);
+        label += " · from #" + origin;
     }
-    if (parts.empty()) return {};
-    std::string out = " (";
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) out += "; ";
-        out += parts[i];
-    }
-    out += ")";
-    return out;
+    return label;
 }
 
 } // namespace
@@ -1235,10 +1288,8 @@ std::string build_memory_prompt_block(const MemoryState& state,
         out += "Earlier conversations in this project stay searchable with the `conversation` tool: when the user refers to past work, a decision or a result, search them and read the matching messages before answering from memory or code.\n";
         const std::size_t count = std::min(max_entries, active.size());
         for (std::size_t i = 0; i < count; ++i) {
-            out += "- ";
-            out += "{" + active[i]->id + "} ";
+            out += "- {" + memory_label(*active[i]) + "} ";
             out += active[i]->content;
-            out += provenance(*active[i]);
             out += "\n";
         }
         if (const auto hidden = state.unselected_entries + (active.size() - count); hidden > 0) {

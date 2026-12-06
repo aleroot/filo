@@ -376,7 +376,8 @@ public:
             tool.function.name = std::string(core::tools::names::kMemory);
             tool.function.arguments = std::format(
                 R"({{"action":"remember","content":"{}"}})",
-                call == 2 && correct_ ? "A concise durable fact" : std::string(1275, 'x'));
+                call == 2 && correct_ ? "A concise durable fact"
+                                      : std::string(core::memory::kAutoMemoryRefusalBytes + 75, 'x'));
             std::vector<core::llm::ToolCall> calls{std::move(tool)};
             if (call == 3 && denied_) {
                 core::llm::ToolCall other;
