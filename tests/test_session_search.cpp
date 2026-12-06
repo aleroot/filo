@@ -325,6 +325,104 @@ TEST_CASE("The conversation tool searches saved conversations", "[session][searc
     CHECK_THAT(tool.get_definition().description, ContainsSubstring("search"));
 }
 
+TEST_CASE("Conversations are listed by when they ran, with the prompts that say what they were",
+          "[session][search][conversation]") {
+    History history;
+    const auto project = history.dir.path / "payments";
+    const auto other = history.dir.path / "billing";
+    fs::create_directories(project);
+    fs::create_directories(other);
+    auto dated = [&](std::string id, const fs::path& dir, std::string created, std::string active) {
+        auto data = history.session(std::move(id), dir, std::move(active));
+        data.created_at = std::move(created);
+        return data;
+    };
+    // Saved oldest-active first, so the listing's order is its own.
+    history.conversation(dated("aaaaaaaa", project, "2026-09-01T09:00:00Z", "2026-09-01T10:00:00Z"), {
+        message("user", "Design the retry policy for the payment client"),
+        message("assistant", "Exponential backoff."),
+    });
+    std::vector<core::llm::Message> long_one{message("user", "Migrate the ledger to the new schema")};
+    for (int i = 1; i <= 9; ++i) {
+        long_one.push_back(message("assistant", "Done."));
+        long_one.push_back(message("user", i % 2 ? std::format("Now handle ledger step number {}", i)
+                                                  : std::string("go ahead")));
+    }
+    history.conversation(dated("bbbbbbbb", project, "2026-09-02T09:00:00Z", "2026-09-04T18:00:00Z"),
+                         long_one);
+    history.conversation(dated("cccccccc", project, "2026-09-03T09:00:00Z", "2026-09-03T11:00:00Z"), {
+        message("user", "Fix logging"),
+    });
+    history.conversation(dated("dddddddd", other, "2026-09-05T09:00:00Z", "2026-09-05T10:00:00Z"), {
+        message("user", "Billing work in another project"),
+    });
+    history.conversation(dated("eeeeeeee", project, "2026-09-06T09:00:00Z", "2026-09-06T09:00:00Z"), {});
+
+    const core::session::SessionSearch search(history.store);
+    const auto listed = search.list({.project_dir = project.string(), .current_session_id = "cccccccc"});
+    std::vector<std::string> ids;
+    for (const auto& listing : listed) ids.push_back(listing.session_id);
+    // Most recently active first; another project's and an empty one are left out.
+    CHECK(ids == std::vector<std::string>{"bbbbbbbb", "cccccccc", "aaaaaaaa"});
+    CHECK(listed[1].current);
+    CHECK_FALSE(listed[0].current);
+    // An opening prompt is shown however short.
+    REQUIRE(listed[1].shown.size() == 1);
+    CHECK(listed[1].shown.front().text == "Fix logging");
+
+    // The opening prompt and the latest substantial ones, each opening the
+    // conversation where it was asked.
+    const auto& migration = listed[0];
+    CHECK(migration.prompts == 10);
+    CHECK(migration.messages == 19);
+    std::vector<std::string> shown;
+    for (const auto& prompt : migration.shown) shown.push_back(prompt.text);
+    CHECK(shown == std::vector<std::string>{"Migrate the ledger to the new schema",
+                                            "Now handle ledger step number 3",
+                                            "Now handle ledger step number 5",
+                                            "Now handle ledger step number 7",
+                                            "Now handle ledger step number 9"});
+    CHECK(migration.shown.front().message == 1);
+    CHECK(migration.shown.back().message == 19);
+
+    // A date window: active on or after `since`, started on or before `until`.
+    const auto window = search.list({.project_dir = project.string(), .since = "2026-09-03",
+                                     .until = "2026-09-03"});
+    ids.clear();
+    for (const auto& listing : window) ids.push_back(listing.session_id);
+    CHECK(ids == std::vector<std::string>{"bbbbbbbb", "cccccccc"});
+    CHECK(search.list({.project_dir = project.string(), .limit = 1}).size() == 1);
+    CHECK(search.list({}).size() == 4);
+
+    core::tools::ConversationTool tool(history.store);
+    const auto context = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = project}, core::context::SessionTransport::cli,
+        "11111111");
+    const auto result = tool.execute(R"({"action":"list","since":"2026-09-02","max_results":5})", context);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(result).get(doc) == simdjson::SUCCESS);
+    simdjson::dom::array conversations;
+    REQUIRE(doc["conversations"].get(conversations) == simdjson::SUCCESS);
+    REQUIRE(conversations.size() == 2);
+    CHECK(std::string_view(conversations.at(0)["session_id"]) == "bbbbbbbb");
+    CHECK(int64_t(conversations.at(0)["prompts"]) == 10);
+    CHECK(std::string_view(conversations.at(0)["shown_prompts"].at(0)["text"])
+          == "Migrate the ledger to the new schema");
+    for (const auto* args : {R"({"action":"list","since":"yesterday"})",
+                             R"({"action":"list","until":"2026-9-3"})",
+                             R"({"action":"list","max_results":0})",
+                             R"({"action":"list","scope":"galaxy"})"}) {
+        INFO(args);
+        CHECK_THAT(tool.execute(args, context), ContainsSubstring("error"));
+    }
+    // "All of them" is answered with as many as a listing holds, not refused.
+    CHECK_THAT(tool.execute(R"({"action":"list","max_results":100})", context),
+               !ContainsSubstring("error"));
+    CHECK_THAT(tool.execute(R"({"action":"search","query":""})", context),
+               ContainsSubstring("action list"));
+}
+
 TEST_CASE("BM25 snippets show the matching part of a long text", "[session][search][relevance]") {
     std::string text;
     for (int i = 0; i < 60; ++i) text += "café filler words 😀 ";

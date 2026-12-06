@@ -36,6 +36,13 @@ constexpr std::size_t kLeadingHits = 3;
 constexpr std::size_t kLeadingSnippetBytes = 1200;
 constexpr std::size_t kSnippetBytes = 400;
 constexpr std::size_t kMaxTitleBytes = 80;
+/// A listing shows the opening prompt and the latest ones: where a
+/// conversation started and where it ended up.
+constexpr std::size_t kListedPrompts = 5;
+constexpr std::size_t kListedPromptBytes = 200;
+/// Shorter prompts ("go ahead", "commit it") say nothing about the subject.
+constexpr std::size_t kMinListedPromptBytes = 20;
+constexpr std::string_view kUserPrefix = "User: ";
 
 struct IndexedEntry {
     std::size_t number = 0;
@@ -182,16 +189,42 @@ void write_index(const fs::path& path, std::string_view signature,
     return entries;
 }
 
-[[nodiscard]] std::string title_of(const SessionInfo& info) {
-    auto title = core::utils::str::collapse_ascii_whitespace_copy(
-        info.name.empty() ? info.preview : info.name);
-    if (title.size() > kMaxTitleBytes) {
-        std::size_t cut = kMaxTitleBytes;
-        while (cut > 0 && (static_cast<unsigned char>(title[cut]) & 0xC0U) == 0x80U) --cut;
-        title.resize(cut);
-        title += "…";
+/// Whitespace collapsed and cut at a character boundary within @p max_bytes.
+[[nodiscard]] std::string shortened(std::string_view text, std::size_t max_bytes) {
+    auto out = core::utils::str::collapse_ascii_whitespace_copy(text);
+    if (out.size() > max_bytes) {
+        std::size_t cut = max_bytes;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0U) == 0x80U) --cut;
+        out.resize(cut);
+        out += "…";
     }
+    return out;
+}
+
+[[nodiscard]] std::string title_of(const SessionInfo& info) {
+    auto title = shortened(info.name.empty() ? info.preview : info.name, kMaxTitleBytes);
     return title.empty() ? std::string("(untitled)") : title;
+}
+
+[[nodiscard]] bool in_project(const SessionInfo& info, std::string_view project_dir) {
+    return project_dir.empty()
+        || (!info.working_dir.empty() && SessionStore::working_dirs_match(info.working_dir, project_dir));
+}
+
+/// The conversation's indexed entries, from its index file while that is
+/// current, otherwise rebuilt (and the index rewritten). Empty when the
+/// conversation cannot be read.
+[[nodiscard]] std::vector<IndexedEntry> transcript_of(const SessionStore& store,
+                                                      const ExecutionJournal& journal,
+                                                      const SessionInfo& info) {
+    const auto index_path = SessionStore::search_index_path(store.sessions_dir(), info.session_id);
+    const auto signature = source_signature(info.path, journal, info.session_id);
+    auto entries = index_path.empty() ? std::nullopt : read_index(index_path, signature);
+    if (!entries) {
+        entries = build_entries(store, journal, info.session_id);
+        if (entries && !index_path.empty()) write_index(index_path, signature, *entries);
+    }
+    return entries ? std::move(*entries) : std::vector<IndexedEntry>{};
 }
 
 } // namespace
@@ -206,11 +239,8 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
     const auto wanted_id = core::utils::str::to_lower_ascii_copy(request.session_id);
     std::vector<SessionInfo> sessions;
     for (auto& info : store_.list()) {
-        const bool wanted = !wanted_id.empty()
-            ? info.session_id == wanted_id
-            : request.project_dir.empty()
-                || (!info.working_dir.empty()
-                    && SessionStore::working_dirs_match(info.working_dir, request.project_dir));
+        const bool wanted = !wanted_id.empty() ? info.session_id == wanted_id
+                                               : in_project(info, request.project_dir);
         if (wanted) sessions.push_back(std::move(info));
     }
 
@@ -218,16 +248,7 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
     // reflects how common a term is across this project's whole history.
     std::vector<std::vector<IndexedEntry>> transcripts;
     transcripts.reserve(sessions.size());
-    for (const auto& info : sessions) {
-        const auto index_path = SessionStore::search_index_path(store_.sessions_dir(), info.session_id);
-        const auto signature = source_signature(info.path, journal, info.session_id);
-        auto entries = index_path.empty() ? std::nullopt : read_index(index_path, signature);
-        if (!entries) {
-            entries = build_entries(store_, journal, info.session_id);
-            if (entries && !index_path.empty()) write_index(index_path, signature, *entries);
-        }
-        transcripts.push_back(entries ? std::move(*entries) : std::vector<IndexedEntry>{});
-    }
+    for (const auto& info : sessions) transcripts.push_back(transcript_of(store_, journal, info));
 
     std::vector<std::string_view> documents;
     std::vector<std::pair<std::size_t, std::size_t>> owners;  // (session, entry)
@@ -283,6 +304,49 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
         }
     }
     return hits;
+}
+
+std::vector<SessionListing> SessionSearch::list(const SessionListRequest& request) const {
+    std::vector<SessionInfo> sessions;
+    for (auto& info : store_.list()) {
+        if (!in_project(info, request.project_dir)) continue;
+        if (!request.since.empty() && info.last_active_at.substr(0, 10) < request.since) continue;
+        if (!request.until.empty() && info.created_at.substr(0, 10) > request.until) continue;
+        sessions.push_back(std::move(info));
+    }
+    std::ranges::stable_sort(sessions, [](const SessionInfo& lhs, const SessionInfo& rhs) {
+        return lhs.last_active_at > rhs.last_active_at;
+    });
+
+    const ExecutionJournal journal{ExecutionJournal::root_in(store_.sessions_dir())};
+    std::vector<SessionListing> listings;
+    for (const auto& info : sessions) {
+        if (listings.size() == request.limit) break;
+        SessionListing listing{
+            .session_id = info.session_id,
+            .created_at = info.created_at,
+            .last_active_at = info.last_active_at,
+            .current = info.session_id == request.current_session_id,
+        };
+        std::vector<ListedPrompt> prompts;
+        for (const auto& entry : transcript_of(store_, journal, info)) {
+            listing.messages = std::max(listing.messages, entry.number);
+            if (!entry.text.starts_with(kUserPrefix)) continue;
+            ++listing.prompts;
+            const auto text = std::string_view(entry.text).substr(kUserPrefix.size());
+            // The opening prompt states the subject however short it is.
+            if (listing.prompts == 1 || text.size() >= kMinListedPromptBytes) {
+                prompts.push_back({.message = entry.number, .text = shortened(text, kListedPromptBytes)});
+            }
+        }
+        if (prompts.size() > kListedPrompts) {
+            prompts.erase(prompts.begin() + 1, prompts.end() - (kListedPrompts - 1));
+        }
+        listing.shown = std::move(prompts);
+        // A conversation opened and left without a prompt holds nothing to find.
+        if (listing.prompts > 0 || listing.current) listings.push_back(std::move(listing));
+    }
+    return listings;
 }
 
 } // namespace core::session

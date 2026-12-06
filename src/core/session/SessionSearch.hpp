@@ -33,6 +33,38 @@ struct SessionSearchRequest {
     std::size_t limit = 10;
 };
 
+/// One user prompt, where a conversation's subject is stated.
+struct ListedPrompt {
+    /// Transcript entry number, as in SessionSearchHit::message.
+    std::size_t message = 0;
+    std::string text;
+};
+
+/// One saved conversation in a listing: when it ran and what it was asked.
+struct SessionListing {
+    std::string session_id;
+    std::string created_at;
+    std::string last_active_at;
+    /// The number of its last transcript entry.
+    std::size_t messages = 0;
+    /// How many user prompts it holds; @ref shown lists some of them.
+    std::size_t prompts = 0;
+    /// The opening prompt and the latest ones, shortened.
+    std::vector<ListedPrompt> shown;
+    bool current = false;
+};
+
+struct SessionListRequest {
+    /// As in SessionSearchRequest.
+    std::string_view project_dir;
+    /// Only conversations active on or after this UTC date (YYYY-MM-DD).
+    std::string_view since;
+    /// Only conversations started on or before this UTC date (YYYY-MM-DD).
+    std::string_view until;
+    std::string_view current_session_id;
+    std::size_t limit = 10;
+};
+
 /**
  * Lexical search over saved conversations, so an agent can find what an
  * earlier conversation established instead of relying on someone to name it.
@@ -66,6 +98,10 @@ public:
 
     /// Best hits first; empty when nothing matches.
     [[nodiscard]] std::vector<SessionSearchHit> search(const SessionSearchRequest& request) const;
+
+    /// Most recently active first. What a search cannot reach: "the last
+    /// session" or "yesterday" names a time, not a word in the transcript.
+    [[nodiscard]] std::vector<SessionListing> list(const SessionListRequest& request) const;
 
 private:
     SessionStore store_;
