@@ -22,6 +22,7 @@
 #include "CtrlCPolicy.hpp"
 #include "ThreadRuntime.hpp"
 #include "SelectionClipboardCopier.hpp"
+#include "SelectionDragTracker.hpp"
 #include "Text.hpp"
 #include "editor/ExternalEditorController.hpp"
 #include "viewer/ExternalDiffViewerController.hpp"
@@ -1070,6 +1071,7 @@ RunResult run(RunOptions opts) {
     std::vector<Box> thread_tab_hitboxes;
     std::vector<std::string> thread_tab_session_ids;
     SelectionClipboardCopier selection_clipboard_copier;
+    SelectionDragTracker selection_drag;
     auto screen = App::Fullscreen();
     // Enable mouse tracking for scrolling and focus.
     screen.TrackMouse(true);
@@ -1085,7 +1087,13 @@ RunResult run(RunOptions opts) {
     // works in xterm-family terminals, but on macOS iTerm2 uses Option/Alt instead.
     // Keep the FTXUI callback non-blocking; selection changes can fire rapidly
     // while dragging/scrolling, and clipboard providers may spawn processes.
-    screen.SelectionChange([&screen, &selection_clipboard_copier]() {
+    screen.SelectionChange([&screen, &selection_clipboard_copier, &selection_drag]() {
+        // FTXUI finalises a selection on every left release, even one that
+        // never moved, so a plain click reports the single character under the
+        // pointer and would replace the clipboard with it. Only a drag copies.
+        if (!selection_drag.dragged()) {
+            return;
+        }
         selection_clipboard_copier.enqueue(screen.GetSelection());
     });
     std::atomic_bool ui_accepting_events{true};
@@ -9367,6 +9375,10 @@ RunResult run(RunOptions opts) {
 
     // ── Event handling ───────────────────────────────────────────────────────
     auto component = CatchEvent(input_stack, [&](Event event) {
+        // The transcript sits above this handler and answers a few mouse events
+        // first, but never one that starts a selection (claiming a press
+        // cancels it), so every press FTXUI can select from is seen here.
+        selection_drag.observe(event);
         reset_double_escape_on_non_escape(double_escape_state, event);
 
         // A detached editor session owns the prompt: apply its result as soon

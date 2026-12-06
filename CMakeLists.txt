@@ -291,6 +291,7 @@ set(FILO_CORE_SOURCES
     src/tui/McpServersPanel.cpp
     src/tui/AgentsVisualizerPanel.cpp
     src/tui/SelectionClipboardCopier.cpp
+    src/tui/SelectionDragTracker.cpp
     src/core/budget/TokenLedger.cpp
     src/core/config/ConfigManager.cpp
     src/core/config/ConfigSource.cpp
@@ -1039,6 +1040,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_question_dialog.cpp
     tests/test_history_component.cpp
     tests/test_key_input.cpp
+    tests/test_selection_drag.cpp
     tests/test_prompt_editor.cpp
     tests/test_session_replay.cpp
     tests/test_text.cpp
@@ -1328,6 +1330,7 @@ source_group(
         tests/test_question_dialog.cpp
         tests/test_history_component.cpp
         tests/test_key_input.cpp
+        tests/test_selection_drag.cpp
         tests/test_prompt_editor.cpp
         tests/test_session_replay.cpp
         tests/test_text.cpp
