@@ -175,7 +175,10 @@ TEST_CASE("The model page footer advertises only the keys that act",
         {.escape_returns_to_providers = true, .older_model = false, .newer_model = true}));
     CHECK_THAT(walked, Catch::Matchers::ContainsSubstring("Ctrl+N: newer model"));
     CHECK_THAT(walked, Catch::Matchers::ContainsSubstring("Esc: providers"));
-    CHECK_THAT(walked, !Catch::Matchers::ContainsSubstring("Ctrl+P"));
+    CHECK_THAT(walked, !Catch::Matchers::ContainsSubstring("Ctrl+P: previous model"));
+    // Past the oldest model Ctrl+P goes up to the provider list.
+    CHECK_THAT(walked, Catch::Matchers::ContainsSubstring("Ctrl+P: all providers"));
+    CHECK_THAT(opened_directly, !Catch::Matchers::ContainsSubstring("Ctrl+P: all providers"));
 
     const std::vector<tui::ModelProviderPickerRow> providers{{.name = "claude", .active = true}};
     CHECK_THAT(render(tui::render_model_provider_picker_panel(providers, 0, false, true)),

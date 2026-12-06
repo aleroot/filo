@@ -5259,19 +5259,22 @@ RunResult run(RunOptions opts) {
     // Ctrl+P / Ctrl+N inside the picker: move the selection to the model the
     // thread used before (older) or back towards the current one (newer). It
     // only moves the selection; Enter still makes the switch. Entries whose
-    // provider can no longer list models are skipped.
+    // provider can no longer list models are skipped. Past the oldest model
+    // (or with no history at all) Ctrl+P goes up to the provider list.
     auto walk_model_history = [&](bool older) -> bool {
         if (model_picker_target()) {
             return false;
         }
         std::optional<std::size_t> position;
         bool opened_from_providers = true;
+        std::optional<std::string> page_provider;
         {
             std::lock_guard lock(ui_mutex);
             if (provider_model_picker_state.active) {
                 position = provider_model_picker_state.history_position;
                 opened_from_providers =
                     provider_model_picker_state.keys.escape_returns_to_providers;
+                page_provider = provider_model_picker_state.provider_name;
             }
         }
         const std::vector<ModelSelectionSnapshot> recent = recent_model_selections;
@@ -5281,7 +5284,7 @@ RunResult run(RunOptions opts) {
                 ? older_model_choice(recent, position)
                 : newer_model_choice(recent, *position);
             if (older && !target) {
-                return false;
+                return page_provider && open_model_provider_list(*page_provider);
             }
             if (!target) {
                 // Back on the current selection. A router/auto selection
@@ -10737,7 +10740,9 @@ RunResult run(RunOptions opts) {
                         provider_model_rows_snapshot = provider_model_picker_state.models;
                         provider_model_picker_state.active = false;
                     }
-                } else if (event == Event::ArrowLeft || event == Event::Backspace) {
+                } else if (event == Event::ArrowLeft || event == Event::Backspace
+                           || (model_picker_sink && is_ctrl_p_event(event))) {
+                    // A sink's target has no model history to walk.
                     return_to_model_providers = provider_model_picker_state.provider_name;
                 } else if (event == Event::Escape) {
                     provider_model_picker_state.active = false;

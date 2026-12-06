@@ -243,7 +243,8 @@ struct ProviderModelPickerKeys {
     /// Esc steps back to the provider list (the user came from there)
     /// instead of closing the picker.
     bool escape_returns_to_providers = true;
-    /// Ctrl+P has an earlier model to move to.
+    /// Ctrl+P has an earlier model to move to; otherwise it goes up to the
+    /// provider list.
     bool older_model = false;
     /// Ctrl+N has a newer model to move to (the walk is not on the current one).
     bool newer_model = false;

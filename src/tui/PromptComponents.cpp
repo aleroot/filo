@@ -1383,7 +1383,7 @@ std::string provider_model_picker_key_hints(const ProviderModelPickerKeys& keys)
     if (keys.compact_then_switch) {
         hints += "c: compact, then switch   ";
     }
-    hints += "←: all providers   Esc: ";
+    hints += keys.older_model ? "←: all providers   Esc: " : "←/Ctrl+P: all providers   Esc: ";
     hints += keys.escape_returns_to_providers ? "providers" : "close";
     return hints;
 }
