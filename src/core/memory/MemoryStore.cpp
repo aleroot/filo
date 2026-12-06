@@ -64,7 +64,8 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
               .kv_bool("archived", entry.archived).comma()
               .kv_str("project_root", entry.project_root).comma()
               .kv_str("session_id", entry.session_id).comma()
-              .kv_str("origin_session_id", entry.origin_session_id).comma().key("supersedes");
+              .kv_str("origin_session_id", entry.origin_session_id).comma()
+              .kv_str("checked_at", entry.checked_at).comma().key("supersedes");
         {
             auto _ = writer.array();
             for (std::size_t i = 0; i < entry.supersedes.size(); ++i) {
@@ -95,6 +96,7 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
     entry.project_root = core::utils::json::string_field(object, "project_root");
     entry.session_id = core::utils::json::string_field(object, "session_id");
     entry.origin_session_id = core::utils::json::string_field(object, "origin_session_id");
+    entry.checked_at = core::utils::json::string_field(object, "checked_at");
     simdjson::dom::array supersedes;
     if (object["supersedes"].get(supersedes) == simdjson::SUCCESS) {
         for (auto value : supersedes) {
@@ -228,7 +230,8 @@ std::mutex& mutex_for_path(const std::filesystem::path& path) {
 }
 
 [[nodiscard]] bool retention_eligible(const MemoryEntry& entry) noexcept {
-    return entry.source == "agent" || entry.source == "background_review";
+    return entry.source == "agent" || entry.source == "background_review"
+        || entry.source == "maintenance";
 }
 
 /// Archive the least-recalled automatic notes in one bucket until it fits the
@@ -550,6 +553,7 @@ MemoryState MemoryStore::load_unlocked(
         state.settings.background_review = core::utils::json::bool_field(settings, "background_review");
         state.settings.consolidation = core::utils::json::bool_field(settings, "consolidation");
         state.settings.skill_curation = core::utils::json::bool_field(settings, "skill_curation");
+        state.settings.maintenance = core::utils::json::bool_field(settings, "maintenance", state.settings.maintenance);
         state.settings.min_rate_limit_remaining_percent =
             std::clamp(core::utils::json::int_field(settings, "min_rate_limit_remaining_percent", 15), 0, 100);
         state.settings.max_active_entries = active_entry_ceiling(
@@ -561,6 +565,7 @@ MemoryState MemoryStore::load_unlocked(
         state.settings.background_review = core::utils::json::bool_field(root, "background_review");
         state.settings.consolidation = core::utils::json::bool_field(root, "consolidation");
         state.settings.skill_curation = core::utils::json::bool_field(root, "skill_curation");
+        state.settings.maintenance = core::utils::json::bool_field(root, "maintenance", state.settings.maintenance);
         state.settings.min_rate_limit_remaining_percent =
             std::clamp(core::utils::json::int_field(root, "min_rate_limit_remaining_percent", 15), 0, 100);
         state.settings.max_active_entries = active_entry_ceiling(
@@ -621,6 +626,7 @@ bool MemoryStore::save_unlocked(const MemoryState& state, std::string* error) co
                   .kv_bool("background_review", state.settings.background_review).comma()
                   .kv_bool("consolidation", state.settings.consolidation).comma()
                   .kv_bool("skill_curation", state.settings.skill_curation).comma()
+                  .kv_bool("maintenance", state.settings.maintenance).comma()
                   .kv_num("min_rate_limit_remaining_percent",
                           state.settings.min_rate_limit_remaining_percent).comma()
                   .kv_num("max_active_entries", state.settings.max_active_entries);
@@ -794,7 +800,13 @@ MemoryMutationResult MemoryStore::revise(
         return {.ok = false, .message = "Revision requires targets and non-empty content.",
                 .code = "invalid_revision"};
     }
-    if (auto error = automatic_content_error(clean_content, source)) return *error;
+    // Maintenance rewrites facts that already exist: it may keep a memory as
+    // long as the longest one it replaces, so making a stale fact true never
+    // forces dropping the details that still hold (checked below).
+    const bool maintenance = source == "maintenance";
+    if (!maintenance) {
+        if (auto error = automatic_content_error(clean_content, source)) return *error;
+    }
     std::lock_guard lock(mutex_for_path(path_));
     std::string error;
     auto file_lock = core::utils::InterprocessFileLock::acquire(
@@ -829,6 +841,18 @@ MemoryMutationResult MemoryStore::revise(
         indices.push_back(static_cast<std::size_t>(it - state.entries.begin()));
     }
     const auto& first = state.entries[indices.front()];
+    if (maintenance) {
+        std::size_t longest = kMaxAutoMemoryBytes;
+        for (const auto index : indices) longest = std::max(longest, state.entries[index].content.size());
+        // Room for a correction to name what replaced a stale detail.
+        longest += 256;
+        if (clean_content.size() > longest) {
+            return {.ok = false,
+                    .message = std::format("Revision is {} bytes; at most {} bytes.",
+                                           clean_content.size(), longest),
+                    .code = "memory_content_too_long"};
+        }
+    }
     // A no-op does not grow history.
     if (indices.size() == 1 && first.content == clean_content) {
         return {.ok = true, .message = "Memory is already up to date.", .entry = first};
@@ -848,7 +872,9 @@ MemoryMutationResult MemoryStore::revise(
         .source = std::string(source), .created_at = now, .updated_at = now,
         .last_used_at = now, .use_count = 1,
         .project_root = first.project_root, .session_id = first.session_id,
-        .origin_session_id = session_id_,
+        // A revision made outside a conversation (background maintenance)
+        // keeps pointing at the conversation the fact came from.
+        .origin_session_id = session_id_.empty() ? first.origin_session_id : session_id_,
     };
     for (const auto index : indices) {
         auto& original = state.entries[index];
@@ -900,6 +926,28 @@ MemoryMutationResult MemoryStore::forget(std::string_view selector) const {
         return {.ok = true, .message = std::format("Archived memory {{{}}}.", id), .entry = entry};
     }
     return {.ok = false, .message = "Memory not found."};
+}
+
+bool MemoryStore::mark_checked(const std::vector<std::string>& ids, std::string* error) const {
+    if (ids.empty()) return true;
+    std::lock_guard lock(mutex_for_path(path_));
+    auto file_lock = core::utils::InterprocessFileLock::acquire(
+        core::utils::lock_path_for(path_), error);
+    if (!file_lock) return false;
+    std::string read_error;
+    auto state = load_unlocked(&read_error);
+    if (!read_error.empty()) {
+        if (error) *error = read_error;
+        return false;
+    }
+    const auto now = now_iso8601();
+    bool changed = false;
+    for (auto& entry : state.entries) {
+        if (entry.archived || !visible(entry) || std::ranges::find(ids, entry.id) == ids.end()) continue;
+        entry.checked_at = now;
+        changed = true;
+    }
+    return !changed || save_unlocked(state, error);
 }
 
 MemoryMutationResult MemoryStore::clean() const {

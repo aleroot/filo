@@ -33,6 +33,7 @@
 #include "../tools/ToolSchema.hpp"
 #include "../utils/DeadlineScheduler.hpp"
 #include "../utils/DetachedWorkTracker.hpp"
+#include "MemoryMaintenance.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
@@ -46,6 +47,7 @@
 #include "ToolOutputHistory.hpp"
 #include "ToolRecovery.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <format>
@@ -1343,6 +1345,54 @@ void Agent::run_memory_review_async(std::function<void(std::string)> status_call
                 status_callback(std::move(result.message));
             }
         });
+}
+
+void Agent::run_memory_maintenance_async(bool force,
+                                         std::function<void(std::string)> status_callback) {
+    if (!memory_system_) return;
+    std::optional<MaintenanceRequest> request;
+    {
+        std::lock_guard lock(history_mutex_);
+        // Workers and side conversations are not where a project is looked
+        // after; the conversation the user is in is.
+        if (!force && (session_context_.delegation_depth > 0 || journal_actor_ != "agent")) return;
+        request.emplace(MaintenanceRequest{
+            .tool_manager = skill_manager_,
+            .session_context = session_context_,
+            .memory_system = memory_system_,
+            .conversation_provider = provider_,
+            .conversation_provider_name = active_provider_name_,
+            .conversation_model = active_model_,
+            .force = force,
+        });
+    }
+    if (!force) {
+        // Cheap checks first, so an idle turn end does not start a thread:
+        // one look per process every few minutes is enough to notice that
+        // the interval has passed.
+        std::string error;
+        const auto settings = memory_system_->semantic().settings(&error);
+        if (!error.empty() || !settings.enabled || !settings.maintenance) return;
+        static std::atomic<std::int64_t> last_look{0};
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto previous = last_look.load();
+        if (previous != 0 && now - previous < 600) return;
+        if (!last_look.compare_exchange_strong(previous, now)) return;
+    }
+    // The lease is taken here, before the thread exists, so a host shutting
+    // down either refuses it or waits for the thread and its report.
+    auto lease = MaintenanceLease::acquire();
+    if (!lease) return;
+    std::thread([request = std::move(*request), lease = std::move(*lease), force,
+                 status_callback = std::move(status_callback)]() mutable {
+        const core::utils::DetachedWorkTracker::Guard detached_guard{
+            core::utils::DetachedWorkTracker::instance()};
+        const auto outcome = run_memory_maintenance(std::move(request));
+        // A background run reports only what it did; an explicit one also why
+        // it did nothing.
+        if (status_callback && (outcome.ran || force)) status_callback(outcome.summary());
+    }).detach();
 }
 
 void Agent::run_memory_background_review(
@@ -4213,6 +4263,14 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                   provider ? provider->get_last_rate_limit_info()
                            : core::llm::protocols::RateLimitInfo{},
                   turn_callbacks.on_status_log);
+          }
+          if (turn_callbacks.allow_background_memory_maintenance) {
+              // The user reads the answer: an idle moment to recheck memories.
+              auto report = turn_callbacks.on_memory_maintenance;
+              self->run_memory_maintenance_async(
+                  false, [report](std::string message) {
+                      if (report) report("\n[" + message + "]\n");
+                  });
           }
           self->check_auto_compact(turn_callbacks.on_status_log
                                        ? turn_callbacks.on_status_log

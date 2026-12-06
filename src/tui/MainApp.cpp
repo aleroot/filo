@@ -119,6 +119,7 @@
 #include "core/policy/ApprovalChannel.hpp"
 #include "core/policy/PolicySnapshot.hpp"
 #include "core/agent/Agent.hpp"
+#include "core/agent/MemoryMaintenance.hpp"
 #include "core/memory/MemorySystem.hpp"
 #include "core/agent/PermissionGate.hpp"
 #include "core/permissions/PermissionSystem.hpp"
@@ -7568,6 +7569,27 @@ RunResult run(RunOptions opts) {
         return {.ok = true, .message = "Memory background review queued."};
     };
 
+    // Background memory checks report after their turn ended, possibly while
+    // Filo is closing: every report goes through this gate, closed at shutdown
+    // once maintenance has stopped (or stopped waiting), so none reaches the
+    // composition root after it is torn down.
+    struct MaintenanceReports {
+        std::mutex mutex;
+        bool open = true;
+    };
+    auto maintenance_reports = std::make_shared<MaintenanceReports>();
+    auto report_maintenance = [maintenance_reports, &append_history](const std::string& message) {
+        std::lock_guard lock(maintenance_reports->mutex);
+        if (maintenance_reports->open && !message.empty()) append_history(message);
+    };
+
+    auto run_memory_maintenance = [&agent, report_maintenance]() -> core::commands::CommandOperationResult {
+        agent->run_memory_maintenance_async(true, [report_maintenance](std::string message) {
+            report_maintenance("\n[" + message + "]\n");
+        });
+        return {.ok = true, .message = "Memory maintenance started in the background."};
+    };
+
     auto set_memory_settings =
         [memory_system](core::memory::MemorySettings settings)
             -> core::commands::CommandOperationResult {
@@ -7624,6 +7646,7 @@ RunResult run(RunOptions opts) {
         ctx.memory_thread_policy_fn = memory_thread_policy;
         ctx.set_memory_thread_policy_fn = set_memory_thread_policy;
         ctx.run_memory_review_fn = run_memory_review;
+        ctx.run_memory_maintenance_fn = run_memory_maintenance;
         ctx.add_memory_fn = add_memory;
         ctx.forget_memory_fn = forget_memory;
         ctx.clean_memory_fn = clean_memory;
@@ -8180,6 +8203,8 @@ RunResult run(RunOptions opts) {
                 });
             };
         callbacks.allow_efficiency_rotation = true;
+        callbacks.allow_background_memory_maintenance = true;
+        callbacks.on_memory_maintenance = report_maintenance;
         callbacks.min_context_utilization_for_rotation = 0.75;
         return callbacks;
     };
@@ -8352,6 +8377,9 @@ RunResult run(RunOptions opts) {
         effective_callbacks.effort_floor = std::move(turn_callbacks.effort_floor);
         effective_callbacks.allowed_tools = std::move(turn_callbacks.allowed_tools);
         effective_callbacks.allow_efficiency_rotation = turn_callbacks.allow_efficiency_rotation;
+        effective_callbacks.allow_background_memory_maintenance =
+            turn_callbacks.allow_background_memory_maintenance;
+        effective_callbacks.on_memory_maintenance = turn_callbacks.on_memory_maintenance;
         if (turn_callbacks.min_context_utilization_for_rotation > 0.0) {
             effective_callbacks.min_context_utilization_for_rotation =
                 turn_callbacks.min_context_utilization_for_rotation;
@@ -12543,6 +12571,15 @@ RunResult run(RunOptions opts) {
     // callbacks still reference this composition root. Stop and join logically
     // (via the runtime idle barrier) before any captured service is destroyed.
     thread_runtimes.request_stop_all();
+    // A background memory check reports into this composition root; it is
+    // cancelled and waited for before anything it reaches is destroyed.
+    if (!core::agent::stop_memory_maintenance(std::chrono::seconds(10))) {
+        core::logging::warn("A background memory check did not stop within 10 seconds");
+    }
+    {
+        std::lock_guard lock(maintenance_reports->mutex);
+        maintenance_reports->open = false;
+    }
     direct_shell_state->interrupt_active();
     thread_runtimes.wait_until_all_idle();
     direct_shell_state->wait_until_idle();

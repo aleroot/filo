@@ -147,6 +147,7 @@ struct CommandContext {
     std::function<core::memory::MemoryThreadPolicy()> memory_thread_policy_fn = {};
     std::function<CommandOperationResult(core::memory::MemoryThreadPolicy)> set_memory_thread_policy_fn = {};
     std::function<CommandOperationResult()> run_memory_review_fn = {};
+    std::function<CommandOperationResult()> run_memory_maintenance_fn = {};
     std::function<CommandOperationResult(std::string_view)> add_memory_fn = {};
     std::function<CommandOperationResult(std::string_view)> forget_memory_fn = {};
     std::function<CommandOperationResult()> clean_memory_fn = {};

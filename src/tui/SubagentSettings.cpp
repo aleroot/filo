@@ -1,5 +1,6 @@
 #include "SubagentSettings.hpp"
 
+#include "core/agent/MemoryMaintenance.hpp"
 #include "core/config/BuiltinSubagents.hpp"
 #include "core/review/Reviewer.hpp"
 #include "core/tools/read/ReadTypes.hpp"
@@ -14,6 +15,12 @@ namespace {
 [[nodiscard]] std::string extra_note(std::string_view name) {
     if (name == core::review::kReviewerProfile) {
         return "Its model also runs /review.";
+    }
+    if (name == core::agent::kMemoryMaintainerProfile) {
+        return "Rechecks memories against the code and history and corrects stale details; "
+               "memories it judges obsolete are reported, never removed. Runs when /memory "
+               "maintenance is on, or now with /memory maintain. A capable model corrects more "
+               "reliably.";
     }
     if (name == core::tools::read::kReaderProfile) {
         return "Answers read questions with cited excerpts, so large files stay out of "
@@ -78,6 +85,7 @@ subagent_settings_rows(const core::config::AppConfig& config,
         names.emplace_back(builtin.name);
     }
     names.emplace_back(core::tools::read::kReaderProfile);
+    names.emplace_back(core::agent::kMemoryMaintainerProfile);
     std::vector<std::string> configured;
     for (const auto& [name, profile] : config.subagents) {
         if (std::ranges::find(names, name) == names.end()) configured.push_back(name);

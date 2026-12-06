@@ -226,13 +226,14 @@ TEST_CASE("The Agents page lists built-ins first and marks what the scope sets",
     const SubagentModelChoices scoped{{"explore", {"openai", "gpt-6-luna"}}};
 
     const auto rows = tui::subagent_settings_rows(config, scoped);
-    REQUIRE(rows.size() == 6);
+    REQUIRE(rows.size() == 7);
     CHECK(rows[0].name == "general");
     CHECK(rows[1].name == "explore");
     CHECK(rows[2].name == "code-review");
     CHECK(rows[3].name == "reader");
-    CHECK(rows[4].name == "alpha");
-    CHECK(rows[5].name == "zeta");
+    CHECK(rows[4].name == "memory");
+    CHECK(rows[5].name == "alpha");
+    CHECK(rows[6].name == "zeta");
 
     CHECK(rows[0].value == "Conversation's model");
     CHECK(rows[0].inherited);
@@ -242,6 +243,9 @@ TEST_CASE("The Agents page lists built-ins first and marks what the scope sets",
     CHECK_THAT(rows[2].description, ContainsSubstring("/review"));
     CHECK_THAT(rows[3].description, ContainsSubstring("read questions"));
     CHECK(rows[3].value == "Off · Enter to choose a model");
+    // Memory maintenance falls back to the conversation's model.
+    CHECK(rows[4].value == "Conversation's model");
+    CHECK_THAT(rows[4].description, ContainsSubstring("/memory maintain"));
     CHECK(tui::describe_subagent_choice({"openai", ""}) == "openai · its default model");
 }
 

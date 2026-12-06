@@ -38,8 +38,8 @@ subagent_model_selection(const core::config::AppConfig& config,
                          const core::config::SubagentModelChoice& choice,
                          const ModelSelectionSnapshot& conversation);
 
-/// Built-in profiles first (in their usual order), then the reader worker,
-/// then any other configured profile by name. `scoped` is what the edited
+/// Built-in profiles first (in their usual order), then the reader and the
+/// memory maintenance workers, then any other configured profile by name. `scoped` is what the edited
 /// scope's subagents.json sets.
 [[nodiscard]] std::vector<SubagentSettingsRow>
 subagent_settings_rows(const core::config::AppConfig& config,

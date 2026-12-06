@@ -74,6 +74,11 @@ MemoryMenu build_memory_menu(MemoryMenuPage page,
                    "Clean duplicate memories during background review."),
             toggle("Skill drafts", state.settings.skill_curation, "skills",
                    "Create disabled skill drafts for manual review."),
+            toggle("Maintenance", state.settings.maintenance, "maintenance",
+                   "Recheck memories against the code and history in the background; archive or rewrite stale ones. "
+                   "Its model is set in /settings → Agents → memory."),
+            {.value = "/memory maintain", .label = "Run maintenance now",
+             .description = "Recheck a batch of this project's memories now."},
             {.value = "/memory review", .label = "Run review now",
              .description = "Run enabled background features for the current project."},
         };

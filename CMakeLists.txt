@@ -437,6 +437,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/AutoQualityLedger.cpp
     src/core/agent/AutoTurnCoordinator.cpp
     src/core/agent/DelegatedAgentRunner.cpp
+    src/core/agent/MemoryMaintenance.cpp
     src/core/agent/CompactionFiles.cpp
     src/core/agent/HistoryCompactor.cpp
     src/core/agent/PromptCacheGuard.cpp
@@ -908,6 +909,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_memory_store.cpp
     tests/test_memory_relevance.cpp
     tests/test_session_search.cpp
+    tests/test_memory_maintenance.cpp
     tests/test_memory_system.cpp
     tests/test_agent_ignore.cpp
     tests/test_workspace.cpp

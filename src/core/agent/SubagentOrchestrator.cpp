@@ -1,4 +1,5 @@
 #include "SubagentOrchestrator.hpp"
+#include "MemoryMaintenance.hpp"
 
 #include "AgentDefinitionRegistry.hpp"
 #include "AgentMode.hpp"
@@ -534,7 +535,8 @@ std::vector<SubagentOrchestrator::Profile> SubagentOrchestrator::compose_profile
     std::vector<Profile> from_files;
     for (const auto& definition : definitions) {
         if (std::ranges::contains(profiles, definition.name, &Profile::name)
-            || definition.name == core::tools::read::kReaderProfile) {
+            || definition.name == core::tools::read::kReaderProfile
+            || definition.name == kMemoryMaintainerProfile) {
             core::logging::warn("Agent definition '{}' ({}) uses a reserved profile name; skipped",
                                 definition.name, definition.source.string());
             continue;
@@ -716,6 +718,9 @@ void SubagentOrchestrator::apply_config_overrides(
         // a spawnable task profile; only provider/model/enabled are consumed.
         // Say so once, because a pre-existing profile of that name stops being
         // delegatable and silence would look like a lost configuration.
+        // `memory` picks the model of background memory maintenance
+        // (MemoryMaintenance.hpp); like `reader` it is not a task profile.
+        if (name == kMemoryMaintainerProfile) continue;
         if (name == core::tools::read::kReaderProfile) {
             static std::once_flag announced;
             std::call_once(announced, [] {

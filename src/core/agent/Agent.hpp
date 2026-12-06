@@ -129,6 +129,14 @@ public:
         std::string ledger_actor = "agent";
         bool allow_efficiency_rotation = true;
         bool allow_background_memory_review = true;
+        /// Recheck memories in the background after the final reply. Only a
+        /// host that stays alive and stops it on exit (the TUI, see
+        /// core::agent::stop_memory_maintenance) turns it on.
+        bool allow_background_memory_maintenance = false;
+        /// Where a background memory check reports what it did. It may run
+        /// after the turn ended, so the host must keep it callable until it
+        /// stops maintenance on exit.
+        std::function<void(const std::string&)> on_memory_maintenance = {};
         // Rotate only when current context usage reaches this fraction [0.0, 1.0].
         double min_context_utilization_for_rotation = 0.0;
         // Bounded workers reserve their last model step for a useful handoff.
@@ -245,6 +253,11 @@ public:
     void set_memory_thread_policy(core::memory::MemoryThreadPolicy policy);
     [[nodiscard]] core::memory::MemoryThreadPolicy memory_thread_policy() const;
     void run_memory_review_async(std::function<void(std::string)> status_callback = {});
+    /// Rechecks a batch of this project's memories in the background (see
+    /// core::agent::run_memory_maintenance). Without @p force it respects the
+    /// maintenance setting and interval, and only a top-level conversation runs it.
+    void run_memory_maintenance_async(bool force,
+                                      std::function<void(std::string)> status_callback = {});
     [[nodiscard]] std::shared_ptr<core::memory::MemorySystem> memory_system() const;
     void refresh_system_prompt();
 

@@ -585,6 +585,8 @@ std::string format_memory_state(const core::memory::MemoryState& state) {
     out << "  Background review: " << (state.settings.background_review ? "on" : "off") << '\n';
     out << "  Duplicate cleanup: " << (state.settings.consolidation ? "on" : "off") << '\n';
     out << "  Skill curation: " << (state.settings.skill_curation ? "on" : "off") << '\n';
+    out << "  Maintenance: " << (state.settings.maintenance ? "on" : "off")
+        << " (model: /settings → Agents → memory)" << '\n';
     out << "  Rate-limit reserve: " << state.settings.min_rate_limit_remaining_percent << "%\n";
     out << "  Automatic entry limit: " << core::memory::kMaxAutoMemoryBytes << " UTF-8 bytes\n";
     for (const auto& usage : state.scope_usage) {
@@ -3388,7 +3390,7 @@ public:
         };
         auto usage = [&]() {
             ctx.append_history_fn(
-                "\nℹ  Usage: /memory [status|on|off|auto on|auto off|background on|background off|consolidate on|consolidate off|skills on|skills off|thread status|thread use on|thread generate off|review|add <text>|forget <id>|clean|clear|save [file.md]|load <file.md>]\n");
+                "\nℹ  Usage: /memory [status|on|off|auto on|auto off|background on|background off|consolidate on|consolidate off|skills on|skills off|maintenance on|maintenance off|maintain|thread status|thread use on|thread generate off|review|add <text>|forget <id>|clean|clear|save [file.md]|load <file.md>]\n");
         };
         auto parse_switch = [&](std::string_view text, std::optional<bool>& out) {
             const auto parts = split_ascii_whitespace(text);
@@ -3443,6 +3445,7 @@ public:
             state.settings.background_review = false;
             state.settings.consolidation = false;
             state.settings.skill_curation = false;
+            state.settings.maintenance = false;
             result = ctx.set_memory_settings_fn(state.settings);
             changed_prompt = result.ok;
         } else if (action == "auto") {
@@ -3554,6 +3557,26 @@ public:
             }
             result = ctx.set_memory_thread_policy_fn(policy);
             changed_prompt = result.ok && changed_prompt;
+        } else if (action == "maintain") {
+            if (!ctx.run_memory_maintenance_fn) {
+                ctx.append_history_fn("\n✗  Memory maintenance is unavailable.\n");
+                return;
+            }
+            result = ctx.run_memory_maintenance_fn();
+        } else if (action == "maintenance") {
+            if (!ctx.set_memory_settings_fn) {
+                ctx.append_history_fn("\n✗  Memory settings are unavailable.\n");
+                return;
+            }
+            std::optional<bool> value;
+            if (!parse_switch(remainder, value)) {
+                usage();
+                return;
+            }
+            auto state = ctx.memory_state_fn();
+            state.settings.maintenance = *value;
+            if (*value) state.settings.enabled = true;
+            result = ctx.set_memory_settings_fn(state.settings);
         } else if (action == "review") {
             if (!ctx.run_memory_review_fn) {
                 ctx.append_history_fn("\n✗  Memory background review is unavailable.\n");

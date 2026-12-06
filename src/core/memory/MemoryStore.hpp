@@ -24,6 +24,13 @@ struct MemorySettings {
     bool background_review = false;
     bool consolidation = false;
     bool skill_curation = false;
+    /// Background maintenance: a model checks memories against the project's
+    /// code and history and corrects the ones no longer true
+    /// (core::agent::run_memory_maintenance). Opt-in: audited, its corrections
+    /// were right 83% of the time with GPT-6.1 Terra and 62-77% with GPT-6
+    /// Luna, and on 32 questions about the corrected facts the agent's answers
+    /// did not measurably improve (30 vs 26 of 64 current, sign test p = 0.39).
+    bool maintenance = false;
     int min_rate_limit_remaining_percent = 15;
     int max_active_entries = kDefaultMaxActiveEntries;
 };
@@ -46,6 +53,8 @@ struct MemoryEntry {
     /// open the evidence behind it with the `conversation` tool. Empty for
     /// entries written before it was recorded or outside a session.
     std::string origin_session_id = {};
+    /// When background maintenance last confirmed this content still holds.
+    std::string checked_at = {};
     // Archived originals retained by an atomic revision or merge.
     std::vector<std::string> supersedes = {};
 };
@@ -164,6 +173,9 @@ public:
         std::string_view content,
         std::string_view source = "agent") const;
     [[nodiscard]] MemoryMutationResult forget(std::string_view selector) const;
+    /// Stamps checked_at = now on the active, visible entries among @p ids.
+    [[nodiscard]] bool mark_checked(const std::vector<std::string>& ids,
+                                    std::string* error = nullptr) const;
     [[nodiscard]] MemoryMutationResult clean() const;
     [[nodiscard]] MemoryMutationResult clear() const;
     [[nodiscard]] MemoryFileResult save_markdown(const std::filesystem::path& output_path) const;
