@@ -55,7 +55,6 @@ public:
 
     [[nodiscard]] std::expected<SessionTranscriptPage, std::string> read(
         std::string_view session_id,
-        std::string_view current_session_id,
         const TranscriptReadOptions& options = {}) const;
 
 private:

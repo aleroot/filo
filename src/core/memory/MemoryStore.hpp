@@ -40,7 +40,12 @@ struct MemoryEntry {
     int use_count = 0;
     bool archived = false;
     std::string project_root = {};
+    /// Set only for session-scoped entries: the session the entry belongs to.
     std::string session_id = {};
+    /// The conversation that wrote this content (any scope), so a reader can
+    /// open the evidence behind it with the `conversation` tool. Empty for
+    /// entries written before it was recorded or outside a session.
+    std::string origin_session_id = {};
     // Archived originals retained by an atomic revision or merge.
     std::vector<std::string> supersedes = {};
 };
@@ -63,6 +68,9 @@ struct MemoryState {
     std::vector<MemoryEntry> entries;
     // Derived before prompt selection; never persisted as store data.
     std::vector<MemoryScopeUsage> scope_usage = {};
+    /// Derived by load_for_prompt: visible active entries the projection left
+    /// out, which the agent can still find with the memory tool.
+    std::size_t unselected_entries = 0;
 };
 
 // Only new automatic captures/revisions are bounded. Existing entries and

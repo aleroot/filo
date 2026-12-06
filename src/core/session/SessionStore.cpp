@@ -218,6 +218,13 @@ std::filesystem::path SessionStore::media_dir(const std::filesystem::path& sessi
     return session_owned_dir(media_dir(sessions_dir), session_id);
 }
 
+std::filesystem::path SessionStore::search_index_path(const std::filesystem::path& sessions_dir,
+                                                      std::string_view session_id) {
+    auto path = session_owned_dir(sessions_dir / "search", session_id);
+    if (!path.empty()) path += ".idx";
+    return path;
+}
+
 std::filesystem::path SessionStore::canonicalize_working_dir(std::string_view dir) {
     if (dir.empty()) {
         return {};
@@ -633,6 +640,18 @@ std::string SessionStore::message_json(const core::llm::Message& message) {
     std::string out;
     append_message_json(out, message);
     return out;
+}
+
+std::optional<core::llm::Message> SessionStore::message_from_json(std::string_view json) {
+    // Journal replay decodes tens of thousands of messages; one parser per
+    // thread keeps its buffers instead of allocating them for each.
+    thread_local simdjson::dom::parser parser;
+    simdjson::dom::element element;
+    if (parser.parse(json.data(), json.size()).get(element) != simdjson::SUCCESS
+        || !element.is_object()) {
+        return std::nullopt;
+    }
+    return decode_message(element);
 }
 
 namespace {
@@ -1856,7 +1875,8 @@ bool SessionStore::remove(std::string_view session_id, std::string* error) const
             return false;
         }
         for (const auto& owned : {tool_results_dir(sessions_dir_, session_id),
-                                  media_dir(sessions_dir_, session_id)}) {
+                                  media_dir(sessions_dir_, session_id),
+                                  search_index_path(sessions_dir_, session_id)}) {
             if (owned.empty()) continue;
             std::filesystem::remove_all(owned, ec);
             if (ec) {

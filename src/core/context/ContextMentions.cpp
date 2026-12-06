@@ -5,6 +5,7 @@
 #include "../config/ConfigManager.hpp"
 #include "../llm/MediaSnapshots.hpp"
 #include "../session/SessionDigest.hpp"
+#include "../session/SessionHistory.hpp"
 #include "../session/SessionReference.hpp"
 #include "../utils/MimeUtils.hpp"
 #include "../workspace/PathVisibility.hpp"
@@ -518,8 +519,12 @@ ExpandedPrompt expand_prompt(std::string_view input,
             return token->end;
         }
 
+        // The complete conversation, as the `conversation` reader numbers it,
+        // so a message number the digest cites opens the same message there.
         std::string expansion = core::session::render_session_digest(
-            *session,
+            core::session::with_recorded_history(
+                *session, core::session::ExecutionJournal{core::session::ExecutionJournal::root_in(
+                              options.session_store->sessions_dir())}),
             std::format("{}{}", core::session::kSessionReferenceSigil, session->session_id),
             {.max_bytes = budget});
         if (expansion.empty()) {

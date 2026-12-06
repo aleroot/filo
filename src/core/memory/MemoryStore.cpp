@@ -63,7 +63,8 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
               .kv_num("use_count", entry.use_count).comma()
               .kv_bool("archived", entry.archived).comma()
               .kv_str("project_root", entry.project_root).comma()
-              .kv_str("session_id", entry.session_id).comma().key("supersedes");
+              .kv_str("session_id", entry.session_id).comma()
+              .kv_str("origin_session_id", entry.origin_session_id).comma().key("supersedes");
         {
             auto _ = writer.array();
             for (std::size_t i = 0; i < entry.supersedes.size(); ++i) {
@@ -93,6 +94,7 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
     entry.archived = core::utils::json::bool_field(object, "archived");
     entry.project_root = core::utils::json::string_field(object, "project_root");
     entry.session_id = core::utils::json::string_field(object, "session_id");
+    entry.origin_session_id = core::utils::json::string_field(object, "origin_session_id");
     simdjson::dom::array supersedes;
     if (object["supersedes"].get(supersedes) == simdjson::SUCCESS) {
         for (auto value : supersedes) {
@@ -434,6 +436,7 @@ MemoryState MemoryStore::load_for_prompt(const PromptProjection& projection,
     const auto selected = select_memories(
         candidates, projection.relevance_query,
         projection.max_entries, projection.max_block_chars);
+    prompt_state.unselected_entries = candidates.size() - selected.size();
     prompt_state.entries.reserve(selected.size());
     for (const std::size_t index : selected) {
         prompt_state.entries.push_back(std::move(candidates[index]));
@@ -744,6 +747,7 @@ MemoryMutationResult MemoryStore::remember(std::string_view content,
         entry.updated_at = now;
         entry.last_used_at = now;
         entry.use_count += 1;
+        if (entry.origin_session_id.empty()) entry.origin_session_id = session_id_;
         retain_active_bucket(state, project_root_, entry.scope, entry.session_id, entry.id, now);
         std::string error;
         if (!save_unlocked(state, &error)) {
@@ -770,6 +774,7 @@ MemoryMutationResult MemoryStore::remember(std::string_view content,
         .archived = false,
         .project_root = project_root_,
         .session_id = entry_session_id,
+        .origin_session_id = session_id_,
     };
     state.entries.push_back(entry);
     retain_active_bucket(state, project_root_, entry.scope, entry.session_id, entry.id, now);
@@ -843,6 +848,7 @@ MemoryMutationResult MemoryStore::revise(
         .source = std::string(source), .created_at = now, .updated_at = now,
         .last_used_at = now, .use_count = 1,
         .project_root = first.project_root, .session_id = first.session_id,
+        .origin_session_id = session_id_,
     };
     for (const auto index : indices) {
         auto& original = state.entries[index];
@@ -1128,6 +1134,34 @@ std::string MemoryStore::next_id(const std::vector<MemoryEntry>& entries) {
     return std::format("m{}", max_id + 1);
 }
 
+namespace {
+
+/// " (scope: project; updated 2026-10-02; from #f36f6098)": how old a memory
+/// is and which conversation holds the evidence behind it, so the reader can
+/// weigh it and open that conversation instead of trusting it blindly.
+[[nodiscard]] std::string provenance(const MemoryEntry& entry) {
+    std::vector<std::string> parts;
+    if (!entry.scope.empty() && entry.scope != "global") parts.push_back("scope: " + entry.scope);
+    const auto& changed = entry.updated_at.empty() ? entry.created_at : entry.updated_at;
+    if (changed.size() >= 10) parts.push_back("updated " + changed.substr(0, 10));
+    const auto& origin = entry.origin_session_id;
+    if (origin.size() == 8 && std::ranges::all_of(origin, [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        })) {
+        parts.push_back("from #" + origin);
+    }
+    if (parts.empty()) return {};
+    std::string out = " (";
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += "; ";
+        out += parts[i];
+    }
+    out += ")";
+    return out;
+}
+
+} // namespace
+
 std::string build_memory_prompt_block(const MemoryState& state,
                                       std::size_t max_entries,
                                       bool allow_auto_capture) {
@@ -1155,18 +1189,21 @@ std::string build_memory_prompt_block(const MemoryState& state,
             out += "- ";
             out += "{" + active[i]->id + "} ";
             out += active[i]->content;
-            if (!active[i]->scope.empty() && active[i]->scope != "global") {
-                out += " (scope: ";
-                out += active[i]->scope;
-                out += ")";
-            }
+            out += provenance(*active[i]);
             out += "\n";
+        }
+        if (const auto hidden = state.unselected_entries + (active.size() - count); hidden > 0) {
+            out += std::format(
+                "{} more {} for this project {} not shown here; search them with the `memory` "
+                "tool (action list with a query) when the task touches a subject the memories "
+                "above do not cover.\n",
+                hidden, hidden == 1 ? "memory" : "memories", hidden == 1 ? "is" : "are");
         }
     }
 
     if (state.settings.auto_capture && allow_auto_capture) {
         out += "\n\n[Memory Capture]\n";
-        out += "Filo memory is enabled. When the conversation reveals a stable preference, reusable workflow, durable project fact, or correction that should affect future sessions, call the `memory` tool with action `remember` and default project scope. Save only facts supported by this project or explicit user statements; never generalize project facts to other checkouts. Keep entries concise, factual, and non-sensitive, and one durable fact per entry: an entry is recalled whole or not at all, so a mixed one either drags unrelated text into the prompt or costs the relevant part its place. Record what you observed as observation and label anything you infer as inference; state a general rule only when at least two independent cases agree, and treat missing evidence as missing data rather than as a conclusion. Do not store secrets, credentials, session transcripts, scratchpad notes, rejected approaches, conversation summaries, transient task details, or guesses.";
+        out += "Filo memory is enabled. When the conversation reveals a stable preference, reusable workflow, durable project fact, or correction that should affect future sessions, call the `memory` tool with action `remember` and default project scope. Save only facts supported by this project or explicit user statements; never generalize project facts to other checkouts. Keep entries concise, factual, and non-sensitive, and one durable fact per entry: an entry is recalled whole or not at all, so a mixed one either drags unrelated text into the prompt or costs the relevant part its place. Record what you observed as observation and label anything you infer as inference; state a general rule only when at least two independent cases agree, and treat missing evidence as missing data rather than as a conclusion. Do not store secrets, credentials, session transcripts, scratchpad notes, rejected approaches, conversation summaries, transient task details, or guesses. Earlier conversations stay searchable with the `conversation` tool, so save the durable conclusion rather than the story of how it was reached.";
         out += std::format(
             " New automatic entries and revisions must fit within {} UTF-8 bytes. "
             "Prefer a short fact and canonical file references over copying implementation details. "

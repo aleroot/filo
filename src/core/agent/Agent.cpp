@@ -20,6 +20,7 @@
 #include "../logging/Logger.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../scm/EphemeralWorktree.hpp"
+#include "../session/SessionId.hpp"
 #include "../session/SessionStats.hpp"
 #include "../session/SessionStore.hpp"
 #include "../tools/ToolNames.hpp"
@@ -1804,6 +1805,18 @@ void Agent::apply_compaction_unlocked(
         context_summary_,
         "Active Agent Skill instructions preserved from earlier context",
         active_skill_context);
+    // The journal still holds every replaced turn word for word (it is what
+    // the `conversation` tool reads), so the summary need not be the last word.
+    if (execution_journal_ && journal_actor_ == "agent"
+        && core::session::is_session_id(session_context_.session_id)) {
+        append_compaction_section(
+            context_summary_,
+            "Earlier turns",
+            std::format("The turns this summary replaces remain readable word for word: call "
+                        "`conversation` with session_id {} (action search with a query, or "
+                        "action read).",
+                        session_context_.session_id));
+    }
     // Read now, so a summary written while idle shows the files as they are
     // when it is applied.
     const auto policy = compaction_policy(provider_, active_model_);

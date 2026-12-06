@@ -1,12 +1,13 @@
 #pragma once
 
 #include "Tool.hpp"
+#include "../session/SessionSearch.hpp"
 #include "../session/SessionTranscriptReader.hpp"
 
 namespace core::tools {
 
-/// Reads provider-neutral saved conversation text; no workspace path access
-/// or original-provider credentials are needed.
+/// Searches and reads provider-neutral saved conversation text; no workspace
+/// path access or original-provider credentials are needed.
 class ConversationTool final : public Tool {
 public:
     explicit ConversationTool(core::session::SessionStore store =
@@ -18,6 +19,7 @@ public:
 
 private:
     core::session::SessionTranscriptReader reader_;
+    core::session::SessionSearch search_;
 };
 
 } // namespace core::tools

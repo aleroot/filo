@@ -1,6 +1,7 @@
 #include "SessionTranscriptReader.hpp"
 
 #include "SessionDigest.hpp"
+#include "SessionHistory.hpp"
 #include "SessionId.hpp"
 #include "../utils/Crypto.hpp"
 #include "../utils/Hex.hpp"
@@ -130,7 +131,6 @@ SessionTranscriptReader::SessionTranscriptReader(SessionStore store)
 
 std::expected<SessionTranscriptPage, std::string> SessionTranscriptReader::read(
     std::string_view session_id,
-    std::string_view current_session_id,
     const TranscriptReadOptions& options) const {
     if (!is_session_id(session_id)) {
         return std::unexpected("An 8-hex session_id is required.");
@@ -148,18 +148,20 @@ std::expected<SessionTranscriptPage, std::string> SessionTranscriptReader::read(
         if (!cursor) return std::unexpected("Invalid cursor; pass next_cursor unchanged.");
     }
     const auto id = core::utils::str::to_lower_ascii_copy(session_id);
-    if (id == current_session_id) {
-        return std::unexpected("A conversation cannot reference itself.");
-    }
-    const auto session = store_.read_by_id(id);
-    if (!session) {
+    const auto saved = store_.read_by_id(id);
+    if (!saved) {
         return std::unexpected("Saved conversation unavailable; it may have been deleted.");
     }
 
     const bool include_tool_output =
         cursor ? cursor->include_tool_output : options.include_tool_output;
+    // The current conversation is readable too: after a compaction, the
+    // journal is the only place its earlier turns still exist.
+    const auto session = with_recorded_history(
+        *saved, ExecutionJournal{ExecutionJournal::root_in(store_.sessions_dir())},
+        include_tool_output);
     const auto entries =
-        render_transcript_entries(*session, {.include_tool_output = include_tool_output});
+        render_transcript_entries(session, {.include_tool_output = include_tool_output});
     Start start;
     if (cursor) {
         auto resumed = resume(entries, *cursor);
@@ -172,8 +174,8 @@ std::expected<SessionTranscriptPage, std::string> SessionTranscriptReader::read(
     }
 
     SessionTranscriptPage page{
-        .session_id = session->session_id,
-        .content = cursor ? std::string{} : render_transcript_header(*session),
+        .session_id = session.session_id,
+        .content = cursor ? std::string{} : render_transcript_header(session),
         .total_messages = entries.empty() ? 0 : entries.back().number,
         .includes_tool_output = include_tool_output,
     };

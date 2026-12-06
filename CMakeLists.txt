@@ -486,6 +486,7 @@ set(FILO_CORE_SOURCES
     src/core/memory/MemoryBackgroundService.cpp
     src/core/memory/MemoryStore.cpp
     src/core/memory/MemoryRelevance.cpp
+    src/core/utils/TextRelevance.cpp
     src/core/memory/MemorySystem.cpp
     src/core/memory/ToolRecoveryMemory.cpp
     src/core/power/SleepInhibitor.cpp
@@ -659,6 +660,8 @@ set(FILO_CORE_SOURCES
     src/core/session/SessionEfficiencyController.cpp
     src/core/session/SessionHandoff.cpp
     src/core/session/SessionDigest.cpp
+    src/core/session/SessionHistory.cpp
+    src/core/session/SessionSearch.cpp
     src/core/session/SessionTranscriptReader.cpp
     src/core/session/SessionReference.cpp
     src/core/session/SessionReferenceCatalogue.cpp
@@ -904,6 +907,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_network_traffic.cpp
     tests/test_memory_store.cpp
     tests/test_memory_relevance.cpp
+    tests/test_session_search.cpp
     tests/test_memory_system.cpp
     tests/test_agent_ignore.cpp
     tests/test_workspace.cpp

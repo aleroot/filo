@@ -679,7 +679,10 @@ TEST_CASE("conversation pages complete saved text by message cursor",
     }
     const auto self = test_support::make_workspace_session_context(
         core::context::SessionTransport::cli, "deadbeef");
-    CHECK_THAT(tool.execute(R"({"action":"read","session_id":"deadbeef"})", self), ContainsSubstring("error"));
+    // A conversation can read itself: after a compaction its earlier turns are
+    // no longer in context.
+    CHECK_THAT(tool.execute(R"({"action":"read","session_id":"deadbeef"})", self),
+               ContainsSubstring("Retry policy"));
     CHECK(core::tools::agent_builtin_tool_options().include_conversation);
     CHECK_FALSE(core::tools::mcp_builtin_tool_options().include_conversation);
 
@@ -705,7 +708,7 @@ TEST_CASE("conversation reads from a message number, from the end, or the summar
     REQUIRE(store.save(data));
     const core::session::SessionTranscriptReader reader(store);
 
-    const auto whole = reader.read("deadbeef", "11111111");
+    const auto whole = reader.read("deadbeef");
     REQUIRE(whole);
     CHECK(whole->complete);
     CHECK(whole->first_message == 0);
@@ -714,28 +717,28 @@ TEST_CASE("conversation reads from a message number, from the end, or the summar
     CHECK_THAT(whole->content, ContainsSubstring(
         "[0] Summary of compacted earlier history:\nEarlier: chose backoff.\n[1] User:"));
 
-    const auto third = reader.read("deadbeef", "11111111", {.from = 3});
+    const auto third = reader.read("deadbeef", {.from = 3});
     REQUIRE(third);
     CHECK(third->first_message == 3);
     CHECK_THAT(third->content, ContainsSubstring("[3] Assistant: Decision"));
     CHECK_THAT(third->content, !ContainsSubstring("[2] "));
 
-    const auto newest = reader.read("deadbeef", "11111111", {.from = -1});
+    const auto newest = reader.read("deadbeef", {.from = -1});
     REQUIRE(newest);
     CHECK(newest->first_message == 5);
     CHECK_THAT(newest->content, ContainsSubstring("[5] Assistant: Fifth message"));
     CHECK_THAT(newest->content, !ContainsSubstring("[4] "));
 
-    const auto clamped = reader.read("deadbeef", "11111111", {.from = -99});
+    const auto clamped = reader.read("deadbeef", {.from = -99});
     REQUIRE(clamped);
     CHECK(clamped->first_message == 1);
 
-    const auto summary = reader.read("deadbeef", "11111111", {.from = 0, .limit = 16});
+    const auto summary = reader.read("deadbeef", {.from = 0, .limit = 16});
     REQUIRE(summary);
     CHECK(summary->first_message == 0);
     CHECK_FALSE(summary->complete);
 
-    const auto past = reader.read("deadbeef", "11111111", {.from = 6});
+    const auto past = reader.read("deadbeef", {.from = 6});
     REQUIRE_FALSE(past);
     CHECK_THAT(past.error(), ContainsSubstring("past the last message (5)"));
 
@@ -1012,7 +1015,7 @@ TEST_CASE("saved transcript reader exposes typed pages independently of tools",
     const auto source = make_session("deadbeef", "Retry policy");
     REQUIRE(store.save(source));
     const core::session::SessionTranscriptReader reader(store);
-    const auto first = reader.read("DEADBEEF", "11111111", {.limit = 16});
+    const auto first = reader.read("DEADBEEF", {.limit = 16});
     REQUIRE(first);
     CHECK(first->session_id == "deadbeef");
     CHECK(first->content.starts_with("Conversation \"Retry policy\" (id deadbeef)\n"));
@@ -1021,7 +1024,7 @@ TEST_CASE("saved transcript reader exposes typed pages independently of tools",
     CHECK(first->total_messages == 3);
     CHECK_FALSE(first->complete);
     CHECK_FALSE(first->includes_tool_output);
-    const auto rest = reader.read("deadbeef", "11111111", {
+    const auto rest = reader.read("deadbeef", {
         .cursor = first->next_cursor,
         .limit = core::session::kMaxTranscriptPageBytes,
     });
@@ -1031,12 +1034,12 @@ TEST_CASE("saved transcript reader exposes typed pages independently of tools",
     CHECK(rest->first_message == 1);  // continues the entry the first page cut
     CHECK(rest->last_message == 3);
     CHECK(first->content + rest->content == core::session::render_session_transcript(source));
-    CHECK_FALSE(reader.read("../file", "11111111"));
-    CHECK_FALSE(reader.read("deadbeef", "deadbeef"));
-    CHECK_FALSE(reader.read("deadbeef", "11111111", {.limit = 0}));
-    CHECK_FALSE(reader.read("deadbeef", "11111111",
+    CHECK_FALSE(reader.read("../file"));
+    CHECK(reader.read("deadbeef"));  // Its own conversation is readable too.
+    CHECK_FALSE(reader.read("deadbeef", {.limit = 0}));
+    CHECK_FALSE(reader.read("deadbeef",
                             {.limit = core::session::kMaxTranscriptPageBytes + 1}));
-    CHECK_FALSE(reader.read("deadbeef", "11111111", {.cursor = "not-a-cursor"}));
+    CHECK_FALSE(reader.read("deadbeef", {.cursor = "not-a-cursor"}));
 }
 
 namespace {

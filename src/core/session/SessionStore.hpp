@@ -103,6 +103,8 @@ public:
 
     /// Shared lossless message encoding for snapshots and execution journals.
     [[nodiscard]] static std::string message_json(const core::llm::Message& message);
+    /// Inverse of message_json; nullopt when @p json is not a JSON object.
+    [[nodiscard]] static std::optional<core::llm::Message> message_from_json(std::string_view json);
 
     // ── Static helpers ───────────────────────────────────────────────────────
 
@@ -160,6 +162,13 @@ public:
     /// The media snapshot directory of session @p session_id, or an empty
     /// path when that ID never names one.
     [[nodiscard]] static std::filesystem::path media_dir(
+        const std::filesystem::path& sessions_dir, std::string_view session_id);
+
+    /// Where the search index of session @p session_id lives (see
+    /// SessionSearch): `search/<session-id>.idx` inside @p sessions_dir, or an
+    /// empty path when that ID never names one. Derived data, deleted with the
+    /// session.
+    [[nodiscard]] static std::filesystem::path search_index_path(
         const std::filesystem::path& sessions_dir, std::string_view session_id);
 
     /// The session ID a saved session's file name carries (`…-<id>.json`),

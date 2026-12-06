@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <sys/wait.h>
@@ -1358,4 +1359,54 @@ TEST_CASE("MemoryBackgroundService writes disabled skill drafts when curation is
     CHECK(result.skill_drafts_written == 1);
     CHECK(std::filesystem::exists(dir.path / "state" / "skill-drafts"
                                   / "always-run-focused-tests-before-full-suites" / "SKILL.md"));
+}
+
+TEST_CASE("Recalled memories carry their age, their source conversation and what was left out",
+          "[memory][provenance]") {
+    TempDir dir{"filo_memory_provenance"};
+    core::memory::MemoryStore store{dir.path / "memory.json"};
+    const auto context = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = dir.path},
+        core::context::SessionTransport::cli, "f36f6098");
+    auto scoped = store.for_context(context);
+    const auto first = scoped.remember("Run the suite with ctest.", "project");
+    REQUIRE(first.ok);
+    CHECK(first.entry->origin_session_id == "f36f6098");
+    REQUIRE(scoped.remember("Release builds use the m1 preset.", "project").ok);
+    REQUIRE(scoped.remember("Never commit generated headers.", "project").ok);
+
+    const auto state = scoped.load_for_prompt({.max_entries = 2});
+    REQUIRE(state.entries.size() == 2);
+    CHECK(state.unselected_entries == 1);
+    const auto block = core::memory::build_memory_prompt_block(state, 24, false);
+    const auto today = core::memory::MemoryStore::now_iso8601().substr(0, 10);
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring(
+        std::format("(scope: project; updated {}; from #f36f6098)", today)));
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring(
+        "1 more memory for this project is not shown here"));
+    CHECK_THAT(core::memory::build_memory_prompt_block(scoped.load_for_prompt(), 24, false),
+               !Catch::Matchers::ContainsSubstring("not shown here"));
+
+    // A revision names the conversation that wrote the new content.
+    const auto other = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = dir.path},
+        core::context::SessionTransport::cli, "0badcafe");
+    const auto revised = store.for_context(other).revise(
+        {{first.entry->id, first.entry->content}}, "Run the suite with ctest -j8.");
+    REQUIRE(revised.ok);
+    CHECK(revised.entry->origin_session_id == "0badcafe");
+
+    core::tools::MemoryTool tool(store);
+    const auto listed = tool.execute(R"({"action":"list","query":"ctest"})", other);
+    CHECK_THAT(listed, Catch::Matchers::ContainsSubstring(R"("origin_session_id":"0badcafe")"));
+    CHECK_THAT(listed, Catch::Matchers::ContainsSubstring(std::format(R"("updated_at":"{})", today)));
+
+    // Entries written before origins were recorded, or outside a session,
+    // show their age only.
+    const auto anonymous = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = dir.path});
+    REQUIRE(store.for_context(anonymous).remember("Docs live in docs/.", "project").ok);
+    const auto all = core::memory::build_memory_prompt_block(scoped.load_for_prompt(), 24, false);
+    CHECK_THAT(all, Catch::Matchers::ContainsSubstring(
+        std::format("Docs live in docs/. (scope: project; updated {})", today)));
 }

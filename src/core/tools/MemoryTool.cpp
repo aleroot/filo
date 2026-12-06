@@ -61,7 +61,11 @@ void append_capacity(core::utils::JsonWriter& writer,
                       .kv_str("scope", entry.scope).comma()
                       .kv_str("source", entry.source).comma()
                       .kv_str("project_root", entry.project_root).comma()
-                      .kv_bool("archived", entry.archived)
+                      .kv_str("updated_at", entry.updated_at.empty() ? entry.created_at : entry.updated_at).comma();
+                if (!entry.origin_session_id.empty()) {
+                    writer.kv_str("origin_session_id", entry.origin_session_id).comma();
+                }
+                writer.kv_bool("archived", entry.archived)
                       .comma().key("supersedes").raw("[");
                 for (std::size_t j = 0; j < entry.supersedes.size(); ++j) {
                     if (j > 0) writer.comma();
