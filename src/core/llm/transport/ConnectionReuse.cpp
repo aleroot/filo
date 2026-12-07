@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cctype>
 #include <fcntl.h>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -45,6 +47,9 @@ struct ConnectionLease::Lane {
 
     std::array<std::mutex, CURL_LOCK_DATA_LAST> locks;
     CURLSH* share = nullptr;
+    // When the lane was last returned: none of its connections has carried a
+    // transfer since.
+    std::chrono::steady_clock::time_point idle_since{};
 };
 
 namespace {
@@ -52,9 +57,11 @@ namespace {
 constexpr std::size_t kIdleLanesPerOrigin = 4;
 constexpr std::size_t kMaxOrigins = 32;
 
+using LaneList = std::vector<std::unique_ptr<ConnectionLease::Lane>>;
+
 struct IdleLanes {
     struct Origin {
-        std::vector<std::unique_ptr<ConnectionLease::Lane>> lanes;
+        LaneList lanes;
         std::uint64_t returned = 0;
     };
     std::mutex mutex;
@@ -67,6 +74,40 @@ struct IdleLanes {
 IdleLanes& idle_lanes() {
     static auto* lanes = new IdleLanes;
     return *lanes;
+}
+
+std::atomic<std::chrono::steady_clock::rep> idle_clock_offset{0};
+
+std::chrono::steady_clock::time_point idle_now() {
+    return std::chrono::steady_clock::now()
+        + std::chrono::steady_clock::duration(idle_clock_offset.load(std::memory_order_relaxed));
+}
+
+// Moves every lane idle for kMaxIdleLaneAge or longer, of any origin, into
+// @p evicted. A request takes the lane returned last, so after a burst of
+// parallel requests the others would otherwise sit unused, holding sockets
+// their servers have long closed. The caller destroys @p evicted after
+// releasing the lock, since closing connections can block.
+void evict_stale(IdleLanes& idle, std::chrono::steady_clock::time_point now, LaneList& evicted) {
+    for (auto it = idle.by_origin.begin(); it != idle.by_origin.end();) {
+        auto& lanes = it->second.lanes;
+        // Swaps, not move assignments: no lane is destroyed under the lock.
+        const auto fresh = std::stable_partition(lanes.begin(), lanes.end(), [&](const auto& lane) {
+            return now - lane->idle_since >= kMaxIdleLaneAge;
+        });
+        std::move(lanes.begin(), fresh, std::back_inserter(evicted));
+        lanes.erase(lanes.begin(), fresh);
+        it = lanes.empty() ? idle.by_origin.erase(it) : std::next(it);
+    }
+}
+
+std::string lane_key(std::string_view url, std::string_view partition) {
+    std::string key = connection_origin(url);
+    if (!key.empty() && !partition.empty()) {
+        key += '|';
+        key += partition;
+    }
+    return key;
 }
 
 int close_on_exec(void*, curl_socket_t socket, curlsocktype) {
@@ -88,20 +129,22 @@ std::string connection_origin(std::string_view url) {
 }
 
 ConnectionLease::ConnectionLease(std::string_view url, std::string_view partition)
-    : key_(connection_origin(url)) {
+    : key_(lane_key(url, partition)) {
     if (key_.empty()) return;
-    if (!partition.empty()) {
-        key_ += '|';
-        key_ += partition;
-    }
+    // Declared before the lock, so stale lanes close after it is released.
+    LaneList evicted;
     {
         auto& idle = idle_lanes();
         std::lock_guard lock(idle.mutex);
+        // The lane returned last is taken even when it is stale: its
+        // connections are past reuse, but its TLS sessions and DNS answers
+        // still shorten the new connection's setup.
         if (const auto it = idle.by_origin.find(key_); it != idle.by_origin.end()) {
             lane_ = std::move(it->second.lanes.back());
             it->second.lanes.pop_back();
             if (it->second.lanes.empty()) idle.by_origin.erase(it);
         }
+        evict_stale(idle, idle_now(), evicted);
     }
     if (!lane_) lane_ = std::make_unique<Lane>();
 }
@@ -109,22 +152,27 @@ ConnectionLease::ConnectionLease(std::string_view url, std::string_view partitio
 ConnectionLease::~ConnectionLease() {
     if (!lane_ || !lane_->share) return;
     // Lanes that are dropped close their connections after the lock is released.
-    std::vector<std::unique_ptr<Lane>> evicted;
+    LaneList evicted;
     auto& idle = idle_lanes();
     std::lock_guard lock(idle.mutex);
+    const auto now = idle_now();
+    evict_stale(idle, now, evicted);
     auto it = idle.by_origin.find(key_);
     if (it == idle.by_origin.end()) {
         if (idle.by_origin.size() >= kMaxOrigins) {
             // The origin returned to longest ago makes room for this one.
             const auto oldest = std::ranges::min_element(
                 idle.by_origin, {}, [](const auto& entry) { return entry.second.returned; });
-            evicted = std::move(oldest->second.lanes);
+            std::ranges::move(oldest->second.lanes, std::back_inserter(evicted));
             idle.by_origin.erase(oldest);
         }
         it = idle.by_origin.try_emplace(key_).first;
     }
     it->second.returned = ++idle.returns;
-    if (it->second.lanes.size() < kIdleLanesPerOrigin) it->second.lanes.push_back(std::move(lane_));
+    if (it->second.lanes.size() < kIdleLanesPerOrigin) {
+        lane_->idle_since = now;
+        it->second.lanes.push_back(std::move(lane_));
+    }
 }
 
 void ConnectionLease::attach(cpr::Session& session) const {
@@ -133,5 +181,20 @@ void ConnectionLease::attach(cpr::Session& session) const {
     curl_easy_setopt(holder->handle, CURLOPT_SOCKOPTFUNCTION, &close_on_exec);
     if (lane_ && lane_->share) curl_easy_setopt(holder->handle, CURLOPT_SHARE, lane_->share);
 }
+
+namespace detail {
+
+std::size_t idle_lane_count(std::string_view url, std::string_view partition) {
+    auto& idle = idle_lanes();
+    std::lock_guard lock(idle.mutex);
+    const auto it = idle.by_origin.find(lane_key(url, partition));
+    return it == idle.by_origin.end() ? 0 : it->second.lanes.size();
+}
+
+void set_idle_clock_offset(std::chrono::steady_clock::duration offset) {
+    idle_clock_offset.store(offset.count(), std::memory_order_relaxed);
+}
+
+} // namespace detail
 
 } // namespace core::llm::transport
