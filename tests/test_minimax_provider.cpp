@@ -30,6 +30,7 @@
 #include "core/commands/SkillTurnResolver.hpp"
 #include "core/auth/ApiKeyPromptStrategy.hpp"
 #include "core/auth/MiniMaxClientIdentity.hpp"
+#include "core/agent/PromptCacheGuard.hpp"
 
 using namespace core::llm;
 using namespace core::llm::protocols;
@@ -430,6 +431,24 @@ TEST_CASE("MiniMax marks MiniMax Code's prompt-cache breakpoints", "[minimax][ca
     const std::string original = truncated;
     add_minimax_cache_breakpoints(truncated);
     CHECK(truncated == original);
+}
+
+TEST_CASE("MiniMax M4 uses its observed cache lifetime conservatively", "[minimax][cache]") {
+    using core::agent::PromptCacheGuard;
+    const MiniMaxProtocol protocol;
+    const auto m4 = protocol.prompt_cache_profile("MiniMax-M4");
+    CHECK(m4.ttl == std::chrono::minutes{9});
+    CHECK(m4.basis == PromptCacheBasis::Estimated);
+    CHECK_FALSE(PromptCacheGuard::can_keep_warm(m4));
+    CHECK(protocol.prompt_cache_profile("MiniMax-M3").ttl == kEstimatedPromptCacheTtl);
+    CHECK(protocol.prompt_cache_profile(kMiniMaxDefaultModel).ttl == kEstimatedPromptCacheTtl);
+    const auto now = std::chrono::system_clock::now();
+    const core::agent::PromptCacheState state{
+        .last_exchange_at = now - std::chrono::minutes{6},
+        .context_tokens = 155'000,
+        .profile = m4,
+    };
+    CHECK_FALSE(PromptCacheGuard{{}}.should_confirm_send(PromptCacheGuard::assess(state, now)));
 }
 
 TEST_CASE("MiniMax rejects mismatched key types and leaves unknown formats usable", "[minimax][auth]") {

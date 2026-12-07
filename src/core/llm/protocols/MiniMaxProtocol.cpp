@@ -22,6 +22,7 @@
 
 namespace core::llm::protocols {
 namespace {
+
 struct MiniMaxError {
     int code = 0;
     std::string message;
@@ -335,6 +336,19 @@ ReasoningCapabilities MiniMaxProtocol::reasoning_capabilities(std::string_view m
     try { if (auto info = minimax_model_info(model)) return info->reasoning.effort; } catch (...) {}
     return {};
 }
+
+PromptCacheProfile MiniMaxProtocol::prompt_cache_profile(std::string_view model) const noexcept {
+    try {
+        // A live M4 request read its prefix after more than nine minutes;
+        // MiniMax does not publish a lifetime and other models may differ.
+        if (canonical_minimax_model(model) == kMiniMaxM4Model) {
+            return PromptCacheProfile::estimated(std::chrono::minutes{9});
+        }
+    } catch (...) {
+    }
+    return ApiProtocolBase::prompt_cache_profile(model);
+}
+
 std::unique_ptr<ModelCatalogProvider> MiniMaxProtocol::model_catalog(std::string_view provider) const {
     return std::make_unique<MiniMaxModelCatalogProvider>(std::string(provider), subscription_, context_window_);
 }

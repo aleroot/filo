@@ -53,6 +53,7 @@ public:
         };
     }
     ReasoningCapabilities reasoning_capabilities(std::string_view model) const noexcept override;
+    PromptCacheProfile prompt_cache_profile(std::string_view model) const noexcept override;
     std::unique_ptr<ModelCatalogProvider> model_catalog(std::string_view provider) const override;
     ParseResult parse_event(std::string_view raw_event) override;
     std::unique_ptr<ApiProtocolBase> clone() const override;
