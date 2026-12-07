@@ -2834,6 +2834,46 @@ TEST_CASE("GrepSearchTool ignore_case supports ECMAScript patterns", "[tools][gr
     std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("GrepSearchTool reads stray braces and brackets as JavaScript does", "[tools][grep]") {
+    const std::string dir = "test_grep_stray_braces";
+    std::filesystem::create_directories(dir);
+    { std::ofstream(dir + "/f.cpp") << "namespace a {\n} // namespace a\nint x[2] = {1, 2};\naaa\n"; }
+
+    GrepSearchTool tool;
+    auto res = tool.execute(grep_args("^} // namespace|^namespace", dir));
+    REQUIRE_THAT(res, !Catch::Matchers::ContainsSubstring("error"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("namespace a {"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("} // namespace a"));
+
+    res = tool.execute(grep_args("x\\\\[2] = {1", dir));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("int x[2]"));
+
+    // A real quantifier is still a quantifier.
+    res = tool.execute(grep_args("^a{3}$", dir));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("\"aaa\""));
+
+    // A POSIX class inside a bracket expression is left whole.
+    res = tool.execute(grep_args("^[[:alpha:]]{3}$", dir));
+    REQUIRE_THAT(res, !Catch::Matchers::ContainsSubstring("error"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("\"aaa\""));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("GrepSearchTool searches copied code with an open parenthesis as text", "[tools][grep]") {
+    const std::string dir = "test_grep_code_text";
+    std::filesystem::create_directories(dir);
+    { std::ofstream(dir + "/f.swift") << "func showChat(id: Int)\nshowChat\n"; }
+
+    GrepSearchTool tool;
+    auto res = tool.execute(grep_args("func showChat(", dir));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("func showChat(id: Int)"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("searched as literal text"));
+    CHECK_THAT(res, !Catch::Matchers::ContainsSubstring("\"error\""));
+
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("GrepSearchTool ECMAScript does not support inline (?i) flag", "[tools][grep]") {
     // std::regex with ECMAScript dialect does not recognise (?i) — it returns
     // an error rather than silently matching wrong results.

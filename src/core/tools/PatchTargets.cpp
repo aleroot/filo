@@ -1,5 +1,6 @@
 #include "PatchTargets.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <format>
 #include <optional>
@@ -58,16 +59,23 @@ std::optional<std::string> extract_patch_path(std::string_view line) {
     return raw;
 }
 
-template <typename Visitor>
-void for_each_line(std::string_view text, Visitor&& visit) {
+struct Line {
+    std::string_view text; ///< Without its line ending.
+    bool cr = false;       ///< Whether the line ending was "\r\n".
+};
+
+[[nodiscard]] std::vector<Line> split_lines(std::string_view text) {
+    std::vector<Line> lines;
     while (!text.empty()) {
         const auto newline = text.find('\n');
         auto line = text.substr(0, newline == std::string_view::npos ? text.size() : newline);
-        if (line.ends_with('\r')) line.remove_suffix(1);
-        visit(line);
+        const bool cr = line.ends_with('\r');
+        if (cr) line.remove_suffix(1);
+        lines.push_back({line, cr});
         if (newline == std::string_view::npos) break;
         text.remove_prefix(newline + 1);
     }
+    return lines;
 }
 
 [[nodiscard]] std::string_view trim_trailing(std::string_view line) noexcept {
@@ -78,12 +86,12 @@ void for_each_line(std::string_view text, Visitor&& visit) {
 [[nodiscard]] bool is_codex_envelope(std::string_view text) noexcept {
     bool any = false;
     bool codex = false;
-    for_each_line(text, [&](std::string_view line) {
-        if (any) return;
-        if (trim_trailing(line).empty()) return;
+    for (const auto& line : split_lines(text)) {
+        if (any) break;
+        if (trim_trailing(line.text).empty()) continue;
         any = true;
-        codex = trim_trailing(line) == "*** Begin Patch";
-    });
+        codex = trim_trailing(line.text) == "*** Begin Patch";
+    }
     return codex;
 }
 
@@ -97,18 +105,18 @@ void for_each_line(std::string_view text, Visitor&& visit) {
 
 std::vector<std::string> codex_target_paths(std::string_view patch_text) {
     std::vector<std::string> paths;
-    for_each_line(patch_text, [&](std::string_view line) {
+    for (const auto& line : split_lines(patch_text)) {
         for (const auto prefix : {
                  std::string_view{"*** Update File: "},
                  std::string_view{"*** Add File: "},
                  std::string_view{"*** Delete File: "},
                  std::string_view{"*** Move to: "}}) {
-            if (auto path = codex_path(line, prefix)) {
+            if (auto path = codex_path(line.text, prefix)) {
                 paths.push_back(std::move(*path));
-                return;
+                break;
             }
         }
-    });
+    }
     return paths;
 }
 
@@ -122,41 +130,105 @@ enum class HunkSide { None, Old, New, Both, Meta };
     return HunkSide::None;
 }
 
-struct HunkCounts {
-    int old_count = 0;
-    int new_count = 0;
+struct HunkHeader {
+    int old_start = 0;
+    int old_count = 1;
+    int new_start = 0;
+    int new_count = 1;
+    std::string_view tail; ///< What follows the closing "@@", e.g. a function name.
+
+    /// The same hunk, with the counts its body was found to have.
+    [[nodiscard]] std::string recounted(int old_lines, int new_lines) const {
+        return std::format("@@ -{},{} +{},{} @@{}", old_start, old_lines, new_start, new_lines, tail);
+    }
 };
 
-[[nodiscard]] std::optional<HunkCounts> parse_hunk_counts(std::string_view line) {
+/// A hunk header "@@ -old +new @@tail", or nullopt when the line is not one
+/// with line numbers: a bare "@@" has nothing to recount from.
+[[nodiscard]] std::optional<HunkHeader> parse_hunk_header(std::string_view line) {
     if (!line.starts_with("@@ ")) return std::nullopt;
     auto rest = line.substr(3);
-    auto range = [&](char sign, int& count) {
+    // A line number or count too large for an int is not a hunk header.
+    constexpr int kMaxNumber = 1'000'000'000;
+    const auto number = [&]() -> std::optional<int> {
+        if (rest.empty() || std::isdigit(static_cast<unsigned char>(rest.front())) == 0) {
+            return std::nullopt;
+        }
+        int value = 0;
+        std::size_t index = 0;
+        while (index < rest.size() && std::isdigit(static_cast<unsigned char>(rest[index])) != 0) {
+            if (value > kMaxNumber / 10) return std::nullopt;
+            value = value * 10 + (rest[index] - '0');
+            ++index;
+        }
+        if (value > kMaxNumber) return std::nullopt;
+        rest.remove_prefix(index);
+        return value;
+    };
+    const auto range = [&](char sign, int& start, int& count) {
         if (rest.empty() || rest.front() != sign) return false;
         rest.remove_prefix(1);
-        if (rest.empty() || std::isdigit(static_cast<unsigned char>(rest.front())) == 0) return false;
-        std::size_t index = 0;
-        while (index < rest.size() && std::isdigit(static_cast<unsigned char>(rest[index])) != 0) ++index;
-        rest.remove_prefix(index);
+        const auto parsed_start = number();
+        if (!parsed_start) return false;
+        start = *parsed_start;
         count = 1;
         if (!rest.empty() && rest.front() == ',') {
             rest.remove_prefix(1);
-            if (rest.empty() || std::isdigit(static_cast<unsigned char>(rest.front())) == 0) return false;
-            int value = 0;
-            index = 0;
-            while (index < rest.size() && std::isdigit(static_cast<unsigned char>(rest[index])) != 0) {
-                value = value * 10 + (rest[index] - '0');
-                ++index;
-            }
-            count = value;
-            rest.remove_prefix(index);
+            const auto parsed_count = number();
+            if (!parsed_count) return false;
+            count = *parsed_count;
         }
         return true;
     };
-    HunkCounts counts;
-    if (!range('-', counts.old_count) || rest.empty() || rest.front() != ' ') return std::nullopt;
+    HunkHeader header;
+    if (!range('-', header.old_start, header.old_count)
+        || rest.empty() || rest.front() != ' ') return std::nullopt;
     rest.remove_prefix(1);
-    if (!range('+', counts.new_count) || !rest.starts_with(" @@")) return std::nullopt;
-    return counts;
+    if (!range('+', header.new_start, header.new_count) || !rest.starts_with(" @@")) return std::nullopt;
+    header.tail = rest.substr(3);
+    return header;
+}
+
+/// The first line at or after @p from that cannot belong to a hunk body.
+[[nodiscard]] std::size_t hunk_body_end(const std::vector<Line>& lines, std::size_t from) {
+    std::size_t end = from;
+    while (end < lines.size() && hunk_side(lines[end].text) != HunkSide::None) ++end;
+    return end;
+}
+
+/// Whether @p line could be part of a hunk: a body line, or one that reads
+/// like a hunk or file header.
+[[nodiscard]] bool could_be_hunk_line(std::string_view line) noexcept {
+    return hunk_side(line) != HunkSide::None
+        || line.starts_with("@@") || line.starts_with("--- ") || line.starts_with("+++ ");
+}
+
+/// Whether a hunk body that ends at @p at is followed by something patch(1)
+/// reads as outside that hunk: the next hunk, a file header, a "diff" or
+/// "Index:" line, or trailing text that no hunk line follows. A body that
+/// stops anywhere else was cut short, and must not be recounted.
+[[nodiscard]] bool ends_at_recognised_boundary(const std::vector<Line>& lines, std::size_t at) {
+    if (at >= lines.size()) return true;
+    const auto stop = lines[at].text;
+    if (stop.starts_with("@@") || stop.starts_with("diff ") || stop.starts_with("Index: ")) return true;
+    if (stop.starts_with("--- ") && at + 1 < lines.size() && lines[at + 1].text.starts_with("+++ ")) {
+        return true;
+    }
+    return std::all_of(lines.begin() + static_cast<std::ptrdiff_t>(at), lines.end(),
+                       [](const Line& line) { return !could_be_hunk_line(line.text); });
+}
+
+/// Old-file and new-file lines of the body in [from, to).
+[[nodiscard]] HunkHeader count_hunk_body(const std::vector<Line>& lines,
+                                         std::size_t from,
+                                         std::size_t to) {
+    HunkHeader body{.old_count = 0, .new_count = 0};
+    for (std::size_t j = from; j < to; ++j) {
+        const auto side = hunk_side(lines[j].text);
+        if (side == HunkSide::Old || side == HunkSide::Both) ++body.old_count;
+        if (side == HunkSide::New || side == HunkSide::Both) ++body.new_count;
+    }
+    return body;
 }
 
 } // namespace
@@ -165,9 +237,9 @@ std::vector<std::string> patch_target_paths(std::string_view patch_text) {
     if (is_codex_patch(patch_text)) return codex_target_paths(patch_text);
 
     std::vector<std::string> paths;
-    for_each_line(patch_text, [&](std::string_view line) {
-        if (auto path = extract_patch_path(line)) paths.push_back(std::move(*path));
-    });
+    for (const auto& line : split_lines(patch_text)) {
+        if (auto path = extract_patch_path(line.text)) paths.push_back(std::move(*path));
+    }
     return paths;
 }
 
@@ -178,21 +250,18 @@ bool is_codex_patch(std::string_view patch_text) noexcept {
 std::optional<std::string> unified_diff_diagnostic(std::string_view patch_text) {
     if (is_codex_patch(patch_text)) return std::nullopt;
 
-    std::vector<std::string> lines;
-    for_each_line(patch_text, [&](std::string_view line) {
-        lines.emplace_back(line);
-    });
+    const auto lines = split_lines(patch_text);
 
     std::string file;
     int hunk_index = 0;
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (lines[i].starts_with("+++ ")) {
-            if (auto path = extract_patch_path(lines[i])) file = std::move(*path);
+        if (lines[i].text.starts_with("+++ ")) {
+            if (auto path = extract_patch_path(lines[i].text)) file = std::move(*path);
             hunk_index = 0;
             continue;
         }
-        if (!lines[i].starts_with("@@ ")) continue;
-        const auto counts = parse_hunk_counts(lines[i]);
+        if (!lines[i].text.starts_with("@@ ")) continue;
+        const auto counts = parse_hunk_header(lines[i].text);
         if (!counts) return std::string{"Malformed unified diff: a hunk header is not '@@ -old +new @@'."};
         ++hunk_index;
 
@@ -209,7 +278,7 @@ std::optional<std::string> unified_diff_diagnostic(std::string_view patch_text) 
                 where, counts->old_count, counts->new_count, old_lines, new_lines);
         };
         for (; j < lines.size(); ++j) {
-            const auto side = hunk_side(lines[j]);
+            const auto side = hunk_side(lines[j].text);
             if (side == HunkSide::Meta) continue;
             if (side == HunkSide::None) break;
             if (side == HunkSide::Old || side == HunkSide::Both) ++old_seen;
@@ -219,9 +288,9 @@ std::optional<std::string> unified_diff_diagnostic(std::string_view patch_text) 
             }
             if (old_seen == counts->old_count && new_seen == counts->new_count) {
                 std::size_t look = j + 1;
-                while (look < lines.size() && hunk_side(lines[look]) == HunkSide::Meta) ++look;
+                while (look < lines.size() && hunk_side(lines[look].text) == HunkSide::Meta) ++look;
                 if (look < lines.size()) {
-                    const auto extra = hunk_side(lines[look]);
+                    const auto extra = hunk_side(lines[look].text);
                     if (extra == HunkSide::Old || extra == HunkSide::New || extra == HunkSide::Both) {
                         const auto extra_old = old_seen + (extra == HunkSide::New ? 0 : 1);
                         const auto extra_new = new_seen + (extra == HunkSide::Old ? 0 : 1);
@@ -238,6 +307,51 @@ std::optional<std::string> unified_diff_diagnostic(std::string_view patch_text) 
         if (j > i) i = j - 1;
     }
     return std::nullopt;
+}
+
+std::string repair_unified_hunk_counts(std::string_view patch_text) {
+    if (is_codex_patch(patch_text)) return std::string(patch_text);
+
+    const auto lines = split_lines(patch_text);
+    std::string out;
+    out.reserve(patch_text.size() + 64);
+    const auto emit = [&](std::string_view text, bool cr) {
+        out.append(text);
+        if (cr) out += '\r';
+        out += '\n';
+    };
+
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto& header_line = lines[i];
+        const auto header = parse_hunk_header(header_line.text);
+        if (!header) {
+            emit(header_line.text, header_line.cr);
+            continue;
+        }
+        const std::size_t end = hunk_body_end(lines, i + 1);
+        if (!ends_at_recognised_boundary(lines, end)) return std::string(patch_text);
+        // A blank line inside a body is a context line whose leading space
+        // was lost; blank lines that end it separate it from what follows.
+        std::size_t body_end = end;
+        while (body_end > i + 1 && lines[body_end - 1].text.empty()) --body_end;
+
+        const HunkHeader body = count_hunk_body(lines, i + 1, body_end);
+        if (body.old_count == header->old_count && body.new_count == header->new_count) {
+            emit(header_line.text, header_line.cr);
+        } else {
+            // Only a new file's hunk may match no line of the old file: any
+            // other would be applied at its line number alone.
+            if (body.old_count == 0 && header->old_start != 0) return std::string(patch_text);
+            emit(header->recounted(body.old_count, body.new_count), header_line.cr);
+        }
+        for (std::size_t j = i + 1; j < body_end; ++j) {
+            const auto& line = lines[j];
+            emit(line.text.empty() ? std::string_view(" ") : line.text, line.cr);
+        }
+        i = end - 1;
+    }
+    if (!patch_text.ends_with('\n') && !out.empty()) out.pop_back();
+    return out;
 }
 
 } // namespace core::tools

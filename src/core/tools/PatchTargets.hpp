@@ -23,4 +23,10 @@ namespace core::tools {
 /// prompt reads the rest of the diff. Callers surface this message instead.
 [[nodiscard]] std::optional<std::string> unified_diff_diagnostic(std::string_view patch_text);
 
+/// @p patch_text with each hunk header's line counts recounted from its body,
+/// blank lines inside a body made context lines, and blank lines after a body
+/// dropped. Starts and everything outside hunks are kept. Envelopes are
+/// returned unchanged.
+[[nodiscard]] std::string repair_unified_hunk_counts(std::string_view patch_text);
+
 } // namespace core::tools

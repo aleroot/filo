@@ -1,10 +1,12 @@
 #pragma once
 
+#include "../../llm/Models.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace core::tools::read {
 
@@ -14,6 +16,11 @@ namespace core::tools::read {
 inline constexpr std::uintmax_t kMaxImageBytes = 5 * 1024 * 1024 / 4 * 3;
 /// Anthropic rejects either side above 8000 px; the others downscale.
 inline constexpr std::uint32_t kMaxImageDimension = 8000;
+/// Images, and bytes of images, one `read` of several images may return: the
+/// per-request media budget (core::llm::kMaxToolResult*), so a batch is never
+/// larger than what one request may still carry.
+inline constexpr std::size_t kMaxImageBatchCount = core::llm::kMaxToolResultImages;
+inline constexpr std::uintmax_t kMaxImageBatchBytes = core::llm::kMaxToolResultImageBytes;
 
 /// Whether @p path carries an image file extension (case-insensitive).
 [[nodiscard]] bool has_image_extension(const std::filesystem::path& path);
@@ -38,5 +45,10 @@ struct DescribedImage {
 /// no longer holds the image described (rewritten or emptied since), @p result
 /// is replaced by an error asking to read it again, and nullopt is returned.
 [[nodiscard]] std::optional<DescribedImage> load_described_image(std::string& result);
+
+/// Every image @p result describes: one for a `kind: image` result, each of
+/// `images` for a `kind: images` result. Empty when it describes none, or when
+/// one no longer holds its image; @p result is then that image's error.
+[[nodiscard]] std::vector<DescribedImage> load_described_images(std::string& result);
 
 } // namespace core::tools::read

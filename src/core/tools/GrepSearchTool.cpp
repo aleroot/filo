@@ -202,6 +202,77 @@ struct SearchScope {
     return false;
 }
 
+// JavaScript reads a `}` that closes no quantifier, a `]` outside a class and
+// a `{` that opens no quantifier as literal characters; std::regex rejects
+// them ("^}" fails to compile). Escapes exactly those, so patterns written for
+// JavaScript or ripgrep compile with the same meaning.
+[[nodiscard]] std::string escape_stray_regex_literals(std::string_view pattern) {
+    // Length of a quantifier `{n}`, `{n,}` or `{n,m}` starting at `at`, or 0.
+    const auto quantifier_length = [&](std::size_t at) -> std::size_t {
+        std::size_t i = at + 1;
+        const auto digits = [&] {
+            const std::size_t start = i;
+            while (i < pattern.size() && pattern[i] >= '0' && pattern[i] <= '9') ++i;
+            return i > start;
+        };
+        if (!digits()) return 0;
+        if (i < pattern.size() && pattern[i] == ',') {
+            ++i;
+            digits();
+        }
+        return i < pattern.size() && pattern[i] == '}' ? i + 1 - at : 0;
+    };
+
+    std::string out;
+    out.reserve(pattern.size() + 4);
+    bool in_class = false;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '\\') {
+            out += c;
+            if (i + 1 < pattern.size()) out += pattern[++i];
+            continue;
+        }
+        if (in_class) {
+            // [:alpha:], [.x.] and [=x=] end at their own bracket.
+            if (c == '[' && i + 1 < pattern.size()
+                && std::string_view(":.=").find(pattern[i + 1]) != std::string_view::npos) {
+                const char kind = pattern[i + 1];
+                const auto close = pattern.find(std::string{kind, ']'}, i + 2);
+                if (close != std::string_view::npos) {
+                    out.append(pattern.substr(i, close + 2 - i));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if (c == ']') in_class = false;
+            out += c;
+            continue;
+        }
+        if (c == '[') {
+            in_class = true;
+            out += c;
+            continue;
+        }
+        if (c == '{') {
+            if (const auto length = quantifier_length(i); length > 0) {
+                out.append(pattern.substr(i, length));
+                i += length - 1;
+            } else {
+                out += "\\{";
+            }
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            out += '\\';
+            out += c;
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
 // Searches one file for matches of either a literal string or a compiled regex.
 /// The first max_results matches in sorted-file order are the answer, so a
 /// file only matters while the files before it hold fewer than that. Match
@@ -712,9 +783,43 @@ std::string GrepSearchTool::execute(const std::string& json_args, const core::co
     // Plain ASCII patterns can avoid std::regex even when matching without
     // case. Non-ASCII case folding remains on std::regex to preserve its
     // locale-aware behavior.
-    const bool literal_mode = is_literal_pattern(pattern)
-        && (!ignore_case || core::utils::ascii::is_ascii(pattern));
-    const std::string literal_str(pattern);
+    const bool ascii_pattern = core::utils::ascii::is_ascii(pattern);
+    bool literal_mode = is_literal_pattern(pattern) && (!ignore_case || ascii_pattern);
+    std::string literal_str(pattern);
+    // Set when the pattern is not a valid regex and was searched as text.
+    std::string literal_fallback_note;
+
+    std::regex re;
+    if (!literal_mode) {
+        const std::string regex_str = escape_stray_regex_literals(pattern);
+        try {
+            auto flags = std::regex::ECMAScript | std::regex::optimize;
+            if (ignore_case) {
+                flags |= std::regex::icase;
+            }
+            if (!regex_uses_backreference(regex_str)) {
+                flags |= std::regex::nosubs;
+            }
+            re = std::regex(regex_str, flags);
+            literal_str = regex_str;
+        } catch (const std::regex_error& e) {
+            // Code copied verbatim, such as "func run(", is not a regex: its
+            // only metacharacters are unbalanced parentheses (and dots).
+            // Search it as text and say so. Anything else stays an error.
+            const bool code_text =
+                pattern.find_first_of(R"(\[]{}*+?^$|)") == std::string_view::npos
+                && (!ignore_case || ascii_pattern);
+            if (!code_text) {
+                return std::format(
+                    R"({{"error":"Invalid C++ ECMAScript regex: {} Inline flags such as (?i) are unsupported; set ignore_case to true for case-insensitive matching."}})",
+                    core::utils::escape_json_string(e.what()));
+            }
+            literal_mode = true;
+            literal_fallback_note = std::format(
+                "The pattern is not a valid regex ({}), so it was searched as literal text.",
+                e.what());
+        }
+    }
     // Literal mode searches for the pattern itself; a regex for the literals
     // one of which each of its matches must contain, when they can be proven.
     const NeedleSet needles(
@@ -723,24 +828,6 @@ std::string GrepSearchTool::execute(const std::string& json_args, const core::co
                                    : std::vector<std::string_view>{literal_str})
             : required_regex_literals(literal_str),
         ignore_case);
-
-    std::regex re;
-    if (!literal_mode) {
-        try {
-            auto flags = std::regex::ECMAScript | std::regex::optimize;
-            if (ignore_case) {
-                flags |= std::regex::icase;
-            }
-            if (!regex_uses_backreference(pattern)) {
-                flags |= std::regex::nosubs;
-            }
-            re = std::regex(literal_str, flags);
-        } catch (const std::regex_error& e) {
-            return std::format(
-                R"({{"error":"Invalid C++ ECMAScript regex: {} Inline flags such as (?i) are unsupported; set ignore_case to true for case-insensitive matching."}})",
-                core::utils::escape_json_string(e.what()));
-        }
-    }
 
     // ── Phase 1: collect candidate files (single-threaded enumeration) ──────
     std::vector<std::filesystem::path> files;
@@ -845,6 +932,9 @@ std::string GrepSearchTool::execute(const std::string& json_args, const core::co
                  .kv_num("line", r->line).comma()
                  .kv_str("text", r->text);
             }
+        }
+        if (!literal_fallback_note.empty()) {
+            w.comma().kv_str("note", literal_fallback_note);
         }
     }
     return std::move(w).take();

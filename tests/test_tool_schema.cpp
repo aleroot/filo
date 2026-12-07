@@ -2,9 +2,12 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/tools/AskUserQuestionTool.hpp"
+#include "core/tools/ReplaceTool.hpp"
+#include "core/tools/SearchReplaceTool.hpp"
 #include "core/tools/ToolSchema.hpp"
 
 #include <simdjson.h>
+#include <format>
 
 using Catch::Matchers::ContainsSubstring;
 
@@ -202,4 +205,24 @@ TEST_CASE("AskUserQuestion declares an items schema for its questions array",
     CHECK_FALSE(core::tools::schema::validate_arguments(
                     tool.get_definition(), R"({"questions":[{"header":"x"}]})")
                     .has_value());
+}
+
+TEST_CASE("Tool schemas keep their properties in declared order", "[tools][schema]") {
+    // Models write arguments in schema order: the text to find must come
+    // before its replacement, and the file before the edits.
+    const auto order = [](const std::string& schema, std::string_view first, std::string_view second) {
+        const auto a = schema.find(std::format("\"{}\":{{", first));
+        const auto b = schema.find(std::format("\"{}\":{{", second));
+        return a != std::string::npos && b != std::string::npos && a < b;
+    };
+    const auto search_replace =
+        core::tools::schema::canonical_input_schema(core::tools::SearchReplaceTool{}.get_definition());
+    CHECK(order(search_replace, "file_path", "edits"));
+    CHECK(order(search_replace, "old_string", "new_string"));
+    const auto replace =
+        core::tools::schema::canonical_input_schema(core::tools::ReplaceTool{}.get_definition());
+    CHECK(order(replace, "file_path", "old_string"));
+    CHECK(order(replace, "old_string", "new_string"));
+    // Keywords stay sorted, so the text is still stable for prompt caching.
+    CHECK(search_replace.starts_with(R"({"additionalProperties":false,"properties":)"));
 }

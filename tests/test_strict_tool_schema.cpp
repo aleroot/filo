@@ -173,7 +173,7 @@ TEST_CASE("nested item contracts survive the projection", "[tools][strict]") {
     REQUIRE(projected.has_value());
 
     CHECK_THAT(*projected,
-               ContainsSubstring(R"("required":["new_string","old_string"])"));
+               ContainsSubstring(R"("required":["old_string","new_string"])"));
     CHECK_THAT(*projected, ContainsSubstring(R"("additionalProperties":false)"));
     // An array-typed argument can only begin with '[' under the grammar, which
     // is the entire point of the exercise.
@@ -321,7 +321,7 @@ TEST_CASE("the OpenAI-compatible serializer flags projected tools strict",
     options.strict_tools = StrictDialect::OpenAI;
     const std::string strict = core::llm::Serializer::serialize(request, options);
     CHECK_THAT(strict, ContainsSubstring(R"("strict":true)"));
-    CHECK_THAT(strict, ContainsSubstring(R"("required":["edits","file_path"])"));
+    CHECK_THAT(strict, ContainsSubstring(R"("required":["file_path","edits"])"));
 
     simdjson::dom::parser parser;
     simdjson::padded_string buffer(strict);

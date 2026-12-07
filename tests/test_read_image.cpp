@@ -192,6 +192,51 @@ TEST_CASE("read names an image inside a batch instead of calling it undecodable"
     CHECK_THAT(std::string(unread.at(0)["error"].get_string().value()), ContainsSubstring("read it on its own"));
 }
 
+TEST_CASE("read returns several images together and the agent gets every one", "[read][image]") {
+    Fixture fixture;
+    fixture.write("a.png", png(10, 20));
+    fixture.write("b.jpg", jpeg(30, 40));
+    ReadTool tool;
+    simdjson::dom::parser parser;
+
+    auto result = tool.execute(R"({"path":["a.png","b.jpg"]})", fixture.context());
+    {
+        auto doc = parse(parser, result);
+        CHECK(std::string_view(doc["kind"].get_string().value()) == "images");
+        simdjson::dom::array images;
+        REQUIRE(doc["images"].get(images) == simdjson::SUCCESS);
+        REQUIRE(images.size() == 2);
+        CHECK(std::string_view(images.at(1)["mime_type"].get_string().value()) == "image/jpeg");
+    }
+    const auto described = core::tools::read::load_described_images(result);
+    REQUIRE(described.size() == 2);
+    CHECK(described[0].mime_type == "image/png");
+    CHECK(described[0].bytes == png(10, 20));
+    CHECK(described[1].path == (fixture.root / "b.jpg").string());
+
+    // A single image still loads through the same entry point.
+    auto single = tool.execute(R"({"path":"a.png"})", fixture.context());
+    CHECK(core::tools::read::load_described_images(single).size() == 1);
+
+    // One image rewritten since the read: nothing is attached and the
+    // result says which file to read again.
+    auto stale = tool.execute(R"({"path":["a.png","b.jpg"]})", fixture.context());
+    fixture.write("b.jpg", "rewritten");
+    CHECK(core::tools::read::load_described_images(stale).empty());
+    CHECK_THAT(stale, ContainsSubstring("b.jpg"));
+    CHECK_THAT(stale, ContainsSubstring("Read it again"));
+
+    // The most paths one call takes are still returned together.
+    for (int i = 0; i < 8; ++i) fixture.write(std::format("many{}.png", i), png(4, 4));
+    std::string paths;
+    for (int i = 0; i < 8; ++i) paths += std::format("{}\"many{}.png\"", i ? "," : "", i);
+    auto doc = parse(parser, tool.execute("{\"path\":[" + paths + "]}", fixture.context()));
+    CHECK(std::string_view(doc["kind"].get_string().value()) == "images");
+    simdjson::dom::array many;
+    REQUIRE(doc["images"].get(many) == simdjson::SUCCESS);
+    CHECK(many.size() == 8);
+}
+
 TEST_CASE("Tool-result images move to one follow-up user message where tool messages are text-only",
           "[llm][image][tool-media]") {
     using core::llm::ContentPart;

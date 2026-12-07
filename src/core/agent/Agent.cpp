@@ -167,13 +167,15 @@ using core::tools::is_tool_error;
 // (or truncates, then fails to rewrite). A part that only named the path
 // would show the model a different image, or an empty one that fails every
 // request from then on.
-[[nodiscard]] std::optional<core::llm::ContentPart> read_image_input(
+[[nodiscard]] std::vector<core::llm::ContentPart> read_image_inputs(
     std::string_view tool_name, std::string& result) {
-    if (!core::tools::names::is_read_tool(tool_name)) return std::nullopt;
-    auto image = core::tools::read::load_described_image(result);
-    if (!image) return std::nullopt;
-    return core::llm::ContentPart::make_pinned_image(
-        std::move(image->path), std::move(image->mime_type), image->bytes);
+    if (!core::tools::names::is_read_tool(tool_name)) return {};
+    std::vector<core::llm::ContentPart> parts;
+    for (auto& image : core::tools::read::load_described_images(result)) {
+        parts.push_back(core::llm::ContentPart::make_pinned_image(
+            std::move(image.path), std::move(image.mime_type), image.bytes));
+    }
+    return parts;
 }
 
 void sanitize_tool_arguments(core::llm::Message& message) {
@@ -4715,7 +4717,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                         }
                         // Taken from the raw result: history compaction may
                         // rewrite the envelope that names the image.
-                        auto image_input = read_image_input(tc.function.name, result);
+                        auto image_inputs = read_image_inputs(tc.function.name, result);
                         self->journal_tool_event(
                             "tool_result",
                             core::llm::Message{.role = "tool", .content = result, .tool_call_id = tc.id});
@@ -4785,7 +4787,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                             .tool_call_id = tc.id,
                             .tool_calls   = {}
                         };
-                        if (image_input) message.content_parts.push_back(std::move(*image_input));
+                        std::ranges::move(image_inputs, std::back_inserter(message.content_parts));
                         std::ranges::move(self->take_script_media(tc.id),
                                           std::back_inserter(message.content_parts));
                         self->run_post_tool_hooks(

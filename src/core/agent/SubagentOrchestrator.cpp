@@ -74,6 +74,20 @@ private:
     bool acquired_ = false;
 };
 
+/// Whether the worker has stopped for good: a cancelled or non-cooperative
+/// provider can outlive its result.
+[[nodiscard]] bool has_settled(const DelegatedAgentRunner::Result& result) {
+    return !result.settled.valid()
+        || result.settled.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+}
+
+/// Whether the worker stopped on an error before calling any tool: its
+/// provider could not serve it (signed out, out of quota, unreachable).
+[[nodiscard]] bool failed_before_any_work(const DelegatedAgentRunner::Result& result) {
+    return result.stop_reason == DelegatedAgentRunner::Result::StopReason::Failed
+        && result.tool_calls_total == 0 && has_settled(result);
+}
+
 [[nodiscard]] bool is_write_destructive_tool(std::string_view tool_name) {
     return core::tools::names::is_write_destructive_tool(tool_name);
 }
@@ -377,22 +391,6 @@ std::string SubagentOrchestrator::execute_task(
         return render_error_json("Delegated task was cancelled while waiting to run.");
     }
 
-    auto execution_provider = plan->provider;
-    std::unique_lock serial_provider_lock(serial_provider_mutex_, std::defer_lock);
-    if (execution_provider->capabilities().supports_parallel_requests) {
-        if (auto isolated = execution_provider->fork_for_parallel_request()) {
-            execution_provider = std::move(isolated);
-        }
-    } else {
-        if (!acquire_run_lock(serial_provider_lock, context.cancellation_requested)) {
-            return render_error_json("Delegated task was cancelled while waiting for its provider.");
-        }
-        if (pending_serial_run_.valid()
-            && pending_serial_run_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-            return render_error_json("The provider's previous worker is still stopping. Retry after it has stopped.");
-        }
-    }
-
     std::optional<DelegatedAgentRunner::ResumeState> resume_state;
     bool forked_context = false;
     {
@@ -429,63 +427,138 @@ std::string SubagentOrchestrator::execute_task(
     worker_context.shell_session_id = worker_shell.id();
     worker_context.read_only_shell = plan->read_only_shell;
 
-    const auto result = DelegatedAgentRunner::run({
-        .provider = std::move(execution_provider),
-        .provider_name = plan->provider_name,
-        .tool_manager = tool_manager_,
-        .session_context = worker_context,
-        .mode = delegated_mode_name(context.parent_mode, plan->read_only),
-        .model = plan->model_name,
-        .response_format = plan->response_format,
-        .allowed_tools = plan->allowed_tool_names(),
-        .max_steps = plan->max_steps,
-        .prompt = prompt,
-        .worker_name = plan->worker_name,
-        .worker_description = plan->worker_description,
-        .worker_prompt = plan->worker_prompt,
-        .parent_conversation_scope = context.parent_conversation_scope,
-        .parent_turn_id = context.parent_turn_id,
-        .root_turn_id = context.root_turn_id,
-        .task_id = session->id,
-        .task_description = description,
-        .parent_tool_call_id = context.parent_tool_call_id,
-        .resume_state = std::move(resume_state),
-        .session_stats_registry = session_stats_registry_,
-        .workspace_leases = workspace_leases_,
-        .memory_system = context.memory_system,
-        .change_tracker = context.change_tracker,
-        .timeout = std::chrono::minutes(30),
-        .cancellation_requested = context.cancellation_requested,
-        .permission_check = adapt_permission_check(context, plan->read_only_shell),
-        .on_event = context.on_subagent_event,
-        .effort = context.effort,
-        .advisor = context.advisor,
-        .execution_journal = context.execution_journal,
-        .execution_lease = subagent_slot,
-        .isolated_context = plan->isolated,
-        .forked_context = forked_context,
-    });
+    const auto run_plan = [&](const ExecutionPlan& run,
+                              std::optional<DelegatedAgentRunner::ResumeState> resume)
+        -> std::expected<DelegatedAgentRunner::Result, std::string> {
+        auto execution_provider = run.provider;
+        std::unique_lock serial_provider_lock(serial_provider_mutex_, std::defer_lock);
+        if (execution_provider->capabilities().supports_parallel_requests) {
+            if (auto isolated = execution_provider->fork_for_parallel_request()) {
+                execution_provider = std::move(isolated);
+            }
+        } else {
+            if (!acquire_run_lock(serial_provider_lock, context.cancellation_requested)) {
+                return std::unexpected("Delegated task was cancelled while waiting for its provider.");
+            }
+            if (pending_serial_run_.valid()
+                && pending_serial_run_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                return std::unexpected("The provider's previous worker is still stopping. Retry after it has stopped.");
+            }
+        }
+
+        auto result = DelegatedAgentRunner::run({
+            .provider = std::move(execution_provider),
+            .provider_name = run.provider_name,
+            .tool_manager = tool_manager_,
+            .session_context = worker_context,
+            .mode = delegated_mode_name(context.parent_mode, run.read_only),
+            .model = run.model_name,
+            .response_format = run.response_format,
+            .allowed_tools = run.allowed_tool_names(),
+            .max_steps = run.max_steps,
+            .prompt = prompt,
+            .worker_name = run.worker_name,
+            .worker_description = run.worker_description,
+            .worker_prompt = run.worker_prompt,
+            .parent_conversation_scope = context.parent_conversation_scope,
+            .parent_turn_id = context.parent_turn_id,
+            .root_turn_id = context.root_turn_id,
+            .task_id = session->id,
+            .task_description = description,
+            .parent_tool_call_id = context.parent_tool_call_id,
+            .resume_state = std::move(resume),
+            .session_stats_registry = session_stats_registry_,
+            .workspace_leases = workspace_leases_,
+            .memory_system = context.memory_system,
+            .change_tracker = context.change_tracker,
+            .timeout = std::chrono::minutes(30),
+            .cancellation_requested = context.cancellation_requested,
+            .permission_check = adapt_permission_check(context, run.read_only_shell),
+            .on_event = context.on_subagent_event,
+            .effort = context.effort,
+            .advisor = context.advisor,
+            .execution_journal = context.execution_journal,
+            .execution_lease = subagent_slot,
+            .isolated_context = run.isolated,
+            .forked_context = forked_context,
+        });
+        if (serial_provider_lock.owns_lock()) pending_serial_run_ = result.settled;
+        return result;
+    };
+
+    const ExecutionPlan* used_plan = &*plan;
+    auto ran = run_plan(*plan, resume_state);
+    if (!ran) return render_error_json(ran.error());
+    std::string fallback_note;
+
+    // A worker on its own provider that failed before doing anything runs
+    // once on the conversation's provider and model instead, as reviews do,
+    // rather than leaving the work undone. The slot and the task's session
+    // lock stay held across both runs: the first has settled by then.
+    const bool cancelled = context.cancellation_requested && context.cancellation_requested();
+    std::optional<ExecutionPlan> fallback_plan;
+    if (!cancelled && failed_before_any_work(*ran)
+        && plan->provider_name != context.active_provider_name) {
+        fallback_plan = build_fallback_plan(subagent_type, plan->max_steps, provider, context);
+        if (fallback_plan) {
+            if (auto second = run_plan(*fallback_plan, resume_state)) {
+                fallback_note = std::format(
+                    "[{} · {} failed before doing any work ({}); this task ran on {} · {} instead.]\n",
+                    plan->provider_name, plan->model_name,
+                    core::utils::str::trim_ascii_copy(ran->final_text),
+                    fallback_plan->provider_name, fallback_plan->model_name);
+                ran = std::move(second);
+                used_plan = &*fallback_plan;
+            }
+        }
+    }
+    const auto& result = *ran;
+
     session->pending_run = result.settled;
-    session->max_steps = plan->max_steps;
-    if (serial_provider_lock.owns_lock()) pending_serial_run_ = result.settled;
+    session->max_steps = used_plan->max_steps;
 
     {
         std::lock_guard session_lock(session->mutex);
-        session->model = plan->model_name;
+        session->model = used_plan->model_name;
         session->history = result.history;
         session->context_summary = result.context_summary;
     }
 
     return render_success_json(
         *session,
-        *plan,
-        result.final_text,
+        *used_plan,
+        fallback_note.empty() ? result.final_text : fallback_note + result.final_text,
         result.status(),
         result.reason(),
-        !result.settled.valid() || result.settled.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready,
+        has_settled(result),
         result.steps,
         result.tool_calls_total,
         result.tool_calls_total - result.tool_calls_success);
+}
+
+std::optional<SubagentOrchestrator::ExecutionPlan> SubagentOrchestrator::build_fallback_plan(
+    std::string_view worker,
+    int max_steps,
+    const std::shared_ptr<core::llm::LLMProvider>& provider,
+    const RunContext& context) const {
+    if (!provider || context.active_provider_name.empty() || context.active_model.empty()) {
+        return std::nullopt;
+    }
+    auto plan = build_execution_plan(ExecutionRequest{
+        .worker = worker,
+        .worker_label = "subagent_type",
+        .parent_mode = context.parent_mode,
+        .inherited_provider = provider,
+        .inherited_provider_name = context.active_provider_name,
+        .inherited_model = context.active_model,
+        .prefer_inherited_provider = true,
+        .provider_override = context.active_provider_name,
+        .model_override = context.active_model,
+        .max_steps_override = max_steps,
+        .workspace_roots = context.session_context.workspace_view().ordered_roots(),
+    });
+    if (!plan) return std::nullopt;
+    return std::move(*plan);
 }
 
 void SubagentOrchestrator::clear_sessions() {

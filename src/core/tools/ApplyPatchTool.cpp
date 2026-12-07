@@ -356,8 +356,16 @@ std::string ApplyPatchTool::execute(const std::string& json_args, const core::co
     if (is_codex_patch(patch_view)) {
         return apply_codex_envelope(patch_view, patch_base_dir, context);
     }
+    std::string repaired_patch;
     if (const auto diagnostic = unified_diff_diagnostic(patch_view)) {
-        return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(*diagnostic));
+        // Hand-written hunks often miscount their lines; patch(1) refuses
+        // them. Recount from the bodies: the context lines still have to
+        // match the file, so a wrong body fails as before.
+        repaired_patch = repair_unified_hunk_counts(patch_view);
+        if (unified_diff_diagnostic(repaired_patch)) {
+            return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(*diagnostic));
+        }
+        patch_view = repaired_patch;
     }
 
     if (kPatchBin.empty()) {

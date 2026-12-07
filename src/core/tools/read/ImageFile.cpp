@@ -6,6 +6,7 @@
 #include "../../utils/ImageHeader.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/JsonWriter.hpp"
+#include <simdjson.h>
 #include <algorithm>
 #include <array>
 #include <format>
@@ -117,6 +118,34 @@ std::optional<DescribedImage> load_described_image(std::string& result) {
     result = format_read_error(described.path, described.path,
         "the file changed while it was being read and no longer holds the image described. Read it again.");
     return std::nullopt;
+}
+
+std::vector<DescribedImage> load_described_images(std::string& result) {
+    namespace json = core::utils::json;
+    if (json::string_field(result, "kind") != "images") {
+        if (auto image = load_described_image(result)) return {std::move(*image)};
+        return {};
+    }
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    simdjson::dom::array items;
+    if (parser.parse(result).get(doc) != simdjson::SUCCESS
+        || doc["images"].get(items) != simdjson::SUCCESS) {
+        return {};
+    }
+    std::vector<std::string> descriptions;
+    for (const auto item : items) descriptions.push_back(simdjson::to_string(item));
+    std::vector<DescribedImage> images;
+    for (auto& description : descriptions) {
+        auto image = load_described_image(description);
+        if (!image) {
+            // One image changed: the result must not describe what is not sent.
+            result = std::move(description);
+            return {};
+        }
+        images.push_back(std::move(*image));
+    }
+    return images;
 }
 
 } // namespace core::tools::read

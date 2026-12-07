@@ -2,12 +2,14 @@
 #include "PathDiagnostics.hpp"
 #include "../ToolArgumentUtils.hpp"
 #include "../ToolPolicy.hpp"
+#include "../shell/ShellUtils.hpp"
 #include "../../utils/ImageHeader.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include <fstream>
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <format>
 #include <system_error>
 
 namespace core::tools::read {
@@ -168,6 +170,11 @@ std::expected<Resource, std::string> ResourceReader::read(
         return std::unexpected("select.cell applies only to notebooks.");
     if (!decoded) return decoded;
     if (decoded->text.find('\0') != std::string::npos) {
+        if (http && core::utils::image::sniff(decoded->text))
+            return std::unexpected(std::format(
+                "Image URL: images are attached only from local files. Download it with "
+                "run_terminal_command, e.g. `curl -sL -o /tmp/filo-image '{}'`, then read /tmp/filo-image.",
+                detail::shell_single_quote(resolved_uri)));
         if (decoded->kind == "text" && core::utils::image::sniff(decoded->text))
             return std::unexpected("Image file: read it on its own (a single path) to view it.");
         return std::unexpected("Binary resource has no supported text decoder.");

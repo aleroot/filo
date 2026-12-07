@@ -145,6 +145,14 @@ public:
         const std::vector<std::filesystem::path>& workspace_roots = {}) const;
     [[nodiscard]] std::expected<ExecutionPlan, std::string> build_execution_plan(
         const ExecutionRequest& request) const;
+    /// The plan for running @p worker on the conversation's own provider and
+    /// model, after the worker's own provider failed before doing any work.
+    /// Nullopt when the conversation has no provider to take it over.
+    [[nodiscard]] std::optional<ExecutionPlan> build_fallback_plan(
+        std::string_view worker,
+        int max_steps,
+        const std::shared_ptr<core::llm::LLMProvider>& provider,
+        const RunContext& context) const;
     [[nodiscard]] std::string available_worker_names(
         const std::vector<std::filesystem::path>& workspace_roots = {}) const;
     [[nodiscard]] bool task_is_read_only(

@@ -21,43 +21,70 @@ namespace {
 using Element = simdjson::dom::element;
 using Object = simdjson::dom::object;
 
-void write_canonical(core::utils::JsonWriter& writer, Element value);
+[[nodiscard]] bool is_schema_name_map(std::string_view key) noexcept;
 
-void write_canonical_object(core::utils::JsonWriter& writer, Object object) {
+/// How canonical JSON orders the keys of an object.
+enum class KeyOrder {
+    Sorted, ///< Every object, so equal documents have equal text.
+    /// Keyword objects are sorted, but the members of `properties` (and the
+    /// other name maps) keep their declared order. Models write arguments in
+    /// schema order, so `old_string` must precede `new_string` and `file_path`
+    /// its payload.
+    DeclaredNameMaps,
+};
+
+void write_canonical(core::utils::JsonWriter& writer,
+                     Element value,
+                     KeyOrder order = KeyOrder::Sorted,
+                     bool in_name_map = false);
+
+void write_canonical_object(core::utils::JsonWriter& writer,
+                            Object object,
+                            KeyOrder order,
+                            bool in_name_map) {
     std::vector<std::pair<std::string, Element>> fields;
     for (const auto field : object) {
         fields.emplace_back(std::string(field.key), field.value);
     }
-    std::ranges::sort(fields, {}, &std::pair<std::string, Element>::first);
+    if (order == KeyOrder::Sorted || !in_name_map) {
+        std::ranges::sort(fields, {}, &std::pair<std::string, Element>::first);
+    }
 
     auto scope = writer.object();
     for (std::size_t i = 0; i < fields.size(); ++i) {
         if (i > 0) writer.comma();
         writer.key(fields[i].first);
-        write_canonical(writer, fields[i].second);
+        const bool child_is_name_map =
+            order == KeyOrder::DeclaredNameMaps && !in_name_map
+            && is_schema_name_map(fields[i].first);
+        write_canonical(writer, fields[i].second, order, child_is_name_map);
     }
 }
 
 void write_canonical_array(core::utils::JsonWriter& writer,
-                           simdjson::dom::array array) {
+                           simdjson::dom::array array,
+                           KeyOrder order) {
     auto scope = writer.array();
     bool first = true;
     for (Element item : array) {
         if (!first) writer.comma();
-        write_canonical(writer, item);
+        write_canonical(writer, item, order);
         first = false;
     }
 }
 
-void write_canonical(core::utils::JsonWriter& writer, Element value) {
+void write_canonical(core::utils::JsonWriter& writer,
+                     Element value,
+                     KeyOrder order,
+                     bool in_name_map) {
     Object object;
     if (value.get(object) == simdjson::SUCCESS) {
-        write_canonical_object(writer, object);
+        write_canonical_object(writer, object, order, in_name_map);
         return;
     }
     simdjson::dom::array array;
     if (value.get(array) == simdjson::SUCCESS) {
-        write_canonical_array(writer, array);
+        write_canonical_array(writer, array, order);
         return;
     }
     // A string straight into the writer: to_string() built each value in a
@@ -145,6 +172,20 @@ void write_structural(core::utils::JsonWriter& writer,
     }
     core::utils::JsonWriter writer(json.size() + 128);
     write_canonical(writer, root);
+    return std::move(writer).take();
+}
+
+/// canonicalize_json for a tool's input schema: see KeyOrder::DeclaredNameMaps.
+[[nodiscard]] std::string canonicalize_schema_json(std::string_view json) {
+    simdjson::dom::parser parser;
+    parser.number_as_string(true);
+    simdjson::padded_string padded(json);
+    Element root;
+    if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
+        return std::string(json);
+    }
+    core::utils::JsonWriter writer(json.size() + 128);
+    write_canonical(writer, root, KeyOrder::DeclaredNameMaps);
     return std::move(writer).take();
 }
 
@@ -680,7 +721,7 @@ std::string_view issue_code_name(ArgumentIssueCode code) noexcept {
 
 std::string canonical_input_schema(const ToolDefinition& definition) {
     if (!definition.input_schema.empty()) {
-        return canonicalize_json(core::utils::json::schema::ensure_property_types(
+        return canonicalize_schema_json(core::utils::json::schema::ensure_property_types(
             definition.input_schema,
             core::utils::json::schema::RootRole::Container));
     }
@@ -724,7 +765,7 @@ std::string canonical_input_schema(const ToolDefinition& definition) {
         }
         writer.comma().kv_bool("additionalProperties", false);
     }
-    return canonicalize_json(std::move(writer).take());
+    return canonicalize_schema_json(std::move(writer).take());
 }
 
 std::string structural_input_schema(const ToolDefinition& definition) {

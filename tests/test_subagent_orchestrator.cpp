@@ -1168,3 +1168,66 @@ TEST_CASE("Worker shells are nested under the session that spawned them",
     CHECK_FALSE(shell_belongs_to_session("abc1234", "abc123"));
     CHECK_FALSE(shell_belongs_to_session(worker, ""));
 }
+
+TEST_CASE("A worker whose own provider fails before any work runs on the conversation's provider",
+          "[agent][orchestration]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto worker_provider = std::make_shared<ScriptedProvider>();
+    worker_provider->responses.push_back(core::llm::StreamChunk::make_error("Authentication required."));
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    constexpr std::string_view kWorkerAlias = "test-signed-out-worker-provider";
+    core::llm::ProviderManager::get_instance().register_provider(std::string(kWorkerAlias), worker_provider);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Worker on a signed-out provider.";
+    worker.provider = std::string(kWorkerAlias);
+    worker.model = "gpt-6-luna";
+    config.subagents["signed-out"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"fallback","prompt":"run task","subagent_type":"signed-out","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = {},
+        });
+
+    CHECK(worker_provider->calls == 1);
+    const auto requests = parent_provider->requests_snapshot();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().model == "claude-opus-5-5");
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("delegated-response-1"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("Authentication required."));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("this task ran on test-parent-provider"));
+}
+
+TEST_CASE("A worker that fails on the conversation's own provider is not run twice",
+          "[agent][orchestration]") {
+    auto parent_provider = std::make_shared<ScriptedProvider>();
+    parent_provider->responses.push_back(core::llm::StreamChunk::make_error("Authentication required."));
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"no fallback","prompt":"run task","subagent_type":"general","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = {},
+        });
+
+    CHECK(parent_provider->calls == 1);
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"failed")"));
+    CHECK_THAT(result, !Catch::Matchers::ContainsSubstring("instead"));
+}

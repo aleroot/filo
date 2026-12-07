@@ -156,25 +156,92 @@ TEST_CASE("Codex apply_patch adds, moves, and deletes", "[tools][patch]") {
     CHECK_FALSE(std::filesystem::exists(dir.path / "gone.txt"));
 }
 
-TEST_CASE("A unified diff with a bad hunk count is refused before patch runs", "[tools][patch]") {
+TEST_CASE("A unified diff with miscounted hunks is recounted and applies", "[tools][patch]") {
     TempDir dir("test_artifact_bad_hunk_");
+    const auto file = dir.path / "note.txt";
+    { std::ofstream out(file); out << "alpha\nbeta\ngamma\n\ndelta\n"; }
+
+    // Counts that agree with no body, a blank context line whose space was
+    // lost, and a blank line after the hunk: what models write by hand.
+    const char* patch =
+        "--- a/note.txt\n"
+        "+++ b/note.txt\n"
+        "@@ -1,2 +1,2 @@\n"
+        " alpha\n"
+        "-beta\n"
+        "+BETA\n"
+        " gamma\n"
+        "\n"
+        " delta\n"
+        "\n";
+
+    ApplyPatchTool tool;
+    const auto result = apply(tool, patch, dir.path);
+    REQUIRE_THAT(result, ContainsSubstring("\"success\":true"));
+    CHECK(read_file(file) == "alpha\nBETA\ngamma\n\ndelta\n");
+}
+
+TEST_CASE("A recounted hunk whose context does not match still fails", "[tools][patch]") {
+    TempDir dir("test_artifact_bad_hunk_context_");
     const auto file = dir.path / "note.txt";
     { std::ofstream out(file); out << "alpha\nbeta\ngamma\n"; }
 
     const char* patch =
         "--- a/note.txt\n"
         "+++ b/note.txt\n"
-        "@@ -1,2 +1,2 @@\n"
+        "@@ -1,7 +1,7 @@\n"
         " alpha\n"
-        " beta\n"
+        "-zeta\n"
+        "+ZETA\n"
         " gamma\n";
 
     ApplyPatchTool tool;
     const auto result = apply(tool, patch, dir.path);
-    REQUIRE_THAT(result, ContainsSubstring("declares 2 old lines"));
-    REQUIRE_THAT(result, ContainsSubstring("note.txt"));
+    REQUIRE_THAT(result, ContainsSubstring("Patch failed"));
     CHECK(read_file(file) == "alpha\nbeta\ngamma\n");
-    CHECK_FALSE(std::filesystem::exists(dir.path / "Oops.rej"));
+}
+
+TEST_CASE("Hunk recounting leaves correct and malformed hunks alone", "[tools][patch]") {
+    const std::string correct =
+        "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@ fn\n a\n-b\n+c\n";
+    CHECK(core::tools::repair_unified_hunk_counts(correct) == correct);
+
+    const std::string crlf = "--- a/x\r\n+++ b/x\r\n@@ -3 +3,9 @@\r\n a\r\n-b\r\n+c\r\n";
+    CHECK(core::tools::repair_unified_hunk_counts(crlf)
+          == "--- a/x\r\n+++ b/x\r\n@@ -3,2 +3,2 @@\r\n a\r\n-b\r\n+c\r\n");
+
+    // No line numbers: nothing to recount from, so it is left to patch(1).
+    const std::string bare = "--- a/x\n+++ b/x\n@@\n a\n-b\n+c\n";
+    CHECK(core::tools::repair_unified_hunk_counts(bare) == bare);
+
+    // A removed "-- x" line looks like a file header and a context line
+    // without its space looks like trailing text: recounting would cut the
+    // hunk short there, so such a patch is left to be refused.
+    const std::string dashes = "--- a/x\n+++ b/x\n@@ -1,9 +1,9 @@\n a\n--- removed\n+b\n c\n";
+    CHECK(core::tools::repair_unified_hunk_counts(dashes) == dashes);
+    const std::string unspaced = "--- a/x\n+++ b/x\n@@ -1,9 +1,9 @@\n a\n-b\n+c\nd\n e\n";
+    CHECK(core::tools::repair_unified_hunk_counts(unspaced) == unspaced);
+    const std::string last_dashes = "--- a/x\n+++ b/x\n@@ -1,9 +1,9 @@\n a\n+b\n--- removed\n";
+    CHECK(core::tools::repair_unified_hunk_counts(last_dashes) == last_dashes);
+    // Recounted to no old line at all: nothing would anchor it but its number.
+    const std::string unanchored = "--- a/x\n+++ b/x\n@@ -7,3 +7,4 @@\n+b\n";
+    CHECK(core::tools::repair_unified_hunk_counts(unanchored) == unanchored);
+    // A number no file has is not a hunk header, and is never parsed.
+    const std::string huge = "--- a/x\n+++ b/x\n@@ -4294967296,1 +1,1 @@\n a\n";
+    CHECK(core::tools::repair_unified_hunk_counts(huge) == huge);
+    CHECK_THAT(*core::tools::unified_diff_diagnostic(huge), ContainsSubstring("not '@@ -old +new @@'"));
+
+    // Text after the last hunk, such as a stray closing tag, is kept as is.
+    CHECK(core::tools::repair_unified_hunk_counts("--- a/x\n+++ b/x\n@@ -1,5 +1,5 @@\n a\n-b\n+c\n</invoke>\n")
+          == "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n</invoke>\n");
+
+    // Several files: each hunk is recounted up to the next file's header.
+    const std::string two =
+        "--- a/x\n+++ b/x\n@@ -1,5 +1,5 @@\n a\n-b\n+c\n\ndiff --git a/y b/y\n"
+        "--- a/y\n+++ b/y\n@@ -2 +2 @@\n-d\n+e\n f\n";
+    CHECK(core::tools::repair_unified_hunk_counts(two)
+          == "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+c\ndiff --git a/y b/y\n"
+             "--- a/y\n+++ b/y\n@@ -2,2 +2,2 @@\n-d\n+e\n f\n");
 }
 
 TEST_CASE("A fenced envelope and a git unified diff both apply", "[tools][patch]") {
