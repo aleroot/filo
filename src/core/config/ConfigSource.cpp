@@ -282,9 +282,14 @@ bool same_login(const core::auth::OAuthToken& a, const core::auth::OAuthToken& b
 /// cannot both survive: whichever refreshes first silently kills the other.
 /// Earlier versions seeded config state by copying the fallback login, and a
 /// bundle exported from this machine carries a copy too. Every such duplicate
-/// is folded back into the fallback, keeping the most recently issued token
-/// (the only one of a rotation chain that can still be alive), and the state
-/// then reads that store in place.
+/// is folded back into the fallback and the state then reads that store in
+/// place.
+///
+/// An account match does not prove one rotation chain: the copy may be a
+/// separate sign-in to the same account, made on another machine. So a copy
+/// only replaces the fallback when both still hold the same refresh token;
+/// a newer copy with a refresh token of its own stays in the state, and the
+/// machine's own login is never overwritten by it.
 void unify_logins(const fs::path& state, const fs::path& fallback) {
     std::error_code ec;
     if (!fs::is_directory(fallback, ec) || fs::equivalent(state, fallback, ec)) return;
@@ -315,6 +320,8 @@ void unify_logins(const fs::path& state, const fs::path& fallback) {
         const auto mine = here.load(id);
         const auto theirs = there.load(id);
         const auto companions = core::portability::credential_companion_files(id);
+        const bool one_chain = !mine->refresh_token.empty() && mine->refresh_token == theirs->refresh_token;
+        if (mine->expires_at > theirs->expires_at && !one_chain) continue;
         if (mine->expires_at > theirs->expires_at) {
             // Companions first: a device id must never pair with another token.
             for (const auto& companion : companions) {

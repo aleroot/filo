@@ -375,10 +375,15 @@ TEST_CASE("Opening a config folds duplicated logins back into one store", "[conf
     overlay.save("openai-pkce", same_account("spent", 1000));
     write(state / "oauth_openai-pkce.json.selected", "");
     write(state / "codex_installation_id", "stale-copy");
-    // A copy the overlay refreshed: it is now the only live token of the chain.
-    personal.save("grok", same_account("spent", 1000));
-    overlay.save("grok", same_account("live", 3000));
+    // A newer copy holding the same refresh token: one chain, the fallback
+    // takes the newer access token.
+    personal.save("grok", same_account("shared", 1000));
+    overlay.save("grok", same_account("shared", 3000));
     write(state / "oauth_grok.json.selected", "");
+    // A newer login with a refresh token of its own: possibly a separate
+    // sign-in to the same account, so neither store is touched.
+    personal.save("openai-api", same_account("this-machine", 1000));
+    overlay.save("openai-api", same_account("other-machine", 3000));
     // An unrefreshed copy of a login that carries no identity.
     auto anonymous = token("");
     personal.save("google", anonymous);
@@ -400,8 +405,11 @@ TEST_CASE("Opening a config folds duplicated logins back into one store", "[conf
         CHECK(f.manager.get_config_source()->credential_directory(id) == f.base);
     }
     CHECK(personal.load("openai-pkce")->refresh_token == "live");
-    CHECK(personal.load("grok")->refresh_token == "live");
+    CHECK(personal.load("grok")->expires_at == 3000);
     CHECK_FALSE(fs::exists(state / "codex_installation_id"));
+    CHECK(personal.load("openai-api")->refresh_token == "this-machine");
+    CHECK(overlay.load("openai-api")->refresh_token == "other-machine");
+    CHECK(f.manager.get_config_source()->credential_directory("openai-api") == state);
     CHECK(overlay.load("claude")->account_id == "work");
     CHECK(personal.load("claude")->account_id == "personal");
     CHECK(overlay.load("kimi")->refresh_token == "other-chain");
