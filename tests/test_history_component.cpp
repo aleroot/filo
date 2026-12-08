@@ -1,8 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "tui/HistoryComponent.hpp"
 #include "tui/Conversation.hpp"
+#include "tui/MarkdownBlockCache.hpp"
 #include "tui/KeyInput.hpp"
 #include "core/tools/ToolManager.hpp"
 
@@ -962,6 +964,206 @@ TEST_CASE("cached transcript frames perform no transcript-sized work",
     REQUIRE(history.CacheBuildCount() == 1);
     REQUIRE(history.MessageMeasureCount() == measured);
     REQUIRE(history.ViewportBuildCount() == viewport_builds);
+}
+
+TEST_CASE("A streamed card is built once per frame and the cards above it are reused",
+          "[tui][history_component][render_cache][performance]") {
+    std::atomic<size_t> tick{0};
+    std::vector<tui::UiMessage> source;
+    for (int i = 0; i < 6; ++i) {
+        source.push_back(tui::make_user_message("question " + std::to_string(i), ""));
+        source.push_back(tui::make_assistant_message(
+            "## Answer " + std::to_string(i) + "\n\nShort **finished** reply.", "", false));
+    }
+    source.push_back(tui::make_assistant_message("Streaming", "", false));
+    auto snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+    tui::HistoryComponent history(
+        std::function<tui::HistoryComponent::MessageSnapshot()>{[&]() { return snapshot; }},
+        tick,
+        mock_options);
+
+    static_cast<void>(render_history_viewport(history, 70, 30));
+    for (int frame = 0; frame < 12; ++frame) {
+        source.back().text += " word" + std::to_string(frame);
+        snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+        const auto builds = history.CardBuildCount();
+        const auto rendered = render_history_viewport(history, 70, 30);
+        // Only the streamed card changed; it is built once (measured and
+        // drawn from the same build), the finished cards come from rasters.
+        REQUIRE(history.CardBuildCount() - builds == 1);
+        REQUIRE(without_scrollbar(rendered)
+                == without_scrollbar(render_reference_viewport(source, 70, 30)));
+    }
+}
+
+TEST_CASE("A streamed card taller than a cached raster is still built once per frame",
+          "[tui][history_component][render_cache][performance]") {
+    std::atomic<size_t> tick{0};
+    std::vector<tui::UiMessage> source;
+    source.push_back(tui::make_user_message("question", ""));
+    std::string long_answer;
+    for (int i = 0; i < 400; ++i) {
+        long_answer += "- line " + std::to_string(i) + "\n";
+    }
+    source.push_back(tui::make_assistant_message(long_answer, "", false));
+    auto snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+    tui::HistoryComponent history(
+        std::function<tui::HistoryComponent::MessageSnapshot()>{[&]() { return snapshot; }},
+        tick,
+        mock_options);
+
+    static_cast<void>(render_history_viewport(history, 60, 20));
+    for (int frame = 0; frame < 5; ++frame) {
+        source.back().text += "- streamed " + std::to_string(frame) + "\n";
+        snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+        const auto builds = history.CardBuildCount();
+        const auto rendered = render_history_viewport(history, 60, 20);
+        REQUIRE(history.CardBuildCount() - builds == 1);
+        REQUIRE(rendered.find("streamed " + std::to_string(frame)) != std::string::npos);
+        REQUIRE(without_scrollbar(rendered)
+                == without_scrollbar(render_reference_viewport(source, 60, 20)));
+    }
+}
+
+namespace {
+
+/// Every message kind and markdown construct the transcript draws, so a
+/// cached path that styles any of them differently shows up cell by cell.
+std::vector<tui::UiMessage> rich_transcript() {
+    std::vector<tui::UiMessage> source;
+    source.push_back(tui::make_user_message("Inspect the renderer and fix the lag.", "09:41"));
+
+    auto answer = tui::make_assistant_message(
+        "# Findings\n\n"
+        "The **viewport** rebuilt *every* card and `render_markdown` re-parsed it.\n\n"
+        "- first point with **bold** text\n- second point with `code`\n\n"
+        "1. ordered one\n2. ordered two\n\n"
+        "> a quoted remark that is long enough to wrap inside a narrow terminal\n\n"
+        "```cpp\nint frame() { return 30; }\n```\n\n"
+        "| metric | before | after |\n|---|---|---|\n| bytes | 9.3 MB | 1.5 MB |\n\n"
+        "---\n\n"
+        "See [the patch](https://example.com/patch) and ~~old~~ notes.",
+        "09:42",
+        false);
+    auto ok_tool = tui::make_tool_activity("t1", "run_terminal_command",
+                                           R"({"command":"seq 1 3"})", "seq 1 3");
+    tui::apply_tool_result(ok_tool, R"({"output":"1\n2\n3\n","exit_code":0})");
+    auto failed_tool = tui::make_tool_activity("t2", "run_terminal_command",
+                                               R"({"command":"false"})", "false");
+    tui::apply_tool_result(failed_tool, R"({"output":"boom\n","exit_code":2})");
+    auto edit = tui::make_tool_activity(
+        "t3", "replace",
+        R"({"file_path":"src/a.cpp","old_string":"int a = 1;\nint b = 2;","new_string":"int a = 1;\nint b = 3;"})",
+        "src/a.cpp");
+    tui::apply_tool_result(edit, R"({"success":true})");
+    answer.tools = {ok_tool, failed_tool, edit};
+    source.push_back(std::move(answer));
+
+    source.push_back(tui::make_info_message("Model switched"));
+    source.push_back(tui::make_warning_message("Context is getting large"));
+    source.push_back(tui::make_error_message("A tool failed"));
+    source.push_back(tui::make_user_message("Now stream an answer.", "09:43"));
+
+    auto live = tui::make_assistant_message("", "09:44", true);
+    live.reasoning_text = "Thinking about the **plan** first.";
+    live.activity_recorded = true;
+    source.push_back(std::move(live));
+    return source;
+}
+
+/// The same messages without ids: markdown is only cached for an owner, so
+/// this reference is built from scratch however the cache behaves.
+std::vector<tui::UiMessage> uncached(std::vector<tui::UiMessage> messages) {
+    for (auto& message : messages) {
+        message.id.clear();
+    }
+    return messages;
+}
+
+/// Compares two screens cell by cell, ignoring the scrollbar column.
+void require_same_cells(const ftxui::Screen& actual, const ftxui::Screen& expected) {
+    REQUIRE(actual.dimx() == expected.dimx());
+    REQUIRE(actual.dimy() == expected.dimy());
+    for (int y = 0; y < actual.dimy(); ++y) {
+        for (int x = 0; x + 1 < actual.dimx(); ++x) {
+            const auto& a = actual.CellAt(x, y);
+            const auto& e = expected.CellAt(x, y);
+            INFO("cell " << x << "," << y << " '" << a.character << "' vs '" << e.character << "'");
+            REQUIRE(a.character == e.character);
+            REQUIRE(a.foreground_color == e.foreground_color);
+            REQUIRE(a.background_color == e.background_color);
+            REQUIRE(a.bold == e.bold);
+            REQUIRE(a.dim == e.dim);
+            REQUIRE(a.italic == e.italic);
+            REQUIRE(a.inverted == e.inverted);
+            REQUIRE(a.underlined == e.underlined);
+            REQUIRE(a.underlined_double == e.underlined_double);
+            REQUIRE(a.strikethrough == e.strikethrough);
+            REQUIRE(a.blink == e.blink);
+            REQUIRE((a.hyperlink == 0) == (e.hyperlink == 0));
+            if (a.hyperlink != 0) {
+                REQUIRE(actual.Hyperlink(a.hyperlink) == expected.Hyperlink(e.hyperlink));
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("Cached transcript frames match the canonical render cell for cell while streaming",
+          "[tui][history_component][render_cache][layout][visual]") {
+    const auto with_spinner = [] {
+        auto options = mock_options();
+        options.show_spinner = true;
+        return options;
+    };
+    const auto options = GENERATE(as<int>{}, 0, 1);  // spinner off / on
+    const auto render_options = options == 0 ? mock_options() : with_spinner();
+    const auto [width, height] = GENERATE(std::pair{96, 140}, std::pair{72, 36}, std::pair{48, 24});
+
+    std::atomic<size_t> tick{0};
+    tui::markdown_reuse::clear();
+    auto source = rich_transcript();
+    auto snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+    tui::HistoryComponent history(
+        std::function<tui::HistoryComponent::MessageSnapshot()>{[&]() { return snapshot; }},
+        tick,
+        [render_options] { return render_options; });
+
+    const std::vector<std::string> deltas = {
+        "Streaming ", "**now**", "\n\n- a list\n- grows", "\n\n```\ncode line\n",
+        "more code\n```\n\nTail paragraph that wraps across the width of the terminal ",
+        "and keeps going."};
+    for (std::size_t frame = 0; frame <= deltas.size(); ++frame) {
+        if (frame > 0) {
+            source.back().text += deltas[frame - 1];
+            snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+        }
+        // Twice per state: the second frame is drawn from the caches.
+        for (int pass = 0; pass < 2; ++pass) {
+            auto actual = ftxui::Screen(width, height);
+            ftxui::Render(actual, history.OnRender());
+            auto expected = ftxui::Screen(width, height);
+            ftxui::Render(expected, tui::render_history_panel(uncached(source), 0, render_options));
+            INFO("frame " << frame << " pass " << pass << " size " << width << "x" << height);
+            require_same_cells(actual, expected);
+        }
+    }
+
+    // The streamed card's finished blocks were replayed, not rebuilt.
+    CHECK(tui::markdown_reuse::stats().hits > 0);
+
+    // The stream ends: the settled card is drawn from its raster.
+    source.back().pending = false;
+    source.back().finalized = true;
+    snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+    for (int pass = 0; pass < 2; ++pass) {
+        auto actual = ftxui::Screen(width, height);
+        ftxui::Render(actual, history.OnRender());
+        auto expected = ftxui::Screen(width, height);
+        ftxui::Render(expected, tui::render_history_panel(uncached(source), 0, render_options));
+        require_same_cells(actual, expected);
+    }
 }
 
 TEST_CASE("virtualized viewport matches the canonical FTXUI transcript layout",

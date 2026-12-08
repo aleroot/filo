@@ -1,5 +1,6 @@
 #include "TranscriptViewport.hpp"
 
+#include "CellRaster.hpp"
 #include "ElementLayout.hpp"
 
 #include <algorithm>
@@ -201,15 +202,45 @@ int estimate_height(const UiMessage& message, int width) {
     return std::max(lines + message.margin_top + message.margin_bottom + 1, 1);
 }
 
+/// Cards up to this many rows, and no taller than two viewports, keep their
+/// own rendered raster between frames, so a frame redraws only the cards that
+/// changed. Taller cards (a long answer, an expanded tool output) are drawn
+/// straight into the viewport, which clips them; caching every row of those
+/// would cost memory (20 bytes a cell) for rows nobody sees.
+constexpr int kMaxCardRasterRows = 256;
+
 } // namespace
 
 struct TranscriptViewport::State {
+    /// One card drawn once at its own top-left, reused until its content,
+    /// the width, or (for an animated card) the animation tick changes.
+    struct CardRaster {
+        int width = 0;
+        std::size_t animation_key = 0;
+        CellRaster cells;
+        /// Disclosure and link hitboxes in card coordinates.
+        std::unordered_map<std::string, ftxui::Box> hitboxes;
+    };
+
+    /// A tall card that measure() already built and laid out at its own top.
+    /// The frame drawn next reuses it instead of building the card again.
+    struct MeasuredElement {
+        int width = 0;
+        std::size_t animation_key = 0;
+        int height = 0;
+        ftxui::Element element;
+        /// Filled by the element's reflect() boxes on every SetBox.
+        std::unique_ptr<std::unordered_map<std::string, ftxui::Box>> hitboxes;
+    };
+
     struct Entry {
         std::string id;
         std::size_t fingerprint = 0;
         int height = 0;   // exact when measured, otherwise an estimate (0 = none yet)
         int offset = 0;
         bool measured = false;
+        std::unique_ptr<CardRaster> raster;
+        std::unique_ptr<MeasuredElement> pending;
     };
 
     struct Frame {
@@ -220,6 +251,7 @@ struct TranscriptViewport::State {
         std::size_t animation_tick = 0;
         bool animated = false;
         std::optional<ftxui::Screen> raster;
+        bool valid = false;  // raster holds this geometry's cards
         std::unordered_map<std::string, ftxui::Box> hitboxes;
         std::vector<std::size_t> visible_entries;
     };
@@ -234,16 +266,25 @@ struct TranscriptViewport::State {
     std::size_t cache_build_count = 0;
     std::size_t viewport_build_count = 0;
     std::size_t message_measure_count = 0;
+    std::size_t card_build_count = 0;
+    int viewport_rows = 0;
     bool measurements_dirty = true;
     Frame frame;
 
     void invalidate_frame() {
-        frame.raster.reset();
+        // The raster's memory is kept for the next frame of the same size.
+        frame.valid = false;
+    }
+
+    void drop_card_caches(Entry& entry) {
+        entry.raster.reset();
+        entry.pending.reset();
     }
 
     void invalidate_measurements() {
         for (auto& entry : entries) {
             entry.measured = false;
+            drop_card_caches(entry);
         }
         measured_width = 0;
         measurements_dirty = true;
@@ -265,6 +306,53 @@ struct TranscriptViewport::State {
         measurements_dirty = false;
     }
 
+    [[nodiscard]] std::size_t animation_key(std::size_t index,
+                                            std::size_t tick,
+                                            const ConversationRenderOptions& options) const {
+        return message_uses_animation((*snapshot)[index], options.show_spinner) ? tick : 0;
+    }
+
+    /// Builds one card, lays it out at its own top and keeps it for drawing:
+    /// as a raster when it is short enough, else as the laid-out element.
+    /// Returns the card's height.
+    int build_card(std::size_t index,
+                   int width,
+                   std::size_t tick,
+                   ConversationRenderOptions options) {
+        auto& entry = entries[index];
+        const std::size_t key = animation_key(index, tick, options);
+        auto hitboxes = std::make_unique<std::unordered_map<std::string, ftxui::Box>>();
+        options.system_disclosure_hitboxes = hitboxes.get();
+        auto element = render_history_message((*snapshot)[index], tick, options);
+        const int height = layout_element(element, width, 0, 0);
+        ++card_build_count;
+        drop_card_caches(entry);
+        // A card still streaming or animating is rebuilt next frame anyway;
+        // keeping a raster of it would only allocate and free one per frame.
+        const bool settled = !(*snapshot)[index].pending && key == 0;
+        const int max_raster_rows =
+            std::min(kMaxCardRasterRows, std::max(2 * viewport_rows, 1));
+        if (settled && height <= max_raster_rows) {
+            auto raster = std::make_unique<CardRaster>();
+            raster->width = width;
+            raster->animation_key = key;
+            auto canvas = CellRaster::make_canvas(width, height);
+            element->Render(canvas);
+            raster->cells.capture(canvas);
+            raster->hitboxes = std::move(*hitboxes);
+            entry.raster = std::move(raster);
+        } else {
+            entry.pending = std::make_unique<MeasuredElement>(MeasuredElement{
+                .width = width,
+                .animation_key = key,
+                .height = height,
+                .element = std::move(element),
+                .hitboxes = std::move(hitboxes),
+            });
+        }
+        return height;
+    }
+
     /// Exact layout of one card. Returns the height delta versus its estimate.
     int measure(std::size_t index,
                 int width,
@@ -272,8 +360,7 @@ struct TranscriptViewport::State {
                 const ConversationRenderOptions& options) {
         auto& entry = entries[index];
         const int previous = entry.height;
-        auto element = render_history_message((*snapshot)[index], tick, options);
-        entry.height = layout_element(element, width, 0, 0);
+        entry.height = build_card(index, width, tick, options);
         entry.measured = true;
         ++message_measure_count;
         measurements_dirty = true;
@@ -296,6 +383,7 @@ struct TranscriptViewport::State {
             // Previous heights remain as estimates for the new width.
             for (auto& entry : entries) {
                 entry.measured = false;
+                drop_card_caches(entry);
             }
             measured_width = width;
             measurements_dirty = true;
@@ -388,6 +476,7 @@ struct TranscriptViewport::State {
                  ConversationRenderOptions options,
                  const std::shared_ptr<ConversationScrollAnchor>& anchor) {
         viewport_height = std::max(viewport_height, 1);
+        viewport_rows = viewport_height;
         const int previous_total = total_height;
         const std::size_t previous_measures = message_measure_count;
         ensure_visible_measurements(width, viewport_height, tick, options, *anchor);
@@ -407,7 +496,7 @@ struct TranscriptViewport::State {
             anchor->focus_y - (viewport_height - 1) / 2,
             0,
             max_scroll);
-        const bool geometry_reusable = frame.raster.has_value()
+        const bool geometry_reusable = frame.valid
             && frame.width == width
             && frame.height == viewport_height
             && frame.scroll_top == scroll_top
@@ -430,20 +519,70 @@ struct TranscriptViewport::State {
         frame.generation = generation;
         frame.animation_tick = animation_key;
         frame.animated = animated;
-        frame.raster.emplace(width, viewport_height);
+        if (!frame.raster || frame.raster->dimx() != width
+            || frame.raster->dimy() != viewport_height) {
+            frame.raster.emplace(width, viewport_height);
+        }
         frame.raster->Clear();
+        frame.valid = true;
         frame.hitboxes.clear();
 
-        options.system_disclosure_hitboxes = &frame.hitboxes;
+        const ftxui::Box viewport_box{0, width - 1, 0, viewport_height - 1};
         for (const std::size_t index : frame.visible_entries) {
-            auto element = render_history_message((*snapshot)[index], tick, options);
-            const auto& entry = entries[index];
-            const int local_y = entry.offset - scroll_top;
-            layout_element(element, width, 0, local_y);
-            element->Render(*frame.raster);
+            draw_card(index, width, tick, options, entries[index].offset - scroll_top,
+                      viewport_box);
+        }
+        // Only the cards on screen keep a raster, so memory stays bounded by
+        // the viewport however long the transcript grows.
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (!std::ranges::binary_search(frame.visible_entries, i)) {
+                drop_card_caches(entries[i]);
+            }
         }
         ++viewport_build_count;
         return height_changed;
+    }
+
+    /// Draws one visible card into the viewport raster with its top at
+    /// @p local_y, building it only when no cached form is current.
+    void draw_card(std::size_t index,
+                   int width,
+                   std::size_t tick,
+                   const ConversationRenderOptions& options,
+                   int local_y,
+                   const ftxui::Box& viewport_box) {
+        auto& entry = entries[index];
+        const std::size_t key = animation_key(index, tick, options);
+        const bool raster_current = entry.raster
+            && entry.raster->width == width
+            && entry.raster->animation_key == key;
+        const bool pending_current = entry.pending
+            && entry.pending->width == width
+            && entry.pending->animation_key == key;
+        if (!raster_current && !pending_current) {
+            static_cast<void>(build_card(index, width, tick, options));
+        }
+
+        if (entry.raster) {
+            entry.raster->cells.layer_onto(*frame.raster, 0, local_y, viewport_box);
+            for (const auto& [id, local] : entry.raster->hitboxes) {
+                auto box = local;
+                box.Shift(0, local_y);
+                frame.hitboxes[id] = ftxui::Box::Intersection(box, viewport_box);
+            }
+            return;
+        }
+
+        // A tall card: move the laid-out element to its place and let the
+        // viewport clip it. Same width, so the requirement still holds and a
+        // single SetBox repositions every child.
+        auto pending = std::move(entry.pending);
+        pending->element->SetBox(
+            ftxui::Box{0, width - 1, local_y, local_y + pending->height - 1});
+        pending->element->Render(*frame.raster);
+        for (const auto& [id, box] : *pending->hitboxes) {
+            frame.hitboxes[id] = box;
+        }
     }
 };
 
@@ -726,6 +865,10 @@ std::size_t TranscriptViewport::ViewportBuildCount() const noexcept {
 
 std::size_t TranscriptViewport::MessageMeasureCount() const noexcept {
     return state_->message_measure_count;
+}
+
+std::size_t TranscriptViewport::CardBuildCount() const noexcept {
+    return state_->card_build_count;
 }
 
 } // namespace tui

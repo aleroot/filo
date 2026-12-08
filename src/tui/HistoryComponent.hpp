@@ -72,6 +72,7 @@ public:
     [[nodiscard]] std::size_t CacheBuildCount() const noexcept;
     [[nodiscard]] std::size_t ViewportBuildCount() const noexcept;
     [[nodiscard]] std::size_t MessageMeasureCount() const noexcept;
+    [[nodiscard]] std::size_t CardBuildCount() const noexcept;
 
 private:
     // ── Scroll-intent state machine ──────────────────────────────────────

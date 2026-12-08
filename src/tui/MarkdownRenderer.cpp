@@ -1,5 +1,6 @@
 #include "MarkdownRenderer.hpp"
 #include "DocumentLink.hpp"
+#include "MarkdownBlockCache.hpp"
 #include "Text.hpp"
 #include "TuiTheme.hpp"
 
@@ -78,6 +79,10 @@ struct TextSpan {
 class LinkRecorder {
 public:
     explicit LinkRecorder(const MarkdownLinkTargets* targets) : targets_(targets) {}
+
+    /// Links met so far; a block that adds none can be replayed without
+    /// renumbering the links after it.
+    [[nodiscard]] std::size_t count() const noexcept { return hrefs_.size(); }
 
     [[nodiscard]] std::size_t add(std::string href) {
         hrefs_.push_back(std::move(href));
@@ -1148,6 +1153,32 @@ static Element render_block(const Block& block, const InlineContext& ctx)
 
 } // anonymous namespace
 
+/// Names a block's cached drawing: who renders it and where, everything that
+/// decides how it looks, and its full source.
+static std::string block_cache_key(const markdown_reuse::Call& call,
+                                   std::size_t index,
+                                   const Block& block,
+                                   Color base_color)
+{
+    std::size_t size = call.owner.size() + block.language.size() + 64;
+    for (const auto& line : block.lines) size += line.size() + 1;
+    std::string key;
+    key.reserve(size);
+    key += call.owner;
+    key += std::format("\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f", call.ordinal, index,
+                       static_cast<int>(block.kind), block.level,
+                       static_cast<int>(active_theme()));
+    key += base_color.Print(false);
+    key += '\x1f';
+    key += block.language;
+    key += '\x1f';
+    for (const auto& line : block.lines) {
+        key += line;
+        key += '\n';
+    }
+    return key;
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -1174,10 +1205,42 @@ Element render_markdown(std::string_view text, const MarkdownRenderOptions& opti
                            ? &options.links
                            : nullptr);
     const InlineContext ctx{base_color, &links};
+    const auto reuse = markdown_reuse::begin_call();
     Elements elements;
     elements.reserve(blocks.size());
-    for (const auto& b : blocks) {
-        elements.push_back(render_block(b, ctx));
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto& b = blocks[i];
+        if (!reuse || i + 1 == blocks.size()) {
+            elements.push_back(render_block(b, ctx));
+            continue;
+        }
+        auto key = block_cache_key(*reuse, i, b, base_color);
+        if (auto cached = markdown_reuse::find(key)) {
+            elements.push_back(std::move(*cached));
+            continue;
+        }
+        const std::size_t links_before = links.count();
+        Element built;
+        {
+            const markdown_reuse::BlockBuild building;
+            built = render_block(b, ctx);
+        }
+        // A block with links records their hitboxes while it is laid out,
+        // so it must be built in every frame that draws it.
+        if (links.count() != links_before) {
+            elements.push_back(std::move(built));
+            continue;
+        }
+        std::size_t source_bytes = 0;
+        for (const auto& line : b.lines) source_bytes += line.size();
+        elements.push_back(markdown_reuse::remember(
+            std::move(key), b.lines.size(), source_bytes, std::move(built),
+            [block = b, base_color]() {
+                // No links (checked above), so no recorder is needed.
+                const markdown_reuse::BlockBuild building;
+                LinkRecorder no_links(nullptr);
+                return render_block(block, InlineContext{base_color, &no_links});
+            }));
     }
     return vbox(std::move(elements)) | xflex;
 }

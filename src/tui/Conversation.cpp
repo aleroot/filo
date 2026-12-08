@@ -1,6 +1,7 @@
 #include "Conversation.hpp"
 #include "Constants.hpp"
 #include "MarkdownRenderer.hpp"
+#include "MarkdownBlockCache.hpp"
 #include "StringUtils.hpp"
 #include "TextLayout.hpp"
 #include "ToolResultParsing.hpp"
@@ -3753,6 +3754,15 @@ Element render_history_content(const std::vector<UiMessage>& messages,
 Element render_history_message(const UiMessage& message,
                                std::size_t tick,
                                const ConversationRenderOptions& options) {
+    // A streaming card is rebuilt on every delta; its finished markdown blocks
+    // are replayed instead of rebuilt. A settled card is built rarely (the
+    // transcript keeps its raster), so its blocks are not kept.
+    std::optional<MarkdownReuseScope> reuse;
+    if (message.pending) {
+        reuse.emplace(message.id);
+    } else {
+        markdown_reuse::forget(message.id);
+    }
     Element card;
     bool trailing_space = false;
     switch (message.type) {

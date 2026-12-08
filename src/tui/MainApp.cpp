@@ -35,6 +35,7 @@
 #include "core/utils/Uuid.hpp"
 #include "RewindActions.hpp"
 #include "RewindPicker.hpp"
+#include "RedrawThrottle.hpp"
 #include "RemoteActivityPanel.hpp"
 #include "StatusFooterLayout.hpp"
 #include "UsageDetailsPanel.hpp"
@@ -1102,15 +1103,22 @@ RunResult run(RunOptions opts) {
     // component to retain one immutable message snapshot across all ticks.
     std::atomic<std::size_t> ui_state_revision{1};
     std::mutex ui_event_post_mutex;
+    // Streaming wakes the UI once per delta; merge those into at most ~30
+    // redraws a second. Keys and resizes are FTXUI events and stay immediate.
+    RedrawThrottle redraw_throttle(kContentRedrawInterval, [&]() {
+        std::lock_guard lock(ui_event_post_mutex);
+        if (ui_accepting_events.load(std::memory_order_relaxed)) {
+            screen.PostEvent(Event::Custom);
+        }
+    });
     auto wake_ui = [&]() {
         if (!ui_accepting_events.load(std::memory_order_acquire)) {
             return;
         }
-        std::lock_guard lock(ui_event_post_mutex);
-        if (ui_accepting_events.load(std::memory_order_relaxed)) {
-            ui_state_revision.fetch_add(1, std::memory_order_release);
-            screen.PostEvent(Event::Custom);
-        }
+        // The revision advances now, so a frame drawn for any reason before
+        // the throttled redraw already shows this change.
+        ui_state_revision.fetch_add(1, std::memory_order_release);
+        redraw_throttle.request();
     };
     // Runs @p task on the UI thread; false once the UI stopped taking work.
     auto post_ui_task = [&](std::function<void()> task) {
@@ -12612,6 +12620,7 @@ RunResult run(RunOptions opts) {
     animation_thread.join();
 
     ui_accepting_events.store(false, std::memory_order_release);
+    redraw_throttle.stop();
     {
         std::lock_guard lock(ui_event_post_mutex);
     }

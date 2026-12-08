@@ -70,6 +70,36 @@ CPMAddPackage("gh:simdjson/simdjson@5.0.1")
 set(FILO_FTXUI_VERSION 7.0.3)
 string(REGEX REPLACE "[^0-9]" "" FILO_FTXUI_ABI_EPOCH "${FILO_FTXUI_VERSION}")
 CPMAddPackage("gh:ArthurSonzogni/FTXUI@${FILO_FTXUI_VERSION}")
+# Filo's patches to FTXUI, applied once to the fetched sources (a source tree
+# that already carries a patch is left alone). FTXUI only compiles at build
+# time, so patching after add_subdirectory still takes effect.
+#  - ftxui-row-diff-output: send the terminal only the rows that changed
+#    instead of the whole screen on every frame.
+find_program(FILO_PATCH_EXECUTABLE patch REQUIRED)
+foreach(filo_ftxui_patch ftxui-row-diff-output)
+    set(filo_ftxui_patch_file "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/${filo_ftxui_patch}.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${filo_ftxui_patch_file}")
+    # Applied already when it reverses cleanly.
+    execute_process(
+        COMMAND "${FILO_PATCH_EXECUTABLE}" -p1 -R -s -f --dry-run -i "${filo_ftxui_patch_file}"
+        WORKING_DIRECTORY "${FTXUI_SOURCE_DIR}"
+        RESULT_VARIABLE filo_ftxui_patch_present
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT filo_ftxui_patch_present EQUAL 0)
+        execute_process(
+            COMMAND "${FILO_PATCH_EXECUTABLE}" -p1 -N -s -i "${filo_ftxui_patch_file}"
+            WORKING_DIRECTORY "${FTXUI_SOURCE_DIR}"
+            RESULT_VARIABLE filo_ftxui_patch_result
+            OUTPUT_VARIABLE filo_ftxui_patch_error
+            ERROR_VARIABLE filo_ftxui_patch_error)
+        if(NOT filo_ftxui_patch_result EQUAL 0)
+            message(FATAL_ERROR
+                "Could not apply ${filo_ftxui_patch_file} to ${FTXUI_SOURCE_DIR}: "
+                "${filo_ftxui_patch_error}\nDelete that directory to fetch FTXUI again.")
+        endif()
+        message(STATUS "Applied ${filo_ftxui_patch}.patch to FTXUI")
+    endif()
+endforeach()
 if(APPLE AND TARGET screen)
     # FTXUI's ref.cpp only forces inline symbol exports for Windows DLLs.
     # On macOS it produces an empty object, which libtool warns about.
@@ -230,6 +260,7 @@ set(FILO_CORE_SOURCES
     src/core/mcp/McpSamplingBridge.cpp
     src/core/mcp/ToolCallResult.cpp
     src/tui/ActivityTimer.cpp
+    src/tui/RedrawThrottle.cpp
     src/tui/Autocomplete.cpp
     src/tui/CommandLookup.cpp
     src/tui/Conversation.cpp
@@ -248,8 +279,10 @@ set(FILO_CORE_SOURCES
     src/tui/HistoryComponent.cpp
     src/tui/TranscriptViewport.cpp
     src/tui/ElementLayout.cpp
+    src/tui/CellRaster.cpp
     src/tui/FaultBarrier.cpp
     src/tui/MarkdownRenderer.cpp
+    src/tui/MarkdownBlockCache.cpp
     src/tui/DocumentLink.cpp
     src/tui/DocumentView.cpp
     src/tui/DocumentImage.cpp
@@ -1021,6 +1054,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_skill_commands.cpp
     tests/test_plugin_bundles.cpp
     tests/test_activity_timer.cpp
+    tests/test_redraw_throttle.cpp
     tests/test_conversation.cpp
     tests/test_turn_file_changes.cpp
     tests/test_patch_export.cpp
@@ -1034,6 +1068,9 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_turn_change_tracker.cpp
     tests/test_code_blocks.cpp
     tests/test_markdown_renderer.cpp
+    tests/test_markdown_block_cache.cpp
+    tests/test_cell_raster.cpp
+    tests/test_ftxui_row_diff.cpp
     tests/test_prompt_components.cpp
     tests/test_settings_input.cpp
     tests/test_file_system_picker.cpp
@@ -1317,6 +1354,7 @@ source_group(
         tests/test_skill_loader.cpp
         tests/test_plugin_bundles.cpp
         tests/test_activity_timer.cpp
+        tests/test_redraw_throttle.cpp
         tests/test_conversation.cpp
         tests/test_turn_file_changes.cpp
         tests/test_turn_change_tracker.cpp
@@ -1325,6 +1363,9 @@ source_group(
         tests/test_amended_file.cpp
         tests/test_object_store.cpp
         tests/test_markdown_renderer.cpp
+        tests/test_markdown_block_cache.cpp
+        tests/test_cell_raster.cpp
+        tests/test_ftxui_row_diff.cpp
         tests/test_prompt_components.cpp
         tests/test_settings_input.cpp
         tests/test_file_system_picker.cpp

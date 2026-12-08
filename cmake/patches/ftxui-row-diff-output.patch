@@ -1,0 +1,108 @@
+--- a/src/ftxui/component/app.cpp	2026-12-08 21:51:42
++++ b/src/ftxui/component/app.cpp	2026-12-08 21:51:42
+@@ -174,6 +174,16 @@
+       std::chrono::steady_clock::now();
+   std::string output_buffer;
+ 
++  // Filo patch: row-diff output. The terminal is sent only the rows that
++  // differ from the frame it already shows; see AppendFrame().
++  void AppendFrame(bool resized);
++  std::string frame_text_;
++  std::string previous_frame_text_;
++  std::vector<std::pair<size_t, size_t>> frame_rows_;
++  std::vector<std::pair<size_t, size_t>> previous_frame_rows_;
++  bool previous_frame_shown_ = false;
++  std::chrono::steady_clock::time_point last_full_frame_;
++
+   class ThrottledRequest {
+    public:
+     ThrottledRequest(App::Internal* internal, std::function<void()> send)
+@@ -561,6 +571,9 @@
+ 
+ void App::Internal::Install() {
+   frame_valid_ = false;
++  // The terminal may show anything after a restored-IO session or a resume:
++  // the next frame is sent whole.
++  previous_frame_shown_ = false;
+ 
+   // Flush the buffer for stdout to ensure whatever the user has printed before
+   // is fully applied before we start modifying the terminal configuration. This
+@@ -1091,7 +1104,7 @@
+     }
+   }
+ 
+-  public_->ToString(output_buffer);
++  AppendFrame(resized);
+   TerminalSend(set_cursor_position_);
+   TerminalFlush();
+ 
+@@ -1099,7 +1112,69 @@
+   frame_valid_ = true;
+   frame_count_++;
+ }
++
++// Filo patch: row-diff output.
++//
++// Screen::ToString() writes every cell of every row on every frame. While a
++// model streams, a frame differs from the previous one by a row or two, yet
++// the whole screen (tens of KB) went to the terminal up to 60 times a second
++// and the terminal emulator had to parse all of it.
++//
++// Each row ToString() emits starts and ends in the default style and rows are
++// separated by "\r\n", so a row's bytes stand alone. A row equal to the one
++// the terminal already shows is skipped: the "\r\n" alone moves the cursor
++// over it, leaving the cells on screen. The last row is always written so the
++// cursor ends where the cursor-placement code below expects it.
++//
++// A whole frame is sent after a resize, after (re)installing the terminal,
++// and at least once a second, so a terminal cleared behind FTXUI's back (a
++// "clear scrollback" shortcut) heals within a second.
++void App::Internal::AppendFrame(bool resized) {
++  frame_text_.clear();
++  public_->ToString(frame_text_);
+ 
++  frame_rows_.clear();
++  size_t start = 0;
++  while (true) {
++    const size_t end = frame_text_.find("\r\n", start);
++    if (end == std::string::npos) {
++      frame_rows_.emplace_back(start, frame_text_.size() - start);
++      break;
++    }
++    frame_rows_.emplace_back(start, end - start);
++    start = end + 2;
++  }
++
++  const auto now = std::chrono::steady_clock::now();
++  const bool diff = previous_frame_shown_ && !resized &&
++                    frame_rows_.size() == static_cast<size_t>(public_->dimy_) &&
++                    previous_frame_rows_.size() == frame_rows_.size() &&
++                    now - last_full_frame_ < std::chrono::seconds(1);
++  if (!diff) {
++    output_buffer += frame_text_;
++    last_full_frame_ = now;
++  } else {
++    const size_t last = frame_rows_.size() - 1;
++    for (size_t y = 0; y < frame_rows_.size(); ++y) {
++      if (y != 0) {
++        output_buffer += "\r\n";
++      }
++      const std::string_view row(frame_text_.data() + frame_rows_[y].first,
++                                 frame_rows_[y].second);
++      const std::string_view shown(
++          previous_frame_text_.data() + previous_frame_rows_[y].first,
++          previous_frame_rows_[y].second);
++      if (y == last || row != shown) {
++        output_buffer += row;
++      }
++    }
++  }
++
++  std::swap(frame_text_, previous_frame_text_);
++  std::swap(frame_rows_, previous_frame_rows_);
++  previous_frame_shown_ = true;
++}
++
+ std::string App::Internal::ResetCursorPosition() {
+   std::string result = std::move(reset_cursor_position_);
+   reset_cursor_position_ = "";

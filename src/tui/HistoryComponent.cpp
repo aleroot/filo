@@ -210,6 +210,10 @@ std::size_t HistoryComponent::MessageMeasureCount() const noexcept {
     return transcript_viewport_.MessageMeasureCount();
 }
 
+std::size_t HistoryComponent::CardBuildCount() const noexcept {
+    return transcript_viewport_.CardBuildCount();
+}
+
 void HistoryComponent::SetScrollIntent(ScrollIntent intent) {
     scroll_intent_ = intent;
     scroll_anchor_->follow_bottom = intent == ScrollIntent::FollowBottom;

@@ -19,8 +19,9 @@ class TranscriptViewportNode;
 /// FTXUI deliberately recomputes an Element tree's requirements and boxes on
 /// every frame. Reusing a large vbox therefore saves construction but not the
 /// O(transcript) layout walk. TranscriptViewport instead caches only message
-/// heights and one terminal-sized raster. Content/width changes remeasure the
-/// affected messages; ordinary input frames copy the already-rendered viewport.
+/// heights, one terminal-sized raster and a raster per settled visible card.
+/// Content/width changes remeasure the affected messages, and a changed card
+/// is built once per frame; ordinary input frames copy the rendered viewport.
 class TranscriptViewport {
 public:
     using MessageSnapshot = std::shared_ptr<const std::vector<UiMessage>>;
@@ -53,6 +54,9 @@ public:
     [[nodiscard]] std::size_t CacheBuildCount() const noexcept;
     [[nodiscard]] std::size_t ViewportBuildCount() const noexcept;
     [[nodiscard]] std::size_t MessageMeasureCount() const noexcept;
+    /// Cards built from their message (measured or drawn), as opposed to
+    /// redrawn from a cached raster.
+    [[nodiscard]] std::size_t CardBuildCount() const noexcept;
 
 private:
     friend class TranscriptViewportNode;

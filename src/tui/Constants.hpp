@@ -110,6 +110,11 @@ inline constexpr int kPromptInputMinVisibleLines = 3;
 /// 150 ms → thinking dots cycle ≈ 900 ms; status spinners cycle smoothly without layout jitter.
 inline constexpr int kAnimationIntervalMs = 150;
 
+/// Shortest gap between two redraws asked for by state changes (streamed
+/// text, tool progress). ~30 fps: smooth for text, and every frame re-lays out
+/// the live card and rewrites the whole terminal screen. See RedrawThrottle.
+inline constexpr std::chrono::milliseconds kContentRedrawInterval{33};
+
 struct AnimationCadence {
     std::chrono::milliseconds period;
     bool advance_frame = false;
