@@ -707,6 +707,12 @@ RunDiagnostics run_for_test(const RunOptions& options,
         diagnostics.resumed_session_id = resumed_session->session_id;
         goal_manager.restore(resumed_session->goal);
         agent->restore_todos(resumed_session->todos);
+        agent->restore_session_memory(resumed_session->memory);
+        if (auto notice = core::session::SessionStore::memory_store_mismatch_notice(
+                resumed_session->memory, agent->session_memory().store);
+            notice.has_value()) {
+            err << *notice << "\n";
+        }
         if (options.continue_last) {
             auto handoff_source = *resumed_session;
             handoff_source.goal.reset();
@@ -755,6 +761,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
             archived.context_summary = snap_context;
             archived.messages = snap_messages;
             archived.todos = agent->get_todos();
+            archived.memory = agent->session_memory();
 
             const auto& budget = core::budget::BudgetTracker::get_instance();
             const auto total = budget.session_total(session_id);
@@ -1054,6 +1061,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
     data.messages = history_after;
     data.goal = goal_manager.current();
     data.todos = agent->get_todos();
+    data.memory = agent->session_memory();
     data.stats.prompt_tokens = totals.prompt_tokens;
     data.stats.completion_tokens = totals.completion_tokens;
     data.stats.cost_usd = cost_usd;

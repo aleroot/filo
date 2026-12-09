@@ -39,6 +39,9 @@ MemoryMenu build_memory_menu(MemoryMenuPage page,
                 usage.limit, usage.active_entries >= usage.limit ? " retaining" : "");
         }
     }
+    if (state.location.is_off()) {
+        menu.help = core::memory::memory_off_notice(state.location);
+    }
     switch (page) {
     case MemoryMenuPage::Overview:
         menu.title = "MEMORY";
@@ -87,6 +90,11 @@ MemoryMenu build_memory_menu(MemoryMenuPage page,
     case MemoryMenuPage::Session:
         menu.title = "SESSION MEMORY";
         menu.options = {
+            policy.use_memories || policy.generate_memories || policy.curate_skills
+                ? OptionPickerRow{.value = "/memory pause", .label = "Pause memory",
+                                  .description = "Stop recalling and saving memories in this session only."}
+                : OptionPickerRow{.value = "/memory resume", .label = "Resume memory",
+                                  .description = "Recall and save memories in this session again."},
             toggle("Use memories", policy.use_memories, "thread use",
                    "Include current project memories in this session's context."),
             toggle("Generate memories", policy.generate_memories, "thread generate",

@@ -580,6 +580,14 @@ std::string format_todos(const std::vector<core::session::SessionTodoItem>& todo
 std::string format_memory_state(const core::memory::MemoryState& state) {
     std::ostringstream out;
     out << "\n[Filo Memory]\n";
+    if (state.location.is_off()) {
+        out << "  " << core::memory::memory_off_notice(state.location) << '\n';
+        return out.str();
+    }
+    if (const auto store = state.location.store_path();
+        store && !state.location.origin().empty()) {
+        out << "  Store: " << store->string() << " (" << state.location.origin() << ")\n";
+    }
     out << "  Context: " << (state.settings.enabled ? "on" : "off") << '\n';
     out << "  Auto capture: " << (state.settings.auto_capture ? "on" : "off") << '\n';
     out << "  Background review: " << (state.settings.background_review ? "on" : "off") << '\n';
@@ -3388,7 +3396,7 @@ public:
         };
         auto usage = [&]() {
             ctx.append_history_fn(
-                "\nℹ  Usage: /memory [status|on|off|auto on|auto off|background on|background off|consolidate on|consolidate off|skills on|skills off|maintenance on|maintenance off|maintain|thread status|thread use on|thread generate off|review|add <text>|forget <id>|clean|clear|save [file.md]|load <file.md>]\n");
+                "\nℹ  Usage: /memory [status|on|off|auto on|auto off|background on|background off|consolidate on|consolidate off|skills on|skills off|maintenance on|maintenance off|maintain|pause|resume|thread status|thread use on|thread generate off|review|add <text>|forget <id>|clean|clear|save [file.md]|load <file.md>]\n");
         };
         auto parse_switch = [&](std::string_view text, std::optional<bool>& out) {
             const auto parts = split_ascii_whitespace(text);
@@ -3437,14 +3445,31 @@ public:
                 ctx.append_history_fn("\n✗  Memory settings are unavailable.\n");
                 return;
             }
+            // `enabled` alone gates recall, capture and every background
+            // feature, so the others keep their values for `/memory on`.
             auto state = ctx.memory_state_fn();
             state.settings.enabled = false;
-            state.settings.auto_capture = false;
-            state.settings.background_review = false;
-            state.settings.consolidation = false;
-            state.settings.skill_curation = false;
-            state.settings.maintenance = false;
             result = ctx.set_memory_settings_fn(state.settings);
+            changed_prompt = result.ok;
+        } else if (action == "pause" || action == "resume") {
+            if (!ctx.set_memory_thread_policy_fn) {
+                ctx.append_history_fn("\n✗  Thread memory policy is unavailable.\n");
+                return;
+            }
+            // This session only, all three switches at once: the short form
+            // of `/memory thread use|generate|skills on|off`.
+            const bool resume = action == "resume";
+            result = ctx.set_memory_thread_policy_fn(core::memory::MemoryThreadPolicy{
+                .use_memories = resume,
+                .generate_memories = resume,
+                .curate_skills = resume,
+            });
+            if (result.ok) {
+                result.message = resume
+                    ? "Memory resumed for this session."
+                    : "Memory paused for this session: nothing is recalled or saved "
+                      "until `/memory resume`. Other sessions are unaffected.";
+            }
             changed_prompt = result.ok;
         } else if (action == "auto") {
             if (!ctx.set_memory_settings_fn) {

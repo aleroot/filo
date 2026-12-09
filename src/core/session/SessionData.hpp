@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/llm/Models.hpp"
+#include "core/memory/MemoryPolicy.hpp"
 #include <optional>
 #include <string>
 #include <string_view>
@@ -89,6 +90,17 @@ struct SessionTodoItem {
     std::string completed_at = {};
 };
 
+/// The memory a conversation was left with: its /memory pause and
+/// /memory thread switches, and the store it ran with.
+struct SessionMemory {
+    core::memory::MemoryThreadPolicy policy;
+    /// The memory file, or kSessionMemoryOff when memory was off.
+    std::string store;
+};
+
+/// SessionMemory::store of a session that ran with --memory=off.
+inline constexpr std::string_view kSessionMemoryOff = "off";
+
 // ---------------------------------------------------------------------------
 // SessionData — complete serializable session state.
 // JSON encoding/decoding lives in SessionStore so this struct stays a plain
@@ -114,6 +126,8 @@ struct SessionData {
     /// Conversation messages — system message is excluded (regenerated on load).
     std::vector<core::llm::Message> messages;
     std::vector<SessionTodoItem> todos;
+    /// Absent in sessions saved before it was recorded.
+    std::optional<SessionMemory> memory;
 
     struct Stats {
         int32_t prompt_tokens      = 0;

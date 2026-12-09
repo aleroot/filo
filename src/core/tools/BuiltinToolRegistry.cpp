@@ -94,9 +94,11 @@ void register_builtin_tools(ToolManager& tool_manager,
         tool_manager.register_tool(std::make_shared<WebSearchTool>());
     }
     tool_manager.register_tool(std::make_shared<WebFetchTool>());
-    if (!core::landrun::LandrunSettings::instance().enabled()) {
-        tool_manager.register_tool(std::make_shared<MemoryTool>(
-            options.memory_store.value_or(core::memory::MemoryStore{})));
+    // With memory off (--memory=off) there is nothing to offer: the tool is
+    // left out rather than advertised and refusing every call.
+    if (auto memory_store = options.memory_store.value_or(core::memory::MemoryStore{});
+        !core::landrun::LandrunSettings::instance().enabled() && !memory_store.is_off()) {
+        tool_manager.register_tool(std::make_shared<MemoryTool>(std::move(memory_store)));
     }
 
     if (options.include_workspace_config) {

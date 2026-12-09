@@ -158,6 +158,14 @@ public:
     [[nodiscard]] static std::optional<std::string>
     working_dir_mismatch_notice(std::string_view session_dir, std::string_view current_dir);
 
+    /// Returns a warning when a resumed session ran with another memory store
+    /// than @p current_store (a path, or kSessionMemoryOff), or std::nullopt
+    /// when they agree or the session predates the record. The session keeps
+    /// this run's store: --memory decides, a saved session does not.
+    [[nodiscard]] static std::optional<std::string>
+    memory_store_mismatch_notice(const std::optional<SessionMemory>& saved,
+                                 std::string_view current_store);
+
     /// XDG-aware default session storage directory.
     [[nodiscard]] static std::filesystem::path default_sessions_dir();
 

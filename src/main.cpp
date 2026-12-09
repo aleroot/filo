@@ -23,6 +23,7 @@
 #include "core/landrun/LandrunSettings.hpp"
 #include "core/landrun/LandrunStatus.hpp"
 #include "core/llm/ReasoningEffortResolution.hpp"
+#include "core/memory/MemoryLocation.hpp"
 #include "core/policy/PolicyFamily.hpp"
 #include "core/tools/SkillRegistry.hpp"
 #include "core/tools/ToolManager.hpp"
@@ -264,6 +265,14 @@ int main(int argc, char** argv) {
         std::format("Disable loading project steering files (alias for --steering {})",
                     kNoSteeringToken));
 
+    std::string memory_value;
+    auto* memory_opt = app.add_option(
+        "--memory", memory_value,
+        "Where memory lives for this run: off (or none) for no memory at all, default for the "
+        "standard store, or the path of a memory file, created on first save, to keep a "
+        "separate one (a directory means memory.json inside it). Overrides FILO_MEMORY. "
+        "Saved memory settings are left untouched.");
+
     core::cli::ConfigTransferRequest transfer;
     std::string config_source;
     auto* config_opt = app.add_option(
@@ -326,6 +335,18 @@ int main(int argc, char** argv) {
     } catch (const CLI::ParseError& error) {
         return app.exit(error);
     }
+
+    // Chosen before anything opens a store, --export and --import included, and
+    // resolved against the launch directory, before -w moves the process.
+    auto memory_location = core::memory::resolve_memory_location(
+        memory_opt->count() > 0 ? std::optional<std::string>(memory_value) : std::nullopt,
+        std::getenv(core::memory::kMemoryEnvironmentVariable.data()),
+        std::filesystem::current_path());
+    if (!memory_location) {
+        std::cerr << memory_location.error() << '\n';
+        return 2;
+    }
+    core::memory::set_process_memory_location(std::move(*memory_location));
 
     const bool config_transfer = export_opt->count() > 0 || import_opt->count() > 0;
     if (!config_transfer

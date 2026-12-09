@@ -271,6 +271,27 @@ std::mutex& mutex_for_path(const std::filesystem::path& path) {
     return *it->second;
 }
 
+/// What one operation on a store holds: this process's mutex for the file,
+/// then the file lock other Filo processes honour (released first).
+struct StoreLock {
+    std::unique_lock<std::mutex> process;
+    core::utils::InterprocessFileLock file;
+};
+
+/// Every read and write of a store file goes through here. nullopt, with
+/// @p error set, when the store is off or another process keeps the lock.
+[[nodiscard]] std::optional<StoreLock> lock_store(const MemoryStore& store, std::string* error) {
+    if (store.is_off()) {
+        if (error) *error = memory_off_notice(store.location());
+        return std::nullopt;
+    }
+    std::unique_lock process(mutex_for_path(store.path()));
+    auto file = core::utils::InterprocessFileLock::acquire(
+        core::utils::lock_path_for(store.path()), error);
+    if (!file) return std::nullopt;
+    return StoreLock{.process = std::move(process), .file = std::move(*file)};
+}
+
 [[nodiscard]] std::size_t active_entry_limit(const MemorySettings& settings) noexcept {
     return static_cast<std::size_t>(std::max(1, settings.max_active_entries));
 }
@@ -374,8 +395,13 @@ std::size_t retain_active_bucket(MemoryState& state,
 
 } // namespace
 
+MemoryStore::MemoryStore() : MemoryStore(process_memory_location()) {}
+
 MemoryStore::MemoryStore(std::filesystem::path path)
-    : path_(std::move(path)) {}
+    : path_(std::move(path)), location_(MemoryLocation::file(path_)) {}
+
+MemoryStore::MemoryStore(const MemoryLocation& location)
+    : path_(location.store_path().value_or(std::filesystem::path{})), location_(location) {}
 
 namespace {
 
@@ -408,7 +434,8 @@ template <typename Projects>
 } // namespace
 
 MemoryStore MemoryStore::for_context(const core::context::SessionContext& context) const {
-    MemoryStore scoped{path_};
+    MemoryStore scoped{location_};
+    scoped.path_ = path_;
     scoped.context_bound_ = true;
     scoped.session_id_ = context.session_id;
     const auto workspace = context.workspace_view();
@@ -519,16 +546,23 @@ std::string MemoryStore::now_iso8601() {
                        tm.tm_sec);
 }
 
+MemoryState MemoryStore::off_state() const {
+    MemoryState state;
+    state.settings.enabled = false;
+    state.location = location_;
+    return state;
+}
+
 MemoryState MemoryStore::load(std::string* error) const {
-    std::lock_guard lock(mutex_for_path(path_));
+    if (is_off()) return off_state();
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return {};
     }
     auto state = load_unlocked(error);
+    state.location = location_;
     populate_scope_usage(state);
     std::erase_if(state.entries, [this](const auto& entry) { return !visible(entry); });
     return state;
@@ -537,10 +571,9 @@ MemoryState MemoryStore::load(std::string* error) const {
 MemoryState MemoryStore::load_for_prompt(const PromptProjection& projection,
                                          std::string* error) const {
     if (error) error->clear();
-    std::lock_guard lock(mutex_for_path(path_));
+    if (is_off()) return off_state();
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return {};
@@ -553,6 +586,7 @@ MemoryState MemoryStore::load_for_prompt(const PromptProjection& projection,
     MemoryState prompt_state;
     prompt_state.version = state.version;
     prompt_state.settings = state.settings;
+    prompt_state.location = location_;
     populate_scope_usage(state);
     prompt_state.scope_usage = std::move(state.scope_usage);
     prompt_state.project_roots = std::move(state.project_roots);
@@ -586,10 +620,8 @@ bool MemoryStore::record_prompt_recall(
     if (error) error->clear();
     if (entry_ids.empty()) return true;
 
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return false;
@@ -725,10 +757,8 @@ bool MemoryStore::save(const MemoryState& state, std::string* error) const {
         if (error) *error = "Use scoped memory mutations instead of replacing the shared store.";
         return false;
     }
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return false;
@@ -787,10 +817,8 @@ MemorySettings MemoryStore::settings(std::string* error) const {
 }
 
 bool MemoryStore::save_settings(MemorySettings settings, std::string* error) const {
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return false;
@@ -806,10 +834,9 @@ bool MemoryStore::save_settings(MemorySettings settings, std::string* error) con
 }
 
 std::vector<MemoryEntry> MemoryStore::list(bool include_archived, std::string* error) const {
-    std::lock_guard lock(mutex_for_path(path_));
+    if (is_off()) return {};
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return {};
@@ -852,10 +879,8 @@ MemoryMutationResult MemoryStore::remember(std::string_view content,
     }
     const std::string entry_session_id = clean_scope == "session" ? session_id_ : "";
 
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) return {.ok = false, .message = lock_error};
     std::string read_error;
     auto state = load_unlocked(&read_error);
@@ -945,10 +970,8 @@ MemoryMutationResult MemoryStore::revise(
     if (!maintenance) {
         if (auto error = automatic_content_error(clean_content, source)) return *error;
     }
-    std::lock_guard lock(mutex_for_path(path_));
     std::string error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &error);
+    const auto file_lock = lock_store(*this, &error);
     if (!file_lock) return {.ok = false, .message = error};
     auto state = load_unlocked(&error);
     if (!error.empty()) return {.ok = false, .message = error};
@@ -1044,10 +1067,8 @@ MemoryMutationResult MemoryStore::forget(std::string_view selector) const {
     if (id.empty()) {
         return {.ok = false, .message = "Memory id is required."};
     }
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) return {.ok = false, .message = lock_error};
     std::string read_error;
     auto state = load_unlocked(&read_error);
@@ -1068,9 +1089,7 @@ MemoryMutationResult MemoryStore::forget(std::string_view selector) const {
 
 bool MemoryStore::mark_checked(const std::vector<std::string>& ids, std::string* error) const {
     if (ids.empty()) return true;
-    std::lock_guard lock(mutex_for_path(path_));
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), error);
+    const auto file_lock = lock_store(*this, error);
     if (!file_lock) return false;
     std::string read_error;
     auto state = load_unlocked(&read_error);
@@ -1089,10 +1108,8 @@ bool MemoryStore::mark_checked(const std::vector<std::string>& ids, std::string*
 }
 
 MemoryMutationResult MemoryStore::clean() const {
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) return {.ok = false, .message = lock_error};
     std::string read_error;
     auto state = load_unlocked(&read_error);
@@ -1122,10 +1139,8 @@ MemoryMutationResult MemoryStore::clean() const {
 }
 
 MemoryMutationResult MemoryStore::clear() const {
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) return {.ok = false, .message = lock_error};
     std::string read_error;
     auto state = load_unlocked(&read_error);
@@ -1155,6 +1170,7 @@ MemoryFileResult MemoryStore::save_markdown(const std::filesystem::path& output_
     if (output_path.empty()) {
         return {.ok = false, .message = "Markdown output path is required."};
     }
+    if (is_off()) return {.ok = false, .message = memory_off_notice(location_)};
 
     std::string error;
     auto entries = list(false, &error);
@@ -1240,10 +1256,8 @@ MemoryFileResult MemoryStore::load_markdown(const std::filesystem::path& input_p
 
 MemoryImportResult MemoryStore::import_entries(std::vector<MemoryEntry> entries,
                                                bool dry_run) const {
-    std::lock_guard lock(mutex_for_path(path_));
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path_), &lock_error);
+    const auto file_lock = lock_store(*this, &lock_error);
     if (!file_lock) return {.ok = false, .message = lock_error};
     std::string read_error;
     auto state = load_unlocked(&read_error);

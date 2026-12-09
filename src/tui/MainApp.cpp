@@ -1955,6 +1955,7 @@ RunResult run(RunOptions opts) {
         // Restore agent state.
         agent->set_session_id(data.session_id);
         agent->load_history(data.messages, data.context_summary, data.mode);
+        agent->restore_session_memory(data.memory);
         restore_prompt_cache_activity(*agent, data);
         data.messages = agent->get_history();
         agent->set_session_goal(goal_manager.active_goal());
@@ -1980,6 +1981,11 @@ RunResult run(RunOptions opts) {
         // intended, so surface it prominently instead of resuming silently.
         if (auto notice = core::session::SessionStore::working_dir_mismatch_notice(
                 data.working_dir, agent->workspace_snapshot().primary().string());
+            notice.has_value()) {
+            append_ui_message(*selected_messages, make_warning_message(std::move(*notice)));
+        }
+        if (auto notice = core::session::SessionStore::memory_store_mismatch_notice(
+                data.memory, agent->session_memory().store);
             notice.has_value()) {
             append_ui_message(*selected_messages, make_warning_message(std::move(*notice)));
         }
@@ -2848,6 +2854,7 @@ RunResult run(RunOptions opts) {
         created->set_effort_level(session_effort_value);
         created->set_active_model(data.model.empty() ? active_model_name : data.model);
         created->load_history(data.messages, data.context_summary, data.mode);
+        created->restore_session_memory(data.memory);
         restore_prompt_cache_activity(*created, data);
         created->restore_todos(data.todos);
         return created;
@@ -2887,6 +2894,7 @@ RunResult run(RunOptions opts) {
         data.goal = metadata.goal;
         data.goal_graph = metadata.goal_graph;
         data.todos = runtime->agent()->get_todos();
+        data.memory = runtime->agent()->session_memory();
         return data;
     };
 
@@ -2935,6 +2943,11 @@ RunResult run(RunOptions opts) {
                 build_resumed_ui_messages(replay_data));
             if (auto notice = core::session::SessionStore::working_dir_mismatch_notice(
                     data.working_dir, agent->workspace_snapshot().primary().string());
+                notice.has_value()) {
+                append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
+            }
+            if (auto notice = core::session::SessionStore::memory_store_mismatch_notice(
+                    data.memory, (*next_agent)->session_memory().store);
                 notice.has_value()) {
                 append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
             }
@@ -3329,6 +3342,7 @@ RunResult run(RunOptions opts) {
         original.messages        = original_messages;
         original.goal            = snap_goal;
         original.todos           = snap_todos;
+        original.memory          = agent->session_memory();
 
         const auto& budget = core::budget::BudgetTracker::get_instance();
         const auto total = budget.session_total(old_session_id);
@@ -3501,6 +3515,7 @@ RunResult run(RunOptions opts) {
             archived.mode = snap_mode;
             archived.context_summary = snap_context;
             archived.messages = snap_messages;
+            archived.memory = runtime_agent->session_memory();
             archived.handoff_summary = core::session::build_handoff_summary(archived);
 
             const auto& budget = core::budget::BudgetTracker::get_instance();
@@ -6647,6 +6662,7 @@ RunResult run(RunOptions opts) {
         }
         const auto snap_mode = runtime_agent->get_mode();
         const auto snap_context = runtime_agent->get_context_summary();
+        const auto snap_memory = runtime_agent->session_memory();
         const auto working_dir = runtime_agent->workspace_snapshot().primary().string();
 
         if (thread_runtimes.current() == runtime) {
@@ -6667,7 +6683,7 @@ RunResult run(RunOptions opts) {
           std::thread([session_store, runtime, metadata,
                      working_dir,
                      snap_messages = std::move(snap_messages),
-                     snap_mode, snap_context,
+                     snap_mode, snap_context, snap_memory,
                      snap_todos = std::move(snap_todos),
                      total, cost, stats,
                      generation,
@@ -6704,6 +6720,7 @@ RunResult run(RunOptions opts) {
                 data.goal              = metadata.goal;
                 data.goal_graph        = metadata.goal_graph;
                 data.todos             = std::move(snap_todos);
+                data.memory            = snap_memory;
                 data.stats.prompt_tokens     = total.prompt_tokens;
                 data.stats.completion_tokens = total.completion_tokens;
                 data.stats.cost_usd          = cost;
@@ -7663,13 +7680,13 @@ RunResult run(RunOptions opts) {
         if (!memory_system->semantic().save_settings(settings, &error)) {
             return {.ok = false, .message = error};
         }
+        if (!settings.enabled) {
+            return {.ok = true, .message = "Memory disabled."};
+        }
         if (settings.auto_capture || settings.background_review) {
             return {.ok = true, .message = "Memory and automatic capture enabled."};
         }
-        if (settings.enabled) {
-            return {.ok = true, .message = "Memory context enabled."};
-        }
-        return {.ok = true, .message = "Memory disabled."};
+        return {.ok = true, .message = "Memory context enabled."};
     };
 
     auto add_memory = [current_memory_store](std::string_view content)

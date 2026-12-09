@@ -697,6 +697,7 @@ void AgentSession::save() const {
         data.messages.push_back(std::move(message));
     }
     data.todos = agent_->get_todos();
+    data.memory = agent_->session_memory();
     const auto totals = core::budget::BudgetTracker::get_instance().session_total(id_);
     data.stats.prompt_tokens = totals.prompt_tokens;
     data.stats.completion_tokens = totals.completion_tokens;
@@ -1232,6 +1233,13 @@ open_session(const OpenRequest& request, const HostOptions& host) {
     agent->set_active_provider_name(provider_name);
     agent->set_active_model(model_name);
     agent->set_mode(resumed && !resumed->mode.empty() ? resumed->mode : runtime.default_mode);
+    if (resumed) {
+        agent->restore_session_memory(resumed->memory);
+        if (auto notice = core::session::SessionStore::memory_store_mismatch_notice(
+                resumed->memory, agent->session_memory().store)) {
+            core::logging::warn("ACP session {}: {}", id, *notice);
+        }
+    }
     if (host.startup_effort.has_value()) agent->set_effort_level(*host.startup_effort);
     if (!request.additional_directories.empty()) {
         agent->grant_workspace_paths(request.additional_directories);

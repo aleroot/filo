@@ -1314,6 +1314,19 @@ core::memory::MemoryThreadPolicy Agent::memory_thread_policy() const {
     return session_context_.memory_policy;
 }
 
+core::session::SessionMemory Agent::session_memory() const {
+    const auto& store = memory_system_->semantic();
+    return {
+        .policy = memory_thread_policy(),
+        .store = store.is_off() ? std::string(core::session::kSessionMemoryOff)
+                                : store.path().string(),
+    };
+}
+
+void Agent::restore_session_memory(const std::optional<core::session::SessionMemory>& saved) {
+    if (saved) set_memory_thread_policy(saved->policy);
+}
+
 std::shared_ptr<core::memory::MemorySystem> Agent::memory_system() const {
     return memory_system_;
 }

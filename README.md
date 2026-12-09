@@ -302,6 +302,7 @@ In the editor, Filo offers its modes (`plan` is the read-only one, and Xcode's "
 **Sessions and models**
 
 - `--model <MODEL|PROVIDER|PROVIDER/MODEL>` select a model for this process only without changing saved defaults
+- `--memory <off|default|PATH>` choose the memory store for this process only (see [Memory](#memory)); `FILO_MEMORY` does the same when the flag is absent
 - `-r, --resume [id|index|name]` resume a saved session (names are set with `/rename`)
 - `-c, --continue` continue the latest project-scoped session (TUI + prompter)
 - `--list-sessions` list resumable sessions
@@ -679,9 +680,26 @@ Recall, tool calls, `/memory` entry commands, and background capture use this sa
 boundary. Old entries without project identity are preserved but excluded from
 recall; explicitly import a reviewed Markdown export into the intended project
 with `/memory load` to adopt them. Saved settings remain shared and are respected.
-Use `/memory auto off` to stop automatic capture, `/memory off` to disable memory,
-and `/memory auto on` to re-enable saving. Background review, consolidation, and
-skill curation remain off by default.
+Use `/memory auto off` to stop automatic capture, `/memory off` to disable memory
+(`/memory on` brings back the same settings), and `/memory auto on` to re-enable
+saving. Background review, consolidation, and skill curation remain off by default.
+`/memory pause` stops recall and saving for the current session only, and
+`/memory resume` turns them back on; a resumed session keeps its pause.
+
+To start from a blank sheet, or to build up a separate memory, choose the store
+for one run with `--memory` (or the `FILO_MEMORY` environment variable; the flag
+wins). Neither changes the settings saved in a store:
+
+```bash
+filo --memory=off               # no memory at all: nothing recalled, saved, or offered as a tool
+filo --memory=~/filo-lab.json   # a separate store, created on first save
+filo --memory=~/filo-lab/       # a directory means memory.json inside it
+filo --memory=default           # the standard store, even when FILO_MEMORY is set
+```
+
+`--export` and `--import` use the chosen store too. Each saved session records the
+store it ran with; resuming it with another one keeps this run's store and prints
+how to get the original back.
 Run `/memory` to open the interactive menu for project entries, capture settings,
 session controls, and Markdown import/export. `/memory status` prints the text summary.
 

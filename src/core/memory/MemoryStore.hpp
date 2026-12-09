@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MemoryLocation.hpp"
 #include "../persistence/AmendedFile.hpp"
 
 #include <filesystem>
@@ -83,6 +84,8 @@ struct MemoryState {
     /// Derived by load_for_prompt: visible active entries the projection left
     /// out, which the agent can still find with the memory tool.
     std::size_t unselected_entries = 0;
+    /// Derived: where the store was read from (see MemoryLocation).
+    MemoryLocation location = {};
 };
 
 // Only new automatic captures/revisions are bounded. Existing entries and
@@ -140,7 +143,10 @@ struct MemoryImportResult {
 
 class MemoryStore {
 public:
-    explicit MemoryStore(std::filesystem::path path = default_path());
+    /// The store this process chose (process_memory_location()).
+    MemoryStore();
+    explicit MemoryStore(std::filesystem::path path);
+    explicit MemoryStore(const MemoryLocation& location);
 
     [[nodiscard]] static std::filesystem::path default_path();
     [[nodiscard]] static std::string now_iso8601();
@@ -210,7 +216,12 @@ public:
     [[nodiscard]] MemoryImportResult import_entries(std::vector<MemoryEntry> entries,
                                                     bool dry_run = false) const;
 
+    /// Empty when the store is off.
     [[nodiscard]] std::filesystem::path path() const noexcept { return path_; }
+    /// An off store reads as empty and disabled, never touches the disk, and
+    /// refuses every change with memory_off_notice().
+    [[nodiscard]] bool is_off() const noexcept { return path_.empty(); }
+    [[nodiscard]] const MemoryLocation& location() const noexcept { return location_; }
 
 private:
     /// @p position, when given, receives where the store was read, so a
@@ -227,6 +238,8 @@ private:
     /// Visible and in the project this view saves to.
     [[nodiscard]] bool in_target_project(const MemoryEntry& entry) const;
     void populate_scope_usage(MemoryState& state) const;
+    /// What an off store reads as.
+    [[nodiscard]] MemoryState off_state() const;
 
     /// One directory of the session's workspace and the project it belongs to.
     struct OpenProject {
@@ -235,6 +248,7 @@ private:
     };
 
     std::filesystem::path path_;
+    MemoryLocation location_;
     bool context_bound_ = false;
     std::string project_root_;
     /// The primary directory first; several may share one project.

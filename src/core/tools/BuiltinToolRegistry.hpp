@@ -35,7 +35,8 @@ struct BuiltinToolRegistrationOptions {
     /// it; the tool is agent_only, so it never reaches MCP clients either way.
     std::shared_ptr<OpenDocumentTool>* open_document_tool_out = nullptr;
     /// Semantic store from the execution-root MemorySystem. When unset the
-    /// tool uses the default on-disk path handle (same file, separate owner).
+    /// tool uses the process's store (same file, separate owner). An off
+    /// store (--memory=off) registers no memory tool.
     std::optional<core::memory::MemoryStore> memory_store = {};
     /// Root that `read` resolves `result://` references against. It must match
     /// the root the owning Agent stores oversized tool output in; when unset

@@ -385,24 +385,76 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("Filo Memory"));
     }
 
-    SECTION("/memory off disables all background memory features") {
+    SECTION("/memory off disables memory and /memory on brings the same setup back") {
         memory_state->settings.enabled = true;
         memory_state->settings.auto_capture = true;
         memory_state->settings.background_review = true;
         memory_state->settings.consolidation = true;
-        memory_state->settings.skill_curation = true;
+        memory_state->settings.skill_curation = false;
+        memory_state->settings.maintenance = true;
         *mock_history = "";
 
         ctx.text = "/memory off";
-        const bool handled = executor.try_execute(ctx.text, ctx);
-
-        REQUIRE(handled == true);
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        // `enabled` alone stops recall, capture and every background feature.
         CHECK_FALSE(memory_state->settings.enabled);
-        CHECK_FALSE(memory_state->settings.auto_capture);
-        CHECK_FALSE(memory_state->settings.background_review);
-        CHECK_FALSE(memory_state->settings.consolidation);
-        CHECK_FALSE(memory_state->settings.skill_curation);
         CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("Memory settings updated."));
+
+        ctx.text = "/memory on";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK(memory_state->settings.enabled);
+        CHECK(memory_state->settings.auto_capture);
+        CHECK(memory_state->settings.background_review);
+        CHECK(memory_state->settings.consolidation);
+        CHECK_FALSE(memory_state->settings.skill_curation);
+        CHECK(memory_state->settings.maintenance);
+    }
+
+    SECTION("/memory pause and resume switch this session only") {
+        auto policy = std::make_shared<core::memory::MemoryThreadPolicy>();
+        ctx.memory_thread_policy_fn = [policy]() { return *policy; };
+        ctx.set_memory_thread_policy_fn = [policy](core::memory::MemoryThreadPolicy next) {
+            *policy = next;
+            return core::commands::CommandOperationResult{.ok = true, .message = "updated"};
+        };
+        const auto saved_settings = memory_state->settings;
+
+        ctx.text = "/memory pause";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK_FALSE(policy->use_memories);
+        CHECK_FALSE(policy->generate_memories);
+        CHECK_FALSE(policy->curate_skills);
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("Memory paused for this session"));
+        // The store's settings, shared by every session, are not touched.
+        CHECK(memory_state->settings.enabled == saved_settings.enabled);
+        CHECK(memory_state->settings.auto_capture == saved_settings.auto_capture);
+
+        ctx.text = "/memory resume";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK(policy->use_memories);
+        CHECK(policy->generate_memories);
+        CHECK(policy->curate_skills);
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("Memory resumed for this session."));
+    }
+
+    SECTION("/memory status says when memory is off for this run") {
+        *memory_state = {};
+        memory_state->settings.enabled = false;
+        memory_state->location = core::memory::MemoryLocation::off("--memory=off");
+        ctx.text = "/memory status";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring(
+            "Memory is off for this run (--memory=off)."));
+        CHECK_THAT(*mock_history, !Catch::Matchers::ContainsSubstring("Context:"));
+    }
+
+    SECTION("/memory status names a store chosen with --memory") {
+        memory_state->location = core::memory::MemoryLocation::file(
+            "/tmp/blank/memory.json", "--memory=/tmp/blank");
+        ctx.text = "/memory status";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring(
+            "Store: /tmp/blank/memory.json (--memory=/tmp/blank)"));
     }
 
     SECTION("! command routes to direct shell without sending a model turn") {

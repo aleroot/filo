@@ -283,6 +283,18 @@ bool SessionStore::working_dirs_match(std::string_view a, std::string_view b) {
 }
 
 std::optional<std::string>
+SessionStore::memory_store_mismatch_notice(const std::optional<SessionMemory>& saved,
+                                           std::string_view current_store) {
+    if (!saved || saved->store.empty() || saved->store == current_store) {
+        return std::nullopt;
+    }
+    return std::format(
+        "This session's memory was {}; this run's is {}. Start Filo with --memory={} "
+        "to continue with the same memory.",
+        saved->store, current_store, saved->store);
+}
+
+std::optional<std::string>
 SessionStore::working_dir_mismatch_notice(std::string_view session_dir,
                                           std::string_view current_dir) {
     if (working_dirs_match(session_dir, current_dir)) {
@@ -790,6 +802,14 @@ std::string encode_session(const SessionData& data, std::string_view extra = {},
     }
 
     out += ']';
+    if (data.memory.has_value()) {
+        const auto& policy = data.memory->policy;
+        out += std::format(
+            ",\"memory\":{{\"use_memories\":{},\"generate_memories\":{},\"curate_skills\":{},\"store\":\"",
+            policy.use_memories, policy.generate_memories, policy.curate_skills);
+        core::utils::append_escaped(out, data.memory->store);
+        out += "\"}";
+    }
     if (!extra.empty()) {
         out += ',';
         out += extra;
@@ -940,6 +960,21 @@ std::optional<SessionData> SessionStore::from_json(std::string_view json, std::s
                     data.todos.push_back(std::move(todo));
                 }
             }
+        }
+
+        simdjson::dom::object memory_obj;
+        if (doc["memory"].get(memory_obj) == simdjson::SUCCESS) {
+            SessionMemory memory;
+            auto get_switch = [&](const char* key, bool& out) {
+                bool value = true;
+                if (memory_obj[key].get(value) == simdjson::SUCCESS) out = value;
+            };
+            get_switch("use_memories", memory.policy.use_memories);
+            get_switch("generate_memories", memory.policy.generate_memories);
+            get_switch("curate_skills", memory.policy.curate_skills);
+            std::string_view store;
+            if (memory_obj["store"].get(store) == simdjson::SUCCESS) memory.store = std::string(store);
+            data.memory = std::move(memory);
         }
 
         simdjson::dom::object stats_obj;

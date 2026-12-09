@@ -475,6 +475,30 @@ TEST_CASE("A full export moves logins, providers and memories to another machine
     CHECK(core::memory::MemoryStore(target.paths.memory_file).list().size() == 2);
 }
 
+TEST_CASE("Importing memories with memory off is refused and names the setting",
+          "[portability][import][memory]") {
+    Machine source("filo_portability_memory_off_source");
+    Machine target("filo_portability_memory_off_target");
+    seed_source(source);
+    const auto bundle = core::portability::export_bundle(
+        source.paths, {.filter = filter({"memories"})}).bundle;
+    REQUIRE(find_item(bundle, ItemKind::Memory, "global") != nullptr);
+
+    const auto previous = core::memory::process_memory_location();
+    core::memory::set_process_memory_location(core::memory::MemoryLocation::off("--memory=off"));
+    auto off_paths = target.paths;
+    off_paths.memory_file.clear();  // what PortabilityPaths::current() gives with memory off
+    const auto result = core::portability::import_bundle(bundle, off_paths, {});
+    core::memory::set_process_memory_location(previous);
+
+    CHECK_FALSE(result.ok());
+    CHECK(std::ranges::any_of(result.items, [](const auto& item) {
+        return item.kind == ItemKind::Memory
+            && item.detail.find("Memory is off for this run (--memory=off).") != std::string::npos;
+    }));
+    CHECK_FALSE(fs::exists(target.paths.memory_file));
+}
+
 TEST_CASE("Importing a redacted provider keeps this machine's API key", "[portability][import]") {
     Machine source("filo_portability_redacted_source");
     Machine target("filo_portability_redacted_target");

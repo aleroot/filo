@@ -51,7 +51,7 @@ struct SemanticPromptProjection {
  */
 class MemorySystem {
 public:
-    /// Default: file-backed semantic store + inert tool-recovery.
+    /// Default: the process's semantic store + inert tool-recovery.
     /// Used by tests and embedders that do not opt into persistence.
     MemorySystem();
 
@@ -121,9 +121,9 @@ private:
     std::shared_ptr<ToolRecoveryMemory> tool_recovery_;
 };
 
-/// Execution-root factory. Semantic memory always uses the default on-disk
-/// store so /memory, MemoryTool, and the prompt stay aligned when they share
-/// this system.
+/// Execution-root factory. Semantic memory uses the store this process chose
+/// (process_memory_location(): the default file, a --memory file, or off) so
+/// /memory, MemoryTool, and the prompt stay aligned when they share this system.
 [[nodiscard]] std::shared_ptr<MemorySystem> make_memory_system(
     MemoryConfig config = {});
 

@@ -252,6 +252,14 @@ public:
     void clear_todos();
     void set_memory_thread_policy(core::memory::MemoryThreadPolicy policy);
     [[nodiscard]] core::memory::MemoryThreadPolicy memory_thread_policy() const;
+    /// What a saved session records about memory: this conversation's
+    /// switches and the store this agent uses.
+    [[nodiscard]] core::session::SessionMemory session_memory() const;
+    /// Puts back a saved session's switches (a paused session stays paused).
+    /// The store is never changed: it is this run's (see
+    /// SessionStore::memory_store_mismatch_notice). Nothing happens for a
+    /// session saved before memory was recorded.
+    void restore_session_memory(const std::optional<core::session::SessionMemory>& saved);
     void run_memory_review_async(std::function<void(std::string)> status_callback = {});
     /// Rechecks a batch of this project's memories in the background (see
     /// core::agent::run_memory_maintenance). Without @p force it respects the

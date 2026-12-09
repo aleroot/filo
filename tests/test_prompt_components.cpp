@@ -55,8 +55,13 @@ TEST_CASE("Memory menu exposes current settings and project actions", "[memory][
         [](const auto& row) { return row.label.find("Archived note") != std::string::npos; }));
     const auto session = build_memory_menu(MemoryMenuPage::Session, state,
         {.use_memories = false, .generate_memories = true}, "/work/project");
-    CHECK(session.options[0].value == "/memory thread use on");
-    CHECK(session.options[1].value == "/memory thread generate off");
+    CHECK(session.options[0].value == "/memory pause");
+    CHECK(session.options[1].value == "/memory thread use on");
+    CHECK(session.options[2].value == "/memory thread generate off");
+    const auto paused = build_memory_menu(MemoryMenuPage::Session, state,
+        {.use_memories = false, .generate_memories = false, .curate_skills = false},
+        "/work/project");
+    CHECK(paused.options[0].value == "/memory resume");
     for (const auto& menu : {overview, settings, entries, session, detail}) {
         auto panel = render_option_selection_panel(menu.title, menu.options, 0, menu.current, "Enter to select");
         auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(100), ftxui::Dimension::Fit(panel));

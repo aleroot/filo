@@ -499,6 +499,7 @@ set(FILO_CORE_SOURCES
     src/core/hooks/HookManager.cpp
     src/core/memory/MemoryBackgroundService.cpp
     src/core/memory/MemoryStore.cpp
+    src/core/memory/MemoryLocation.cpp
     src/core/memory/MemoryRelevance.cpp
     src/core/utils/TextRelevance.cpp
     src/core/memory/MemorySystem.cpp
@@ -921,6 +922,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_interprocess_file.cpp
     tests/test_network_traffic.cpp
     tests/test_memory_store.cpp
+    tests/test_memory_location.cpp
     tests/test_memory_relevance.cpp
     tests/test_session_search.cpp
     tests/test_memory_maintenance.cpp

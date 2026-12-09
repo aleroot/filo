@@ -671,7 +671,13 @@ void place(JsonValue& root, ItemKind kind, std::string_view name, JsonValue frag
         roots.insert(entry->project_root.empty() ? "global" : entry->project_root);
         entries.push_back(std::move(*entry));
     }
-    const auto outcome = core::memory::MemoryStore(paths.memory_file)
+    // No memory file means memory is off for this run: the store refuses, and
+    // says which setting turned it off.
+    const auto store = paths.memory_file.empty()
+        ? core::memory::MemoryStore(core::memory::MemoryLocation::off(
+              core::memory::process_memory_location().origin()))
+        : core::memory::MemoryStore(paths.memory_file);
+    const auto outcome = store
         .import_entries(std::move(entries), options.dry_run);
     if (!outcome.ok) return failed(item, outcome.message);
 
@@ -734,7 +740,8 @@ void place(JsonValue& root, ItemKind kind, std::string_view name, JsonValue frag
 PortabilityPaths PortabilityPaths::current() {
     return {
         .config_dir = core::config::ConfigManager::get_instance().get_config_dir(),
-        .memory_file = core::memory::MemoryStore::default_path(),
+        // The store this run chose with --memory; none when memory is off.
+        .memory_file = core::memory::process_memory_location().store_path().value_or(fs::path{}),
         .home = core::utils::path::home_directory().string(),
     };
 }

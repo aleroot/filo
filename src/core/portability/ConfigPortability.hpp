@@ -41,6 +41,8 @@ namespace core::portability {
 
 struct PortabilityPaths {
     std::filesystem::path config_dir;
+    /// Empty when memory is off: nothing is exported, and importing
+    /// memories is refused.
     std::filesystem::path memory_file;
     /// This machine's home directory; `~/` in bundles expands to it.
     std::string home;
