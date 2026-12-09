@@ -35,6 +35,7 @@
 #include "core/utils/ShellCommand.hpp"
 #include "GoalExecutor.hpp"
 #include "IssueQueueExecutor.hpp"
+#include "MemoryInlineCommand.hpp"
 #include "ModelInUseNotice.hpp"
 #include "ReviewExecutor.hpp"
 #include "core/review/ReviewTargets.hpp"
@@ -3681,6 +3682,22 @@ public:
         }
     }
 };
+
+InlineCommandSpec memory_inline_command(const core::memory::MemoryThreadPolicy& policy) {
+    return {
+        .name = "/memory",
+        .description = "Memory for this prompt and the ones that follow",
+        .values = {
+            {.value = "pause", .description = "Stop recalling and saving memories in this session."},
+            {.value = "resume", .description = "Recall and save memories in this session again."},
+            {.value = "off", .description = "Turn memory off in every session until /memory on."},
+            {.value = "on", .description = "Turn memory back on with its previous settings."},
+        },
+        // Whether the store is on would take a read of the store, which the
+        // catalog, rebuilt while typing, must not do: only the pause is known.
+        .current_value = policy.paused() ? "pause" : "",
+    };
+}
 
 class McpCommand : public Command {
 public:

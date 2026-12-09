@@ -6,6 +6,7 @@
 #include "core/agent/RepositoryContextMessage.hpp"
 #include "core/budget/BudgetTracker.hpp"
 #include "core/commands/CommandExecutor.hpp"
+#include "core/commands/MemoryInlineCommand.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/permissions/PermissionSystem.hpp"
 #include "core/review/Prompt.hpp"
@@ -428,6 +429,18 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         // The store's settings, shared by every session, are not touched.
         CHECK(memory_state->settings.enabled == saved_settings.enabled);
         CHECK(memory_state->settings.auto_capture == saved_settings.auto_capture);
+
+        // Written mid-prompt, the pause is applied before the rest is sent.
+        policy->use_memories = policy->generate_memories = policy->curate_skills = true;
+        const auto inline_commands = core::commands::extract_inline_commands(
+            "fix the parser /memory pause please",
+            core::commands::InlineCommandCatalog({core::commands::memory_inline_command(*policy)}));
+        REQUIRE(inline_commands.invocations.size() == 1);
+        ctx.text = inline_commands.invocations.front().command_line();
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK_FALSE(policy->use_memories);
+        CHECK_FALSE(policy->generate_memories);
+        CHECK(inline_commands.prompt == "fix the parser please");
 
         ctx.text = "/memory resume";
         REQUIRE(executor.try_execute(ctx.text, ctx));

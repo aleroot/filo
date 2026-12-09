@@ -1,7 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/commands/InlineCommands.hpp"
+#include "core/commands/MemoryInlineCommand.hpp"
 
+#include <format>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -178,4 +180,37 @@ TEST_CASE("accepting an inline suggestion leaves the cursor ready for what follo
     const auto valued = apply_inline_completion(middle, *value, "high");
     CHECK(valued.text == "fix /effort high and more");
     CHECK(valued.cursor == 17);
+}
+
+TEST_CASE("/memory switches work mid-prompt, and nothing that takes text or deletes does",
+          "[inline-commands][memory]") {
+    const InlineCommandCatalog catalog({memory_inline_command({})});
+
+    for (const std::string_view value : {"pause", "resume", "on", "off"}) {
+        const std::string prompt = std::format("fix the parser /memory {} and the lexer", value);
+        INFO(prompt);
+        const auto extraction = extract_inline_commands(prompt, catalog);
+        CHECK(extraction.invocations
+              == std::vector<InlineCommandInvocation>{{.name = "/memory", .value = std::string(value)}});
+        CHECK(extraction.prompt == "fix the parser and the lexer");
+    }
+    CHECK(extract_inline_commands("/MEMORY Pause", catalog).prompt.empty());
+
+    // These reach the model as written: they take text, delete, or only print.
+    for (const std::string_view prose : {
+             "remember this /memory add use tabs",
+             "please /memory clear everything",
+             "drop /memory forget m12",
+             "what does /memory status show",
+             "see `/memory pause` in the docs",
+         }) {
+        INFO(prose);
+        CHECK(extract_inline_commands(prose, catalog).invocations.empty());
+        CHECK(extract_inline_commands(prose, catalog).prompt == prose);
+    }
+
+    // The picker marks the pause only when this session is paused.
+    CHECK(memory_inline_command({}).current_value.empty());
+    CHECK(memory_inline_command({.use_memories = false, .generate_memories = false,
+                                 .curate_skills = false}).current_value == "pause");
 }

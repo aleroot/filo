@@ -90,7 +90,7 @@ MemoryMenu build_memory_menu(MemoryMenuPage page,
     case MemoryMenuPage::Session:
         menu.title = "SESSION MEMORY";
         menu.options = {
-            policy.use_memories || policy.generate_memories || policy.curate_skills
+            !policy.paused()
                 ? OptionPickerRow{.value = "/memory pause", .label = "Pause memory",
                                   .description = "Stop recalling and saving memories in this session only."}
                 : OptionPickerRow{.value = "/memory resume", .label = "Resume memory",

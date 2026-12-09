@@ -51,6 +51,7 @@
 #include "core/session/ThreadCatalog.hpp"
 #include "core/commands/GoalExecutor.hpp"
 #include "core/commands/InlineCommands.hpp"
+#include "core/commands/MemoryInlineCommand.hpp"
 #include "core/workspace/PathVisibility.hpp"
 #include "core/goal/GoalEngine.hpp"
 #include "core/session/GoalManager.hpp"
@@ -8853,6 +8854,7 @@ RunResult run(RunOptions opts) {
             },
             .current_value = is_yolo_mode_enabled() ? "on" : "off",
         });
+        if (agent) specs.push_back(core::commands::memory_inline_command(agent->memory_thread_policy()));
 
         inline_catalog_cache = CachedInlineCatalog{
             .catalog = core::commands::InlineCommandCatalog(std::move(specs)),
