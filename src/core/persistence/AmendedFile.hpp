@@ -70,6 +70,22 @@ public:
     [[nodiscard]] static std::expected<std::optional<Contents>, std::string> read(
         const std::filesystem::path& snapshot, std::size_t max_bytes);
 
+    /// As `read`, for files whose snapshot and records are each a document
+    /// stored as is or gzip-compressed, as Filo stored them before bundles
+    /// (core::persistence::BundleFile): every one is returned decompressed,
+    /// none larger than @p max_document_bytes.
+    [[nodiscard]] static std::expected<std::optional<Contents>, std::string> read_documents(
+        const std::filesystem::path& snapshot, std::size_t max_bytes, std::size_t max_document_bytes);
+
+    /// When @p snapshot or the log amending it was last written; nullopt when
+    /// there is no snapshot.
+    [[nodiscard]] static std::optional<std::filesystem::file_time_type> last_written(
+        const std::filesystem::path& snapshot);
+
+    /// Deletes @p snapshot and its log, the log first: a crash between the two
+    /// leaves a snapshot that still reads as itself. Missing files are fine.
+    static void remove(const std::filesystem::path& snapshot);
+
     /// Writes @p bytes as the whole snapshot, with @p permissions when given
     /// (as atomic_write_file), and drops every record amending the old one.
     [[nodiscard]] std::expected<void, std::string> replace(

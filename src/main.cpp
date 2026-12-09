@@ -35,6 +35,7 @@
 #include "exec/acp/AcpServer.hpp"
 #include <chrono>
 #include <format>
+#include <charconv>
 #include <filesystem>
 #include <iostream>
 #include <cstdio>
@@ -99,6 +100,7 @@ int main(int argc, char** argv) {
     bool        enable_api_gateway = false;
     std::string resume_session;      // --resume [id|index]; empty means most recent
     bool        list_sessions = false;  // --list-sessions
+    std::string dump_session;           // --dump-session <id|index|name|file>
     std::vector<std::string> work_dirs;
     std::vector<std::string> trusted_tools;
     std::string startup_model;
@@ -195,6 +197,9 @@ int main(int argc, char** argv) {
         "If no value is provided, resumes the most recent session.");
     resume_opt->expected(0, 1);
     app.add_flag("--list-sessions", list_sessions, "List available sessions and exit");
+    app.add_option("--dump-session", dump_session,
+        "Print a saved session as one JSON document and exit: an ID, 1-based index or name "
+        "(see --list-sessions), or a session file (.filo bundle, or .json as older versions saved it).");
     auto* model_opt = app.add_option(
         "--model",
         startup_model,
@@ -603,6 +608,35 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+    }
+
+    // --dump-session: print one saved session as JSON and exit. Session files
+    // are bundles a snapshot and its records make up, so this is how to read
+    // one outside Filo.
+    if (!dump_session.empty()) {
+        const core::session::SessionStore store{
+            core::session::SessionStore::default_sessions_dir()};
+        std::optional<core::session::SessionData> data;
+        std::error_code ec;
+        int index = 0;
+        const auto* end = dump_session.data() + dump_session.size();
+        if (std::filesystem::is_regular_file(dump_session, ec)) {
+            data = store.read_by_path(dump_session);
+        } else if (const auto [ptr, error] = std::from_chars(dump_session.data(), end, index);
+                   error == std::errc{} && ptr == end) {
+            const auto infos = store.list();
+            if (index >= 1 && static_cast<std::size_t>(index) <= infos.size())
+                data = store.read_by_path(infos[static_cast<std::size_t>(index) - 1].path);
+        } else {
+            data = store.read_by_id(dump_session);
+            if (!data) data = store.read_by_name(dump_session);
+        }
+        if (!data) {
+            std::cerr << "No readable session matches '" << dump_session << "' (see --list-sessions).\n";
+            return 1;
+        }
+        std::cout << core::session::SessionStore::to_json(*data) << '\n';
+        return 0;
     }
 
     // --list-sessions: print available sessions and exit.

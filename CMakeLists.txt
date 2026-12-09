@@ -611,6 +611,7 @@ set(FILO_CORE_SOURCES
     src/core/changes/RecoveryManifestJson.cpp
     src/core/changes/RecoveryStore.cpp
     src/core/persistence/AmendedFile.cpp
+    src/core/persistence/BundleFile.cpp
     src/core/changes/WorkspaceMutationGate.cpp
     src/core/changes/WorkspaceInventory.cpp
     src/core/tools/ListDirectoryTool.cpp
@@ -1064,6 +1065,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_turn_revert.cpp
     tests/test_shell_command.cpp
     tests/test_amended_file.cpp
+    tests/test_bundle_file.cpp
     tests/test_object_store.cpp
     tests/test_diff_comparer.cpp
     tests/test_lampo_cli_session.cpp
@@ -1364,6 +1366,7 @@ source_group(
         tests/test_conversation_changes.cpp
         tests/test_turn_revert.cpp
         tests/test_amended_file.cpp
+        tests/test_bundle_file.cpp
         tests/test_object_store.cpp
         tests/test_markdown_renderer.cpp
         tests/test_markdown_block_cache.cpp

@@ -2,6 +2,7 @@
 
 #include "../utils/Crypto.hpp"
 #include "../utils/FileStamp.hpp"
+#include "../utils/Gzip.hpp"
 #include "../utils/InterprocessFile.hpp"
 
 #include <zlib.h>
@@ -107,6 +108,38 @@ std::expected<std::optional<AmendedFile::Contents>, std::string> AmendedFile::re
     // A torn record ends what is read; nothing may be appended after it.
     if (offset == bytes.size()) position.log_bytes = offset;
     return contents;
+}
+
+std::expected<std::optional<AmendedFile::Contents>, std::string> AmendedFile::read_documents(
+    const fs::path& snapshot, std::size_t max_bytes, std::size_t max_document_bytes) {
+    auto contents = read(snapshot, max_bytes);
+    if (!contents || !*contents) return contents;
+    const auto decode = [&](std::string& bytes) {
+        if (!core::utils::gzip::is_compressed(bytes)) return true;
+        auto document = core::utils::gzip::decompress(bytes, max_document_bytes);
+        if (!document) return false;
+        bytes = std::move(*document);
+        return true;
+    };
+    if (!decode((*contents)->snapshot)) return std::unexpected(snapshot.string() + ": damaged compressed snapshot");
+    for (auto& record : (*contents)->records) {
+        if (!decode(record)) return std::unexpected(snapshot.string() + ": damaged compressed record");
+    }
+    return contents;
+}
+
+std::optional<fs::file_time_type> AmendedFile::last_written(const fs::path& snapshot) {
+    std::error_code ec;
+    auto time = fs::last_write_time(snapshot, ec);
+    if (ec) return std::nullopt;
+    if (const auto log = fs::last_write_time(log_path(snapshot), ec); !ec) time = std::max(time, log);
+    return time;
+}
+
+void AmendedFile::remove(const fs::path& snapshot) {
+    std::error_code ec;
+    fs::remove(log_path(snapshot), ec);
+    fs::remove(snapshot, ec);
 }
 
 std::expected<void, std::string> AmendedFile::replace(std::string_view bytes,

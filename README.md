@@ -305,6 +305,7 @@ In the editor, Filo offers its modes (`plan` is the read-only one, and Xcode's "
 - `-r, --resume [id|index|name]` resume a saved session (names are set with `/rename`)
 - `-c, --continue` continue the latest project-scoped session (TUI + prompter)
 - `--list-sessions` list resumable sessions
+- `--dump-session <id|index|name|file>` print a saved conversation as one JSON document
 
 **Prompter**
 
@@ -620,10 +621,16 @@ deleted sessions are cleaned up. The **Storage** page of `/settings` also shows
 how much disk the saved conversations, their revert history, journals and tool
 output take, measured in the background each time `/settings` opens.
 
-Saved conversations (`~/.local/share/filo/sessions/session-*.json`) are stored
-gzip-compressed, about a third of their JSON size; the same pass compresses
-conversations saved before that, keeping their contents byte for byte. To read
-one yourself: `gunzip -c < session-….json | jq`.
+Saved conversations (`~/.local/share/filo/sessions/session-*.filo`) are Filo
+bundles: one file holding the conversation and the records each later save
+appended, compressed to about a third of their JSON size. A bundle is not JSON
+on purpose, since its first snapshot alone would be out of date; to read one
+yourself, `filo --dump-session <id|index|name|file> | jq` prints the whole
+conversation. Conversations older versions saved (`session-*.json` with a
+`.json.log`) are still read, and become bundles when next saved or, once idle,
+in the same pass, with their revert checkpoints; contents and modification
+times are kept, and older and newer versions never hold the same conversation
+open at once.
 
 </details>
 

@@ -411,32 +411,41 @@ TEST_CASE("A conversation's plain and compressed journals expire together", "[se
     }
 }
 
-TEST_CASE("Retention compresses conversations saved as plain JSON", "[session][retention][compression]") {
+TEST_CASE("Retention rewrites conversations and checkpoints older builds saved into bundles",
+          "[session][retention][legacy]") {
     RetentionFixture fixture;
     const auto data = fixture.session("aaaa0001", days{3});
-    const auto path = fixture.store.compute_path(data);
-    std::string bytes;
-    {
-        std::ifstream input(path, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    const auto bundle = fixture.store.compute_path(data);
+    const auto legacy = SessionStore::legacy_path(bundle);
+    // As an older build saved it: gzip JSON, and a plain JSON manifest.
+    const auto json = SessionStore::to_json(*fixture.store.read_by_id(data.session_id));
+    fs::remove(bundle);
+    std::ofstream(legacy, std::ios::binary) << core::utils::gzip::compress(json, {.level = 1});
+    fixture.age(legacy, days{3});
+    const auto turn = core::changes::RecoveryStore::turn_directories(fixture.recovery(data.session_id))->front();
+    REQUIRE(fs::exists(turn / "manifest.json"));
+
+    SECTION("not while a process holds it open") {
+        auto lease = core::session::ActiveSessionLease::acquire(fixture.store, data);
+        REQUIRE(lease);
+        const auto report = fixture.run(RetentionPolicy{.sessions = std::nullopt, .revert_history = std::nullopt});
+        CHECK(report.migrated == 0);
+        CHECK(fs::exists(legacy));
+        CHECK(fs::exists(turn / "manifest.json"));
     }
-    const auto json = core::utils::gzip::decompress(bytes);
-    REQUIRE(json.has_value());
-    std::ofstream(path, std::ios::binary | std::ios::trunc) << *json;
-    fixture.age(path, days{3});
-
-    const auto report = fixture.run(RetentionPolicy{.sessions = std::nullopt, .revert_history = std::nullopt});
-
-    CHECK(report.compressed == 1);
-    std::ifstream input(path, std::ios::binary);
-    const std::string stored{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    const auto inflated = core::utils::gzip::decompress(stored);
-    REQUIRE(inflated.has_value());
-    CHECK(*inflated == *json);
-    const auto loaded = fixture.store.load_by_id(data.session_id);
-    REQUIRE(loaded.has_value());
-    CHECK(loaded->last_active_at == data.last_active_at);
-    // Its age is unchanged, so retention still dates it correctly.
-    fixture.run(RetentionPolicy{.sessions = days{2}, .revert_history = std::nullopt});
-    CHECK_FALSE(fs::exists(path));
+    SECTION("otherwise keeping their contents and age") {
+        const auto report = fixture.run(RetentionPolicy{.sessions = std::nullopt, .revert_history = std::nullopt});
+        CHECK(report.migrated == 1);
+        CHECK(report.errors.empty());
+        CHECK_FALSE(fs::exists(legacy));
+        CHECK_FALSE(fs::exists(turn / "manifest.json"));
+        CHECK(core::changes::RecoveryStore::has_manifest(turn));
+        const auto loaded = fixture.store.load_by_id(data.session_id);
+        REQUIRE(loaded.has_value());
+        CHECK(SessionStore::to_json(*loaded) == json);
+        CHECK(fixture.run(RetentionPolicy{.sessions = std::nullopt, .revert_history = std::nullopt}).migrated == 0);
+        // Its age is unchanged, so retention still dates it correctly.
+        fixture.run(RetentionPolicy{.sessions = days{2}, .revert_history = std::nullopt});
+        CHECK_FALSE(fs::exists(bundle));
+    }
 }

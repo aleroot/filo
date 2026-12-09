@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/session/SessionData.hpp"
@@ -15,6 +16,7 @@
 #include "core/tools/TodoTool.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "core/persistence/AmendedFile.hpp"
+#include "core/persistence/BundleFile.hpp"
 #include "core/utils/Gzip.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include "TestSessionContext.hpp"
@@ -41,14 +43,12 @@
 // ---------------------------------------------------------------------------
 namespace {
 
-/// The JSON a saved session file holds: sessions are written compressed.
+/// The JSON document a session's bundle holds as its snapshot.
 std::string read_saved_json(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    REQUIRE(core::utils::gzip::is_compressed(bytes));
-    auto json = core::utils::gzip::decompress(bytes);
-    REQUIRE(json.has_value());
-    return std::move(*json);
+    auto contents = core::persistence::BundleFile::read(path, "session", 1 << 30);
+    REQUIRE(contents);
+    REQUIRE(*contents);
+    return std::move((*contents)->snapshot);
 }
 
 std::string fixed_todo_time() {
@@ -330,7 +330,8 @@ TEST_CASE("SessionStore recovers legacy sessions containing malformed UTF-8",
     persisted.replace(content, std::string_view("Hello, Filo!").size(),
                       std::string("legacy ") + "\xc2" + " output");
     {
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        std::filesystem::remove(path);
+        std::ofstream output(core::session::SessionStore::legacy_path(path), std::ios::binary | std::ios::trunc);
         output.write(persisted.data(), static_cast<std::streamsize>(persisted.size()));
     }
     REQUIRE_FALSE(simdjson::validate_utf8(persisted));
@@ -1271,7 +1272,7 @@ TEST_CASE("SessionStore::compute_path produces sortable filenames", "[session][s
     const auto p = store.compute_path(data);
     const std::string fname = p.filename().string();
 
-    CHECK(fname == "session-20260322-101530-path1234.json");
+    CHECK(fname == "session-20260322-101530-path1234.filo");
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,108 +1386,22 @@ TEST_CASE("Session resume preserves Responses message phases and boundaries",
 }
 
 // ---------------------------------------------------------------------------
-// Compressed storage
+// Bundle storage
 // ---------------------------------------------------------------------------
 
 namespace {
-
-/// Rewrites a saved session as the plain JSON sessions were saved as before.
-std::string make_plain(const std::filesystem::path& path) {
-    const auto json = read_saved_json(path);
-    std::ofstream(path, std::ios::binary | std::ios::trunc) << json;
-    return json;
-}
 
 std::string raw_bytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
-} // namespace
-
-TEST_CASE("SessionStore saves sessions compressed and reads plain JSON ones",
-          "[session][store][compression]") {
-    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_compressed"};
-    const core::session::SessionStore store{tmp.path};
-    auto compressed = make_test_session("aaaa0001");
-    compressed.name = "compressed";
-    REQUIRE(store.save(compressed));
-    auto plain = make_test_session("aaaa0002");
-    plain.name = "plain";
-    plain.created_at = "2026-03-21T10:15:30Z";
-    REQUIRE(store.save(plain));
-    make_plain(store.compute_path(plain));
-
-    CHECK(core::utils::gzip::is_compressed(raw_bytes(store.compute_path(compressed))));
-    CHECK_FALSE(core::utils::gzip::is_compressed(raw_bytes(store.compute_path(plain))));
-    for (const auto* data : {&compressed, &plain}) {
-        const auto loaded = store.load_by_id(data->session_id);
-        REQUIRE(loaded.has_value());
-        CHECK(loaded->name == data->name);
-        REQUIRE(loaded->messages.size() == 2);
-        CHECK(loaded->messages[0].content == "Hello, Filo!");
-        CHECK(loaded->stats.turn_count == 1);
-    }
-    const auto listed = store.list();
-    REQUIRE(listed.size() == 2);
-    for (const auto& info : listed) {
-        CHECK((info.name == "compressed" || info.name == "plain"));
-        CHECK(info.preview == "Hello, Filo!");
-        CHECK(info.turn_count == 1);
-        CHECK(info.working_dir == "/home/user/project");
-    }
-    CHECK(store.load("compressed").has_value());
-    CHECK(store.remove("aaaa0001"));
-    CHECK_FALSE(std::filesystem::exists(store.compute_path(compressed)));
-}
-
-TEST_CASE("Compressing a session saved as plain JSON keeps its contents and age",
-          "[session][store][compression]") {
-    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_compress_saved"};
-    const core::session::SessionStore store{tmp.path};
-    const auto data = make_test_session("bbbb0001");
-    REQUIRE(store.save(data));
-    const auto path = store.compute_path(data);
-    const auto json = make_plain(path);
-    const auto modified = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 40);
-    std::filesystem::last_write_time(path, modified);
-
-    std::string error;
-    REQUIRE(store.compress_saved(path, &error));
-    CHECK(error.empty());
-    CHECK(read_saved_json(path) == json);  // Byte for byte.
-    CHECK((std::filesystem::last_write_time(path) == modified));
-    const auto loaded = store.load_by_id("bbbb0001");
-    REQUIRE(loaded.has_value());
-    CHECK(loaded->messages.size() == 2);
-
-    CHECK_FALSE(store.compress_saved(path, &error));  // Already compressed.
-    CHECK(error.empty());
-}
-
-TEST_CASE("A damaged compressed session is skipped, not fatal", "[session][store][compression]") {
-    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_damaged_gzip"};
-    const core::session::SessionStore store{tmp.path};
-    const auto good = make_test_session("cccc0001");
-    REQUIRE(store.save(good));
-    auto bytes = raw_bytes(store.compute_path(good));
-    bytes.resize(bytes.size() / 2);  // Truncated.
-    std::ofstream(tmp.path / "session-20260322-101530-cccc0002.json", std::ios::binary) << bytes;
-
-    CHECK_FALSE(store.load_by_id("cccc0002").has_value());
-    const auto listed = store.list();
-    REQUIRE(listed.size() == 1);
-    CHECK(listed.front().session_id == "cccc0001");
-}
-
-// ---------------------------------------------------------------------------
-// Incremental saves
-// ---------------------------------------------------------------------------
-
-namespace {
-
-std::filesystem::path session_log(const std::filesystem::path& path) {
-    return core::persistence::AmendedFile::log_path(path);
+/// The documents of the bundle a session is saved in.
+core::persistence::BundleFile::Contents saved_bundle(const std::filesystem::path& path) {
+    auto contents = core::persistence::BundleFile::read(path, "session", 1 << 30);
+    REQUIRE(contents);
+    REQUIRE(*contents);
+    return std::move(**contents);
 }
 
 /// One turn of conversation: what a save after it has to add.
@@ -1509,7 +1424,92 @@ void check_same_conversation(const core::session::SessionData& loaded, const cor
     }
 }
 
+/// How older builds saved a session: `<stem>.json`, plain JSON before
+/// compression, gzip after, and amended by `<stem>.json.log` once saves
+/// became incremental.
+enum class Legacy { Plain, Gzip, GzipWithLog };
+
+/// Saves @p data at @p json_path as an older build would have. With a log,
+/// the file holds the conversation without its last turn, and one record
+/// keeping the first message carries the rest.
+void save_legacy(const std::filesystem::path& json_path, const core::session::SessionData& data, Legacy form) {
+    using core::session::SessionStore;
+    if (form != Legacy::GzipWithLog) {
+        const auto json = SessionStore::to_json(data);
+        std::ofstream(json_path, std::ios::binary | std::ios::trunc)
+            << (form == Legacy::Plain ? json : core::utils::gzip::compress(json, {.level = 1}));
+        return;
+    }
+    auto base = data;
+    base.messages.resize(data.messages.size() - 2);
+    base.last_active_at = "2026-03-22T10:00:00Z";
+    auto carried = data;
+    carried.messages.erase(carried.messages.begin(), carried.messages.begin() + 1);
+    auto record = SessionStore::to_json(carried);
+    record.pop_back();
+    record += R"(,"keep":1})";
+    core::persistence::AmendedFile file(json_path);
+    REQUIRE(file.replace(core::utils::gzip::compress(SessionStore::to_json(base), {.level = 1})));
+    REQUIRE(file.amend(core::utils::gzip::compress(record, {.level = 1})));
+}
+
+void set_written(const std::filesystem::path& path, std::chrono::hours ago) {
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - ago);
+}
+
 } // namespace
+
+TEST_CASE("A session is saved as one bundle that is not mistaken for JSON", "[session][store][bundle]") {
+    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_bundle"};
+    const core::session::SessionStore store{tmp.path};
+    auto data = make_test_session("b0000001");
+    REQUIRE(store.save(data));
+    add_turn(data, 2);
+    REQUIRE(store.save(data));
+
+    const auto path = store.compute_path(data);
+    CHECK(path.filename() == "session-20260322-101530-b0000001.filo");
+    const auto bytes = raw_bytes(path);
+    CHECK(bytes.starts_with("FILO BUNDLE 1\nkind: session\nencoding: gzip\n"));
+    CHECK(bytes.find("filo --dump-session") != std::string::npos);
+    CHECK_FALSE(core::utils::gzip::is_compressed(bytes));
+    // Nothing beside it but its lock, named as older builds name it.
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.path))
+        if (entry.path().filename() != ".catalog-cache") names.push_back(entry.path().filename().string());
+    std::ranges::sort(names);
+    CHECK(names == std::vector<std::string>{"session-20260322-101530-b0000001.filo",
+                                            "session-20260322-101530-b0000001.json.lock"});
+
+    // The dump is the whole session as one JSON document.
+    const auto read = store.read_by_path(path);
+    REQUIRE(read);
+    check_same_conversation(*read, data);
+    CHECK(core::session::SessionStore::to_json(*read) == core::session::SessionStore::to_json(data));
+}
+
+TEST_CASE("A damaged session file is skipped, not fatal", "[session][store][bundle]") {
+    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_damaged"};
+    const core::session::SessionStore store{tmp.path};
+    const auto good = make_test_session("cccc0001");
+    REQUIRE(store.save(good));
+    auto bytes = raw_bytes(store.compute_path(good));
+    bytes.resize(bytes.size() / 2);  // Truncated inside its snapshot.
+    std::ofstream(tmp.path / "session-20260322-101530-cccc0002.filo", std::ios::binary) << bytes;
+    const auto gzip = core::utils::gzip::compress(core::session::SessionStore::to_json(good));
+    std::ofstream(tmp.path / "session-20260322-101530-cccc0003.json", std::ios::binary)
+        << gzip.substr(0, gzip.size() / 2);
+
+    CHECK_FALSE(store.load_by_id("cccc0002").has_value());
+    CHECK_FALSE(store.load_by_id("cccc0003").has_value());
+    const auto listed = store.list();
+    REQUIRE(listed.size() == 1);
+    CHECK(listed.front().session_id == "cccc0001");
+}
+
+// ---------------------------------------------------------------------------
+// Incremental saves
+// ---------------------------------------------------------------------------
 
 TEST_CASE("Saving a growing conversation appends the turn instead of rewriting the session",
           "[session][incremental]") {
@@ -1518,19 +1518,19 @@ TEST_CASE("Saving a growing conversation appends the turn instead of rewriting t
     auto data = make_test_session("1c0e0001");
     REQUIRE(store.save(data));
     const auto path = store.compute_path(data);
-    const auto snapshot = read_saved_json(path);
-    CHECK_FALSE(std::filesystem::exists(session_log(path)));
+    const auto snapshot = saved_bundle(path).snapshot;
+    const auto first_size = std::filesystem::file_size(path);
 
     for (int turn = 2; turn <= 4; ++turn) {
         add_turn(data, turn);
         REQUIRE(store.save(data));
     }
-    // The snapshot is as first written; the log holds the three turns.
-    CHECK(read_saved_json(path) == snapshot);
-    REQUIRE(std::filesystem::exists(session_log(path)));
-    CHECK(std::filesystem::file_size(session_log(path)) < 2048);
+    // The snapshot is as first written; three records hold the three turns.
+    CHECK(saved_bundle(path).snapshot == snapshot);
+    CHECK(saved_bundle(path).records.size() == 3);
+    CHECK(std::filesystem::file_size(path) - first_size < 2048);
 
-    // Another store, as after a restart, reads the snapshot and its log.
+    // Another store, as after a restart, reads the snapshot and its records.
     const core::session::SessionStore fresh{tmp.path};
     auto loaded = fresh.load_by_id("1c0e0001");
     REQUIRE(loaded);
@@ -1540,12 +1540,11 @@ TEST_CASE("Saving a growing conversation appends the turn instead of rewriting t
     CHECK(listed.front().turn_count == 4);
     CHECK(listed.front().last_active_at == data.last_active_at);
 
-    SECTION("the first save after reopening extends the existing log") {
-        const auto size = std::filesystem::file_size(session_log(path));
+    SECTION("the first save after reopening appends to the bundle") {
         add_turn(data, 5);
         REQUIRE(fresh.save(data));
-        CHECK(read_saved_json(path) == snapshot);
-        CHECK(std::filesystem::file_size(session_log(path)) > size);
+        CHECK(saved_bundle(path).snapshot == snapshot);
+        CHECK(saved_bundle(path).records.size() == 4);
         auto reloaded = store.load_by_id(data.session_id);
         REQUIRE(reloaded);
         check_same_conversation(*reloaded, data);
@@ -1570,52 +1569,45 @@ TEST_CASE("Saving a growing conversation appends the turn instead of rewriting t
         check_same_conversation(*reloaded, data);
     }
 
-    SECTION("a record torn by a crash mid-append is ignored with everything after it") {
-        const auto size = std::filesystem::file_size(session_log(path));
+    SECTION("a record torn by a crash mid-append is ignored, and the next save rewrites the bundle") {
         auto last_turn = data;
         add_turn(data, 5);
         REQUIRE(store.save(data));
-        std::filesystem::resize_file(session_log(path), std::filesystem::file_size(session_log(path)) - 3);
-        CHECK(std::filesystem::file_size(session_log(path)) > size);
+        std::filesystem::resize_file(path, std::filesystem::file_size(path) - 3);
         auto reloaded = fresh.load_by_id("1c0e0001");
         REQUIRE(reloaded);
         check_same_conversation(*reloaded, last_turn);
+        add_turn(data, 6);
+        REQUIRE(fresh.save(data));
+        CHECK(saved_bundle(path).records.empty());
+        reloaded = core::session::SessionStore{tmp.path}.load_by_id("1c0e0001");
+        REQUIRE(reloaded);
+        check_same_conversation(*reloaded, data);
     }
 
-    SECTION("a save by another store extends the log, and the first store notices") {
+    SECTION("a save by another store extends the bundle, and the first store notices") {
         add_turn(data, 5);
         REQUIRE(fresh.save(data));
-        CHECK(read_saved_json(path) == snapshot);
+        CHECK(saved_bundle(path).snapshot == snapshot);
         add_turn(data, 6);
-        REQUIRE(store.save(data));  // Its remembered log end no longer matches.
+        REQUIRE(store.save(data));  // Its remembered end no longer matches.
         auto reloaded = core::session::SessionStore{tmp.path}.load_by_id("1c0e0001");
         REQUIRE(reloaded);
         check_same_conversation(*reloaded, data);
     }
 
-    SECTION("records of a snapshot since replaced are ignored") {
-        const auto stale = core::utils::read_file(session_log(path)).value();
-        add_turn(data, 5);
-        std::filesystem::resize_file(session_log(path), stale.size() - 1);
-        REQUIRE(fresh.save(data));  // A torn log forces snapshot replacement.
-        std::ofstream(session_log(path), std::ios::binary) << stale;
-        auto reloaded = core::session::SessionStore{tmp.path}.load_by_id("1c0e0001");
-        REQUIRE(reloaded);
-        check_same_conversation(*reloaded, data);
-    }
-
-    SECTION("deleting the session deletes its log") {
+    SECTION("deleting the session deletes its bundle and lock") {
         REQUIRE(store.remove("1c0e0001"));
         CHECK_FALSE(std::filesystem::exists(path));
-        CHECK_FALSE(std::filesystem::exists(session_log(path)));
+        CHECK_FALSE(std::filesystem::exists(core::session::SessionStore::lock_path(path)));
     }
 }
 
-TEST_CASE("A session with a log is listed as decoding it whole would list it",
+TEST_CASE("A session with records is listed as decoding it whole would list it",
           "[session][incremental][catalogue]") {
     using core::llm::Message;
     // Each case saves a snapshot, then changes the conversation and saves
-    // again (a record appended to the log) before it is listed.
+    // again (a record appended to the bundle) before it is listed.
     const auto check_listed = [](core::session::SessionData data,
                                  const std::function<void(core::session::SessionData&)>& change,
                                  std::string_view expected_preview) {
@@ -1628,7 +1620,7 @@ TEST_CASE("A session with a log is listed as decoding it whole would list it",
         change(data);
         REQUIRE(store.save(data));
         const auto path = store.compute_path(data);
-        REQUIRE(std::filesystem::exists(session_log(path)));
+        REQUIRE_FALSE(saved_bundle(path).records.empty());
 
         const core::session::SessionStore fresh{tmp.path};
         const auto loaded = fresh.load_by_id(data.session_id);
@@ -1652,7 +1644,7 @@ TEST_CASE("A session with a log is listed as decoding it whole would list it",
             data.model = "grok-5";
         }, "Hello, Filo!");
     }
-    SECTION("the first prompt edited: the preview comes from the log") {
+    SECTION("the first prompt edited: the preview comes from a record") {
         check_listed(make_test_session("a0000002"), [&](auto& data) {
             data.messages[0].content = std::format("Edited prompt {}", ++turn);
             add_turn(data, turn);
@@ -1664,7 +1656,7 @@ TEST_CASE("A session with a log is listed as decoding it whole would list it",
                              Message{.role = "assistant", .content = "Continuing"}};
         }, "Summary 3");
     }
-    SECTION("a snapshot with no prompt yet: the first one comes from the log") {
+    SECTION("a snapshot with no prompt yet: the first one comes from a record") {
         auto data = make_test_session("a0000004");
         data.messages = {Message{.role = "user", .content = "note", .synthetic = true},
                          Message{.role = "assistant", .content = "Ready"}};
@@ -1680,8 +1672,7 @@ TEST_CASE("A session with a log is listed as decoding it whole would list it",
     }
 }
 
-TEST_CASE("A session log that outgrows its snapshot is folded into a new one",
-          "[session][incremental]") {
+TEST_CASE("Records that outgrow the snapshot are folded into a new one", "[session][incremental]") {
     TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_fold"};
     const core::session::SessionStore store{tmp.path};
     auto data = make_test_session("1c0e0002");
@@ -1699,10 +1690,157 @@ TEST_CASE("A session log that outgrows its snapshot is folded into a new one",
         add_turn(data, turn);
         data.messages.back().content = noise();
         REQUIRE(store.save(data));
-        folded = !std::filesystem::exists(session_log(path));
+        folded = saved_bundle(path).records.empty();
     }
     CHECK(folded);
     auto loaded = core::session::SessionStore{tmp.path}.load_by_id("1c0e0002");
     REQUIRE(loaded);
     check_same_conversation(*loaded, data);
+}
+
+// ---------------------------------------------------------------------------
+// Sessions older builds saved
+// ---------------------------------------------------------------------------
+
+TEST_CASE("A session an older build saved is read, listed, and becomes a bundle when saved",
+          "[session][store][legacy]") {
+    const auto [form, id] = GENERATE(table<Legacy, std::string>({{Legacy::Plain, "1e9a0001"},
+                                                                 {Legacy::Gzip, "1e9a0002"},
+                                                                 {Legacy::GzipWithLog, "1e9a0003"}}));
+    TempDir tmp{std::filesystem::temp_directory_path() / std::format("filo_test_session_legacy_{}", id)};
+    const core::session::SessionStore store{tmp.path};
+    auto data = make_test_session(id);
+    add_turn(data, 2);
+    const auto bundle = store.compute_path(data);
+    const auto legacy = core::session::SessionStore::legacy_path(bundle);
+    save_legacy(legacy, data, form);
+    const auto legacy_log = core::persistence::AmendedFile::log_path(legacy);
+    CHECK(std::filesystem::exists(legacy_log) == (form == Legacy::GzipWithLog));
+
+    const auto listed = store.list();
+    REQUIRE(listed.size() == 1);
+    CHECK(listed.front().path == legacy);
+    CHECK(listed.front().turn_count == 2);
+    CHECK(listed.front().last_active_at == data.last_active_at);
+    CHECK(listed.front().preview == "Hello, Filo!");
+    auto loaded = store.load_by_id(id);
+    REQUIRE(loaded);
+    check_same_conversation(*loaded, data);
+    CHECK(core::session::SessionStore::to_json(*loaded) == core::session::SessionStore::to_json(data));
+
+    add_turn(*loaded, 3);
+    REQUIRE(store.save(*loaded));
+    CHECK(std::filesystem::exists(bundle));
+    CHECK_FALSE(std::filesystem::exists(legacy));
+    CHECK_FALSE(std::filesystem::exists(legacy_log));
+    auto reloaded = core::session::SessionStore{tmp.path}.load_by_id(id);
+    REQUIRE(reloaded);
+    check_same_conversation(*reloaded, *loaded);
+    REQUIRE(store.list().size() == 1);
+    CHECK(store.list().front().path == bundle);
+}
+
+TEST_CASE("Migrating a session an older build saved keeps its contents and age",
+          "[session][store][legacy]") {
+    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_migrate"};
+    const core::session::SessionStore store{tmp.path};
+    auto data = make_test_session("bbbb0001");
+    add_turn(data, 2);
+    const auto bundle = store.compute_path(data);
+    const auto legacy = core::session::SessionStore::legacy_path(bundle);
+    save_legacy(legacy, data, Legacy::GzipWithLog);
+    const auto log = core::persistence::AmendedFile::log_path(legacy);
+    set_written(legacy, std::chrono::hours(24 * 40));
+    set_written(log, std::chrono::hours(24 * 30));
+    const auto modified = std::filesystem::last_write_time(log);
+
+    std::string error;
+    SECTION("not while a process of either format holds it open") {
+        auto lease = core::utils::InterprocessFileLock::try_acquire(
+            std::filesystem::path(legacy.string() + ".active.lock"));
+        REQUIRE(lease);
+        CHECK_FALSE(store.migrate_saved(legacy, &error));
+        CHECK(error.empty());
+        CHECK(std::filesystem::exists(legacy));
+        CHECK_FALSE(std::filesystem::exists(bundle));
+    }
+    SECTION("otherwise as a bundle with the same documents and time") {
+        REQUIRE(store.migrate_saved(legacy, &error));
+        CHECK(error.empty());
+        CHECK_FALSE(std::filesystem::exists(legacy));
+        CHECK_FALSE(std::filesystem::exists(log));
+        CHECK((std::filesystem::last_write_time(bundle) == modified));
+        const auto loaded = store.read_by_id("bbbb0001");
+        REQUIRE(loaded);
+        CHECK(core::session::SessionStore::to_json(*loaded) == core::session::SessionStore::to_json(data));
+        CHECK_FALSE(store.migrate_saved(bundle, &error));  // Nothing left to do.
+        CHECK(error.empty());
+    }
+}
+
+TEST_CASE("A session saved in both formats is the one written last", "[session][store][legacy]") {
+    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_both"};
+    const core::session::SessionStore store{tmp.path};
+    auto older = make_test_session("b0b00001");
+    REQUIRE(store.save(older));
+    const auto bundle = store.compute_path(older);
+    const auto legacy = core::session::SessionStore::legacy_path(bundle);
+    auto newer = older;
+    add_turn(newer, 2);
+    newer.name = "newer";
+
+    SECTION("a bundle written after it supersedes what an older build left") {
+        save_legacy(legacy, newer, Legacy::Gzip);
+        set_written(legacy, std::chrono::hours(1));
+        CHECK(core::session::SessionStore::current_file(legacy) == bundle);
+        REQUIRE(store.list().size() == 1);
+        CHECK(store.list().front().path == bundle);
+        CHECK(store.read_by_id("b0b00001")->messages.size() == older.messages.size());
+        std::string error;
+        REQUIRE(store.migrate_saved(bundle, &error));  // Only deletes the stale file.
+        CHECK_FALSE(std::filesystem::exists(legacy));
+        CHECK(store.read_by_id("b0b00001")->messages.size() == older.messages.size());
+    }
+    SECTION("an older build that saved again after the migration wins, until saved") {
+        set_written(bundle, std::chrono::hours(1));
+        save_legacy(legacy, newer, Legacy::GzipWithLog);
+        CHECK(core::session::SessionStore::current_file(bundle) == legacy);
+        REQUIRE(store.list().size() == 1);
+        CHECK(store.list().front().name == "newer");
+        auto loaded = store.load_by_id("b0b00001");
+        REQUIRE(loaded);
+        check_same_conversation(*loaded, newer);
+        add_turn(*loaded, 3);
+        REQUIRE(store.save(*loaded));
+        CHECK_FALSE(std::filesystem::exists(legacy));
+        check_same_conversation(*core::session::SessionStore{tmp.path}.read_by_id("b0b00001"), *loaded);
+    }
+    SECTION("deleting the session deletes both") {
+        save_legacy(legacy, newer, Legacy::GzipWithLog);
+        REQUIRE(store.remove("b0b00001"));
+        CHECK_FALSE(std::filesystem::exists(bundle));
+        CHECK_FALSE(std::filesystem::exists(legacy));
+        CHECK_FALSE(std::filesystem::exists(core::persistence::AmendedFile::log_path(legacy)));
+        CHECK(store.list().empty());
+    }
+}
+
+TEST_CASE("Builds of either format lock a session under the same names", "[session][store][legacy]") {
+    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_shared_locks"};
+    const core::session::SessionStore store{tmp.path};
+    const auto data = make_test_session("10c00001");
+    const auto bundle = store.compute_path(data);
+    const auto legacy = core::session::SessionStore::legacy_path(bundle);
+    // The names an older build uses for its `.json` file.
+    const std::filesystem::path old_lease(legacy.string() + ".active.lock");
+    CHECK(core::session::active_session_lease_path(bundle) == old_lease);
+    CHECK(core::session::active_session_lease_path(legacy) == old_lease);
+    CHECK(core::session::SessionStore::lock_path(bundle) == core::utils::lock_path_for(legacy));
+
+    // An older build holding the session open keeps this one out.
+    auto held = core::utils::InterprocessFileLock::try_acquire(old_lease);
+    REQUIRE(held);
+    CHECK_FALSE(core::session::ActiveSessionLease::acquire(store, data));
+    held.reset();
+    CHECK(core::session::ActiveSessionLease::acquire(store, data));
 }

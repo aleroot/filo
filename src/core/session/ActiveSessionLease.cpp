@@ -11,7 +11,7 @@ namespace core::session {
 
 std::filesystem::path active_session_lease_path(
     const std::filesystem::path& session_path) {
-    return std::filesystem::path(session_path.string() + ".active.lock");
+    return std::filesystem::path(SessionStore::legacy_path(session_path).string() + ".active.lock");
 }
 
 ActiveSessionLease::ActiveSessionLease(

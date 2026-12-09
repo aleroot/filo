@@ -1,9 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/persistence/AmendedFile.hpp"
+#include "core/utils/Gzip.hpp"
 #include "core/utils/InterprocessFile.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -173,4 +175,32 @@ TEST_CASE("An amended file refuses records once its log outgrows the snapshot", 
     CHECK(accepted > 0);
     CHECK(fs::file_size(AmendedFile::log_path(path)) <= 100);
     CHECK(read_back(path).records.size() == static_cast<std::size_t>(accepted));
+}
+
+TEST_CASE("Documents of an amended file are read decompressed, dated and deleted together", "[persistence]") {
+    TempDir dir;
+    const auto path = dir.path / "state.json";
+    CHECK_FALSE(AmendedFile::read_documents(path, 1 << 20, 1 << 20).value());
+    CHECK_FALSE(AmendedFile::last_written(path));
+
+    AmendedFile file(path);
+    REQUIRE(file.replace(core::utils::gzip::compress("snapshot")));
+    REQUIRE(file.amend("plain record"));
+    REQUIRE(file.amend(core::utils::gzip::compress("compressed record")));
+    const auto documents = AmendedFile::read_documents(path, 1 << 20, 1 << 20);
+    REQUIRE(documents);
+    REQUIRE(*documents);
+    CHECK((*documents)->snapshot == "snapshot");
+    CHECK((*documents)->records == std::vector<std::string>{"plain record", "compressed record"});
+    CHECK_FALSE(AmendedFile::read_documents(path, 1 << 20, 4));  // A document over the limit.
+
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(48);
+    fs::last_write_time(path, old);
+    fs::last_write_time(AmendedFile::log_path(path), old + std::chrono::hours(1));
+    CHECK((AmendedFile::last_written(path) == old + std::chrono::hours(1)));
+
+    AmendedFile::remove(path);
+    CHECK_FALSE(fs::exists(path));
+    CHECK_FALSE(fs::exists(AmendedFile::log_path(path)));
+    AmendedFile::remove(path);  // Nothing left: fine.
 }

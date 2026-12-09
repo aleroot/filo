@@ -1,7 +1,7 @@
 #include "RecoveryStore.hpp"
 
+#include "../persistence/AmendedFile.hpp"
 #include "../utils/Crypto.hpp"
-#include "../utils/Gzip.hpp"
 #include "../utils/InterprocessFile.hpp"
 #include "../utils/PathUtils.hpp"
 #include "../utils/Uuid.hpp"
@@ -10,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <format>
+#include <limits>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -21,8 +22,24 @@ using core::utils::path::normalized;
 namespace {
 
 constexpr std::string_view kObjects = "objects";
-constexpr std::string_view kManifest = "manifest.json";
+constexpr std::string_view kManifest = "manifest.filo";
+/// Where older builds kept it, amended by `manifest.json.log`.
+constexpr std::string_view kLegacyManifest = "manifest.json";
 constexpr manifest_json::Limits kLimits{.files = RecoveryStore::kMaxFiles};
+/// Paths and hashes repeat: compressed, a manifest is about a fifth the size.
+constexpr core::persistence::BundleFile::Format kManifestFormat{
+    .kind = "revert-checkpoint",
+    .note = "A Filo revert checkpoint: the manifest of one turn, then its changes, compressed. /revert reads it.",
+};
+constexpr std::size_t kMaxManifestBytes = 8 * RecoveryStore::kMaxFileBytes;
+
+/// The manifest an older build wrote in @p directory and the changes
+/// amending it, each plain JSON or gzip, decompressed.
+std::expected<std::optional<core::persistence::AmendedFile::Contents>, std::string> read_legacy(
+    const fs::path& directory) {
+    return core::persistence::AmendedFile::read_documents(
+        directory / kLegacyManifest, RecoveryStore::kMaxFileBytes, kMaxManifestBytes);
+}
 
 /// The object stores of the other sessions under the recovery root that
 /// holds @p session, whose objects this session's may link.
@@ -43,7 +60,7 @@ std::vector<fs::path> peer_stores(const fs::path& session) {
 RecoveryStore::RecoveryStore(fs::path directory)
     : directory_(normalized(directory)),
       objects_(directory_.parent_path() / kObjects, [session = directory_.parent_path()] { return peer_stores(session); }),
-      manifest_file_(directory_ / kManifest),
+      manifest_file_(directory_ / kManifest, kManifestFormat),
       private_roots_{directory_, objects_.directory()} {
     const auto root = directory_.parent_path().parent_path();
     if (root == root_in(root.parent_path())) {
@@ -109,6 +126,57 @@ std::expected<RecoverySnapshot, std::string> RecoveryStore::read(const fs::path&
     return snapshot;
 }
 
+bool RecoveryStore::has_manifest(const fs::path& directory) {
+    std::error_code ec;
+    return fs::is_regular_file(directory / kManifest, ec) || has_legacy_manifest(directory);
+}
+
+bool RecoveryStore::has_legacy_manifest(const fs::path& directory) {
+    std::error_code ec;
+    return fs::is_regular_file(directory / kLegacyManifest, ec);
+}
+
+std::vector<fs::path> RecoveryStore::manifest_files(const fs::path& directory) {
+    return {directory / kManifest, directory / kLegacyManifest,
+            core::persistence::AmendedFile::log_path(directory / kLegacyManifest)};
+}
+
+std::expected<bool, std::string> RecoveryStore::migrate(const fs::path& directory) {
+    const auto legacy = directory / kLegacyManifest;
+    std::error_code ec;
+    if (fs::is_regular_file(directory / kManifest, ec)) {
+        // Written after it: what is left is stale.
+        core::persistence::AmendedFile::remove(legacy);
+        return false;
+    }
+    auto documents = read_legacy(directory);
+    if (!documents) return std::unexpected(documents.error());
+    const auto modified = core::persistence::AmendedFile::last_written(legacy);
+    if (!*documents || !modified) return false;
+
+    // The same documents in the same order: every change still applies to
+    // the manifest it was recorded against, whatever their size.
+    const auto bundle = directory / kManifest;
+    core::persistence::BundleFile file(bundle, kManifestFormat, std::numeric_limits<std::uint64_t>::max());
+    if (auto written = file.replace((*documents)->snapshot); !written)
+        return std::unexpected(written.error());
+    for (const auto& change : (*documents)->records) {
+        if (!file.amend(change)) {
+            fs::remove(bundle, ec);
+            return std::unexpected("Cannot write " + bundle.string());
+        }
+    }
+    fs::last_write_time(bundle, *modified, ec);  // Retention dates the turn by it.
+    const auto read_back = core::persistence::BundleFile::read(bundle, kManifestFormat.kind, kMaxManifestBytes);
+    if (ec || !read_back || !*read_back || (*read_back)->snapshot != (*documents)->snapshot
+        || (*read_back)->records != (*documents)->records) {
+        fs::remove(bundle, ec);
+        return std::unexpected("The bundle written for " + legacy.string() + " does not read back as it.");
+    }
+    core::persistence::AmendedFile::remove(legacy);
+    return true;
+}
+
 std::expected<RecoverySnapshot, std::string> RecoveryStore::identify(const fs::path& path) {
     return ObjectStore::identify(path, kMaxFileBytes);
 }
@@ -143,53 +211,49 @@ void RecoveryStore::mark_ambiguous() const {
 }
 
 void RecoveryStore::save(const RecoveryManifest& manifest, Sync sync) const {
-    using Durability = core::persistence::AmendedFile::Durability;
+    using Durability = core::persistence::BundleFile::Durability;
     if (fs::create_directories(directory_)) fs::permissions(directory_, fs::perms::owner_all);
     // A manifest names every file a workspace inventory found, so rewriting it
     // for each tool call wrote megabytes a call: only the change is recorded.
     if (committed_ && committed_->workspace == manifest.workspace) {
         auto change = manifest_json::encode_change(*committed_, manifest);
         if (!change && (sync == Sync::Later || manifest_file_.sync())) return;
-        // Keep the existing inventory placement: compression here could
-        // squeeze a large inventory into the log budget of a tiny base.
+        // A first inventory belongs in the manifest itself: compressed, it
+        // could fit the record budget of a tiny one and be replayed on
+        // every load instead.
         const bool new_inventory = committed_->roots.empty() && !manifest.roots.empty();
-        if (!new_inventory && change && change->size() >= 4096) {
-            auto compressed = core::utils::gzip::compress(*change, {.level = 1});
-            if (compressed.size() < change->size()) *change = std::move(compressed);
-        }
-        if (change && manifest_file_.amend(*change, sync == Sync::Now ? Durability::Immediate : Durability::Deferred)) {
+        if (change && !new_inventory &&
+            manifest_file_.amend(*change, sync == Sync::Now ? Durability::Immediate : Durability::Deferred)) {
             committed_ = manifest;
             return;
         }
     }
     committed_.reset();
-    // Paths and hashes repeat: compressed, a manifest is about a fifth the size.
-    const auto written = manifest_file_.replace(core::utils::gzip::compress(manifest_json::encode(manifest), {.level = 1}));
+    const auto written = manifest_file_.replace(manifest_json::encode(manifest));
     if (!written) throw std::runtime_error("Cannot persist recovery manifest: " + written.error());
+    // The bundle supersedes what an older build wrote.
+    core::persistence::AmendedFile::remove(directory_ / kLegacyManifest);
     committed_ = manifest;
 }
 
 std::expected<RecoveryManifest, std::string> RecoveryStore::load(const fs::path& workspace) const {
-    auto contents = core::persistence::AmendedFile::read(directory_ / kManifest, kMaxFileBytes);
-    if (!contents || !*contents || (*contents)->snapshot.empty())
-        return std::unexpected("Recovery manifest is missing or unreadable.");
-    auto& snapshot = (*contents)->snapshot;
-    if (core::utils::gzip::is_compressed(snapshot)) {
-        // Manifests written before compression are plain JSON.
-        auto json = core::utils::gzip::decompress(snapshot, 8 * kMaxFileBytes);
-        if (!json) return std::unexpected("Invalid recovery manifest.");
-        snapshot = std::move(*json);
+    std::string snapshot;
+    std::vector<std::string> changes;
+    auto bundle = core::persistence::BundleFile::read(directory_ / kManifest, kManifestFormat.kind, kMaxManifestBytes);
+    if (bundle && *bundle) {
+        snapshot = std::move((*bundle)->snapshot);
+        changes = std::move((*bundle)->records);
+    } else if (bundle) {  // None yet: an older build may have written one.
+        if (auto legacy = read_legacy(directory_); legacy && *legacy) {
+            snapshot = std::move((*legacy)->snapshot);
+            changes = std::move((*legacy)->records);
+        }
     }
+    if (snapshot.empty()) return std::unexpected("Recovery manifest is missing or unreadable.");
     auto result = manifest_json::decode(snapshot, workspace, kLimits);
     if (!result) return result;
-    for (const auto& change : (*contents)->records) {
-        std::optional<std::string> json;
-        if (core::utils::gzip::is_compressed(change)) {
-            auto decompressed = core::utils::gzip::decompress(change, 8 * kMaxFileBytes);
-            if (!decompressed) return std::unexpected("Invalid compressed recovery manifest change.");
-            json = std::move(*decompressed);
-        }
-        if (auto applied = manifest_json::apply_change(json ? *json : change, *result, kLimits); !applied)
+    for (const auto& change : changes) {
+        if (auto applied = manifest_json::apply_change(change, *result, kLimits); !applied)
             return std::unexpected(applied.error());
     }
     std::error_code marker_error;

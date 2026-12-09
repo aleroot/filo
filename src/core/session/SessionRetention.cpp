@@ -5,7 +5,6 @@
 #include "SessionStore.hpp"
 #include "ThreadCatalog.hpp"
 #include "../changes/RecoveryStore.hpp"
-#include "../persistence/AmendedFile.hpp"
 #include "../utils/InterprocessFile.hpp"
 
 #include <algorithm>
@@ -85,8 +84,8 @@ std::optional<Clock::time_point> modified(const fs::path& path) {
 }
 
 /// Whether none of @p uses was written since @p cutoff. A directory counts as
-/// written when it, one of its entries or an entry's manifest or manifest log
-/// is (a running turn keeps amending them). False when anything present
+/// written when it, one of its entries or an entry's manifest is (a running
+/// turn keeps amending it). False when anything present
 /// cannot be dated, so what cannot be aged is kept.
 bool idle_since(const std::vector<fs::path>& uses, Clock::time_point cutoff) {
     std::vector<fs::path> dated;
@@ -97,8 +96,7 @@ bool idle_since(const std::vector<fs::path>& uses, Clock::time_point cutoff) {
         if (!entries) return false;
         for (const auto& entry : *entries) {
             dated.push_back(entry);
-            dated.push_back(entry / "manifest.json");
-            dated.push_back(core::persistence::AmendedFile::log_path(entry / "manifest.json"));
+            std::ranges::move(core::changes::RecoveryStore::manifest_files(entry), std::back_inserter(dated));
         }
     }
     bool any = false;
@@ -120,11 +118,11 @@ bool remove_tree(const fs::path& path, std::string* error) {
 
 // ── Lock files ───────────────────────────────────────────────────────────────
 
-using LockPathFor = fs::path (*)(const fs::path&);
+constexpr std::string_view kLockSuffix = ".lock";
+constexpr std::string_view kLeaseSuffix = ".active.lock";
 
-/// The file @p lock is the @p lock_for lock of; @p lock_for appends a suffix.
-std::optional<fs::path> guarded_by(const fs::path& lock, LockPathFor lock_for) {
-    const auto suffix = lock_for(fs::path{}).native();
+/// The file @p lock is named for: its name without @p suffix.
+std::optional<fs::path> guarded_by(const fs::path& lock, std::string_view suffix) {
     const auto& name = lock.native();
     if (name.size() <= suffix.size() || !name.ends_with(suffix)) return std::nullopt;
     return fs::path(name.substr(0, name.size() - suffix.size()));
@@ -136,14 +134,15 @@ std::optional<std::string> session_id_of(const fs::path& file) {
     return std::nullopt;
 }
 
-/// Removes @p lock, guarding @p file, once @p file is gone and no process
+/// Removes @p lock once every file in @p guarded is gone and no process
 /// holds the lock.
-bool remove_stale_lock(const fs::path& lock, const fs::path& file, Clock::time_point now) {
-    if (present(file)) return false;
+bool remove_stale_lock(const fs::path& lock, const std::vector<fs::path>& guarded, Clock::time_point now) {
+    const auto any_present = [&] { return std::ranges::any_of(guarded, present); };
+    if (any_present()) return false;
     const auto created = modified(lock);
     if (!created || *created > now - kLockGrace) return false;
     const auto held = InterprocessFileLock::try_acquire(lock);
-    if (!held || present(file)) return false;
+    if (!held || any_present()) return false;
     std::error_code ec;
     return fs::remove(lock, ec);
 }
@@ -155,25 +154,32 @@ class Catalogue {
 public:
     struct Lock {
         fs::path path;
-        fs::path guards;  ///< The session file it is the lock or lease of.
+        /// The session it is the lock or lease of, in both formats: the
+        /// names older builds use are the ones kept.
+        std::vector<fs::path> guards;
     };
 
     static Catalogue scan(const fs::path& directory) {
         Catalogue catalogue;
+        const auto guards = [](const fs::path& file) {
+            return std::vector<fs::path>{SessionStore::legacy_path(file), SessionStore::bundle_path(file)};
+        };
         for (const auto& path : listing(directory)) {
             // A lease is a lock file too, so it is told apart first.
-            if (const auto file = guarded_by(path, active_session_lease_path)) {
+            if (const auto file = guarded_by(path, kLeaseSuffix)) {
                 if (const auto id = session_id_of(*file)) {
                     catalogue.leases_[*id].insert(path);
-                    catalogue.locks_.push_back({path, *file});
+                    catalogue.locks_.push_back({path, guards(*file)});
                 }
-            } else if (const auto locked = guarded_by(path, core::utils::lock_path_for)) {
-                if (session_id_of(*locked)) catalogue.locks_.push_back({path, *locked});
+            } else if (const auto locked = guarded_by(path, kLockSuffix)) {
+                if (session_id_of(*locked)) catalogue.locks_.push_back({path, guards(*locked)});
             } else if (const auto id = session_id_of(path)) {
                 std::error_code ec;
                 if (!fs::is_regular_file(path, ec)) continue;
                 catalogue.leases_[*id].insert(active_session_lease_path(path));
-                catalogue.sessions_.emplace(*id, path);
+                // Saved in both formats: the one written last is the session.
+                if (SessionStore::current_file(path) == path) catalogue.sessions_.insert_or_assign(*id, path);
+                else catalogue.sessions_.emplace(*id, path);
             }
         }
         return catalogue;
@@ -266,7 +272,7 @@ public:
 
     RetentionReport run() && {
         for (const auto step : {&Sweep::sessions, &Sweep::revert_history, &Sweep::leftovers,
-                                &Sweep::stale_locks, &Sweep::compress_saved}) {
+                                &Sweep::stale_locks, &Sweep::migrate_saved}) {
             if (stop_.stop_requested()) break;
             (this->*step)();
         }
@@ -340,18 +346,18 @@ private:
             if (remove_stale_lock(lock.path, lock.guards, now_)) ++report_.leftovers;
         });
         each(listing(journals_), [&](const fs::path& lock) {
-            const auto journal = guarded_by(lock, core::utils::lock_path_for);
+            const auto journal = guarded_by(lock, kLockSuffix);
             const auto id = journal ? ExecutionJournal::session_of(*journal) : std::nullopt;
             if (!id || !is_journal_of(*id, *journal)) return;
-            if (remove_stale_lock(lock, *journal, now_)) ++report_.leftovers;
+            if (remove_stale_lock(lock, {*journal}, now_)) ++report_.leftovers;
         });
     }
 
-    /// Conversations saved as plain JSON, before sessions were compressed.
-    void compress_saved() {
+    /// Conversations, and their revert checkpoints, saved by older builds.
+    void migrate_saved() {
         each(store_.list(), [&](const SessionInfo& info) {
             std::string error;
-            if (store_.compress_saved(info.path, &error)) ++report_.compressed;
+            if (store_.migrate_saved(info.path, &error)) ++report_.migrated;
             else if (!error.empty()) fail(info.session_id, error);
         });
     }

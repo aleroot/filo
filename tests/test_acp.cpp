@@ -907,7 +907,7 @@ TEST_CASE("ACP resumed session keeps writing the same session file", "[acp]") {
     std::size_t files = 0;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
         const auto name = entry.path().filename().string();
-        if (name.find("acpkeep1") != std::string::npos && name.ends_with(".json")) ++files;
+        if (name.find("acpkeep1") != std::string::npos && name.ends_with(".filo")) ++files;
     }
     CHECK(files == 1);
     std::filesystem::remove_all(dir);

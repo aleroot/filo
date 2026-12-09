@@ -2051,9 +2051,9 @@ RunResult run(RunOptions opts) {
                     "and {} leftover file(s).",
                     report.sessions, report.checkpoints, report.leftovers);
             }
-            if (report.compressed) {
-                core::logging::info("Compressed {} conversation(s) saved before compression.",
-                                    report.compressed);
+            if (report.migrated) {
+                core::logging::info("Rewrote {} conversation(s) saved by an older Filo as bundles.",
+                                    report.migrated);
             }
             for (const auto& error : report.errors) {
                 core::logging::debug("Storage retention kept {}", error);

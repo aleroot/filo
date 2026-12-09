@@ -15,6 +15,9 @@ namespace core::session {
 struct SessionData;
 class SessionStore;
 
+/// The lease of the session saved at @p session_path, in either format. It
+/// keeps the name older builds give it, `<stem>.json.active.lock`, so a
+/// session is open in one process whichever build it runs.
 [[nodiscard]] std::filesystem::path active_session_lease_path(
     const std::filesystem::path& session_path);
 

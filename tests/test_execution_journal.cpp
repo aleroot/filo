@@ -391,7 +391,7 @@ TEST_CASE("Deleting a saved session leaves none of its files behind", "[journal]
     REQUIRE(results.store("other123", "call-1", "output"));
     const auto results_dir = core::session::SessionStore::tool_results_dir(sessions);
     REQUIRE(std::filesystem::exists(results_dir / data.session_id));
-    REQUIRE(std::filesystem::exists(core::utils::lock_path_for(session_file)));
+    REQUIRE(std::filesystem::exists(core::session::SessionStore::lock_path(session_file)));
     REQUIRE(std::filesystem::exists(core::session::active_session_lease_path(session_file)));
     REQUIRE(std::filesystem::exists(core::utils::lock_path_for(journal.path_for(data.session_id))));
 
@@ -399,7 +399,7 @@ TEST_CASE("Deleting a saved session leaves none of its files behind", "[journal]
     CHECK_FALSE(std::filesystem::exists(session_file));
     CHECK_FALSE(std::filesystem::exists(results_dir / data.session_id));
     CHECK(std::filesystem::exists(results_dir / "other123"));  // Another session's stay.
-    CHECK_FALSE(std::filesystem::exists(core::utils::lock_path_for(session_file)));
+    CHECK_FALSE(std::filesystem::exists(core::session::SessionStore::lock_path(session_file)));
     CHECK_FALSE(std::filesystem::exists(core::session::active_session_lease_path(session_file)));
     CHECK_FALSE(std::filesystem::exists(journal.path_for(data.session_id)));
     CHECK_FALSE(std::filesystem::exists(core::utils::lock_path_for(journal.path_for(data.session_id))));

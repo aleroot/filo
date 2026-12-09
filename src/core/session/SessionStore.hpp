@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../persistence/AmendedFile.hpp"
+#include "../persistence/BundleFile.hpp"
 
 #include "SessionData.hpp"
 #include <chrono>
@@ -30,21 +30,30 @@ struct SessionInfo {
 };
 
 // ---------------------------------------------------------------------------
-// SessionStore — persists sessions as gzip-compressed JSON under sessions_dir.
+// SessionStore — persists sessions as Filo bundles under sessions_dir.
 //
-// File naming: session-YYYYMMDD-HHMMSS-<8hex-id>.json
-//   (lexicographic sort equals chronological sort). The name stays `.json`
-//   so a session keeps one path, lease and lock whether it was saved before
-//   compression (plain JSON, still read) or after; `gunzip -c < file` shows it.
+// File naming: session-YYYYMMDD-HHMMSS-<8hex-id>.filo
+//   (lexicographic sort equals chronological sort). A bundle
+//   (core::persistence::BundleFile) holds the session and the records that
+//   amend it in one file, compressed; it is not JSON, so it is never mistaken
+//   for the conversation: `filo --dump-session <id|file>` prints that.
+//
+// Older builds saved `<stem>.json` (plain JSON, later gzip) amended by
+//   `<stem>.json.log`. Those are still read; a save, or the retention pass
+//   once the session is idle, rewrites them as a bundle and deletes them.
+//   Should both exist (an older build saved again after the bundle was
+//   written), the one written last is the session. Locks keep the names older
+//   builds use, `<stem>.json.lock` and `<stem>.json.active.lock`, so builds of
+//   either format exclude each other.
 //
 // Incremental saves: a conversation grows by a turn at a time, so rewriting
 //   the whole file at every save wrote the conversation over and over —
 //   quadratic in its length. After its first save in a process, a store
-//   records only what changed (core::persistence::AmendedFile): the session
-//   without the messages it keeps unchanged, compressed.
+//   appends only what changed: the session without the messages it keeps
+//   unchanged.
 //
 // Concurrency safety:
-//   save()       — cross-process lock; a durable record, or a whole snapshot
+//   save()       — cross-process lock; a durable record, or a whole bundle
 //                  through a unique fsynced temp file + atomic rename.
 //   list/load    — read-only; safe for concurrent reads.
 //   remove()     — serialized with save and rejects actively leased sessions.
@@ -93,10 +102,18 @@ public:
     // when not found).
     bool remove(std::string_view session_id, std::string* error = nullptr) const;
 
-    /// Rewrites a session file saved before sessions were compressed in the
-    /// compressed form, keeping its contents and modification time. False
-    /// when there was nothing to do or it failed (then @p error says why).
-    bool compress_saved(const std::filesystem::path& path, std::string* error = nullptr) const;
+    /// Rewrites a session an older build saved (`<stem>.json` and its log)
+    /// as a bundle, with the revert checkpoints it owns, keeping its contents
+    /// and modification time, then deletes the old files. Skips a session a
+    /// Filo process holds open. False when there was nothing to do or it
+    /// failed (then @p error says why).
+    bool migrate_saved(const std::filesystem::path& path, std::string* error = nullptr) const;
+
+    /// Reads the session saved at @p path, in either format, wherever it is.
+    [[nodiscard]] std::optional<SessionData> read_by_path(const std::filesystem::path& path) const;
+
+    /// The whole session as one JSON document, as `filo --dump-session` prints it.
+    [[nodiscard]] static std::string to_json(const SessionData& data);
 
     // Compute the canonical file path for the given session data.
     [[nodiscard]] std::filesystem::path compute_path(const SessionData& data) const;
@@ -171,10 +188,23 @@ public:
     [[nodiscard]] static std::filesystem::path search_index_path(
         const std::filesystem::path& sessions_dir, std::string_view session_id);
 
-    /// The session ID a saved session's file name carries (`…-<id>.json`),
-    /// or nullopt when @p file_name does not name a saved session.
+    /// The session ID a saved session's file name carries (`…-<id>.filo`,
+    /// or `…-<id>.json` as older builds saved it), or nullopt when
+    /// @p file_name does not name a saved session.
     [[nodiscard]] static std::optional<std::string_view> session_id_from_filename(
         std::string_view file_name);
+
+    /// The bundle of the session saved at @p path, in either format.
+    [[nodiscard]] static std::filesystem::path bundle_path(const std::filesystem::path& path);
+    /// Where an older build saved the session at @p path: `<stem>.json`.
+    [[nodiscard]] static std::filesystem::path legacy_path(const std::filesystem::path& path);
+    /// The save lock of the session at @p path, named as older builds name it.
+    [[nodiscard]] static std::filesystem::path lock_path(const std::filesystem::path& path);
+    /// The file holding the session at @p path now: its bundle, or its
+    /// older-format file when that was written later; nullopt when neither
+    /// exists.
+    [[nodiscard]] static std::optional<std::filesystem::path> current_file(
+        const std::filesystem::path& path);
 
     [[nodiscard]] const std::filesystem::path& sessions_dir() const noexcept {
         return sessions_dir_;
@@ -185,19 +215,16 @@ private:
     // user message, legacy trailing stats) without decoding the conversation.
     [[nodiscard]] std::optional<SessionInfo> read_session_header(
         const std::filesystem::path& path) const;
-    // The catalogue row of a file amended by a log, from a scan of its
-    // snapshot and a replay of its (small) records; nullopt when that cannot
-    // tell, and the caller decodes the whole session instead.
-    [[nodiscard]] std::optional<SessionInfo> read_amended_header(
-        const std::filesystem::path& path) const;
+    /// @p position, when given, receives where a read of a bundle left it;
+    /// it stays empty for a file in the older format, which is never extended.
     [[nodiscard]] std::optional<SessionData> load_by_path(
         const std::filesystem::path& path,
-        core::persistence::AmendedFile::Position* position = nullptr) const;
-    /// Remembers that the file at @p path holds @p data as `read` left it at
+        std::optional<core::persistence::BundleFile::Position>* position = nullptr) const;
+    /// Remembers that the bundle at @p path holds @p data as `read` left it at
     /// @p position, so the first save of a session opened through this store
     /// appends to it without reading the whole file again.
     void remember(const std::filesystem::path& path, const SessionData& data,
-                  core::persistence::AmendedFile::Position position) const;
+                  std::optional<core::persistence::BundleFile::Position> position) const;
     /// load_by_path, then remember() what it read.
     [[nodiscard]] std::optional<SessionData> load_and_remember(
         const std::filesystem::path& path) const;
@@ -206,7 +233,6 @@ private:
     [[nodiscard]] std::optional<SessionData> find_by_name(std::string_view name,
                                                           bool remember_for_save) const;
 
-    [[nodiscard]] static std::string    to_json(const SessionData& data);
     /// @p keep, when given, receives how many saved messages a log record
     /// keeps; it is left alone when the document has none.
     [[nodiscard]] static std::optional<SessionData> from_json(std::string_view json, std::size_t* keep = nullptr);

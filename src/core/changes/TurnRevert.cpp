@@ -370,7 +370,7 @@ RevertResult revert_turn(const TurnChanges& changes, const fs::path& workspace_r
     }
     std::vector<fs::path> roots;
     std::optional<RecoveryManifest> manifest;
-    if (!changes.recovery_path.empty() && fs::exists(fs::path(changes.recovery_path) / "manifest.json")) {
+    if (!changes.recovery_path.empty() && RecoveryStore::has_manifest(changes.recovery_path)) {
         auto loaded = RecoveryStore(changes.recovery_path).load(workspace_root);
         if (!loaded) {
             result.refused.push_back({.path = changes.recovery_path, .reason = loaded.error()});

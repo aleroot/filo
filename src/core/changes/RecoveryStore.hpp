@@ -2,7 +2,7 @@
 
 #include "ObjectStore.hpp"
 #include "RecoveryManifest.hpp"
-#include "../persistence/AmendedFile.hpp"
+#include "../persistence/BundleFile.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -45,6 +45,18 @@ public:
     [[nodiscard]] bool is_internal(const std::filesystem::path& path) const;
     [[nodiscard]] const std::filesystem::path& directory() const noexcept { return directory_; }
     [[nodiscard]] static std::expected<RecoverySnapshot, std::string> read(const std::filesystem::path& path);
+    /// Whether the turn at @p directory has a manifest, in either format.
+    [[nodiscard]] static bool has_manifest(const std::filesystem::path& directory);
+    /// Whether the turn at @p directory has a manifest an older build wrote:
+    /// `manifest.json`, amended by `manifest.json.log`.
+    [[nodiscard]] static bool has_legacy_manifest(const std::filesystem::path& directory);
+    /// Every file a manifest of the turn at @p directory may be kept in, for
+    /// dating the turn.
+    [[nodiscard]] static std::vector<std::filesystem::path> manifest_files(const std::filesystem::path& directory);
+    /// Rewrites the manifest an older build wrote for the turn at @p directory
+    /// as a bundle with the same documents and modification time, then deletes
+    /// it. The caller holds the session's lease. True when it rewrote one.
+    [[nodiscard]] static std::expected<bool, std::string> migrate(const std::filesystem::path& directory);
     /// When a save must be on disk: before it returns (`Now`), or with the
     /// next save that is (`Later`). A save of a Recording manifest that only
     /// states what a tool did can wait: recovering a turn still recording
@@ -52,7 +64,7 @@ public:
     /// makes what came before it durable too.
     enum class Sync : bool { Later, Now };
     /// Commits `manifest`. The first save of a store writes it whole; later
-    /// ones record only what changed (see core::persistence::AmendedFile).
+    /// ones record only what changed (see core::persistence::BundleFile).
     void save(const RecoveryManifest& manifest, Sync sync = Sync::Now) const;
     // An independent marker avoids waiting on a turn's inventory/checkpoint
     // mutex when another writer invalidates ownership of its observations.
@@ -82,8 +94,8 @@ private:
     [[nodiscard]] ObjectStore readable_objects() const;
     std::filesystem::path directory_;
     ObjectStore objects_;  ///< Shared by every turn of the session.
-    /// manifest.json, amended by the changes of each later save.
-    mutable core::persistence::AmendedFile manifest_file_;
+    /// manifest.filo: the manifest, then the changes of each later save.
+    mutable core::persistence::BundleFile manifest_file_;
     /// The manifest as last committed; the base of the next change.
     mutable std::optional<RecoveryManifest> committed_;
     std::vector<std::filesystem::path> private_roots_;

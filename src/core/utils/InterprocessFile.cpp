@@ -70,35 +70,46 @@ std::optional<InterprocessFileLock> InterprocessFileLock::acquire_impl(
     }
 
     const std::string native = lock_path.string();
-    const int fd = ::open(native.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        if (error) {
-            *error = std::format("cannot open lock file '{}': {}",
-                                 native, std::strerror(errno));
-        }
-        return std::nullopt;
-    }
-
-    const int operation = LOCK_EX | (wait ? 0 : LOCK_NB);
-    int result;
-    do {
-        result = ::flock(fd, operation);
-    } while (result != 0 && errno == EINTR && wait);
-
-    if (result != 0) {
-        const int saved_errno = errno;
-        (void)::close(fd);
-        if (!wait && (saved_errno == EWOULDBLOCK || saved_errno == EAGAIN)) {
+    // A lock file may be unlinked while it is held, by whoever sweeps lock
+    // files of deleted data; a process that opened it before then would lock
+    // a file nobody else can reach, beside one a later process creates. So a
+    // lock counts only while its path still names the locked file.
+    for (;;) {
+        const int fd = ::open(native.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (error) {
+                *error = std::format("cannot open lock file '{}': {}",
+                                     native, std::strerror(errno));
+            }
             return std::nullopt;
         }
-        if (error) {
-            *error = std::format("cannot lock '{}': {}",
-                                 native, std::strerror(saved_errno));
-        }
-        return std::nullopt;
-    }
 
-    return InterprocessFileLock(fd, std::move(process_mutex), std::move(process_lock));
+        const int operation = LOCK_EX | (wait ? 0 : LOCK_NB);
+        int result;
+        do {
+            result = ::flock(fd, operation);
+        } while (result != 0 && errno == EINTR && wait);
+
+        if (result != 0) {
+            const int saved_errno = errno;
+            (void)::close(fd);
+            if (!wait && (saved_errno == EWOULDBLOCK || saved_errno == EAGAIN)) {
+                return std::nullopt;
+            }
+            if (error) {
+                *error = std::format("cannot lock '{}': {}",
+                                     native, std::strerror(saved_errno));
+            }
+            return std::nullopt;
+        }
+
+        struct stat held {}, named {};
+        if (::fstat(fd, &held) == 0 && ::stat(native.c_str(), &named) == 0 &&
+            held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
+            return InterprocessFileLock(fd, std::move(process_mutex), std::move(process_lock));
+        }
+        (void)::close(fd);  // Unlinked or replaced meanwhile: lock what is there now.
+    }
 }
 
 namespace {

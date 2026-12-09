@@ -10,6 +10,7 @@
 #include "core/utils/InterprocessFile.hpp"
 #include "core/utils/JsonUtils.hpp"
 #include "core/persistence/AmendedFile.hpp"
+#include "core/persistence/BundleFile.hpp"
 #include "core/utils/Crypto.hpp"
 #include "core/utils/FileStamp.hpp"
 #include <simdjson.h>
@@ -54,21 +55,49 @@ namespace {
     return content;
 }
 
-/// Sessions are saved as gzip streams: conversations shrink about threefold.
-/// Level 1 keeps a multi-megabyte save within tens of milliseconds.
-constexpr core::utils::gzip::CompressOptions kSessionCompression{.level = 1};
+/// Sessions are bundles of gzip-compressed documents: conversations shrink
+/// about threefold, and level 1 keeps a multi-megabyte save within tens of
+/// milliseconds.
+constexpr core::persistence::BundleFile::Format kSessionFormat{
+    .kind = "session",
+    .note = "A Filo conversation: a snapshot and the records amending it, compressed. "
+            "Print it as JSON with: filo --dump-session <this file>",
+};
 /// Far above any conversation, below what a corrupt stream may claim.
 constexpr std::size_t kMaxSessionBytes = std::size_t{1} << 30;
+constexpr std::string_view kLegacyExtension = ".json";
 
-/// The JSON a session file holds, whether it was saved compressed or, before
-/// compression, as plain JSON (which never starts with the gzip magic).
-[[nodiscard]] std::optional<std::string> read_session_file(const std::filesystem::path& path) {
-    auto content = read_whole_file(path);
-    if (!content || !core::utils::gzip::is_compressed(*content)) return content;
-    auto json = core::utils::gzip::decompress(*content, kMaxSessionBytes);
-    if (!json) return std::nullopt;
-    return std::move(*json);
+/// A saved session's documents: the snapshot, then the records amending it,
+/// decoded, in either format.
+struct StoredSession {
+    std::string snapshot;
+    std::vector<std::string> records;
+    /// Where the read of a bundle left it; empty for the older format.
+    std::optional<core::persistence::BundleFile::Position> position;
+};
+
+[[nodiscard]] std::optional<StoredSession> read_stored(const std::filesystem::path& path) {
+    if (path.extension() == core::persistence::BundleFile::kExtension) {
+        auto contents = core::persistence::BundleFile::read(path, kSessionFormat.kind, kMaxSessionBytes);
+        if (!contents || !*contents) return std::nullopt;
+        return StoredSession{.snapshot = std::move((*contents)->snapshot),
+                             .records = std::move((*contents)->records),
+                             .position = std::move((*contents)->position)};
+    }
+    // As older builds saved it: plain JSON or gzip, amended by a log.
+    auto contents = core::persistence::AmendedFile::read_documents(path, kMaxSessionBytes, kMaxSessionBytes);
+    if (!contents || !*contents) return std::nullopt;
+    return StoredSession{.snapshot = std::move((*contents)->snapshot),
+                         .records = std::move((*contents)->records)};
 }
+
+[[nodiscard]] std::optional<std::filesystem::file_time_type> written_at(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto time = std::filesystem::last_write_time(path, ec);
+    if (ec) return std::nullopt;
+    return time;
+}
+
 
 [[nodiscard]] bool more_recent(const SessionInfo& lhs, const SessionInfo& rhs) {
     const auto& lhs_time = lhs.last_active_at.empty() ? lhs.created_at : lhs.last_active_at;
@@ -114,20 +143,20 @@ struct SessionStore::Log {
     /// One message as saved: equal digests mean equal JSON.
     using Digest = std::array<std::uint8_t, 32>;
     struct Saved {
-        core::persistence::AmendedFile file;
+        core::persistence::BundleFile file;
         std::vector<Digest> messages;
     };
     std::mutex mutex;
     std::unordered_map<std::string, Saved> files;
 
-    /// The file at @p path holding @p messages, as `read` left it at
+    /// The bundle at @p path holding @p messages, as `read` left it at
     /// @p position; nullopt when it cannot be amended from there.
     [[nodiscard]] static std::optional<Saved> baseline(
         const std::filesystem::path& path, const std::vector<core::llm::Message>& messages,
-        core::persistence::AmendedFile::Position position) {
-        if (!position.log_bytes) return std::nullopt;
-        Saved saved{.file = core::persistence::AmendedFile(path, kMinSessionLogBytes)};
-        saved.file.adopt(std::move(position));
+        std::optional<core::persistence::BundleFile::Position> position) {
+        if (!position || !position->end) return std::nullopt;
+        Saved saved{.file = core::persistence::BundleFile(path, kSessionFormat, kMinSessionLogBytes)};
+        saved.file.adopt(std::move(*position));
         saved.messages.reserve(messages.size());
         for (const auto& message : messages)
             saved.messages.push_back(core::utils::crypto::sha256(message_json(message)));
@@ -178,8 +207,9 @@ std::filesystem::path SessionStore::default_sessions_dir() {
 }
 
 std::optional<std::string_view> SessionStore::session_id_from_filename(std::string_view name) {
-    if (!name.ends_with(".json")) return std::nullopt;
-    const auto dot_pos  = name.size() - 5;
+    const auto extension = core::persistence::BundleFile::kExtension;
+    if (!name.ends_with(extension) && !name.ends_with(kLegacyExtension)) return std::nullopt;
+    const auto dot_pos  = name.rfind('.');
     const auto dash_pos = name.rfind('-', dot_pos);
     if (dash_pos == std::string_view::npos || dash_pos + 1 >= dot_pos) return std::nullopt;
     return name.substr(dash_pos + 1, dot_pos - dash_pos - 1);
@@ -287,8 +317,32 @@ std::filesystem::path SessionStore::compute_path(const SessionData& data) const 
     } else {
         date_part = "00000000-000000";
     }
-    const std::string filename = std::format("session-{}-{}.json", date_part, data.session_id);
+    const std::string filename = std::format("session-{}-{}{}", date_part, data.session_id,
+                                             core::persistence::BundleFile::kExtension);
     return sessions_dir_ / filename;
+}
+
+std::filesystem::path SessionStore::bundle_path(const std::filesystem::path& path) {
+    return std::filesystem::path(path).replace_extension(core::persistence::BundleFile::kExtension);
+}
+
+std::filesystem::path SessionStore::legacy_path(const std::filesystem::path& path) {
+    return std::filesystem::path(path).replace_extension(kLegacyExtension);
+}
+
+std::filesystem::path SessionStore::lock_path(const std::filesystem::path& path) {
+    return core::utils::lock_path_for(legacy_path(path));
+}
+
+std::optional<std::filesystem::path> SessionStore::current_file(const std::filesystem::path& path) {
+    auto bundle = bundle_path(path);
+    const auto bundle_time = written_at(bundle);
+    auto legacy = legacy_path(path);
+    const auto legacy_time = core::persistence::AmendedFile::last_written(legacy);
+    // A migration keeps the time it found, so a tie is the bundle's.
+    if (bundle_time && (!legacy_time || *bundle_time >= *legacy_time)) return bundle;
+    if (legacy_time) return legacy;
+    return std::nullopt;
 }
 
 bool SessionStore::ensure_dir(std::string* error) const {
@@ -922,7 +976,7 @@ bool SessionStore::append(const std::filesystem::path& path, const SessionData& 
     auto known = log_->files.find(path.string());
     if (known == log_->files.end()) {
         // Not opened through this store (see remember()): read it now.
-        core::persistence::AmendedFile::Position position;
+        std::optional<core::persistence::BundleFile::Position> position;
         const auto previous = load_by_path(path, &position);
         if (!previous) return false;
         auto baseline = Log::baseline(path, previous->messages, std::move(position));
@@ -934,14 +988,8 @@ bool SessionStore::append(const std::filesystem::path& path, const SessionData& 
     std::size_t keep = 0;
     while (keep < messages.size() && keep < saved.messages.size()
            && saved.messages[keep] == core::utils::crypto::sha256(messages[keep])) ++keep;
-    std::string record;
-    try {
-        record = core::utils::gzip::compress(
-            encode_session(data, std::format("\"keep\":{}", keep), keep, &messages), kSessionCompression);
-    } catch (const std::exception&) {
+    if (!saved.file.amend(encode_session(data, std::format("\"keep\":{}", keep), keep, &messages)))
         return false;
-    }
-    if (!saved.file.amend(record)) return false;
     saved.messages.resize(keep);
     for (std::size_t i = keep; i < messages.size(); ++i)
         saved.messages.push_back(core::utils::crypto::sha256(messages[i]));
@@ -953,8 +1001,7 @@ bool SessionStore::save(const SessionData& data, std::string* error) const {
 
     const auto target_path = compute_path(data);
     std::string lock_error;
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(target_path), &lock_error);
+    auto file_lock = core::utils::InterprocessFileLock::acquire(lock_path(target_path), &lock_error);
     if (!file_lock) {
         if (error) *error = lock_error;
         return false;
@@ -983,17 +1030,10 @@ bool SessionStore::save(const SessionData& data, std::string* error) const {
         messages.push_back(message_json(owned));
     }
     if (!append(target_path, data, messages)) {
-        std::string compressed;
-        try {
-            compressed = core::utils::gzip::compress(encode_session(data, {}, 0, &messages), kSessionCompression);
-        } catch (const std::exception& e) {
-            if (error) *error = e.what();
-            return false;
-        }
         std::lock_guard guard(log_->mutex);
         log_->files.erase(target_path.string());
-        core::persistence::AmendedFile file(target_path, kMinSessionLogBytes);
-        if (auto written = file.replace(compressed); !written) {
+        core::persistence::BundleFile file(target_path, kSessionFormat, kMinSessionLogBytes);
+        if (auto written = file.replace(encode_session(data, {}, 0, &messages)); !written) {
             if (error) *error = std::move(written.error());
             return false;
         }
@@ -1002,13 +1042,15 @@ bool SessionStore::save(const SessionData& data, std::string* error) const {
         for (const auto& json : messages) saved.messages.push_back(core::utils::crypto::sha256(json));
         log_->files.insert_or_assign(target_path.string(), std::move(saved));
     }
+    // What an older build saved is this session's past: the bundle has it.
+    core::persistence::AmendedFile::remove(legacy_path(target_path));
     std::error_code recovery_ec;
     const auto recovery_root = std::filesystem::weakly_canonical(core::changes::RecoveryStore::session_root_in(sessions_dir_, data.session_id), recovery_ec);
     for (const auto& message : data.messages) {
         const std::filesystem::path checkpoint(message.turn_changes.recovery_path);
         std::error_code ec;
         if (checkpoint.empty() || std::filesystem::weakly_canonical(checkpoint.parent_path(), ec) != recovery_root ||
-            !std::filesystem::is_regular_file(checkpoint / "manifest.json", ec)) continue;
+            !core::changes::RecoveryStore::has_manifest(checkpoint)) continue;
         try { core::changes::RecoveryStore(checkpoint).acknowledge(); }
         catch (...) { /* Rediscovering an unacknowledged checkpoint remains safe. */ }
     }
@@ -1485,114 +1527,18 @@ private:
 
 } // namespace
 
-std::optional<SessionInfo> SessionStore::read_amended_header(
-    const std::filesystem::path& path) const {
-    auto contents = core::persistence::AmendedFile::read(path, kMaxSessionBytes);
-    if (!contents || !*contents || (*contents)->records.empty()) return std::nullopt;
+namespace {
 
-    // The snapshot is scanned, never decoded: decoding a long conversation
-    // takes over ten times its size, and only its message count and the
-    // message its preview comes from are needed.
-    CatalogueScan scan;
-    std::string snapshot_preview;
-    {
-        std::string json = std::move((*contents)->snapshot);
-        if (core::utils::gzip::is_compressed(json)) {
-            auto inflated = core::utils::gzip::decompress(json, kMaxSessionBytes);
-            if (!inflated) return std::nullopt;
-            json = std::move(*inflated);
-        }
-        auto row = scan_catalogue_row(json, scan);
-        if (!row) return std::nullopt;
-        snapshot_preview = std::move(row->preview);
-    }
-
-    // Replayed as load_by_path replays them: each record keeps the first
-    // `keep` messages and carries the rest, and its header is the session's.
-    std::size_t from_snapshot = scan.message_count;
-    std::vector<core::llm::Message> carried;
-    std::optional<SessionData> latest;
-    for (const auto& record : (*contents)->records) {
-        const auto json = core::utils::gzip::decompress(record, kMaxSessionBytes);
-        std::size_t keep = std::numeric_limits<std::size_t>::max();
-        auto amended = json ? from_json(*json, &keep) : std::nullopt;
-        if (!amended || keep > from_snapshot + carried.size()) return std::nullopt;
-        if (keep <= from_snapshot) {
-            from_snapshot = keep;
-            carried.clear();
-        } else {
-            carried.resize(keep - from_snapshot);
-        }
-        std::ranges::move(amended->messages, std::back_inserter(carried));
-        amended->messages.clear();
-        latest = std::move(amended);
-    }
-
-    // The first user message of the conversation the records leave: the
-    // snapshot's, when they kept it, else the first among those they carry.
-    auto info = session_info_from_data(*latest, path);
-    info.preview = scan.preview_index < from_snapshot
-        ? std::move(snapshot_preview)
-        : first_user_message_preview(carried);
-    return info;
-}
-
-std::optional<SessionInfo> SessionStore::read_session_header(
-    const std::filesystem::path& path) const {
-    if (core::utils::FileStamp::of(core::persistence::AmendedFile::log_path(path)).exists()) {
-        // The snapshot's header may be older than the log's last record.
-        if (auto info = read_amended_header(path)) return info;
-        auto data = load_by_path(path);
-        return data ? std::optional(session_info_from_data(*data, path)) : std::nullopt;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
-    const auto scan = [&path](std::istream& input) {
-        auto info = scan_catalogue_row(input);
-        if (info) info->path = path;
-        return info;
-    };
-    std::optional<std::string> json;
-    if (in.peek() == 0x1f) {
-        // Compressed: inflated whole, once; the catalogue cache keeps it the
-        // only time while the file is unchanged.
-        in.close();
-        json = read_session_file(path);
-        if (!json) return std::nullopt;
-        std::istringstream text(std::move(*json));
-        if (auto info = scan(text)) return info;
-        json = std::string(text.view());
-    } else if (auto info = scan(in)) {
-        return info;
-    }
-    // Unusual layouts and damaged files keep the canonical decoder's
-    // compatibility and UTF-8 repair behavior.
-    if (!json) json = read_session_file(path);
-    if (!json) return std::nullopt;
-    if (auto data = from_json(*json); data.has_value()) {
-        return session_info_from_data(*data, path);
-    }
-    return std::nullopt;
-}
-
-std::optional<SessionData> SessionStore::load_by_path(
-    const std::filesystem::path& path, core::persistence::AmendedFile::Position* position) const {
-    auto contents = core::persistence::AmendedFile::read(path, kMaxSessionBytes);
-    if (!contents || !*contents) return std::nullopt;
-    auto& snapshot = (*contents)->snapshot;
-    if (core::utils::gzip::is_compressed(snapshot)) {
-        // Sessions saved before compression are plain JSON.
-        auto json = core::utils::gzip::decompress(snapshot, kMaxSessionBytes);
-        if (!json) return std::nullopt;
-        snapshot = std::move(*json);
-    }
-    auto data = from_json(snapshot);
-    // Each record keeps the first `keep` messages and carries the rest.
-    for (const auto& record : (*contents)->records) {
+/// The session the records of @p stored leave, replayed over its snapshot:
+/// each record keeps the first `keep` messages and carries the rest, and its
+/// header is the session's.
+template <typename FromJson>
+[[nodiscard]] std::optional<SessionData> replay(StoredSession stored, FromJson from_json) {
+    auto data = from_json(stored.snapshot, nullptr);
+    for (const auto& record : stored.records) {
         if (!data) break;
-        const auto json = core::utils::gzip::decompress(record, kMaxSessionBytes);
         std::size_t keep = std::numeric_limits<std::size_t>::max();
-        auto amended = json ? from_json(*json, &keep) : std::nullopt;
+        auto amended = from_json(record, &keep);
         if (!amended || keep > data->messages.size()) return std::nullopt;
         auto messages = std::move(data->messages);
         messages.resize(keep);
@@ -1600,12 +1546,86 @@ std::optional<SessionData> SessionStore::load_by_path(
         *data = std::move(*amended);
         data->messages = std::move(messages);
     }
-    if (data && position) *position = std::move((*contents)->position);
     return data;
 }
 
+} // namespace
+
+std::optional<SessionInfo> SessionStore::read_session_header(
+    const std::filesystem::path& path) const {
+    auto stored = read_stored(path);
+    if (!stored) return std::nullopt;
+    if (stored->records.empty()) {
+        std::istringstream text(std::move(stored->snapshot));
+        if (auto info = scan_catalogue_row(text)) {
+            info->path = path;
+            return info;
+        }
+        stored->snapshot = std::string(text.view());
+    } else {
+        // The snapshot is scanned, never decoded: decoding a long conversation
+        // takes over ten times its size, and only its message count and the
+        // message its preview comes from are needed. The records, replayed as
+        // load_by_path replays them, are small.
+        CatalogueScan scan;
+        std::optional<SessionInfo> row = scan_catalogue_row(stored->snapshot, scan);
+        std::size_t from_snapshot = scan.message_count;
+        std::vector<core::llm::Message> carried;
+        std::optional<SessionData> latest;
+        for (const auto& record : stored->records) {
+            if (!row) break;
+            std::size_t keep = std::numeric_limits<std::size_t>::max();
+            auto amended = from_json(record, &keep);
+            if (!amended || keep > from_snapshot + carried.size()) {
+                latest.reset();
+                break;
+            }
+            if (keep <= from_snapshot) {
+                from_snapshot = keep;
+                carried.clear();
+            } else {
+                carried.resize(keep - from_snapshot);
+            }
+            std::ranges::move(amended->messages, std::back_inserter(carried));
+            amended->messages.clear();
+            latest = std::move(amended);
+        }
+        if (row && latest) {
+            // The first user message of the conversation the records leave:
+            // the snapshot's, when they kept it, else the first they carry.
+            auto info = session_info_from_data(*latest, path);
+            info.preview = scan.preview_index < from_snapshot ? std::move(row->preview)
+                                                              : first_user_message_preview(carried);
+            return info;
+        }
+    }
+    // Unusual layouts and damaged files keep the canonical decoder's
+    // compatibility and UTF-8 repair behavior.
+    auto data = replay(std::move(*stored), [](std::string_view json, std::size_t* keep) {
+        return from_json(json, keep);
+    });
+    return data ? std::optional(session_info_from_data(*data, path)) : std::nullopt;
+}
+
+std::optional<SessionData> SessionStore::load_by_path(
+    const std::filesystem::path& path,
+    std::optional<core::persistence::BundleFile::Position>* position) const {
+    auto stored = read_stored(path);
+    if (!stored) return std::nullopt;
+    auto where = std::move(stored->position);
+    auto data = replay(std::move(*stored), [](std::string_view json, std::size_t* keep) {
+        return from_json(json, keep);
+    });
+    if (data && position) *position = std::move(where);
+    return data;
+}
+
+std::optional<SessionData> SessionStore::read_by_path(const std::filesystem::path& path) const {
+    return load_by_path(path);
+}
+
 void SessionStore::remember(const std::filesystem::path& path, const SessionData& data,
-                            core::persistence::AmendedFile::Position position) const {
+                            std::optional<core::persistence::BundleFile::Position> position) const {
     auto baseline = Log::baseline(path, data.messages, std::move(position));
     if (!baseline) return;
     std::lock_guard guard(log_->mutex);
@@ -1613,47 +1633,67 @@ void SessionStore::remember(const std::filesystem::path& path, const SessionData
 }
 
 std::optional<SessionData> SessionStore::load_and_remember(const std::filesystem::path& path) const {
-    core::persistence::AmendedFile::Position position;
+    std::optional<core::persistence::BundleFile::Position> position;
     auto data = load_by_path(path, &position);
     if (data) remember(path, *data, std::move(position));
     return data;
 }
 
-bool SessionStore::compress_saved(const std::filesystem::path& path, std::string* error) const {
-    // Most files already are; telling so takes two bytes, not the lock.
-    {
-        std::array<char, 2> magic{};
-        std::ifstream in(path, std::ios::binary);
-        if (!in.read(magic.data(), magic.size()) ||
-            core::utils::gzip::is_compressed({magic.data(), magic.size()})) return false;
+bool SessionStore::migrate_saved(const std::filesystem::path& path, std::string* error) const {
+    const auto legacy = legacy_path(path);
+    const auto name = legacy.filename().string();
+    const auto id = session_id_from_filename(name);
+    if (!id) return false;
+    const bool legacy_session = written_at(legacy).has_value();
+    std::vector<std::filesystem::path> legacy_turns;
+    if (auto turns = core::changes::RecoveryStore::turn_directories(
+            core::changes::RecoveryStore::session_root_in(sessions_dir_, *id))) {
+        std::ranges::copy_if(*turns, std::back_inserter(legacy_turns),
+                             &core::changes::RecoveryStore::has_legacy_manifest);
     }
-    // Under the save lock nothing else writes the file; the bytes it holds
-    // are kept exactly, so a reader sees the conversation either way.
-    auto file_lock = core::utils::InterprocessFileLock::acquire(
-        core::utils::lock_path_for(path), error);
-    if (!file_lock) return false;
-    std::error_code ec;
-    const auto modified = std::filesystem::last_write_time(path, ec);
-    if (ec) {
-        if (error) *error = ec.message();
-        return false;
+    if (!legacy_session && legacy_turns.empty()) return false;
+
+    // Held open by a process (of either format): it saves it itself.
+    auto lease = core::utils::InterprocessFileLock::try_acquire(active_session_lease_path(legacy));
+    if (!lease) return false;
+    if (legacy_session) {
+        auto file_lock = core::utils::InterprocessFileLock::acquire(lock_path(legacy), error);
+        if (!file_lock) return false;
+        if (current_file(legacy) == legacy) {
+            const auto modified = core::persistence::AmendedFile::last_written(legacy);
+            auto data = load_by_path(legacy);
+            if (!data || !modified) {
+                if (error) *error = "cannot read " + legacy.string();
+                return false;
+            }
+            const auto bundle = bundle_path(legacy);
+            const auto json = to_json(*data);
+            core::persistence::BundleFile file(bundle, kSessionFormat, kMinSessionLogBytes);
+            if (auto written = file.replace(json); !written) {
+                if (error) *error = std::move(written.error());
+                return false;
+            }
+            // Retention dates a session by it: rewriting is not using it.
+            std::error_code ec;
+            std::filesystem::last_write_time(bundle, *modified, ec);
+            const auto read_back = load_by_path(bundle);
+            if (ec || !read_back || to_json(*read_back) != json) {
+                std::filesystem::remove(bundle, ec);
+                if (error) *error = "the bundle written for " + legacy.string() + " does not read back as it";
+                return false;
+            }
+        }
+        // Otherwise the bundle was written after it, and what is left is stale.
+        core::persistence::AmendedFile::remove(legacy);
+        std::lock_guard guard(log_->mutex);
+        log_->files.erase(legacy.string());
     }
-    const auto content = read_whole_file(path);
-    if (!content || content->empty() || core::utils::gzip::is_compressed(*content)) return false;
-    std::string compressed;
-    try {
-        compressed = core::utils::gzip::compress(*content, kSessionCompression);
-    } catch (const std::exception& e) {
-        if (error) *error = e.what();
-        return false;
+    for (const auto& turn : legacy_turns) {
+        if (auto moved = core::changes::RecoveryStore::migrate(turn); !moved) {
+            if (error) *error = std::move(moved.error());
+            return false;
+        }
     }
-    if (core::utils::gzip::decompress(compressed, kMaxSessionBytes) != *content) {
-        if (error) *error = "compressed session does not decompress to the original";
-        return false;
-    }
-    if (!core::utils::atomic_write_file(path, compressed, error)) return false;
-    // Retention dates a session by it: compressing is not using it.
-    std::filesystem::last_write_time(path, modified, ec);
     return true;
 }
 
@@ -1674,7 +1714,11 @@ std::vector<SessionInfo> SessionStore::list() const {
         if (ec) break;
         const auto& path = entry.path();
         std::string file_name = path.filename().string();
-        if (path.extension() != ".json" || !file_name.starts_with("session-")) continue;
+        const bool legacy = path.extension() == kLegacyExtension;
+        if ((!legacy && path.extension() != core::persistence::BundleFile::kExtension)
+            || !file_name.starts_with("session-")) continue;
+        // Saved in both formats: the one written last is the session.
+        if (current_file(path) != path) continue;
 
         std::error_code stat_ec;
         const std::filesystem::directory_entry file{path, stat_ec};
@@ -1687,8 +1731,10 @@ std::vector<SessionInfo> SessionStore::list() const {
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 mtime.time_since_epoch()).count());
 
-        // Records amending the file change the row, too.
-        const auto log = core::utils::FileStamp::of(core::persistence::AmendedFile::log_path(path));
+        // Records an older build's log amends the file with change the row, too;
+        // a bundle's records change its size.
+        const auto log = legacy ? core::utils::FileStamp::of(core::persistence::AmendedFile::log_path(path))
+                                : core::utils::FileStamp{};
         CatalogueRow row;
         bool cacheable = true;
         if (auto it = cached.find(file_name);
@@ -1755,7 +1801,9 @@ std::optional<SessionData> SessionStore::find_by_id(std::string_view session_id,
         const std::string fname = p.filename().string();
         if (session_id_from_filename(fname) != session_id) continue;
 
-        return remember_for_save ? load_and_remember(p) : load_by_path(p);
+        const auto current = current_file(p);
+        if (!current) return std::nullopt;
+        return remember_for_save ? load_and_remember(*current) : load_by_path(*current);
     }
     return std::nullopt;
 }
@@ -1765,7 +1813,7 @@ std::optional<SessionData> SessionStore::load_by_index(int index) const {
 
     int valid_session_index = 0;
     for (const auto& info : list()) {
-        core::persistence::AmendedFile::Position position;
+        std::optional<core::persistence::BundleFile::Position> position;
         auto data = load_by_path(info.path, &position);
         if (!data.has_value()) continue;
         if (++valid_session_index == index) {
@@ -1861,8 +1909,7 @@ bool SessionStore::remove(std::string_view session_id, std::string* error) const
             }
             return false;
         }
-        auto file_lock = core::utils::InterprocessFileLock::acquire(
-            core::utils::lock_path_for(p), &lock_error);
+        auto file_lock = core::utils::InterprocessFileLock::acquire(lock_path(p), &lock_error);
         if (!file_lock) {
             if (error) *error = lock_error;
             return false;
@@ -1884,23 +1931,26 @@ bool SessionStore::remove(std::string_view session_id, std::string* error) const
                 return false;
             }
         }
-        std::filesystem::remove(core::persistence::AmendedFile::log_path(p), ec);
-        if (!ec) std::filesystem::remove(p, ec);
-        if (ec) {
-            if (error) {
-                *error = std::format("Cannot remove session file '{}': {}",
-                                     p.string(), ec.message());
+        const auto legacy = legacy_path(p);
+        for (const auto& file : {core::persistence::AmendedFile::log_path(legacy), legacy, bundle_path(p)}) {
+            std::filesystem::remove(file, ec);
+            if (ec) {
+                if (error) {
+                    *error = std::format("Cannot remove session file '{}': {}",
+                                         file.string(), ec.message());
+                }
+                return false;
             }
-            return false;
         }
         {
             std::lock_guard guard(log_->mutex);
-            log_->files.erase(p.string());
+            log_->files.erase(legacy.string());
+            log_->files.erase(bundle_path(p).string());
         }
         // Unlinked while still held; only a process already waiting on one
         // could lock it afterwards, for a session that no longer exists.
         std::error_code ignored;
-        std::filesystem::remove(core::utils::lock_path_for(p), ignored);
+        std::filesystem::remove(lock_path(p), ignored);
         std::filesystem::remove(active_session_lease_path(p), ignored);
         return true;
     }

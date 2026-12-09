@@ -50,6 +50,54 @@ TEST_CASE("InterprocessFileLock grants one owner and supports handoff", "[concur
     CHECK(error.empty());
 }
 
+TEST_CASE("InterprocessFileLock is not fooled by a lock file unlinked while it waits",
+          "[concurrency][file]") {
+    // A sweep of lock files may unlink one while a process waits on it. That
+    // process must not end up holding a file nobody else can reach.
+    TempDir temp;
+    const auto lock_path = temp.path / "swept.lock";
+    int parent_to_child[2];
+    int child_to_parent[2];
+    REQUIRE(::pipe(parent_to_child) == 0);
+    REQUIRE(::pipe(child_to_parent) == 0);
+
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        (void)::close(parent_to_child[1]);
+        (void)::close(child_to_parent[0]);
+        char signal = 0;
+        if (::read(parent_to_child[0], &signal, 1) != 1) _exit(10);
+        auto waited = core::utils::InterprocessFileLock::acquire(lock_path);  // Blocks.
+        const char held = waited ? 'h' : 'x';
+        if (::write(child_to_parent[1], &held, 1) != 1) _exit(11);
+        if (::read(parent_to_child[0], &signal, 1) != 1) _exit(12);
+        _exit(0);
+    }
+
+    (void)::close(parent_to_child[0]);
+    (void)::close(child_to_parent[1]);
+    auto owner = core::utils::InterprocessFileLock::try_acquire(lock_path);
+    REQUIRE(owner.has_value());
+    const char signal = 'x';
+    REQUIRE(::write(parent_to_child[1], &signal, 1) == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // The child waits on the file.
+    std::filesystem::remove(lock_path);
+    owner.reset();
+
+    char held = 0;
+    REQUIRE(::read(child_to_parent[0], &held, 1) == 1);
+    CHECK(held == 'h');
+    // The child holds the file at the path, so nobody else gets it.
+    CHECK_FALSE(core::utils::InterprocessFileLock::try_acquire(lock_path).has_value());
+    REQUIRE(::write(parent_to_child[1], &signal, 1) == 1);
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(core::utils::InterprocessFileLock::try_acquire(lock_path).has_value());
+}
+
 TEST_CASE("InterprocessFileLock excludes a separate process", "[concurrency][file]") {
     TempDir temp;
     const auto lock_path = temp.path / "process-owner.lock";

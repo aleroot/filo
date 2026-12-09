@@ -11,6 +11,7 @@
 #include "core/changes/FileChangeJson.hpp"
 #include "core/changes/StoredDiff.hpp"
 #include "core/persistence/AmendedFile.hpp"
+#include "core/persistence/BundleFile.hpp"
 #include "core/utils/FileStamp.hpp"
 #include "core/utils/Gzip.hpp"
 #include "core/utils/InterprocessFile.hpp"
@@ -1279,7 +1280,7 @@ TEST_CASE("Native recovery never captures its own checkpoint inside the workspac
     CHECK(recovered->files.front().path == "source.cpp");
     CHECK(revert_turn(*recovered, dir.path, mutations).reverted());
     CHECK(read(file) == "before\n");
-    CHECK(fs::exists(checkpoint / "manifest.json"));
+    CHECK(core::changes::RecoveryStore::has_manifest(checkpoint));
 }
 
 TEST_CASE("Completed recovery storage retains only the configured number of turns",
@@ -1329,6 +1330,17 @@ TEST_CASE("Detached writer reservations safely outlive their runtime owner", "[c
     worker.join();
 }
 
+namespace {
+
+core::persistence::BundleFile::Contents manifest_bundle(const fs::path& checkpoint) {
+    auto contents = core::persistence::BundleFile::read(checkpoint / "manifest.filo", "revert-checkpoint", 1 << 26);
+    REQUIRE(contents);
+    REQUIRE(*contents);
+    return std::move(**contents);
+}
+
+} // namespace
+
 TEST_CASE("Recovery storage rejects unknown lifecycle phases before reconciliation", "[changes][recovery]") {
     TempDir dir, storage;
     core::changes::RecoveryStore store(storage.path / "checkpoint");
@@ -1339,15 +1351,13 @@ TEST_CASE("Recovery storage rejects unknown lifecycle phases before reconciliati
     REQUIRE(loaded);
     CHECK(loaded->phase == core::changes::RecoveryPhase::Complete);
     CHECK_FALSE(store.load(storage.path));
-    const auto path = store.directory() / "manifest.json";
-    // Saved compressed; a plain manifest, as older versions wrote, still loads.
-    auto contents = read(path);
-    REQUIRE(core::utils::gzip::is_compressed(contents));
-    contents = core::utils::gzip::decompress(contents).value();
+    // A plain manifest, as older versions wrote, is validated the same way.
+    auto contents = manifest_bundle(store.directory()).snapshot;
     const auto phase = contents.find("complete");
     REQUIRE(phase != std::string::npos);
     contents.replace(phase, 8, "unknown_phase");
-    put(path, contents);
+    fs::remove(store.directory() / "manifest.filo");
+    put(store.directory() / "manifest.json", contents);
     CHECK_FALSE(store.load(dir.path));
 }
 
@@ -1401,8 +1411,8 @@ TEST_CASE("A failed post-observation is reported once without retrying the check
     CHECK_THROWS(tracker.track(scope_of({file}), [&] {
         put(file, "after");
         mutated = true;
-        fs::remove(checkpoint / "manifest.json");
-        fs::create_directory(checkpoint / "manifest.json"); // Make the durable commit fail.
+        fs::remove(checkpoint / "manifest.filo");
+        fs::create_directory(checkpoint / "manifest.filo"); // Make the durable commit fail.
         return 0;
     }));
     CHECK(post_observations == 1);
@@ -2026,7 +2036,7 @@ TEST_CASE("Every turn of a session summarizes, records and reverts what it chang
 // What recovery writes
 // ---------------------------------------------------------------------------
 
-TEST_CASE("A recovery manifest amended by its log loads as last saved", "[changes][recovery]") {
+TEST_CASE("A recovery manifest amended by its records loads as last saved", "[changes][recovery]") {
     TempDir dir, storage;
     const auto checkpoint = storage.path / "checkpoint";
     const core::changes::RecoveryStore store(checkpoint);
@@ -2035,8 +2045,10 @@ TEST_CASE("A recovery manifest amended by its log loads as last saved", "[change
     for (int i = 0; i < 50; ++i)
         manifest.entries[dir.path / std::format("file-{}.txt", i)] = {.before = {hash_a, 0644}};
     store.save(manifest);
-    REQUIRE(core::utils::gzip::is_compressed(read(checkpoint / "manifest.json")));
-    const auto snapshot = read(checkpoint / "manifest.json");
+    const auto bundle = checkpoint / "manifest.filo";
+    CHECK(read(bundle).starts_with("FILO BUNDLE 1\nkind: revert-checkpoint\n"));
+    const auto snapshot = manifest_bundle(checkpoint).snapshot;
+    CHECK(manifest_bundle(checkpoint).records.empty());
 
     // Each later save appends what changed, and the snapshot stays as written.
     manifest.groups.push_back(4242);
@@ -2049,8 +2061,8 @@ TEST_CASE("A recovery manifest amended by its log loads as last saved", "[change
     store.save(manifest, core::changes::RecoveryStore::Sync::Later);
     manifest.phase = core::changes::RecoveryPhase::Complete;
     store.save(manifest);
-    CHECK(read(checkpoint / "manifest.json") == snapshot);
-    REQUIRE(fs::exists(core::persistence::AmendedFile::log_path(checkpoint / "manifest.json")));
+    CHECK(manifest_bundle(checkpoint).snapshot == snapshot);
+    CHECK(manifest_bundle(checkpoint).records.size() == 3);
 
     const auto check_loads_as = [&](const core::changes::RecoveryManifest& expected) {
         auto loaded = core::changes::RecoveryStore(checkpoint).load(dir.path);
@@ -2061,34 +2073,45 @@ TEST_CASE("A recovery manifest amended by its log loads as last saved", "[change
     };
     check_loads_as(manifest);
 
-    SECTION("a large change is compressed and replays alongside plain records") {
-        for (int i = 0; i < 100; ++i)
-            manifest.entries[dir.path / std::format("added-{}.txt", i)] = {.before = {hash_b, 0600}};
+    SECTION("a record torn by a crash is ignored with everything after it") {
+        const auto complete = manifest;
+        manifest.groups.push_back(7);
         store.save(manifest);
-        const auto persisted = core::persistence::AmendedFile::read(checkpoint / "manifest.json", 1 << 20);
-        REQUIRE(persisted);
-        REQUIRE(*persisted);
-        REQUIRE((*persisted)->records.size() == 4);
-        CHECK_FALSE(core::utils::gzip::is_compressed((*persisted)->records.front()));
-        CHECK(core::utils::gzip::is_compressed((*persisted)->records.back()));
-        check_loads_as(manifest);
+        fs::resize_file(bundle, fs::file_size(bundle) - 2);
+        check_loads_as(complete);
     }
 
-    SECTION("a record torn by a crash is ignored") {
-        std::ofstream(core::persistence::AmendedFile::log_path(checkpoint / "manifest.json"), std::ios::app) << "\x10";
+    SECTION("a manifest an older build wrote, plain or with a gzip log, loads and migrates") {
+        // The same documents, as manifest.json and manifest.json.log.
+        const auto documents = manifest_bundle(checkpoint);
+        fs::remove(bundle);
+        const auto legacy = checkpoint / "manifest.json";
+        core::persistence::AmendedFile file(legacy);
+        REQUIRE(file.replace(documents.snapshot));
+        for (std::size_t i = 0; i < documents.records.size(); ++i) {
+            // Older builds compressed only large changes.
+            const auto& change = documents.records[i];
+            REQUIRE(file.amend(i % 2 ? core::utils::gzip::compress(change) : change));
+        }
         check_loads_as(manifest);
-    }
+        const auto written = fs::last_write_time(core::persistence::AmendedFile::log_path(legacy));
 
-    SECTION("a plain manifest, as earlier versions wrote, still loads") {
-        fs::remove(core::persistence::AmendedFile::log_path(checkpoint / "manifest.json"));
-        put(checkpoint / "manifest.json", core::utils::gzip::decompress(snapshot).value());
-        auto first = manifest;
-        first.phase = core::changes::RecoveryPhase::Recording;
-        first.groups.clear();
-        first.entries.erase(dir.path / "new.txt");
-        first.entries[dir.path / "file-9.txt"] = {.before = {hash_a, 0644}};
-        first.entries[dir.path / "file-7.txt"] = {.before = {hash_a, 0644}};
-        check_loads_as(first);
+        auto migrated = core::changes::RecoveryStore::migrate(checkpoint);
+        REQUIRE(migrated);
+        CHECK(*migrated);
+        CHECK_FALSE(fs::exists(legacy));
+        CHECK_FALSE(fs::exists(core::persistence::AmendedFile::log_path(legacy)));
+        CHECK((fs::last_write_time(bundle) == written));
+        check_loads_as(manifest);
+        CHECK_FALSE(core::changes::RecoveryStore::migrate(checkpoint).value());
+
+        // A save by a store opened on the older files rewrites the bundle and
+        // leaves none of them behind.
+        REQUIRE(file.replace(documents.snapshot));
+        manifest.groups.push_back(9);
+        core::changes::RecoveryStore(checkpoint).save(manifest);
+        CHECK_FALSE(fs::exists(legacy));
+        check_loads_as(manifest);
     }
 }
 
