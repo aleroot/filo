@@ -54,7 +54,7 @@ private:
 
 } // namespace
 
-TEST_CASE("--memory values parse into a location", "[memory][location]") {
+TEST_CASE("Memory location values parse from --memory and FILO_MEMORY", "[memory][location]") {
     TempDir dir{"filo_memory_location_parse"};
 
     SECTION("off and none turn memory off, in any case") {
@@ -119,7 +119,7 @@ TEST_CASE("--memory values parse into a location", "[memory][location]") {
     }
 }
 
-TEST_CASE("--memory wins over FILO_MEMORY, which wins over the default",
+TEST_CASE("The --memory flag wins over FILO_MEMORY, which wins over the default",
           "[memory][location]") {
     TempDir dir{"filo_memory_location_resolve"};
     const auto from_flag = core::memory::resolve_memory_location(

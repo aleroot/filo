@@ -34,6 +34,10 @@ configure_file(
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Filo has no C++ modules. Left on (the default from C++20 with Ninja), CMake
+# scans every source and compiles it with module flags that ccache cannot
+# cache: CI recompiled ~685 of 902 translation units on every run.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set_property(GLOBAL PROPERTY PREDEFINED_TARGETS_FOLDER "CMake")
@@ -923,6 +927,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_network_traffic.cpp
     tests/test_memory_store.cpp
     tests/test_memory_location.cpp
+    tests/test_ctest_names.cpp
     tests/test_memory_relevance.cpp
     tests/test_session_search.cpp
     tests/test_memory_maintenance.cpp
