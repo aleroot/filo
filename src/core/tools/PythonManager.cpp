@@ -24,10 +24,11 @@ constexpr const char* kStreamRouterSource = R"PY(
 import sys, threading
 
 class _Capture:
-    __slots__ = ('streams', 'active')
+    __slots__ = ('streams', 'active', 'drains')
     def __init__(self, out, err):
         self.streams = (out, err)
         self.active = True
+        self.drains = []  # processes whose output this call is reading
 
 _by_thread = {}
 _threads = getattr(threading, '_active', {})
@@ -80,11 +81,103 @@ def begin(out, err):
     return capture
 
 def end(capture):
+    # A child that already exited has written everything; wait briefly for
+    # its pipe to empty so the tail of its output reaches this call. A child
+    # still running keeps its pipe, and what it writes later is dropped.
+    _join_drains([process for process in capture.drains if process.poll() is not None])
     capture.active = False
     _by_thread.pop(threading.get_ident(), None)
     install()
 
 install()
+
+# The interpreter runs inside Filo, so a child it starts would inherit the
+# TUI's terminal: fds 0-2 are the user's tab and it is the controlling
+# terminal. A child could then resize it (`stty`), read keystrokes, or draw
+# over the screen. Children start in their own session, read /dev/null, and
+# what they print is captured into the call that started them, as the shell
+# tool does for its commands.
+import codecs, inspect, os, subprocess, time
+
+_popen_init = subprocess.Popen.__init__
+_popen_signature = inspect.signature(_popen_init)
+
+def _drain(fd, capture, index):
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    try:
+        while True:
+            chunk = os.read(fd, 65536)
+            text = decoder.decode(chunk, not chunk)
+            if text and capture.active:
+                capture.streams[index].write(text)
+            if not chunk:
+                break
+    finally:
+        os.close(fd)
+
+def _isolated_init(self, *args, **kwargs):
+    bound = _popen_signature.bind(self, *args, **kwargs)
+    arguments = bound.arguments
+    if 'start_new_session' not in arguments and 'process_group' not in arguments:
+        arguments['start_new_session'] = True
+    if arguments.get('stdin') is None:
+        arguments['stdin'] = subprocess.DEVNULL
+    capture = _current()
+    pipes = []
+    try:
+        for index, name in enumerate(('stdout', 'stderr')):
+            if arguments.get(name) is not None:
+                continue
+            if capture is None:
+                arguments[name] = subprocess.DEVNULL
+                continue
+            read_end, write_end = os.pipe()
+            pipes.append((index, read_end, write_end))
+            arguments[name] = write_end
+        _popen_init(*bound.args, **bound.kwargs)
+    except BaseException:
+        for _, read_end, _ in pipes:
+            os.close(read_end)
+        raise
+    finally:
+        for _, _, write_end in pipes:
+            os.close(write_end)
+    self._filo_drains = []
+    for index, read_end, _ in pipes:
+        thread = threading.Thread(target=_drain, args=(read_end, capture, index), daemon=True)
+        thread.start()
+        self._filo_drains.append(thread)
+    if pipes:
+        capture.drains.append(self)
+
+_popen_wait = subprocess.Popen.wait
+
+def _join_drains(processes, grace=0.5):
+    # A background grandchild (`cmd &`) can hold a pipe open long after the
+    # child exits, so the whole wait shares one short deadline, and each child
+    # is waited for once.
+    deadline = time.monotonic() + grace
+    for process in processes:
+        for thread in getattr(process, '_filo_drains', ()):
+            thread.join(max(0.0, deadline - time.monotonic()))
+        process._filo_drains = []
+
+def _wait(self, timeout=None):
+    # Once the child exits, let its output land before the code goes on, so
+    # subprocess.run() and os.system() print in order with the caller.
+    code = _popen_wait(self, timeout)
+    _join_drains([self])
+    return code
+
+subprocess.Popen.__init__ = _isolated_init
+subprocess.Popen.wait = _wait
+
+def _system(command):
+    # os.system() runs through C system(), which the Popen patch cannot see.
+    code = subprocess.call(command, shell=True)
+    return code << 8 if code >= 0 else -code
+
+os.system = _system
 )PY";
 
 constexpr const char* kStreamRouterModule = "_filo_streams";
