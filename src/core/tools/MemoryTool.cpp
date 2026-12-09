@@ -92,7 +92,8 @@ void append_capacity(core::utils::JsonWriter& writer,
                 auto _ = writer.object();
                 writer.kv_str("id", result.entry->id).comma()
                       .kv_str("content", result.entry->content).comma()
-                      .kv_str("scope", result.entry->scope);
+                      .kv_str("scope", result.entry->scope).comma()
+                      .kv_str("project_root", result.entry->project_root);
             }
         }
     }
@@ -127,11 +128,12 @@ ToolDefinition MemoryTool::get_definition() const {
         .title = "Memory",
         .description =
             "Project memory (default scope: project), <=1200 UTF-8 bytes/fact. "
+            "project: path in the fact's project. "
             "list: query/id/scope, limit=24, offset, include_archived. "
             "update: id+exact expected_content. merge: entries[{id,expected_content}], overlapping same-scope facts. "
             "Originals archived. Do not forget a fact to make room.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["remember","update","merge","list","forget","clean","status"]},"content":{"type":"string"},"id":{"type":"string"},"expected_content":{"type":"string"},"entries":{"type":"array","minItems":2,"items":{"type":"object","properties":{"id":{"type":"string"},"expected_content":{"type":"string"}},"required":["id","expected_content"],"additionalProperties":false}},"scope":{"type":"string","enum":["project","session"]},"tags":{"type":"array","items":{"type":"string"}},"include_archived":{"type":"boolean"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"required":["action"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["remember","update","merge","list","forget","clean","status"]},"content":{"type":"string"},"id":{"type":"string"},"expected_content":{"type":"string"},"entries":{"type":"array","minItems":2,"items":{"type":"object","properties":{"id":{"type":"string"},"expected_content":{"type":"string"}},"required":["id","expected_content"],"additionalProperties":false}},"scope":{"type":"string","enum":["project","session"]},"project":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"include_archived":{"type":"boolean"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"required":["action"],"additionalProperties":false})",
         .annotations = {
             .read_only_hint = false,
             .destructive_hint = true,
@@ -155,7 +157,18 @@ std::string MemoryTool::execute(const std::string& json_args,
 
     const std::string action = core::utils::str::trim_ascii_copy(
         core::utils::json::string_field(object, "action"));
-    const auto store = store_.for_context(context);
+    auto store = store_.for_context(context);
+    // `project` picks which open project `remember` saves to and `list` and
+    // `status` describe; a memory revised or forgotten by id keeps its own.
+    const auto project = core::utils::json::string_field(object, "project");
+    if (!project.empty()) {
+        std::string project_error;
+        auto targeted = store.for_project(project, &project_error);
+        if (!targeted) {
+            return mutation_json({.ok = false, .message = project_error, .code = "unknown_project"});
+        }
+        store = std::move(*targeted);
+    }
     std::string settings_error;
     const auto settings = store.settings(&settings_error);
     if (!settings_error.empty()) {
@@ -197,7 +210,8 @@ std::string MemoryTool::execute(const std::string& json_args,
             return R"({"ok":false,"error":"Use project or session scope."})";
         }
         std::erase_if(entries, [&](const auto& entry) {
-            return (!scope.empty() && entry.scope != scope) || (!id.empty() && entry.id != id);
+            return (!scope.empty() && entry.scope != scope) || (!id.empty() && entry.id != id)
+                || (!project.empty() && entry.project_root != store.project_root());
         });
         const auto query = core::utils::json::string_field(object, "query");
         if (!query.empty()) {

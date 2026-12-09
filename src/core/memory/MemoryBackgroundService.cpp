@@ -226,7 +226,8 @@ MemoryReviewResult MemoryBackgroundService::review(const MemoryReviewInput& inpu
             // facts nor resurrect originals archived by a correction or merge.
             const auto normalized = fingerprint(candidate);
             if (std::ranges::any_of(state.entries, [&](const auto& entry) {
-                return entry.scope == "project" && fingerprint(entry.content) == normalized;
+                return entry.scope == "project" && entry.project_root == store.project_root()
+                    && fingerprint(entry.content) == normalized;
             })) continue;
             auto stored = store.remember(candidate, "project", {"background"}, "background_review");
             if (stored.ok) {

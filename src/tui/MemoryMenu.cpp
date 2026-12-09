@@ -1,6 +1,7 @@
 #include "MemoryMenu.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <format>
 
 namespace tui {
@@ -98,10 +99,15 @@ MemoryMenu build_memory_menu(MemoryMenuPage page,
         menu.title = "PROJECT MEMORIES";
         for (const auto& entry : state.entries) {
             if (entry.archived) continue;
+            // With several projects open, say which one a memory is about.
+            const auto project_name = state.project_roots.size() > 1
+                ? std::filesystem::path(entry.project_root).filename().string() + " · "
+                : std::string{};
             menu.options.push_back({
                 .value = "entry:" + entry.id,
                 .label = std::format("{{{}}} {}", entry.id, entry.content),
-                .description = std::format("{} · {} · Enter to inspect this memory.", entry.scope, entry.source),
+                .description = std::format("{}{} · {} · Enter to inspect this memory.",
+                                           project_name, entry.scope, entry.source),
             });
         }
         menu.options.push_back({.value = "input:/memory add ", .label = "Add memory...",

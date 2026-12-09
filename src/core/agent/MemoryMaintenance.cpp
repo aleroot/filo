@@ -594,8 +594,13 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
         if (!settings.enabled) return {.skipped = "memory is off"};
         if (!request.force && !settings.maintenance) return {.skipped = "maintenance is off"};
 
-        const auto visible = store.list(false, &error);
+        auto visible = store.list(false, &error);
         if (!error.empty()) return {.skipped = error};
+        // The worker checks memories against the project it is told about;
+        // the other projects open in the session wait for their own run.
+        std::erase_if(visible, [&](const auto& entry) {
+            return entry.project_root != store.project_root();
+        });
         const auto batch = select_maintenance_batch(visible, std::chrono::system_clock::now(),
                                                     kMaintenanceBatchSize, request.force);
         if (batch.empty()) {

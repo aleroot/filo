@@ -1100,6 +1100,112 @@ TEST_CASE("MemoryTool binds each call to the caller project", "[memory][scope]")
     CHECK(store.list().size() == 1);
 }
 
+TEST_CASE("A session with several projects files each memory under the project it is about",
+          "[memory][scope][projects]") {
+    TempDir dir{"filo_memory_several_projects"};
+    // Workspace paths are canonical (the temp directory may be a symlink).
+    const auto base = std::filesystem::canonical(dir.path);
+    const auto app = base / "app";
+    const auto lib = base / "lib";
+    std::filesystem::create_directories(app / ".git");
+    std::filesystem::create_directories(lib / ".git");
+    std::filesystem::create_directories(lib / "swift");
+    {
+        std::ofstream attachment(dir.path / "notes.txt");
+        attachment << "attached";
+    }
+    core::memory::MemoryStore store{dir.path / "memory.json"};
+    core::tools::MemoryTool tool{store};
+    // lib is open through a subdirectory: its project is still the checkout.
+    // An attached file is not a project.
+    auto both = core::context::make_session_context(core::workspace::WorkspaceSnapshot{
+        .primary = app, .additional = {lib / "swift", dir.path / "notes.txt"},
+        .attached_files = {dir.path / "notes.txt"}});
+    both.session_id = "both";
+    const auto app_only = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = app});
+    const auto lib_only = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = lib});
+    const auto saved_root = [&](std::string_view args) {
+        const auto result = tool.execute(std::string(args), both);
+        REQUIRE(core::utils::json::bool_field(result, "ok"));
+        simdjson::dom::parser parser;
+        return std::string(parser.parse(result)["entry"]["project_root"].get_string().value());
+    };
+
+    CHECK(saved_root(R"({"action":"remember","content":"App fact without a project."})") == app.string());
+    CHECK(saved_root(std::format(R"({{"action":"remember","content":"Lib uses MLX.","project":"{}"}})",
+                                 (lib / "swift" / "Model.swift").string())) == lib.string());
+    // Relative paths resolve against the primary directory.
+    CHECK(saved_root(R"({"action":"remember","content":"App src fact.","project":"src"})") == app.string());
+    // Inside lib's checkout but outside the open subdirectory: still lib's.
+    CHECK(saved_root(std::format(R"({{"action":"remember","content":"Lib README fact.","project":"{}"}})",
+                                 (lib / "README.md").string())) == lib.string());
+
+    const auto outside = tool.execute(std::format(
+        R"({{"action":"remember","content":"Elsewhere.","project":"{}"}})",
+        (dir.path / "elsewhere").string()), both);
+    CHECK_FALSE(core::utils::json::bool_field(outside, "ok"));
+    CHECK(core::utils::json::string_field(outside, "code") == "unknown_project");
+    const auto attached = tool.execute(std::format(
+        R"({{"action":"remember","content":"Attachment.","project":"{}"}})",
+        (dir.path / "notes.txt").string()), both);
+    CHECK(core::utils::json::string_field(attached, "code") == "unknown_project");
+    CHECK(store.list().size() == 4);
+
+    // Opened alone, each project recalls exactly its own memories.
+    const auto contents = [&](const core::context::SessionContext& context) {
+        std::vector<std::string> out;
+        for (const auto& entry : store.for_context(context).list()) out.push_back(entry.content);
+        std::ranges::sort(out);
+        return out;
+    };
+    CHECK(contents(lib_only) == std::vector<std::string>{"Lib README fact.", "Lib uses MLX."});
+    CHECK(contents(app_only) == std::vector<std::string>{"App fact without a project.", "App src fact."});
+    CHECK(contents(both).size() == 4);
+
+    // `list` with a project shows only that project's.
+    const auto listed = tool.execute(std::format(R"({{"action":"list","project":"{}"}})", lib.string()), both);
+    CHECK_THAT(listed, Catch::Matchers::ContainsSubstring("Lib uses MLX."));
+    CHECK(listed.find("App fact") == std::string::npos);
+
+    // The prompt names each memory's project and how to save to another one.
+    const auto block = core::memory::build_memory_prompt_block(store.for_context(both).load_for_prompt());
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring(
+        std::format("app ({}, where new memories are saved), lib ({})", app.string(), lib.string())));
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring(" · project · lib · updated "));
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring(" · project · app · updated "));
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring("unless you pass `project`"));
+    // A single project's prompt is unchanged: no project names, no hint.
+    const auto alone = core::memory::build_memory_prompt_block(store.for_context(lib_only).load_for_prompt());
+    CHECK_THAT(alone, Catch::Matchers::ContainsSubstring("These memories apply only to the current project or session."));
+    CHECK(alone.find(" · lib · ") == std::string::npos);
+    CHECK(alone.find("`project`") == std::string::npos);
+
+    // A memory revised by id keeps its own project; clear only touches the
+    // project the session saves to.
+    const auto lib_entry = store.for_context(lib_only).list().front();
+    const auto revised = store.for_context(both).revise({{lib_entry.id, lib_entry.content}},
+                                                        lib_entry.content + " Revised.");
+    REQUIRE(revised.ok);
+    CHECK(revised.entry->project_root == lib.string());
+    REQUIRE(store.for_context(both).clear().ok);
+    CHECK(contents(app_only).empty());
+    CHECK(contents(lib_only).size() == 2);
+}
+
+TEST_CASE("Projects that share a directory name are told apart by path", "[memory][scope][projects]") {
+    core::memory::MemoryState state;
+    state.project_roots = {"/work/a/app", "/work/b/app", "/work/lib"};
+    state.entries.push_back({.id = "m1", .content = "First.", .scope = "project",
+                             .project_root = "/work/b/app"});
+    state.entries.push_back({.id = "m2", .content = "Second.", .scope = "project",
+                             .project_root = "/work/lib"});
+    const auto block = core::memory::build_memory_prompt_block(state, 24, false);
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring("- {m1 · project · /work/b/app} First."));
+    CHECK_THAT(block, Catch::Matchers::ContainsSubstring("- {m2 · project · lib} Second."));
+}
+
 TEST_CASE("Claude memory schema and streamed tool calls round trip through persistence",
           "[memory][claude][integration]") {
     TempDir dir{"filo_claude_memory_roundtrip"};

@@ -77,6 +77,9 @@ struct MemoryState {
     std::vector<MemoryEntry> entries;
     // Derived before prompt selection; never persisted as store data.
     std::vector<MemoryScopeUsage> scope_usage = {};
+    /// Derived for a session-bound store: the projects whose memories it
+    /// shows, the one it saves to first (see MemoryStore::for_context).
+    std::vector<std::string> project_roots = {};
     /// Derived by load_for_prompt: visible active entries the projection left
     /// out, which the agent can still find with the memory tool.
     std::size_t unselected_entries = 0;
@@ -142,9 +145,20 @@ public:
     [[nodiscard]] static std::filesystem::path default_path();
     [[nodiscard]] static std::string now_iso8601();
 
-    // A session-bound view of the same file. All entry reads and mutations are
-    // restricted to this checkout; settings remain shared across projects.
+    // A session-bound view of the same file; settings remain shared across
+    // projects. Every directory of the session's workspace is a project, keyed
+    // by its Git checkout: the view shows the memories of all of them, and
+    // saves new ones to the primary's unless for_project() names another.
+    // Mutations by id act on the memory's own project; bulk ones (clean,
+    // clear, the markdown export) only on the project it saves to.
     [[nodiscard]] MemoryStore for_context(const core::context::SessionContext& context) const;
+    /// The same view saving to the open project that contains @p path
+    /// (relative paths resolve against the primary directory). nullopt, with
+    /// @p error set, when no project open in the session contains it.
+    [[nodiscard]] std::optional<MemoryStore> for_project(std::string_view path,
+                                                         std::string* error = nullptr) const;
+    /// The project new memories are saved to; empty for an unbound store.
+    [[nodiscard]] const std::string& project_root() const noexcept { return project_root_; }
 
     [[nodiscard]] MemoryState load(std::string* error = nullptr) const;
     /// Selects and orders the active entries one prompt may carry. The returned
@@ -210,11 +224,21 @@ private:
     [[nodiscard]] static std::string normalize_for_match(std::string_view value);
     [[nodiscard]] static std::string next_id(const std::vector<MemoryEntry>& entries);
     [[nodiscard]] bool visible(const MemoryEntry& entry) const;
+    /// Visible and in the project this view saves to.
+    [[nodiscard]] bool in_target_project(const MemoryEntry& entry) const;
     void populate_scope_usage(MemoryState& state) const;
+
+    /// One directory of the session's workspace and the project it belongs to.
+    struct OpenProject {
+        std::filesystem::path directory;
+        std::string root;
+    };
 
     std::filesystem::path path_;
     bool context_bound_ = false;
     std::string project_root_;
+    /// The primary directory first; several may share one project.
+    std::vector<OpenProject> open_projects_;
     std::string session_id_;
 };
 
