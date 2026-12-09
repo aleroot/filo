@@ -659,6 +659,8 @@ private:
         int transport_cut_recovery_count = 0;
         // How many times this turn continued after the provider left it open.
         int turn_continuation_count = 0;
+        // How many times this turn asked again after a content filter.
+        int content_filter_retry_count = 0;
         std::string transport_turn_id;
         std::optional<core::context::PromptPlan> prompt_plan;
         ToolCallDeduplicator deduplicator;
@@ -713,6 +715,14 @@ private:
               std::function<void()> done_callback,
               TurnCallbacks turn_callbacks,
               std::shared_ptr<TurnState> turn_state);
+    /// Takes the next step of a turn that goes on, compacting the history
+    /// first when it has grown past the threshold and the provider can
+    /// compact mid-turn (codex-rs checks after every follow-up sampling).
+    void take_next_step(std::function<void(const std::string&)> text_callback,
+                        std::function<void(const std::string&, const std::string&)> tool_callback,
+                        std::function<void()> done_callback,
+                        TurnCallbacks turn_callbacks,
+                        std::shared_ptr<TurnState> turn_state);
 
     // True while the turn identified by `turn_state` still owns the current
     // conversation. Destructive history replacement bumps conversation_generation_

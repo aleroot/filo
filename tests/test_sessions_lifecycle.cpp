@@ -122,6 +122,44 @@ TEST_CASE("Agent compacts after tool results before continuing a turn", "[agent]
     CHECK(continued_after_compaction.load());
 }
 
+TEST_CASE("Agent compacts before continuing a turn the provider left open",
+          "[agent][session][compaction][continuation]") {
+    auto provider = std::make_shared<MockProvider>();
+    provider->caps.supports_mid_turn_compaction = true;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    agent->set_auto_compact_threshold(200);
+    std::atomic<int> normal_requests{0};
+    std::atomic<bool> compacted{false};
+    std::atomic<bool> continued_after_compaction{false};
+    provider->on_stream = [&](const core::llm::ChatRequest& req, auto callback) {
+        if (is_compaction_request(req)) {
+            compacted.store(true);
+            callback(core::llm::StreamChunk::make_content("Checkpoint for continuing."));
+            callback(core::llm::StreamChunk::make_final());
+        } else if (normal_requests.fetch_add(1) == 0) {
+            // A long progress report that leaves the turn open.
+            callback(core::llm::StreamChunk::make_content(long_answer(4000)));
+            callback(core::llm::StreamChunk::make_final(
+                "", false, core::llm::OpenTurn::Unfinished));
+        } else {
+            continued_after_compaction.store(compacted.load());
+            agent->set_auto_compact_threshold(0);
+            callback(core::llm::StreamChunk::make_content("Done."));
+            callback(core::llm::StreamChunk::make_final());
+        }
+    };
+    std::promise<void> done;
+    auto future = done.get_future();
+    agent->send_message("Fix it.", [](const std::string&) {},
+                        [](const std::string&, const std::string&) {}, [&] { done.set_value(); });
+    REQUIRE(future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    CHECK(normal_requests.load() == 2);
+    CHECK(compacted.load());
+    CHECK(continued_after_compaction.load());
+}
+
 TEST_CASE("Agent auto-compaction triggers when threshold exceeded", "[agent][session]") {
     auto provider = std::make_shared<MockProvider>();
     auto& tool_manager = core::tools::ToolManager::get_instance();

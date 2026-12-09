@@ -1644,7 +1644,7 @@ TEST_CASE("Codex HTTP reports an interrupted or open response as continuable onl
         }
         REQUIRE_FALSE(attempt->empty());
         CHECK(attempt->back().is_final);
-        CHECK(attempt->back().continue_turn);
+        CHECK(attempt->back().open_turn != OpenTurn::None);
     }
     bool streamed_text = false;
     for (const auto& chunk : second) {
@@ -1660,7 +1660,7 @@ TEST_CASE("Codex HTTP reports an interrupted or open response as continuable onl
     REQUIRE_FALSE(interrupted.empty());
     CHECK(interrupted.back().is_final);
     CHECK(interrupted.back().is_error);
-    CHECK_FALSE(interrupted.back().continue_turn);
+    CHECK(interrupted.back().open_turn == OpenTurn::None);
     CHECK(interrupted.back().content.find("interrupted") != std::string::npos);
 
     std::vector<StreamChunk> open;
@@ -1668,7 +1668,7 @@ TEST_CASE("Codex HTTP reports an interrupted or open response as continuable onl
     REQUIRE_FALSE(open.empty());
     CHECK(open.back().is_final);
     CHECK_FALSE(open.back().is_error);
-    CHECK_FALSE(open.back().continue_turn);
+    CHECK(open.back().open_turn == OpenTurn::None);
 }
 
 TEST_CASE("Codex replays the routing token the endpoint names",

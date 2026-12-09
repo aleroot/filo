@@ -560,6 +560,21 @@ struct AuthenticationRecoveryRequest {
     bool retry_safe = false;
 };
 
+/// Why a provider left a turn open instead of finishing it. Only a caller
+/// that continues turns (ChatRequest::continue_open_turns) receives anything
+/// but None: the transport turns a partial answer back into an error for
+/// every other caller.
+enum class OpenTurn : std::uint8_t {
+    None,
+    /// The response completed with end_turn=false: the model stopped to
+    /// report progress before finishing its turn.
+    Unfinished,
+    /// The server interrupted the generation; the answer is partial.
+    Interrupted,
+    /// A content filter blocked the response; the answer is partial.
+    ContentFiltered,
+};
+
 struct StreamChunk {
     std::string content = {};           // Text content from the model
     std::string reasoning_content = {}; // Provider-specific thinking/reasoning content
@@ -568,10 +583,9 @@ struct StreamChunk {
     bool is_final = false;         // True if this is the last chunk
     bool is_error = false;         // True if this chunk represents an API/HTTP error
     bool incomplete_tool_call = false; // True if the stream ended mid-tool_use block
-    // True when the provider left the turn open: the response ended with
-    // end_turn=false, or the server interrupted it. The agent continues the
-    // turn from what arrived instead of ending it.
-    bool continue_turn = false;
+    // Why the provider left the turn open, if it did. The agent continues
+    // the turn from what arrived instead of ending it.
+    OpenTurn open_turn = OpenTurn::None;
     std::vector<ContinuationItem> continuation_items = {}; // Opaque signed/encrypted reasoning state
     std::optional<AuthenticationRecoveryRequest> authentication_recovery = {};
     // A provider-side advisor consultation the provider reported. The core
@@ -595,7 +609,7 @@ struct StreamChunk {
     [[nodiscard]] static StreamChunk make_final(
         std::string stop_reason = {},
         bool incomplete_tool_call = false,
-        bool continue_turn = false) {
+        OpenTurn open_turn = OpenTurn::None) {
         return StreamChunk{
             .content = {},
             .reasoning_content = {},
@@ -604,7 +618,7 @@ struct StreamChunk {
             .is_final = true,
             .is_error = false,
             .incomplete_tool_call = incomplete_tool_call,
-            .continue_turn = continue_turn,
+            .open_turn = open_turn,
         };
     }
     [[nodiscard]] static StreamChunk make_error(std::string message) {

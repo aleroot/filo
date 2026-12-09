@@ -28,14 +28,13 @@ namespace {
 
     // A turn the provider left open can only be continued by a caller that
     // asked for it (an agent's step loop). Any other caller keeps what it
-    // always got: end_turn=false is a finished answer, and an interrupted
-    // response is a partial one, so it ends in the error it always was.
+    // always got: a finished answer stays finished, and a partial one ends in
+    // the error the protocol names for it.
     void settle_open_turn(protocols::ParseResult& result, bool continue_open_turns) {
-        if (continue_open_turns || !result.continue_turn) return;
-        result.continue_turn = false;
-        if (result.interrupted) {
-            result.chunks.push_back(StreamChunk::make_error(
-                "\n[Responses API incomplete response: interrupted]"));
+        if (continue_open_turns || result.open_turn == OpenTurn::None) return;
+        result.open_turn = OpenTurn::None;
+        if (!result.open_turn_error.empty()) {
+            result.chunks.push_back(StreamChunk::make_error(std::move(result.open_turn_error)));
         }
     }
 
@@ -1056,7 +1055,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                     if (parsed.done && !terminal_chunk) {
                                         terminal_chunk = StreamChunk::make_final(
                                             parsed.stop_reason, parsed.incomplete_tool_call,
-                                            parsed.continue_turn);
+                                            parsed.open_turn);
                                     }
                                 } else {
                                     for (const auto& chunk : parsed.chunks) {
@@ -1350,6 +1349,13 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                         return;
                     }
 
+                    // Report token usage before forwarding any chunk, so that
+                    // get_last_usage() is populated before callers observe
+                    // is_final — a terminal error chunk included.
+                    if (result.prompt_tokens > 0 || result.completion_tokens > 0) {
+                        self->set_last_usage(token_usage_from(result));
+                    }
+
                     // Forward all content/tool chunks produced by this event.
                     bool has_terminal_chunk = false;
                     for (auto& chunk : result.chunks) {
@@ -1380,16 +1386,10 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                         return;
                     }
 
-                    // Report token usage before emitting the final chunk so that
-                    // get_last_usage() is populated before callers observe is_final.
-                    if (result.prompt_tokens > 0 || result.completion_tokens > 0) {
-                        self->set_last_usage(token_usage_from(result));
-                    }
-
                     if (result.done) {
                         done_signalled = true;
                         callback(StreamChunk::make_final(result.stop_reason, result.incomplete_tool_call,
-                                                         result.continue_turn));
+                                                         result.open_turn));
                     }
                 };
 

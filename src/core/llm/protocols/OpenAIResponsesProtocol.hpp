@@ -113,6 +113,16 @@ protected:
         std::string_view code,
         std::string_view message,
         const cpr::Header& advice) const;
+
+    /// Whether an `error` event ends the stream. The generic Responses API
+    /// sends one only to fail the response.
+    ///
+    /// @param code               The error class the event names.
+    /// @param wraps_http_failure The event wraps an HTTP failure status.
+    [[nodiscard]] virtual bool error_event_fails_stream(
+        std::string_view /*code*/, bool /*wraps_http_failure*/) const {
+        return true;
+    }
     /// Defines how a Responses API implementation carries conversation context.
     /// The default replays the complete conversation in `input`: Filo sends
     /// `store:false`, so a response cannot be addressed by previous_response_id
@@ -254,6 +264,37 @@ private:
     RateLimitInfo last_rate_limit_;
 };
 
+/// OpenAI's own Responses backends: the API and the ChatGPT backend the Codex
+/// client talks to. They name the class a response failed with, as codex-rs
+/// reads them (codex-api/src/sse/responses_error.rs), so a class they do not
+/// know is transient and an `error` event of a class nobody recognizes is
+/// only a notification.
+class OfficialOpenAIResponsesProtocol : public OpenAIResponsesProtocol {
+public:
+    using OpenAIResponsesProtocol::OpenAIResponsesProtocol;
+
+    [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
+        auto cloned = std::make_unique<OfficialOpenAIResponsesProtocol>(
+            include_reasoning_encrypted_, default_service_tier_, cache_lifetime_);
+        share_continuity_state_with(*cloned);
+        return cloned;
+    }
+
+protected:
+    /// Only the classes a retry cannot fix are terminal; a rate limit states
+    /// when to come back, in a header or in the message.
+    [[nodiscard]] FailureVerdict classify_failure(
+        std::string_view code,
+        std::string_view message,
+        const cpr::Header& advice) const override;
+    /// codex-rs parse_error_event and map_wrapped_websocket_error_event: a
+    /// wrapped HTTP failure, an event with no class and every known class
+    /// fail the stream; an `error` event of a class nobody recognizes is a
+    /// notification the stream continues past.
+    [[nodiscard]] bool error_event_fails_stream(
+        std::string_view code, bool wraps_http_failure) const override;
+};
+
 /// Codex `DEFAULT_STREAM_IDLE_TIMEOUT_MS` is 300s. GPT-5.x reasoning on the
 /// ChatGPT subscription backend routinely thinks longer than Filo's generic
 /// 120s/240s HTTP watchdog, which would abort a healthy stream.
@@ -276,7 +317,7 @@ codex_stream_retry_policy() noexcept {
     return policy;
 }
 
-class CodexResponsesProtocol final : public OpenAIResponsesProtocol {
+class CodexResponsesProtocol final : public OfficialOpenAIResponsesProtocol {
 public:
     /// What a request is for (codex-rs CodexResponsesRequestKind): a turn of
     /// the conversation, the warm-up that opens the socket, or a compaction.
@@ -386,13 +427,6 @@ protected:
     /// offer for this model is dropped, `default` opts out of the catalog's
     /// default tier, and `flex` is always accepted.
     [[nodiscard]] std::string request_service_tier(const ChatRequest& request) const override;
-    /// codex-rs codex-api/src/sse/responses_error.rs: the ChatGPT backend
-    /// names the class it failed with, and a class it does not know is
-    /// transient. The classes a retry cannot fix stay terminal.
-    [[nodiscard]] FailureVerdict classify_failure(
-        std::string_view code,
-        std::string_view message,
-        const cpr::Header& advice) const override;
 
 private:
     class RateLimitState;

@@ -1734,8 +1734,9 @@ TEST_CASE("OpenAIResponsesProtocol - an interrupted response continues the turn"
         "\"incomplete_details\":{\"reason\":\"interrupted\"},"
         "\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}");
     CHECK(interrupted.done);
-    CHECK(interrupted.continue_turn);
-    CHECK(interrupted.interrupted);
+    CHECK(interrupted.open_turn == OpenTurn::Interrupted);
+    // A caller that cannot continue the turn gets this error instead.
+    CHECK_THAT(interrupted.open_turn_error, Catch::Matchers::ContainsSubstring("interrupted"));
     CHECK_FALSE(interrupted.stream_error);
     CHECK_FALSE(interrupted.retryable_stream_error);
     for (const auto& chunk : interrupted.chunks) {
@@ -1746,6 +1747,22 @@ TEST_CASE("OpenAIResponsesProtocol - an interrupted response continues the turn"
     CHECK(protocol.last_response_id().empty());
 }
 
+TEST_CASE("OpenAIResponsesProtocol - a filtered response continues the turn",
+          "[openai][responses][regression][continuation]") {
+    CodexResponsesProtocol protocol;
+
+    const auto filtered = protocol.parse_event(
+        R"({"type":"response.incomplete","response":{"id":"resp_blocked",)"
+        R"("incomplete_details":{"reason":"content_filter"}}})");
+    CHECK(filtered.done);
+    CHECK(filtered.open_turn == OpenTurn::ContentFiltered);
+    CHECK_THAT(filtered.open_turn_error, Catch::Matchers::ContainsSubstring("content_filter"));
+    CHECK_FALSE(filtered.stream_error);
+    for (const auto& chunk : filtered.chunks) {
+        CHECK_FALSE(chunk.is_error);
+    }
+}
+
 TEST_CASE("OpenAIResponsesProtocol - end_turn false keeps the turn open",
           "[openai][responses][regression][continuation]") {
     CodexResponsesProtocol protocol;
@@ -1753,34 +1770,102 @@ TEST_CASE("OpenAIResponsesProtocol - end_turn false keeps the turn open",
     const auto open = protocol.parse_event(
         R"({"type":"response.completed","response":{"id":"resp_open","end_turn":false}})");
     CHECK(open.done);
-    CHECK(open.continue_turn);
-    CHECK_FALSE(open.interrupted);
+    CHECK(open.open_turn == OpenTurn::Unfinished);
+    // What arrived is a finished answer: no error for any caller.
+    CHECK(open.open_turn_error.empty());
     CHECK_FALSE(open.stream_error);
 
     const auto closed = protocol.parse_event(
         R"({"type":"response.completed","response":{"id":"resp_closed","end_turn":true}})");
     CHECK(closed.done);
-    CHECK_FALSE(closed.continue_turn);
+    CHECK(closed.open_turn == OpenTurn::None);
 
     const auto unset = protocol.parse_event(
         R"({"type":"response.completed","response":{"id":"resp_unset"}})");
     CHECK(unset.done);
-    CHECK_FALSE(unset.continue_turn);
+    CHECK(unset.open_turn == OpenTurn::None);
 }
 
-TEST_CASE("OpenAIResponsesProtocol - other incomplete reasons stay errors",
+TEST_CASE("OpenAIResponsesProtocol - other incomplete reasons stay errors and keep their usage",
           "[openai][responses][regression][continuation]") {
     OpenAIResponsesProtocol protocol;
 
     const auto result = protocol.parse_event(
         "event: response.incomplete\n"
         "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_max\","
-        "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}");
+        "\"incomplete_details\":{\"reason\":\"max_output_tokens\"},"
+        "\"usage\":{\"input_tokens\":7,\"output_tokens\":5}}}");
     CHECK(result.done);
-    CHECK_FALSE(result.continue_turn);
-    CHECK_FALSE(result.interrupted);
+    CHECK(result.open_turn == OpenTurn::None);
     REQUIRE(result.chunks.size() == 1);
     CHECK(result.chunks[0].is_error);
+    // The response was billed even though the turn ends.
+    CHECK(result.prompt_tokens == 7);
+    CHECK(result.completion_tokens == 5);
+}
+
+TEST_CASE("OpenAI backends ignore an error notification they do not recognize",
+          "[openai][responses][regression][error-event]") {
+    constexpr std::string_view kNotice =
+        R"({"type":"error","code":"some_future_notice","message":"heads up"})";
+
+    // Both of OpenAI's own backends read error events as codex-rs does.
+    CodexResponsesProtocol codex;
+    OfficialOpenAIResponsesProtocol official;
+    for (ApiProtocolBase* protocol : {static_cast<ApiProtocolBase*>(&codex),
+                                      static_cast<ApiProtocolBase*>(&official)}) {
+        const auto notice = protocol->parse_event(kNotice);
+        CHECK_FALSE(notice.stream_error);
+        CHECK_FALSE(notice.done);
+        CHECK(notice.chunks.empty());
+
+        // A class a retry cannot fix still fails the stream, terminally.
+        const auto quota = protocol->parse_event(
+            R"({"type":"error","code":"insufficient_quota","message":"no quota"})");
+        CHECK(quota.stream_error);
+        CHECK_FALSE(quota.retryable_stream_error);
+
+        // An overloaded server fails it, transiently.
+        const auto overloaded = protocol->parse_event(
+            R"({"type":"error","code":"server_is_overloaded","message":"busy"})");
+        CHECK(overloaded.stream_error);
+        CHECK(overloaded.retryable_stream_error);
+
+        // So does a wrapped HTTP failure, whatever its class.
+        const auto wrapped = protocol->parse_event(
+            R"({"type":"error","status":503,"error":{"code":"some_future_notice","message":"down"}})");
+        CHECK(wrapped.stream_error);
+    }
+
+    // Any other Responses endpoint sends an error event only to fail.
+    OpenAIResponsesProtocol generic;
+    const auto generic_notice = generic.parse_event(kNotice);
+    CHECK(generic_notice.stream_error);
+    CHECK(generic_notice.done);
+}
+
+TEST_CASE("The OpenAI API retries a failure class it does not know",
+          "[openai][responses][regression][retry]") {
+    OfficialOpenAIResponsesProtocol official;
+    OpenAIResponsesProtocol generic;
+
+    constexpr std::string_view kUnknown =
+        R"({"type":"response.failed","response":{"error":{"code":"some_new_class","message":"oops"}}})";
+    CHECK(official.parse_event(kUnknown).retryable_stream_error);
+    // Other endpoints keep to the classes they are known to send.
+    CHECK_FALSE(generic.parse_event(kUnknown).retryable_stream_error);
+
+    // A rate limit states when to come back in its message.
+    const auto slow = official.parse_event(
+        R"({"type":"response.failed","response":{"error":{"code":"slow_down",)"
+        R"("message":"Please try again in 7s."}}})");
+    CHECK(slow.retryable_stream_error);
+    CHECK(slow.rate_limit.retry_after == 7);
+
+    // A class a retry cannot fix stays terminal.
+    CHECK_FALSE(official.parse_event(
+        R"({"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"too long"}}})")
+                    .retryable_stream_error);
 }
 
 TEST_CASE("Responses require completion and classify transient stream failures",

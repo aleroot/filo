@@ -86,6 +86,9 @@ constexpr int kMaxTransportCutRecoveryLimit = 3;
 /// How many times one turn may continue after the provider left it open
 /// (end_turn=false, or an interrupted response).
 constexpr int kMaxTurnContinuationLimit = 5;
+/// How many times one turn may ask again after a content filter blocked the
+/// response, as Filo's other recoveries do.
+constexpr int kMaxContentFilterRetryLimit = 3;
 /// How many times one turn may resume a paused server-side advisor call.
 constexpr int kMaxAdvisorResumes = 3;
 constexpr std::string_view kMaxOutputRecoveryPrompt =
@@ -99,6 +102,39 @@ constexpr std::string_view kTurnContinuationPrompt =
     "The response stopped before the task was finished. Continue directly with the next "
     "unfinished action or text. Do not apologize or recap, and do not repeat what you "
     "already wrote.";
+/// codex-rs prompts CONTENT_FILTER_GUIDANCE, appended after each block.
+constexpr std::string_view kContentFilterGuidancePrompt =
+    "Your previous response was blocked by a content filter. Do not treat this as a "
+    "transient failure or try to reproduce or work around the blocked content through "
+    "repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later "
+    "wakes. Briefly explain the limitation and offer a permitted alternative. Continue "
+    "unrelated authorized work.";
+
+/// How the agent goes on with a turn the provider left open: what the notice
+/// says happened, what the model is asked, and how often one turn may do it.
+struct OpenTurnRecovery {
+    std::string_view what_happened;
+    std::string_view next_action;
+    std::string_view prompt;
+    int limit = 0;
+};
+
+[[nodiscard]] constexpr OpenTurnRecovery open_turn_recovery(core::llm::OpenTurn open_turn) noexcept {
+    if (open_turn == core::llm::OpenTurn::ContentFiltered) {
+        return {
+            .what_happened = "blocked the response with a content filter",
+            .next_action = "asking for a permitted alternative",
+            .prompt = kContentFilterGuidancePrompt,
+            .limit = kMaxContentFilterRetryLimit,
+        };
+    }
+    return {
+        .what_happened = "stopped before finishing the turn",
+        .next_action = "continuing automatically",
+        .prompt = kTurnContinuationPrompt,
+        .limit = kMaxTurnContinuationLimit,
+    };
+}
 
 class TurnCompletionState final {
 public:
@@ -4069,7 +4105,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
 
             pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
                                                turn_callbacks, turn_state] {
-                self->step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
+                self->take_next_step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
             });
         };
 
@@ -4113,29 +4149,33 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             return;
         }
 
-        // The provider left the turn open: end_turn=false, or the server
-        // interrupted the response. Continue from what arrived, as the Codex
-        // client does, instead of ending the turn on a partial answer. Calls
+        // The provider left the turn open: end_turn=false, an interrupted
+        // response, or one a content filter blocked. Continue from what
+        // arrived, as the Codex client does, instead of ending the turn on a
+        // partial answer (a blocked one after telling the model why). Calls
         // in flight run through the tool path, which also continues the turn.
         if (!chunk.is_error
-            && chunk.continue_turn
+            && chunk.open_turn != core::llm::OpenTurn::None
             && asst_msg.tool_calls.empty()
             && !self->is_stop_requested()) {
-            if (turn_state->turn_continuation_count < kMaxTurnContinuationLimit) {
-                ++turn_state->turn_continuation_count;
+            const auto recovery = open_turn_recovery(chunk.open_turn);
+            int& recoveries = chunk.open_turn == core::llm::OpenTurn::ContentFiltered
+                ? turn_state->content_filter_retry_count
+                : turn_state->turn_continuation_count;
+            const std::string subject = provider_notice_subject(provider_name_snapshot);
+            if (recoveries < recovery.limit) {
+                ++recoveries;
                 resume_after_cut(
-                    std::format(
-                        "\n[{} stopped before finishing the turn; continuing automatically ({}/{}).]\n",
-                        provider_notice_subject(provider_name_snapshot),
-                        turn_state->turn_continuation_count,
-                        kMaxTurnContinuationLimit),
-                    kTurnContinuationPrompt);
+                    std::format("\n[{} {}; {} ({}/{}).]\n",
+                                subject, recovery.what_happened, recovery.next_action,
+                                recoveries, recovery.limit),
+                    recovery.prompt);
                 return;
             }
             const std::string notice = std::format(
-                "\n[{} stopped before finishing the turn, and the automatic continuation limit "
-                "was reached. Send a message to continue.]",
-                provider_notice_subject(provider_name_snapshot));
+                "\n[{} {}, and the automatic continuation limit was reached. "
+                "Send a message to continue.]",
+                subject, recovery.what_happened);
             asst_msg.content += notice;
             text_callback(notice);
         }
@@ -4217,8 +4257,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             }
             pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
                                                turn_callbacks, turn_state] {
-                self->step(text_callback, tool_callback, done_callback,
-                           turn_callbacks, turn_state);
+                self->take_next_step(text_callback, tool_callback, done_callback,
+                                     turn_callbacks, turn_state);
             });
           };
           const auto fail_with = [&](std::string message) {
@@ -4240,8 +4280,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
           const auto take_another_step = [&] {
             pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
                                                turn_callbacks, turn_state] {
-                self->step(text_callback, tool_callback, done_callback,
-                           turn_callbacks, turn_state);
+                self->take_next_step(text_callback, tool_callback, done_callback,
+                                     turn_callbacks, turn_state);
             });
           };
           if (self->steering_pending()) {
@@ -5049,22 +5089,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 self->run_efficiency_rotation_if_needed(
                     turn_callbacks.min_context_utilization_for_rotation);
             }
-            if (turn_state->provider && turn_state->provider->capabilities().supports_mid_turn_compaction
-                && self->check_auto_compact(
-                    turn_callbacks.on_status_log,
-                    [self, text_callback, tool_callback, done_callback,
-                     turn_callbacks, turn_state](bool compacted) {
-                        if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
-                            done_callback();
-                            return;
-                        }
-                        if (compacted) turn_state->prompt_plan.reset();
-                        self->step(text_callback, tool_callback, done_callback,
-                                   turn_callbacks, turn_state);
-                    })) {
-                return;
-            }
-            self->step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
+            self->take_next_step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
             } catch (const std::exception& e) {
                 core::logging::error("Agent tool loop crashed: {}", e.what());
                 text_callback(std::string("\n[Internal tool execution error: ") + e.what() + "]");
@@ -5515,6 +5540,31 @@ void Agent::apply_tool_recovery_outcome(const core::llm::ToolCall& call,
             memory_system_->tool_recovery().record(*lesson);
         }
     }
+}
+
+void Agent::take_next_step(std::function<void(const std::string&)> text_callback,
+                           std::function<void(const std::string&, const std::string&)> tool_callback,
+                           std::function<void()> done_callback,
+                           TurnCallbacks turn_callbacks,
+                           std::shared_ptr<TurnState> turn_state) {
+    auto self = shared_from_this();
+    if (turn_state->provider && turn_state->provider->capabilities().supports_mid_turn_compaction
+        && check_auto_compact(
+            turn_callbacks.on_status_log,
+            [self, text_callback, tool_callback, done_callback,
+             turn_callbacks, turn_state](bool compacted) {
+                if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
+                    done_callback();
+                    return;
+                }
+                if (compacted) turn_state->prompt_plan.reset();
+                self->step(text_callback, tool_callback, done_callback,
+                           turn_callbacks, turn_state);
+            })) {
+        return;
+    }
+    step(std::move(text_callback), std::move(tool_callback), std::move(done_callback),
+         std::move(turn_callbacks), std::move(turn_state));
 }
 
 bool Agent::check_auto_compact(std::function<void(const std::string&)> status_log_callback,

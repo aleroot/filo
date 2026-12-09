@@ -1159,6 +1159,16 @@ void extract_usage_from_completed(simdjson::dom::element doc, ParseResult& resul
     return response_obj["end_turn"].get(end_turn) == simdjson::SUCCESS && !end_turn;
 }
 
+/// codex-rs sse/responses.rs: the incomplete reasons that leave a turn open.
+/// An interrupted response completes with end_turn=false; a filtered one is
+/// retried after the model is told why it was blocked. Any other reason ends
+/// the turn.
+[[nodiscard]] OpenTurn incomplete_open_turn(std::string_view reason) noexcept {
+    if (reason == "interrupted") return OpenTurn::Interrupted;
+    if (reason == "content_filter") return OpenTurn::ContentFiltered;
+    return OpenTurn::None;
+}
+
 [[nodiscard]] std::string parse_response_id(simdjson::dom::element doc) {
     simdjson::dom::object response_obj;
     if (doc["response"].get(response_obj) != simdjson::SUCCESS) return {};
@@ -1320,6 +1330,17 @@ void extract_usage_from_completed(simdjson::dom::element doc, ParseResult& resul
     simdjson::dom::object event;
     if (doc.get(event) != simdjson::SUCCESS) return {};
     return field(event, "code");
+}
+
+/// True when an `error` event wraps an HTTP failure, as the WebSocket does:
+/// {"type":"error","status":429,"error":{...}}.
+[[nodiscard]] bool wraps_http_failure(simdjson::dom::element doc) {
+    // codex-rs aliases `status` as `status_code`.
+    for (const auto key : {"status", "status_code"}) {
+        int64_t status = 0;
+        if (doc[key].get(status) == simdjson::SUCCESS) return status < 200 || status >= 300;
+    }
+    return false;
 }
 
 [[nodiscard]] std::string parse_incomplete_reason(simdjson::dom::element doc) {
@@ -1522,6 +1543,17 @@ void extract_usage_from_completed(simdjson::dom::element doc, ParseResult& resul
     return static_cast<int32_t>(std::min(
         std::ceil(seconds),
         static_cast<double>(std::numeric_limits<int32_t>::max())));
+}
+
+/// The transient classes the Responses API is known to fail with.
+[[nodiscard]] bool known_transient_failure_class(std::string_view code) noexcept {
+    return code == "server_error" || code == "internal_server_error"
+        || code == "server_is_overloaded" || code == "policy_capacity_unavailable"
+        || code == "rate_limit_exceeded"
+        || code == "rate_limit_error" || code == "timeout"
+        || code == "request_timeout" || code == "temporarily_unavailable"
+        || code == "previous_response_not_found"
+        || code == "websocket_connection_limit_reached";
 }
 
 /// codex-rs parse_terminal_provider_error and the quota, usage and policy
@@ -2112,7 +2144,7 @@ CodexResponsesProtocol::CodexResponsesProtocol(bool include_reasoning_encrypted,
                                                std::shared_ptr<IProviderClientIdentitySource>
                                                    client_identity_source,
                                                std::shared_ptr<codex::IUsageSource> usage)
-    : OpenAIResponsesProtocol(include_reasoning_encrypted, std::move(default_service_tier))
+    : OfficialOpenAIResponsesProtocol(include_reasoning_encrypted, std::move(default_service_tier))
     , client_identity_source_(std::move(client_identity_source))
     , usage_(usage ? std::move(usage) : codex::make_usage_source())
     , rate_limit_state_(std::make_shared<RateLimitState>()) {}
@@ -2828,14 +2860,7 @@ OpenAIResponsesProtocol::classify_failure(std::string_view code,
                                           const cpr::Header& advice) const {
     // The generic Responses API retries only the classes it knows to be
     // transient; an unknown class fails the turn.
-    const bool retryable =
-        code == "server_error" || code == "internal_server_error"
-        || code == "server_is_overloaded" || code == "policy_capacity_unavailable"
-        || code == "rate_limit_exceeded"
-        || code == "rate_limit_error" || code == "timeout"
-        || code == "request_timeout" || code == "temporarily_unavailable"
-        || code == "previous_response_not_found"
-        || code == "websocket_connection_limit_reached";
+    const bool retryable = known_transient_failure_class(code);
     const int32_t delay = transport::retry_after_seconds(advice);
     return {
         .retryable = retryable,
@@ -2844,13 +2869,14 @@ OpenAIResponsesProtocol::classify_failure(std::string_view code,
     };
 }
 
-OpenAIResponsesProtocol::FailureVerdict CodexResponsesProtocol::classify_failure(
+OpenAIResponsesProtocol::FailureVerdict OfficialOpenAIResponsesProtocol::classify_failure(
     std::string_view code,
     std::string_view message,
     const cpr::Header& advice) const {
-    // codex-rs codex-api/src/sse/responses_error.rs: the ChatGPT backend
-    // names the class it failed with. Only the classes a retry cannot fix
-    // are terminal; a class upstream does not know is transient.
+    // codex-rs codex-api/src/sse/responses_error.rs reads the API and the
+    // ChatGPT backend alike: each names the class it failed with. Only the
+    // classes a retry cannot fix are terminal; a class upstream does not
+    // know is transient.
     const int32_t header_delay = transport::retry_after_seconds(advice);
     const auto delay = [header_delay](std::optional<int32_t> stated) {
         if (header_delay > 0) return std::optional<int32_t>(header_delay);
@@ -2891,6 +2917,17 @@ OpenAIResponsesProtocol::FailureVerdict CodexResponsesProtocol::classify_failure
         .retryable = true,
         .retry_after_seconds = delay(std::nullopt),
     };
+}
+
+bool OfficialOpenAIResponsesProtocol::error_event_fails_stream(std::string_view code,
+                                                               bool wraps_http_failure) const {
+    // codex-rs parse_error_event reads any error event it does not recognize
+    // as a notification. Filo narrows that to a class nobody recognizes: an
+    // event with no class, or a known one, still fails the stream, so a
+    // server that stops after its error never leaves the stream waiting for
+    // the idle timeout.
+    return wraps_http_failure || code.empty() || code == "slow_down"
+        || known_transient_failure_class(code) || codex_terminal_failure_class(code);
 }
 
 ParseResult OpenAIResponsesProtocol::parse_event(std::string_view raw_event) {
@@ -3115,35 +3152,39 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
             last_response_id_ = std::move(response_id);
         }
         result.done = true;
-        result.continue_turn = parse_end_turn_false(doc);
+        if (parse_end_turn_false(doc)) result.open_turn = OpenTurn::Unfinished;
         saw_text_delta_ = false;
         return result;
     }
 
     if (event_type == "response.incomplete") {
+        // An incomplete response was still billed, whatever happens to the
+        // turn (codex-rs record_incomplete_response_usage).
+        extract_usage_from_completed(doc, result);
         std::string reason = parse_incomplete_reason(doc);
-        if (reason == "interrupted") {
-            // The server stopped the generation; the answer is not finished
-            // and nothing failed. codex-rs completes such a response with
-            // end_turn=false, so the turn continues rather than ending here.
-            extract_usage_from_completed(doc, result);
-            result.continue_turn = true;
-            result.interrupted = true;
-            result.done = true;
-            saw_text_delta_ = false;
-            return result;
-        }
         if (reason.empty()) reason = "unknown";
-        result.chunks.push_back(StreamChunk::make_error(
-            "\n[Responses API incomplete response: " + reason + "]"));
+        std::string error = "\n[Responses API incomplete response: " + reason + "]";
         result.done = true;
         saw_text_delta_ = false;
+        if (const auto open_turn = incomplete_open_turn(reason); open_turn != OpenTurn::None) {
+            // Nothing failed that a new request cannot fix, so the turn goes
+            // on from what arrived. Only a caller that cannot continue it
+            // sees the error.
+            result.open_turn = open_turn;
+            result.open_turn_error = std::move(error);
+            return result;
+        }
+        result.chunks.push_back(StreamChunk::make_error(std::move(error)));
         return result;
     }
 
     if (event_type == "response.failed" || event_type == "error") {
-        const std::string message = parse_failed_message(doc);
         const std::string_view code = parse_failed_code(doc);
+        if (event_type == "error" && !error_event_fails_stream(code, wraps_http_failure(doc))) {
+            core::logging::debug("[OpenAI Responses] Ignoring error notification '{}'", code);
+            return result;
+        }
+        const std::string message = parse_failed_message(doc);
         result.stream_error = true;
         result.stream_error_type = std::string(code);
         result.stream_error_message = message;

@@ -284,13 +284,12 @@ struct ParseResult {
     std::string stream_error_message = {};       ///< Provider error message for stream_error.
     std::string stop_reason = {};                ///< Provider terminal reason, when reported.
     bool incomplete_tool_call = false;      ///< True when a stream ended mid-tool-use block.
-    /// True when the provider left the turn open (end_turn=false, or an
-    /// interrupted response). Not an error: the agent continues the turn.
-    bool continue_turn = false;
-    /// True when the server interrupted the response (it also sets
-    /// continue_turn). The answer is partial, so a caller that cannot
-    /// continue the turn must see it as the failure it is.
-    bool interrupted = false;
+    /// Why the provider left the turn open, if it did. Not an error: a
+    /// caller that continues turns continues this one.
+    OpenTurn open_turn = OpenTurn::None;
+    /// The error a caller that cannot continue the turn sees instead, when
+    /// the answer is partial (empty when what arrived is a finished answer).
+    std::string open_turn_error = {};
     std::string response_id = {};                  ///< Provider response handle, when reported (Antigravity echoes it as `labels.last_execution_id`).
     /// The routing token the endpoint named for this turn (codex-rs
     /// `x-codex-turn-state`). The next request of the same turn carries it

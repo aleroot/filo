@@ -413,10 +413,17 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
                 // reasoning include and `prompt_cache_options`.
                 const bool official = canonical_type == "openai"
                     && openai_endpoint::is_native_openai_responses_base_url(base_url);
-                protocol = std::make_unique<protocols::OpenAIResponsesProtocol>(
-                    /*include_reasoning_encrypted=*/official,
-                    config.service_tier,
-                    official ? std::optional{resolve_prompt_cache_ttl(config, name)} : std::nullopt);
+                if (official) {
+                    // OpenAI's own failure classes and error notifications.
+                    protocol = std::make_unique<protocols::OfficialOpenAIResponsesProtocol>(
+                        /*include_reasoning_encrypted=*/true,
+                        config.service_tier,
+                        resolve_prompt_cache_ttl(config, name));
+                } else {
+                    protocol = std::make_unique<protocols::OpenAIResponsesProtocol>(
+                        /*include_reasoning_encrypted=*/false,
+                        config.service_tier);
+                }
             }
         } else {
             // Grok uses a thin OpenAI-compatible extension for xAI headers,

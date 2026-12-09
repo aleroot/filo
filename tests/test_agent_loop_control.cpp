@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "TestSessionContext.hpp"
@@ -673,7 +674,9 @@ private:
 /// finishes the task.
 class OpenTurnProvider final : public core::llm::LLMProvider {
 public:
-    explicit OpenTurnProvider(int open_calls) : open_calls_(open_calls) {}
+    explicit OpenTurnProvider(int open_calls,
+                              core::llm::OpenTurn open_turn = core::llm::OpenTurn::Unfinished)
+        : open_calls_(open_calls), open_turn_(open_turn) {}
 
     void stream_response(
         const core::llm::ChatRequest& request,
@@ -687,7 +690,7 @@ public:
         const int call = calls_.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (call <= open_calls_) {
             callback(core::llm::StreamChunk::make_content("part " + std::to_string(call) + ". "));
-            callback(core::llm::StreamChunk::make_final("", false, /*continue_turn=*/true));
+            callback(core::llm::StreamChunk::make_final("", false, open_turn_));
             return;
         }
 
@@ -706,6 +709,7 @@ public:
 
 private:
     int open_calls_;
+    core::llm::OpenTurn open_turn_;
     mutable std::mutex mutex_;
     std::vector<core::llm::ChatRequest> requests_;
     std::atomic<int> calls_{0};
@@ -2337,9 +2341,73 @@ TEST_CASE("Agent continues a turn the provider left open", "[agent][loop][respon
                Catch::Matchers::ContainsSubstring("stopped before the task was finished"));
 }
 
+TEST_CASE("Agent asks for a permitted alternative after a content filter",
+          "[agent][loop][responses][continuation]") {
+    auto provider = std::make_shared<OpenTurnProvider>(
+        /*open_calls=*/1, core::llm::OpenTurn::ContentFiltered);
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+    agent->set_active_provider_name("openai");
+
+    std::mutex capture_mutex;
+    std::vector<std::string> status_logs;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+
+    agent->send_message(
+        "fix the bug",
+        [](const std::string&) {},
+        [](const std::string&, const std::string&) {},
+        [&]() {
+            {
+                std::lock_guard lock(done_mutex);
+                done = true;
+            }
+            done_cv.notify_one();
+        },
+        core::agent::Agent::TurnCallbacks{
+            .on_status_log = [&](const std::string& status) {
+                std::lock_guard lock(capture_mutex);
+                status_logs.push_back(status);
+            },
+        });
+
+    {
+        std::unique_lock lock(done_mutex);
+        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return done; }));
+    }
+
+    CHECK(provider->call_count() == 2);
+    CHECK_FALSE(agent->last_turn_failed());
+    {
+        std::lock_guard lock(capture_mutex);
+        REQUIRE_FALSE(status_logs.empty());
+        CHECK_THAT(status_logs.front(),
+                   Catch::Matchers::ContainsSubstring("content filter"));
+        CHECK_THAT(status_logs.front(), Catch::Matchers::ContainsSubstring("(1/3)"));
+    }
+
+    // The retry tells the model why it was blocked (codex-rs guidance).
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    REQUIRE_FALSE(requests[1].messages.empty());
+    CHECK(requests[1].messages.back().role == "user");
+    CHECK_THAT(requests[1].messages.back().content,
+               Catch::Matchers::ContainsSubstring("blocked by a content filter"));
+}
+
 TEST_CASE("Agent ends a turn that stays open with a notice at the continuation limit",
           "[agent][loop][responses][continuation]") {
-    auto provider = std::make_shared<OpenTurnProvider>(/*open_calls=*/1000);
+    // Each way of leaving a turn open has its own bound.
+    const auto [open_turn, expected_calls] = GENERATE(table<core::llm::OpenTurn, int>({
+        {core::llm::OpenTurn::Unfinished, 6},
+        {core::llm::OpenTurn::ContentFiltered, 4},
+    }));
+    auto provider = std::make_shared<OpenTurnProvider>(/*open_calls=*/1000, open_turn);
     auto& tool_manager = core::tools::ToolManager::get_instance();
     auto agent = std::make_shared<core::agent::Agent>(
         provider,
@@ -2375,7 +2443,7 @@ TEST_CASE("Agent ends a turn that stays open with a notice at the continuation l
     }
 
     // One request plus the bounded continuations, then the turn ends.
-    CHECK(provider->call_count() == 6);
+    CHECK(provider->call_count() == expected_calls);
     std::lock_guard lock(capture_mutex);
     CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("continuation limit was reached"));
 }
