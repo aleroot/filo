@@ -110,7 +110,7 @@ struct CommandContext {
     /// even when an interactive caller requests off.
     std::function<bool(bool)> set_yolo_mode_enabled_fn = {};
     ToolRuleCallbacks tool_rules = {};
-    std::function<std::string()> fork_session_fn = {};
+    std::function<CommandOperationResult()> fork_session_fn = {};
     std::function<bool()> open_rewind_picker_fn = {};
     std::function<void(std::function<void()>)> suspend_tui_fn = {};
     std::function<std::string()> latest_assistant_output_fn = {};

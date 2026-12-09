@@ -3405,15 +3405,62 @@ RunResult run(RunOptions opts) {
         return SessionBranchIds{old_session_id, new_session_id};
     };
 
-    auto fork_session = [&]() -> std::string {
-        const auto result = branch_session(
-            agent->get_history(),
-            agent->get_context_summary());
-        if (!result) return result.error();
-        return std::format(
-            "Forked session {} into {}.",
-            result->first,
-            result->second);
+    // /fork copies the visible conversation into a new thread and switches to
+    // it. The original keeps its id and keeps running if it was: a hidden
+    // thread runs on. A running turn is copied up to its last complete step,
+    // because get_history() only returns a replayable prefix.
+    auto fork_session = [&]() -> core::commands::CommandOperationResult {
+        sync_runtime_metadata();
+        const auto parent = current_runtime;
+        auto branch = live_session_data(parent);
+        if (!branch) {
+            return {.ok = false, .message = "There is no conversation to fork."};
+        }
+        const std::string parent_id = branch->session_id;
+        const std::string parent_label = thread_display_label(parent);
+        const bool parent_running = parent->agent()->turn_in_progress();
+        const auto parent_selection = parent->metadata();
+
+        branch->session_id = core::session::SessionStore::generate_id();
+        branch->name.clear();  // the fork starts unnamed; the original keeps its name
+        branch->created_at = core::session::SessionStore::now_iso8601();
+        branch->last_active_at = branch->created_at;
+        branch->handoff_summary = core::session::build_handoff_summary(*branch);
+
+        std::string error;
+        if (!session_store->save(*branch, &error)) {
+            return {.ok = false, .message = std::format(
+                "Failed to create the fork: {}",
+                error.empty() ? std::string("unknown save error") : error)};
+        }
+        if (const auto failure = resume_session(*branch); failure.has_value()) {
+            return {.ok = false, .message = std::format("Failed to open the fork: {}", *failure)};
+        }
+
+        // resume_session opens a saved session in Manual mode; a fork keeps
+        // the parent's model selection, as a new thread does.
+        {
+            std::lock_guard lock(ui_mutex);
+            model_selection_mode = parent_selection.model_selection.mode;
+            manual_provider_name = parent_selection.model_selection.manual_provider_name;
+            manual_model_name = parent_selection.model_selection.manual_model_name;
+            active_router_policy = parent_selection.model_selection.router_policy;
+            recent_model_selections = parent_selection.recent_model_selections;
+            refresh_status_labels();
+        }
+        sync_runtime_metadata();
+
+        append_history(std::format(
+            "\n»  Forked from {} ({}).{} Use /threads to switch back.\n",
+            parent_label,
+            parent_id,
+            parent_running
+                ? " It is still running; this copy ends at its last completed step."
+                : ""));
+        return {.ok = true, .message = std::format(
+            "Forked this conversation into thread {} ({}).",
+            thread_display_label(current_runtime),
+            branch->session_id)};
     };
 
     configure_runtime_efficiency = [&](const ThreadRuntime::Ptr& runtime) {

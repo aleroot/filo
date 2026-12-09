@@ -89,7 +89,8 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
     auto tool_rules = std::make_shared<std::vector<std::string>>();
     auto goal = std::make_shared<std::optional<core::session::SessionGoal>>();
     auto memory_state = std::make_shared<core::memory::MemoryState>();
-    auto fork_result    = std::make_shared<std::string>("Forked session abc123 into def456.");
+    auto fork_result    = std::make_shared<CommandOperationResult>(
+        CommandOperationResult{.ok = true, .message = "Forked into thread def456."});
     auto rewind_picker_opened = std::make_shared<bool>(false);
     auto active_terminals = std::make_shared<std::vector<ActiveTerminalInfo>>(
         std::vector<ActiveTerminalInfo>{{
@@ -2060,12 +2061,21 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
 
     SECTION("/fork delegates to session fork callback") {
         *mock_history = "";
-        *fork_result = "Forked session old11111 into new22222.";
+        *fork_result = {.ok = true, .message = "Forked into thread new22222."};
         ctx.text = "/fork";
 
         const bool handled = executor.try_execute(ctx.text, ctx);
         REQUIRE(handled == true);
-        REQUIRE_THAT(*mock_history, Catch::Matchers::ContainsSubstring("Forked session old11111 into new22222"));
+        REQUIRE_THAT(*mock_history, Catch::Matchers::ContainsSubstring("✓  Forked into thread new22222"));
+    }
+
+    SECTION("/fork reports a refused fork as a failure whatever its wording") {
+        *mock_history = "";
+        *fork_result = {.ok = false, .message = "Provider cannot run two requests."};
+        ctx.text = "/fork";
+
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        REQUIRE_THAT(*mock_history, Catch::Matchers::ContainsSubstring("✗  Provider cannot run two requests."));
     }
 
     SECTION("/rewind opens the interactive checkpoint picker") {

@@ -2875,7 +2875,7 @@ class ForkCommand : public Command {
 public:
     std::string get_name() const override { return "/fork"; }
     std::string get_description() const override {
-        return "Fork the current conversation into a new session";
+        return "Fork the current conversation into a new thread, even while it runs";
     }
 
     void execute(const CommandContext& ctx) override {
@@ -2886,15 +2886,13 @@ public:
             return;
         }
 
-        const std::string message = ctx.fork_session_fn();
-        const bool success = !message.starts_with("Failed")
-            && !message.starts_with("Error")
-            && !message.starts_with("✗");
+        const auto result = ctx.fork_session_fn();
         ctx.append_history_fn(std::format(
             "\n{}  {}\n",
-            success ? "✓" : "✗",
-            message.empty() ? (success ? "Forked current session." : "Session fork failed.")
-                            : message));
+            result.ok ? "✓" : "✗",
+            result.message.empty()
+                ? (result.ok ? "Forked current session." : "Session fork failed.")
+                : result.message));
     }
 };
 
