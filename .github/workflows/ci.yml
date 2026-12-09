@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: |
           set -eu
-          packages="gcc-c++ cmake make pkg-config libopenssl-devel libicu-devel libcurl-devel zlib-devel python3 python3-devel git patch"
+          packages="gcc-c++ cmake make ninja ccache tar zstd pkg-config libopenssl-devel libicu-devel libcurl-devel zlib-devel python3 python3-devel git patch"
 
           # A mirror caught mid-sync serves a repomd.xml whose primary.xml is not
           # there yet ("not found on medium", exit 4). That heals within minutes,
@@ -49,9 +49,47 @@ jobs:
             zypper --non-interactive install --no-recommends $packages
           fi
 
+      # A cold Debug build is ~40 minutes on this runner. ccache keeps every
+      # object whose preprocessed input did not change, and CPM's source cache
+      # skips re-cloning the dependencies. Both live in the workspace because
+      # the container is new on every run; actions/cache carries them over.
+      # PR runs fall back to the newest main cache through restore-keys.
+      - name: Prepare build caches
+        run: |
+          {
+            echo "CCACHE_DIR=$PWD/.ccache"
+            echo "CCACHE_MAXSIZE=3G"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CPM_SOURCE_CACHE=$PWD/.cpm-cache"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-opensuse-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-opensuse-
+
+      - name: Restore CPM sources
+        id: cpm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .cpm-cache
+          key: cpm-${{ hashFiles('CMakeLists.txt', 'cmake/CPM.cmake') }}
+          restore-keys: cpm-
+
       # Integration tests are for local runs only: neither built nor run here.
+      # Ninja schedules the whole graph at once instead of make's recursive
+      # per-directory passes, and -g0 drops DWARF, which in a Debug build is a
+      # large share of compile, archive and link time and of the cache size.
       - name: Configure
-        run: cmake --preset linux-debug -DFILO_BUILD_INTEGRATION_TESTS=OFF
+        run: |
+          cmake --preset linux-debug -G Ninja \
+            -DFILO_BUILD_INTEGRATION_TESTS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_FLAGS_DEBUG=-g0 \
+            -DCMAKE_CXX_FLAGS_DEBUG=-g0
 
       # Use every core the runner has: at -j2 the build alone took ~43 of the
       # job's minutes and the tests were cancelled before finishing.
@@ -59,10 +97,12 @@ jobs:
       # summary: a failed build otherwise says nothing about what broke.
       - name: Build
         run: |
+          ccache --zero-stats
           set +e
           cmake --build --preset linux-debug -j"$(nproc)" 2>&1 | tee build.log
           build_status=${PIPESTATUS[0]}
           set -e
+          ccache --show-stats
           if [ "$build_status" -ne 0 ]; then
             {
               echo "### Build failed"
@@ -72,6 +112,21 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$build_status"
+
+      # Saved even when the build or tests fail, so the next run starts warm.
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-opensuse-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save CPM sources
+        if: always() && steps.cpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .cpm-cache
+          key: cpm-${{ hashFiles('CMakeLists.txt', 'cmake/CPM.cmake') }}
 
       - name: Test
         run: ctest --preset linux-debug --output-on-failure --parallel 4 -LE integration

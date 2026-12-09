@@ -1103,6 +1103,7 @@ set(FILO_INTEGRATION_TEST_SOURCES
     tests/test_integration_qwen.cpp
     tests/test_integration_minimax.cpp
     tests/test_integration_mimo.cpp
+    tests/test_integration_python_children.cpp
     tests/test_integration_shell_tool.cpp
     tests/test_integration_web_tools.cpp
     tests/test_curl_websocket_transport.cpp
@@ -1378,6 +1379,7 @@ source_group(
         tests/test_integration_qwen.cpp
         tests/test_integration_minimax.cpp
         tests/test_integration_mimo.cpp
+        tests/test_integration_python_children.cpp
         tests/test_integration_shell_tool.cpp
         tests/test_integration_web_tools.cpp
         tests/test_curl_websocket_transport.cpp
