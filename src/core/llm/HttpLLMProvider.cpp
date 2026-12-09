@@ -26,6 +26,19 @@ namespace {
     // successful streaming response in full.
     constexpr std::size_t kMaxResponseBodyCaptureBytes = 64 * 1024;
 
+    // A turn the provider left open can only be continued by a caller that
+    // asked for it (an agent's step loop). Any other caller keeps what it
+    // always got: end_turn=false is a finished answer, and an interrupted
+    // response is a partial one, so it ends in the error it always was.
+    void settle_open_turn(protocols::ParseResult& result, bool continue_open_turns) {
+        if (continue_open_turns || !result.continue_turn) return;
+        result.continue_turn = false;
+        if (result.interrupted) {
+            result.chunks.push_back(StreamChunk::make_error(
+                "\n[Responses API incomplete response: interrupted]"));
+        }
+    }
+
     struct PreparedHttpStreamRequest {
         std::unique_ptr<protocols::ApiProtocolBase> protocol;
         std::string                                  payload;
@@ -885,6 +898,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
      protocol  = std::move(prepared.protocol),
      request_metadata = std::move(prepared.request),
      auth = std::move(prepared.auth),
+     continue_open_turns = request.continue_open_turns,
      &egress,
      callback] () mutable {
 
@@ -990,6 +1004,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                 };
                                 auto parsed = protocol->parse_event(event);
                                 carry_turn_state(*protocol, request_metadata, parsed);
+                                settle_open_turn(parsed, continue_open_turns);
                                 const bool answered = parsed.interrupt_outcome
                                     != protocols::InterruptOutcome::None;
                                 if (answered) {
@@ -1040,7 +1055,8 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                     }
                                     if (parsed.done && !terminal_chunk) {
                                         terminal_chunk = StreamChunk::make_final(
-                                            parsed.stop_reason, parsed.incomplete_tool_call);
+                                            parsed.stop_reason, parsed.incomplete_tool_call,
+                                            parsed.continue_turn);
                                     }
                                 } else {
                                     for (const auto& chunk : parsed.chunks) {
@@ -1309,6 +1325,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                     if (response_status >= 400) return;
                     protocols::ParseResult result = protocol->parse_event(event_payload);
                     carry_turn_state(*protocol, request_metadata, result);
+                    settle_open_turn(result, continue_open_turns);
                     if (!result.response_id.empty()) {
                         // The endpoint's handle for the response it is
                         // serving: a cancel can name it.
@@ -1371,7 +1388,8 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
 
                     if (result.done) {
                         done_signalled = true;
-                        callback(StreamChunk::make_final(result.stop_reason, result.incomplete_tool_call));
+                        callback(StreamChunk::make_final(result.stop_reason, result.incomplete_tool_call,
+                                                         result.continue_turn));
                     }
                 };
 

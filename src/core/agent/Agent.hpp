@@ -657,6 +657,8 @@ private:
         int max_output_recovery_count = 0;
         // How many times this turn resumed an answer the transport cut.
         int transport_cut_recovery_count = 0;
+        // How many times this turn continued after the provider left it open.
+        int turn_continuation_count = 0;
         std::string transport_turn_id;
         std::optional<core::context::PromptPlan> prompt_plan;
         ToolCallDeduplicator deduplicator;

@@ -568,6 +568,10 @@ struct StreamChunk {
     bool is_final = false;         // True if this is the last chunk
     bool is_error = false;         // True if this chunk represents an API/HTTP error
     bool incomplete_tool_call = false; // True if the stream ended mid-tool_use block
+    // True when the provider left the turn open: the response ended with
+    // end_turn=false, or the server interrupted it. The agent continues the
+    // turn from what arrived instead of ending it.
+    bool continue_turn = false;
     std::vector<ContinuationItem> continuation_items = {}; // Opaque signed/encrypted reasoning state
     std::optional<AuthenticationRecoveryRequest> authentication_recovery = {};
     // A provider-side advisor consultation the provider reported. The core
@@ -590,7 +594,8 @@ struct StreamChunk {
     // Factory methods for common cases
     [[nodiscard]] static StreamChunk make_final(
         std::string stop_reason = {},
-        bool incomplete_tool_call = false) {
+        bool incomplete_tool_call = false,
+        bool continue_turn = false) {
         return StreamChunk{
             .content = {},
             .reasoning_content = {},
@@ -599,6 +604,7 @@ struct StreamChunk {
             .is_final = true,
             .is_error = false,
             .incomplete_tool_call = incomplete_tool_call,
+            .continue_turn = continue_turn,
         };
     }
     [[nodiscard]] static StreamChunk make_error(std::string message) {
@@ -731,6 +737,12 @@ struct ChatRequest {
     /// side queries, compaction) leaves it empty and is sent unthreaded, so it
     /// can never consume the conversation's thread.
     std::string continuation_scope = {};
+    /// The caller continues a turn the provider leaves open (end_turn=false,
+    /// or an interrupted response). Only an agent's own step loop sets it;
+    /// every other request (compaction, side queries, reviews) would take a
+    /// partial answer for a finished one, so an interrupted response reaches
+    /// it as an error.
+    bool continue_open_turns = false;
     /// Ask for the provider's own checkpoint of `messages` instead of a reply
     /// (only when ProviderCapabilities::supports_native_compaction). The
     /// answer carries one ContinuationItem of kind kCheckpointContinuationKind.

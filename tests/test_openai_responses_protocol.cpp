@@ -1724,6 +1724,65 @@ TEST_CASE("OpenAIResponsesProtocol - parse incomplete event as terminal error ch
     REQUIRE_THAT(result.chunks[0].content, Catch::Matchers::ContainsSubstring("max_output_tokens"));
 }
 
+TEST_CASE("OpenAIResponsesProtocol - an interrupted response continues the turn",
+          "[openai][responses][regression][continuation]") {
+    OpenAIResponsesProtocol protocol;
+
+    const auto interrupted = protocol.parse_event(
+        "event: response.incomplete\n"
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_cut\","
+        "\"incomplete_details\":{\"reason\":\"interrupted\"},"
+        "\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}");
+    CHECK(interrupted.done);
+    CHECK(interrupted.continue_turn);
+    CHECK(interrupted.interrupted);
+    CHECK_FALSE(interrupted.stream_error);
+    CHECK_FALSE(interrupted.retryable_stream_error);
+    for (const auto& chunk : interrupted.chunks) {
+        CHECK_FALSE(chunk.is_error);
+    }
+    CHECK(interrupted.completion_tokens == 2);
+    // The interrupted response is not a chain point for the next request.
+    CHECK(protocol.last_response_id().empty());
+}
+
+TEST_CASE("OpenAIResponsesProtocol - end_turn false keeps the turn open",
+          "[openai][responses][regression][continuation]") {
+    CodexResponsesProtocol protocol;
+
+    const auto open = protocol.parse_event(
+        R"({"type":"response.completed","response":{"id":"resp_open","end_turn":false}})");
+    CHECK(open.done);
+    CHECK(open.continue_turn);
+    CHECK_FALSE(open.interrupted);
+    CHECK_FALSE(open.stream_error);
+
+    const auto closed = protocol.parse_event(
+        R"({"type":"response.completed","response":{"id":"resp_closed","end_turn":true}})");
+    CHECK(closed.done);
+    CHECK_FALSE(closed.continue_turn);
+
+    const auto unset = protocol.parse_event(
+        R"({"type":"response.completed","response":{"id":"resp_unset"}})");
+    CHECK(unset.done);
+    CHECK_FALSE(unset.continue_turn);
+}
+
+TEST_CASE("OpenAIResponsesProtocol - other incomplete reasons stay errors",
+          "[openai][responses][regression][continuation]") {
+    OpenAIResponsesProtocol protocol;
+
+    const auto result = protocol.parse_event(
+        "event: response.incomplete\n"
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_max\","
+        "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}");
+    CHECK(result.done);
+    CHECK_FALSE(result.continue_turn);
+    CHECK_FALSE(result.interrupted);
+    REQUIRE(result.chunks.size() == 1);
+    CHECK(result.chunks[0].is_error);
+}
+
 TEST_CASE("Responses require completion and classify transient stream failures",
           "[openai][responses][regression][retry]") {
     CodexResponsesProtocol protocol;

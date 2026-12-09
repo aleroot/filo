@@ -1578,6 +1578,99 @@ TEST_CASE("HttpLLMProvider - Codex Responses transport headers are scoped to Cod
     CHECK(regular_installation_id.empty());
 }
 
+TEST_CASE("Codex HTTP reports an interrupted or open response as continuable only to a caller that continues turns",
+          "[integration][openai][responses][codex][continuation]") {
+    httplib::Server server;
+    std::mutex mutex;
+    int calls = 0;
+
+    server.Post("/backend-api/codex/responses", [&](const httplib::Request&,
+                                                       httplib::Response& res) {
+        int call = 0;
+        {
+            std::scoped_lock lock(mutex);
+            call = ++calls;
+        }
+        if (call % 2 == 1) {
+            // The server interrupts the generation before the answer ends.
+            res.set_content(
+                "event: response.incomplete\n"
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_cut\","
+                "\"incomplete_details\":{\"reason\":\"interrupted\"}}}\n\n",
+                "text/event-stream");
+            return;
+        }
+        // The model stopped to report progress: the turn is not over.
+        res.set_content(
+            "event: response.output_text.delta\n"
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Checking the build. \"}\n\n"
+            "event: response.completed\n"
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_open\","
+            "\"end_turn\":false}}\n\n",
+            "text/event-stream");
+    });
+
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        SKIP("Local socket bind/listen is unavailable in this environment.");
+    }
+    std::jthread server_thread([&server]() { server.listen_after_bind(); });
+    ScopedServerStop stop_server(server);
+    wait_until_running(server);
+
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}/backend-api/codex", port),
+        core::auth::ApiKeyCredentialSource::as_bearer("test-key"),
+        "gpt-continuation",
+        std::make_unique<CodexResponsesProtocol>(),
+        core::config::ApiType::OpenAI,
+        "openai-continuation");
+
+    ChatRequest req;
+    req.model = "gpt-continuation";
+    req.session_id = "session-continuation";
+    req.transport_turn_id = "session-continuation:1";
+    req.messages.push_back(Message{.role = "user", .content = "Fix the build"});
+    req.continue_open_turns = true;
+
+    std::vector<StreamChunk> first;
+    provider->stream_response(req, [&](const StreamChunk& chunk) { first.push_back(chunk); });
+    std::vector<StreamChunk> second;
+    provider->stream_response(req, [&](const StreamChunk& chunk) { second.push_back(chunk); });
+
+    for (const auto* attempt : {&first, &second}) {
+        for (const auto& chunk : *attempt) {
+            CHECK_FALSE(chunk.is_error);
+        }
+        REQUIRE_FALSE(attempt->empty());
+        CHECK(attempt->back().is_final);
+        CHECK(attempt->back().continue_turn);
+    }
+    bool streamed_text = false;
+    for (const auto& chunk : second) {
+        streamed_text = streamed_text || chunk.content == "Checking the build. ";
+    }
+    CHECK(streamed_text);
+
+    // A caller that cannot continue a turn (compaction, side queries) must
+    // not take the interrupted partial answer for a finished one.
+    req.continue_open_turns = false;
+    std::vector<StreamChunk> interrupted;
+    provider->stream_response(req, [&](const StreamChunk& chunk) { interrupted.push_back(chunk); });
+    REQUIRE_FALSE(interrupted.empty());
+    CHECK(interrupted.back().is_final);
+    CHECK(interrupted.back().is_error);
+    CHECK_FALSE(interrupted.back().continue_turn);
+    CHECK(interrupted.back().content.find("interrupted") != std::string::npos);
+
+    std::vector<StreamChunk> open;
+    provider->stream_response(req, [&](const StreamChunk& chunk) { open.push_back(chunk); });
+    REQUIRE_FALSE(open.empty());
+    CHECK(open.back().is_final);
+    CHECK_FALSE(open.back().is_error);
+    CHECK_FALSE(open.back().continue_turn);
+}
+
 TEST_CASE("Codex replays the routing token the endpoint names",
           "[integration][openai][responses][codex][turn-state]") {
     httplib::Server server;

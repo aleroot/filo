@@ -83,6 +83,9 @@ namespace {
 constexpr int kMaxOutputRecoveryLimit = 3;
 /// How many times one turn may resume a cut answer.
 constexpr int kMaxTransportCutRecoveryLimit = 3;
+/// How many times one turn may continue after the provider left it open
+/// (end_turn=false, or an interrupted response).
+constexpr int kMaxTurnContinuationLimit = 5;
 /// How many times one turn may resume a paused server-side advisor call.
 constexpr int kMaxAdvisorResumes = 3;
 constexpr std::string_view kMaxOutputRecoveryPrompt =
@@ -92,6 +95,10 @@ constexpr std::string_view kTransportCutRecoveryPrompt =
     "The connection dropped mid-response. Resume directly with the next unfinished text. "
     "Do not apologize or recap; continue from where the answer stopped, and do not repeat "
     "what you already wrote.";
+constexpr std::string_view kTurnContinuationPrompt =
+    "The response stopped before the task was finished. Continue directly with the next "
+    "unfinished action or text. Do not apologize or recap, and do not repeat what you "
+    "already wrote.";
 
 class TurnCompletionState final {
 public:
@@ -3397,6 +3404,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 ? step->session.session_id
                 : conversation_scope_;
             request.continuation_scope = request.conversation_scope;
+            request.continue_open_turns = true;
             request.prompt_cache_scope =
                 holds_user_conversation_ && step->session.delegation_depth == 0
                 ? core::llm::PromptCacheScope::Conversation
@@ -4103,6 +4111,33 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     kMaxTransportCutRecoveryLimit),
                 kTransportCutRecoveryPrompt);
             return;
+        }
+
+        // The provider left the turn open: end_turn=false, or the server
+        // interrupted the response. Continue from what arrived, as the Codex
+        // client does, instead of ending the turn on a partial answer. Calls
+        // in flight run through the tool path, which also continues the turn.
+        if (!chunk.is_error
+            && chunk.continue_turn
+            && asst_msg.tool_calls.empty()
+            && !self->is_stop_requested()) {
+            if (turn_state->turn_continuation_count < kMaxTurnContinuationLimit) {
+                ++turn_state->turn_continuation_count;
+                resume_after_cut(
+                    std::format(
+                        "\n[{} stopped before finishing the turn; continuing automatically ({}/{}).]\n",
+                        provider_notice_subject(provider_name_snapshot),
+                        turn_state->turn_continuation_count,
+                        kMaxTurnContinuationLimit),
+                    kTurnContinuationPrompt);
+                return;
+            }
+            const std::string notice = std::format(
+                "\n[{} stopped before finishing the turn, and the automatic continuation limit "
+                "was reached. Send a message to continue.]",
+                provider_notice_subject(provider_name_snapshot));
+            asst_msg.content += notice;
+            text_callback(notice);
         }
 
         if (chunk.is_error && chunk.transport_cut) {

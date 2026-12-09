@@ -1149,6 +1149,16 @@ void extract_usage_from_completed(simdjson::dom::element doc, ParseResult& resul
     (void)parse_openai_usage(usage_obj, result);
 }
 
+/// codex-rs ResponseCompleted.end_turn: false says the model has not finished
+/// its turn (it stopped to report progress), so the turn must continue.
+[[nodiscard]] bool parse_end_turn_false(simdjson::dom::element doc) {
+    simdjson::dom::object response_obj;
+    if (doc["response"].get(response_obj) != simdjson::SUCCESS) return false;
+
+    bool end_turn = true;
+    return response_obj["end_turn"].get(end_turn) == simdjson::SUCCESS && !end_turn;
+}
+
 [[nodiscard]] std::string parse_response_id(simdjson::dom::element doc) {
     simdjson::dom::object response_obj;
     if (doc["response"].get(response_obj) != simdjson::SUCCESS) return {};
@@ -3105,12 +3115,24 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
             last_response_id_ = std::move(response_id);
         }
         result.done = true;
+        result.continue_turn = parse_end_turn_false(doc);
         saw_text_delta_ = false;
         return result;
     }
 
     if (event_type == "response.incomplete") {
         std::string reason = parse_incomplete_reason(doc);
+        if (reason == "interrupted") {
+            // The server stopped the generation; the answer is not finished
+            // and nothing failed. codex-rs completes such a response with
+            // end_turn=false, so the turn continues rather than ending here.
+            extract_usage_from_completed(doc, result);
+            result.continue_turn = true;
+            result.interrupted = true;
+            result.done = true;
+            saw_text_delta_ = false;
+            return result;
+        }
         if (reason.empty()) reason = "unknown";
         result.chunks.push_back(StreamChunk::make_error(
             "\n[Responses API incomplete response: " + reason + "]"));

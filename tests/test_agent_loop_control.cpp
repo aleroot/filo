@@ -668,6 +668,49 @@ private:
     std::atomic<int> calls_{0};
 };
 
+/// A provider that leaves the first `open_calls` answers open (end_turn=false
+/// or an interrupted response, the way the Responses API reports them), then
+/// finishes the task.
+class OpenTurnProvider final : public core::llm::LLMProvider {
+public:
+    explicit OpenTurnProvider(int open_calls) : open_calls_(open_calls) {}
+
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+        }
+
+        const int call = calls_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (call <= open_calls_) {
+            callback(core::llm::StreamChunk::make_content("part " + std::to_string(call) + ". "));
+            callback(core::llm::StreamChunk::make_final("", false, /*continue_turn=*/true));
+            return;
+        }
+
+        callback(core::llm::StreamChunk::make_content("the task is finished"));
+        callback(core::llm::StreamChunk::make_final());
+    }
+
+    [[nodiscard]] int call_count() const noexcept {
+        return calls_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    int open_calls_;
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+    std::atomic<int> calls_{0};
+};
+
 class AlwaysMaxOutputProvider final : public core::llm::LLMProvider {
 public:
     void stream_response(
@@ -2225,6 +2268,116 @@ TEST_CASE("Agent stops a reply whose reasoning is stuck in a loop", "[agent][loo
     CHECK(history.back().reasoning_content.empty());
     CHECK_THAT(history.back().content, !Catch::Matchers::ContainsSubstring("Let me look."));
     CHECK_THAT(history.back().content, Catch::Matchers::ContainsSubstring("stuck in a loop"));
+}
+
+TEST_CASE("Agent continues a turn the provider left open", "[agent][loop][responses][continuation]") {
+    auto provider = std::make_shared<OpenTurnProvider>(/*open_calls=*/2);
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+    agent->set_active_provider_name("openai");
+
+    std::mutex capture_mutex;
+    std::string streamed_text;
+    std::vector<std::string> status_logs;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+
+    agent->send_message(
+        "fix the bug",
+        [&](const std::string& chunk) {
+            std::lock_guard lock(capture_mutex);
+            streamed_text += chunk;
+        },
+        [](const std::string&, const std::string&) {},
+        [&]() {
+            {
+                std::lock_guard lock(done_mutex);
+                done = true;
+            }
+            done_cv.notify_one();
+        },
+        core::agent::Agent::TurnCallbacks{
+            .on_status_log = [&](const std::string& status) {
+                std::lock_guard lock(capture_mutex);
+                status_logs.push_back(status);
+            },
+        });
+
+    {
+        std::unique_lock lock(done_mutex);
+        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return done; }));
+    }
+
+    CHECK(provider->call_count() == 3);
+    CHECK_FALSE(agent->last_turn_failed());
+    {
+        std::lock_guard lock(capture_mutex);
+        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("part 1. "));
+        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("part 2. "));
+        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("the task is finished"));
+        REQUIRE_FALSE(status_logs.empty());
+        CHECK_THAT(status_logs.front(),
+                   Catch::Matchers::ContainsSubstring("continuing automatically (1/5)"));
+    }
+
+    // Each continuation asks the model to go on from what arrived.
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 3);
+    // The transport hands an open turn back only to a caller that asked.
+    for (const auto& request : requests) {
+        CHECK(request.continue_open_turns);
+    }
+    REQUIRE_FALSE(requests[1].messages.empty());
+    CHECK(requests[1].messages.back().role == "user");
+    CHECK_THAT(requests[1].messages.back().content,
+               Catch::Matchers::ContainsSubstring("stopped before the task was finished"));
+}
+
+TEST_CASE("Agent ends a turn that stays open with a notice at the continuation limit",
+          "[agent][loop][responses][continuation]") {
+    auto provider = std::make_shared<OpenTurnProvider>(/*open_calls=*/1000);
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+    agent->set_active_provider_name("openai");
+
+    std::mutex capture_mutex;
+    std::string streamed_text;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+
+    agent->send_message(
+        "fix the bug",
+        [&](const std::string& chunk) {
+            std::lock_guard lock(capture_mutex);
+            streamed_text += chunk;
+        },
+        [](const std::string&, const std::string&) {},
+        [&]() {
+            {
+                std::lock_guard lock(done_mutex);
+                done = true;
+            }
+            done_cv.notify_one();
+        },
+        core::agent::Agent::TurnCallbacks{});
+
+    {
+        std::unique_lock lock(done_mutex);
+        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(10), [&]() { return done; }));
+    }
+
+    // One request plus the bounded continuations, then the turn ends.
+    CHECK(provider->call_count() == 6);
+    std::lock_guard lock(capture_mutex);
+    CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("continuation limit was reached"));
 }
 
 TEST_CASE("Agent continues an answer the transport cut", "[agent][loop][qwen]") {
