@@ -1,5 +1,5 @@
-// Filo patches FTXUI (cmake/patches/ftxui-drain-input.patch) so one loop
-// iteration reads all queued terminal input. Unpatched, it read 128 bytes per
+// Filo relies on FTXUI (#1351, in the pinned commit) reading all queued
+// terminal input in one loop iteration. FTXUI 7.0.3 read 128 bytes per
 // iteration and drew a frame in between, so a 100 KB paste took ~800 frames.
 #include <catch2/catch_test_macros.hpp>
 
@@ -65,7 +65,7 @@ private:
 } // namespace
 
 TEST_CASE("FTXUI reads all queued input in one loop iteration",
-          "[tui][ftxui_patch][drain_input]") {
+          "[tui][ftxui][drain_input]") {
     CoutSink sink;
     {
         StdinPipe input;

@@ -67,41 +67,18 @@ CPMAddPackage("gh:CLIutils/CLI11@2.7.2")
 CPMAddPackage("gh:simdjson/simdjson@5.0.1")
 
 # Terminal UI
-set(FILO_FTXUI_VERSION 7.0.3)
+# Pinned to a main commit past v7.0.3 for two fixes no release carries yet:
+# #1351 (drain all queued input per frame, so a large paste lands at once) and
+# #1384 (print only the cells that changed). Move back to a release tag once
+# one includes them.
+set(FILO_FTXUI_VERSION 7.1.0)
+set(FILO_FTXUI_COMMIT 51cb501b1b755e8d29e82507d6758542dae7142c)
 string(REGEX REPLACE "[^0-9]" "" FILO_FTXUI_ABI_EPOCH "${FILO_FTXUI_VERSION}")
-CPMAddPackage("gh:ArthurSonzogni/FTXUI@${FILO_FTXUI_VERSION}")
-# Filo's patches to FTXUI, applied once to the fetched sources (a source tree
-# that already carries a patch is left alone). FTXUI only compiles at build
-# time, so patching after add_subdirectory still takes effect.
-#  - ftxui-row-diff-output: send the terminal only the rows that changed
-#    instead of the whole screen on every frame.
-#  - ftxui-drain-input: read all queued terminal input per loop iteration
-#    instead of 128 bytes per frame, so a large paste lands in a few frames.
-find_program(FILO_PATCH_EXECUTABLE patch REQUIRED)
-foreach(filo_ftxui_patch ftxui-row-diff-output ftxui-drain-input)
-    set(filo_ftxui_patch_file "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/${filo_ftxui_patch}.patch")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${filo_ftxui_patch_file}")
-    # Applied already when it reverses cleanly.
-    execute_process(
-        COMMAND "${FILO_PATCH_EXECUTABLE}" -p1 -R -s -f --dry-run -i "${filo_ftxui_patch_file}"
-        WORKING_DIRECTORY "${FTXUI_SOURCE_DIR}"
-        RESULT_VARIABLE filo_ftxui_patch_present
-        OUTPUT_QUIET ERROR_QUIET)
-    if(NOT filo_ftxui_patch_present EQUAL 0)
-        execute_process(
-            COMMAND "${FILO_PATCH_EXECUTABLE}" -p1 -N -s -i "${filo_ftxui_patch_file}"
-            WORKING_DIRECTORY "${FTXUI_SOURCE_DIR}"
-            RESULT_VARIABLE filo_ftxui_patch_result
-            OUTPUT_VARIABLE filo_ftxui_patch_error
-            ERROR_VARIABLE filo_ftxui_patch_error)
-        if(NOT filo_ftxui_patch_result EQUAL 0)
-            message(FATAL_ERROR
-                "Could not apply ${filo_ftxui_patch_file} to ${FTXUI_SOURCE_DIR}: "
-                "${filo_ftxui_patch_error}\nDelete that directory to fetch FTXUI again.")
-        endif()
-        message(STATUS "Applied ${filo_ftxui_patch}.patch to FTXUI")
-    endif()
-endforeach()
+CPMAddPackage(
+    NAME FTXUI
+    GITHUB_REPOSITORY ArthurSonzogni/FTXUI
+    GIT_TAG ${FILO_FTXUI_COMMIT}
+    VERSION ${FILO_FTXUI_VERSION})
 if(APPLE AND TARGET screen)
     # FTXUI's ref.cpp only forces inline symbol exports for Windows DLLs.
     # On macOS it produces an empty object, which libtool warns about.

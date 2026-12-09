@@ -1948,7 +1948,9 @@ TEST_CASE("A redraw notification never reaches the transcript as handled input",
 
     int modal_claims = 0;
     bool modal_open = true;
-    auto prompt = ftxui::Renderer([] { return ftxui::text("Ask anything"); });
+    // Focusable, like PromptInput: FTXUI moves a container's focus off a child
+    // that cannot take it, which would hand the keys to the transcript.
+    auto prompt = ftxui::Renderer([](bool) { return ftxui::text("Ask anything"); });
     auto root = ftxui::CatchEvent(prompt, [&](ftxui::Event event) {
         if (tui::is_refresh_notification(event)) {
             return false;

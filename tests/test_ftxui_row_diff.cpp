@@ -1,9 +1,8 @@
-// Filo patches FTXUI (cmake/patches/ftxui-row-diff-output.patch) so a frame
-// sends the terminal only the rows that changed. These tests drive a real
-// FTXUI App and read what it writes to stdout.
+// While a model streams, a frame differs from the previous one by a row or
+// two. Filo relies on FTXUI (#1384, in the pinned commit) sending the terminal
+// only the cells that changed instead of the whole screen on every frame.
+// These tests drive a real FTXUI App and read what it writes to stdout.
 #include <catch2/catch_test_macros.hpp>
-
-#include <chrono>
 
 #include <ftxui/component/app.hpp>
 #include <ftxui/component/component.hpp>
@@ -13,7 +12,6 @@
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -43,8 +41,7 @@ bool contains(const std::string& haystack, const std::string& needle) {
 
 } // namespace
 
-TEST_CASE("FTXUI sends only the rows that changed since the last frame",
-          "[tui][ftxui_patch][row_diff]") {
+TEST_CASE("FTXUI sends only what changed since the last frame", "[tui][ftxui][row_diff]") {
     CoutCapture capture;
     std::vector<std::string> rows = {"alpha-row", "bravo-row", "charlie-row", "delta-row",
                                      "echo-row"};
@@ -63,43 +60,26 @@ TEST_CASE("FTXUI sends only the rows that changed since the last frame",
     };
 
     const auto first = draw();
-    const auto full_frame_at = std::chrono::steady_clock::now();
     for (const auto& row : rows) {
         CHECK(contains(first, row));
     }
 
-    rows[1] = "BRAVO-changed";
+    rows[1] = "ZZZZZZZZZZZZZ";
     const auto second = draw();
-    const auto third = draw();
-    // FTXUI resends the whole frame once a second; a runner stalled that long
-    // would see full frames here and prove nothing about the diff.
-    if (std::chrono::steady_clock::now() - full_frame_at >= std::chrono::milliseconds(900)) {
-        SKIP("the runner took too long between frames to observe a diff");
+    CHECK(contains(second, "ZZZZZZZZZZZZZ"));
+    for (const auto* unchanged : {"alpha-row", "charlie-row", "delta-row", "echo-row"}) {
+        CHECK_FALSE(contains(second, unchanged));
     }
-    CHECK(contains(second, "BRAVO-changed"));
-    CHECK_FALSE(contains(second, "alpha-row"));
-    CHECK_FALSE(contains(second, "charlie-row"));
-    CHECK_FALSE(contains(second, "delta-row"));
-    // The last row is always written: the cursor must end where FTXUI's
-    // cursor placement expects it.
-    CHECK(contains(second, "echo-row"));
     CHECK(second.size() < first.size());
 
-    // A frame with no change carries no row content but the last.
-    CHECK_FALSE(contains(third, "BRAVO-changed"));
-    CHECK(contains(third, "echo-row"));
-
-    // At least once a second the whole frame is sent again, so a terminal
-    // cleared behind FTXUI's back heals.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    const auto refreshed = draw();
-    for (const auto& row : rows) {
-        CHECK(contains(refreshed, row));
-    }
+    // A frame with no change carries no row content.
+    const auto third = draw();
+    CHECK_FALSE(contains(third, "ZZZZZZZZZZZZZ"));
+    CHECK_FALSE(contains(third, "echo-row"));
 }
 
 TEST_CASE("FTXUI sends the whole frame again after the terminal was handed back",
-          "[tui][ftxui_patch][row_diff]") {
+          "[tui][ftxui][row_diff]") {
     CoutCapture capture;
     auto app = ftxui::App::FixedSize(20, 3);
     auto component = ftxui::Renderer([] {
