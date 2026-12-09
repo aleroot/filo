@@ -76,7 +76,8 @@ public:
 /// hold memory.
 void forget(std::string_view owner);
 
-/// Drops every cached block (tests, and a theme switch is already in the key).
+/// Drops every cached block and the width new blocks are estimated at (tests,
+/// and a theme switch is already in the key).
 void clear();
 
 /// Cached blocks and the cells their rasters hold, for tests and budgets.

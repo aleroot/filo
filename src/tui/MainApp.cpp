@@ -9385,12 +9385,19 @@ RunResult run(RunOptions opts) {
         });
 
     // ── Event handling ───────────────────────────────────────────────────────
+    // Between the terminal's bracketed-paste markers every key is pasted text.
+    bool bracketed_paste_open = false;
     auto component = CatchEvent(input_stack, [&](Event event) {
         // The transcript sits above this handler and answers a few mouse events
         // first, but never one that starts a selection (claiming a press
         // cancels it), so every press FTXUI can select from is seen here.
         selection_drag.observe(event);
         reset_double_escape_on_non_escape(double_escape_state, event);
+        if (event == Event::Special("\x1B[200~")) {
+            bracketed_paste_open = true;
+        } else if (event == Event::Special("\x1B[201~")) {
+            bracketed_paste_open = false;
+        }
 
         // A detached editor session owns the prompt: apply its result as soon
         // as it lands, and swallow every key except the cancel gesture.
@@ -11198,6 +11205,14 @@ RunResult run(RunOptions opts) {
             && current_runtime->turn_active()) {
             [[maybe_unused]] const auto ignored = stop_active_terminal();
             return true;
+        }
+
+        // Pasted text goes straight to the prompt: a pasted Return or Tab must
+        // not run or accept a picker entry, and scanning the whole prompt for
+        // pickers on every pasted byte made a long paste quadratic. The
+        // pickers catch up on the next frame.
+        if (bracketed_paste_open) {
+            return false;
         }
 
         auto command_snapshot = current_command_snapshot();

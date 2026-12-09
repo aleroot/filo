@@ -75,8 +75,10 @@ CPMAddPackage("gh:ArthurSonzogni/FTXUI@${FILO_FTXUI_VERSION}")
 # time, so patching after add_subdirectory still takes effect.
 #  - ftxui-row-diff-output: send the terminal only the rows that changed
 #    instead of the whole screen on every frame.
+#  - ftxui-drain-input: read all queued terminal input per loop iteration
+#    instead of 128 bytes per frame, so a large paste lands in a few frames.
 find_program(FILO_PATCH_EXECUTABLE patch REQUIRED)
-foreach(filo_ftxui_patch ftxui-row-diff-output)
+foreach(filo_ftxui_patch ftxui-row-diff-output ftxui-drain-input)
     set(filo_ftxui_patch_file "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/${filo_ftxui_patch}.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${filo_ftxui_patch_file}")
     # Applied already when it reverses cleanly.
@@ -1071,6 +1073,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_markdown_block_cache.cpp
     tests/test_cell_raster.cpp
     tests/test_ftxui_row_diff.cpp
+    tests/test_ftxui_input_drain.cpp
     tests/test_prompt_components.cpp
     tests/test_settings_input.cpp
     tests/test_file_system_picker.cpp
@@ -1366,6 +1369,7 @@ source_group(
         tests/test_markdown_block_cache.cpp
         tests/test_cell_raster.cpp
         tests/test_ftxui_row_diff.cpp
+        tests/test_ftxui_input_drain.cpp
         tests/test_prompt_components.cpp
         tests/test_settings_input.cpp
         tests/test_file_system_picker.cpp

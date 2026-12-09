@@ -26,7 +26,8 @@ constexpr std::size_t kMaxCachedBlocks = 1'024;
 
 /// The width blocks were last laid out at: admission estimates a new block's
 /// cells with it, since a block is only laid out after it is cached.
-thread_local int g_last_width = 80;
+constexpr int kDefaultLayoutWidth = 80;
+thread_local int g_last_width = kDefaultLayoutWidth;
 
 /// One finished block: its cells at the last width asked, and how to build
 /// its element again. The element tree is several times the size of its cells
@@ -308,6 +309,7 @@ void clear() {
     g_cache.owners.clear();
     g_cache.cells = 0;
     g_cache.hits = 0;
+    g_last_width = kDefaultLayoutWidth;
 }
 
 Stats stats() {
