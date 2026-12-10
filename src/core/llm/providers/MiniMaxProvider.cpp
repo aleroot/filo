@@ -132,7 +132,9 @@ int MiniMaxProvider::max_context_size() const noexcept {
 }
 
 std::shared_ptr<LLMProvider> MiniMaxProvider::fork_for_parallel_request() const {
-    return std::make_shared<MiniMaxProvider>(options_);
+    auto fork = std::make_shared<MiniMaxProvider>(options_);
+    fork->share_configured_effort(*this);
+    return fork;
 }
 
 } // namespace core::llm::providers

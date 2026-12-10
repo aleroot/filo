@@ -35,7 +35,7 @@ SubagentSettingsPage::SubagentSettingsPage(SubagentModelStore& store,
     : store_(store), on_saved_(std::move(on_saved)) {}
 
 void SubagentSettingsPage::open() {
-    selected_ = 0;
+    cursor_.reset();
     views_.clear();
 }
 
@@ -50,7 +50,7 @@ SubagentSettingsPage::view(core::config::SettingsScope scope) {
     }
     view.rows = subagent_settings_rows(
         store_.config(), scoped.value_or(core::config::SubagentModelChoices{}));
-    selected_ = std::clamp(selected_, 0, std::max(0, static_cast<int>(view.rows.size()) - 1));
+    cursor_.clamp(view.rows.size());
     return view;
 }
 
@@ -81,15 +81,11 @@ std::optional<SubagentSettingsPage::Action>
 SubagentSettingsPage::handle(const ftxui::Event& event, core::config::SettingsScope scope) {
     using ftxui::Event;
     const auto& list = rows(scope);
-    const int count = static_cast<int>(list.size());
     if (event == Event::Escape || event == Event::ArrowLeft) return Action{.kind = Action::Kind::Back};
-    if (count == 0) return std::nullopt;
-    const auto& row = list[static_cast<std::size_t>(selected_)];
+    if (list.empty()) return std::nullopt;
+    if (cursor_.handle(event, list.size())) return Action{.kind = Action::Kind::Notice};
+    const auto& row = list[static_cast<std::size_t>(cursor_.selected())];
 
-    if (event == Event::ArrowUp || event == Event::ArrowDown) {
-        selected_ = (selected_ + (event == Event::ArrowUp ? count - 1 : 1)) % count;
-        return Action{.kind = Action::Kind::Notice};
-    }
     if (event == Event::Return || event == Event::ArrowRight) {
         return Action{
             .kind = Action::Kind::Choose,
@@ -100,15 +96,9 @@ SubagentSettingsPage::handle(const ftxui::Event& event, core::config::SettingsSc
     if (event == Event::Backspace || event == Event::Delete) {
         if (row.inherited) {
             return Action{.kind = Action::Kind::Notice,
-                          .message = "This scope is already inheriting the effective value."};
+                          .message = std::string(kAlreadyInheritingNotice)};
         }
         return Action{.kind = Action::Kind::Clear, .subagent = row.name};
-    }
-    for (int n = 1; n <= std::min(count, 9); ++n) {
-        if (event == Event::Character(static_cast<char>('0' + n))) {
-            selected_ = n - 1;
-            return Action{.kind = Action::Kind::Notice};
-        }
     }
     return std::nullopt;
 }
@@ -118,14 +108,11 @@ std::string SubagentSettingsPage::save(
     std::string_view subagent,
     const std::optional<core::config::SubagentModelChoice>& choice) {
     std::string error;
-    if (!store_.save(scope, subagent, choice, &error)) {
-        return std::format("Could not save {} setting: {}", settings_scope_label(scope), error);
-    }
+    if (!store_.save(scope, subagent, choice, &error)) return settings_save_failed(scope, error);
     views_.clear();
     if (on_saved_) on_saved_();
-    return std::format("{} setting saved: {} · {} -> {}",
-                       settings_scope_label(scope), kAgentsSettingsCategory, subagent,
-                       choice ? describe_subagent_choice(*choice) : std::string("inherit"));
+    return settings_saved(scope, std::format("{} · {}", kAgentsSettingsCategory, subagent),
+                          choice.transform(describe_subagent_choice));
 }
 
 } // namespace tui

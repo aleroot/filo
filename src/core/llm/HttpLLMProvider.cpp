@@ -257,8 +257,10 @@ HttpLLMProvider::HttpLLMProvider(std::string                                    
     // Same parser as a session /effort selection, so a configured level behaves
     // identically: "auto"/"unset"/"default" mean unset, "off" maps to none,
     // case/whitespace are canonicalized, and an unrecognized value is ignored.
-    , configured_effort_(parse_effort_selection(configured_effort).value_or(""))
-{}
+    , configured_effort_(std::make_shared<ConfiguredEffort>())
+{
+    configured_effort_->level = parse_effort_selection(configured_effort).value_or("");
+}
 
 HttpLLMProvider::~HttpLLMProvider() = default;
 
@@ -287,9 +289,40 @@ void HttpLLMProvider::apply_configured_effort(ChatRequest& request) const {
     // budgets; the configured effort must not force thinking on them. An
     // explicit session effort still applies.
     if (request.response_format.is_structured()) return;
-    if (request.effort.empty() && !configured_effort_.empty()) {
-        request.effort = configured_effort_;
+    if (!request.effort.empty()) return;
+    request.effort = configured_effort();
+}
+
+std::string HttpLLMProvider::configured_effort() const {
+    std::lock_guard lock(configured_effort_->mutex);
+    return configured_effort_->level;
+}
+
+void HttpLLMProvider::set_configured_effort(std::string_view effort) {
+    auto level = parse_effort_selection(effort).value_or("");
+    std::lock_guard lock(configured_effort_->mutex);
+    configured_effort_->level = std::move(level);
+}
+
+void HttpLLMProvider::share_configured_effort(const HttpLLMProvider& origin) {
+    configured_effort_ = origin.configured_effort_;
+}
+
+std::string HttpLLMProvider::catalog_default_effort(std::string_view model) const noexcept {
+    try {
+        const std::string card = card_model(model);
+        const auto profile = resolved_reasoning_profile(card);
+        if (profile && profile->catalog_default_effort) return *profile->catalog_default_effort;
+        // An endpoint whose own catalog is silent about the model still serves
+        // the card the registry describes.
+        if (const auto info = ModelRegistry::instance().lookup(card);
+            info && info->reasoning.catalog_default_effort) {
+            return *info->reasoning.catalog_default_effort;
+        }
+    } catch (...) {
+        // A catalog lookup must not turn a presentation query into a failure.
     }
+    return {};
 }
 
 void HttpLLMProvider::cancel() {
@@ -757,7 +790,7 @@ ProviderCapabilities HttpLLMProvider::capabilities() const {
 std::shared_ptr<LLMProvider> HttpLLMProvider::fork_for_parallel_request() const {
     std::lock_guard lock(state_mutex_);
     if (!protocol_) return {};
-    return std::make_shared<HttpLLMProvider>(
+    auto fork = std::make_shared<HttpLLMProvider>(
         base_url_,
         cred_source_,
         default_model_,
@@ -768,8 +801,9 @@ std::shared_ptr<LLMProvider> HttpLLMProvider::fork_for_parallel_request() const 
         model_catalog_selector_,
         service_id_,
         transport_options_,
-        context_window_limit_,
-        configured_effort_);
+        context_window_limit_);
+    fork->share_configured_effort(*this);
+    return fork;
 }
 
 void HttpLLMProvider::reset_conversation_state() {

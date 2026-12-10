@@ -571,7 +571,7 @@ provider. Use a provider you trust with that data.
 
 ## Settings
 
-Most day-to-day options live in the interactive TUI. Open **`/settings`** for user/workspace preferences (start mode, approval mode, UI chrome, prompt editor, diff comparer, auto-compaction, tool compression, steering mode, storage retention). Model selection is separate via **`/model`**.
+Most day-to-day options live in the interactive TUI. Open **`/settings`** for user/workspace preferences (start mode, approval mode, UI chrome, prompt editor, diff comparer, auto-compaction, tool compression, steering mode, storage retention, default effort); `/settings <category>` opens one category directly. Model selection is separate via **`/model`**.
 
 Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settings.json` (workspace). Workspace values override user values.
 
@@ -592,6 +592,9 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Message Timestamps | `ui_timestamps` | `show`, `hide` |
 | Activity Spinner | `ui_spinner` | `show`, `hide` |
 | Reasoning | `ui_reasoning` | `show`, `hide` |
+| Effort · All Providers | `reasoning_effort` | `auto` (default: each model's own default), `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| Effort · Footer Badge | `ui_effort` | `always` (default: the footer's model badge names the effort on every turn), `changed` (only after `/effort` changed it) |
+| Effort · one provider | `providers.<name>.reasoning_effort` | the levels above, or `inherit` to follow All Providers over a level set in `config.json` |
 | Theme | `ui_theme` | `auto` (asks the terminal for its background at startup), `dark`, `light` |
 | Prompt Height | `ui_input_height` | How much of the terminal height the prompt box may grow to for a multi-line prompt before it scrolls: `50%` (default), presets `25%`, `40%`, `60%`, `75%`, `90%`, or any `10%`–`90%`. Follows the terminal when it is resized. In `/settings`, press `E` to type a custom value |
 | Auto-Compaction | `auto_compact_threshold` | `auto` (default: 75% of the model's context window), a share of the window `25%`, `40%`, `50%`, `60%`, `90%` or any `1%`–`100%`, `0` (off), or a fixed token count such as `400000` / `400k` (capped at 75% of the window). In `/settings`, press `E` to type a custom value |
@@ -604,6 +607,17 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Revert History | `revert_history_days` | `1`, `7` (default), `30`, `0` (keep with the conversation), or any number of days |
 
 `--steering` on the command line overrides the saved `steering_mode` for that run only.
+
+**Effort.** A turn runs at the level `/effort` (or `--effort`) set for the
+conversation; otherwise at the provider's own `reasoning_effort`; otherwise at
+the level set for all providers; otherwise at the model's default. `/settings` →
+**Effort** (also `/settings effort` or `/effort defaults`) edits the last two:
+one row for all providers and one per provider you can use, each showing the
+level in effect and where it comes from. A change applies to every open
+conversation from its next turn. Some providers ship with a level of their own
+(Grok `high`, Kimi `max`); they keep it until you change their row.
+`/effort status` lists all four and marks the one in use. The same keys work in
+`config.json`.
 
 The two **Storage** settings are read from the user `settings.json` only, so a
 repository's `.filo/settings.json` can never decide what is deleted. They are
@@ -646,7 +660,7 @@ open at once.
 | `/logout` | Sign out of a provider OAuth session |
 | `/compression` · `/compress` | Tool output compression (`off`, `light`, `full`, `ultra`) |
 | `/steering` · `/agents` | Inspect steering files, switch mode, load or unload individual files |
-| `/effort` | Model effort (`auto`, `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) |
+| `/effort` | Model effort for this conversation (`auto`, `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`); `status` shows what decides it, `defaults` opens its settings |
 | `/yolo` | Toggle auto-approval for sensitive tools |
 | `/mcp` | List or manage external MCP tool servers |
 | `/profile` | List, switch, or clear named profiles |

@@ -1363,6 +1363,53 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         REQUIRE(mock_history->empty());
     }
 
+    SECTION("/settings <category> opens the panel on that category") {
+        auto opened = std::make_shared<std::string>();
+        ctx.open_settings_category_fn = [opened](std::string_view category) {
+            *opened = std::string(category);
+            return category == "effort";
+        };
+        *mock_history = "";
+
+        ctx.text = "/settings effort";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK(*opened == "effort");
+        CHECK(mock_history->empty());
+
+        ctx.text = "/settings nowhere";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK_THAT(*mock_history,
+                   Catch::Matchers::ContainsSubstring("no category named `nowhere`"));
+    }
+
+    SECTION("/effort defaults opens the effort settings and leaves the session's level") {
+        auto opened = std::make_shared<std::string>();
+        ctx.open_settings_category_fn = [opened](std::string_view category) {
+            *opened = std::string(category);
+            return true;
+        };
+        *mock_history = "";
+        *effort_target = "";
+
+        ctx.text = "/effort defaults";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK(*opened == "effort");
+        CHECK(effort_target->empty());
+        CHECK(mock_history->empty());
+
+        // Without a settings panel the command says so instead of setting "defaults".
+        ctx.open_settings_category_fn = {};
+        ctx.text = "/effort defaults";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK(effort_target->empty());
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("settings panel"));
+
+        *mock_history = "";
+        ctx.text = "/settings effort";
+        REQUIRE(executor.try_execute(ctx.text, ctx));
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("not available"));
+    }
+
     SECTION("/settings falls back to status text when no picker is available") {
         *mock_history = "";
         ctx.open_settings_picker_fn = {};
@@ -2273,7 +2320,7 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
             return cmd.name == "/settings";
         });
         REQUIRE(settings_it != commands.end());
-        REQUIRE_FALSE(settings_it->accepts_arguments);
+        REQUIRE(settings_it->accepts_arguments);
 
         const auto copy_it = std::find_if(commands.begin(), commands.end(), [](const CommandDescriptor& cmd) {
             return cmd.name == "/copy";

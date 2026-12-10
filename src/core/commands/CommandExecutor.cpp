@@ -1722,7 +1722,8 @@ class EffortCommand : public Command {
 public:
     std::string get_name() const override { return "/effort"; }
     std::string get_description() const override {
-        return "Open, show, or set model effort level (auto|low|medium|high|xhigh|max|ultra)";
+        return "Open, show, or set model effort level (auto|low|medium|high|xhigh|max|ultra); "
+               "`defaults` opens its settings";
     }
     bool accepts_arguments() const override { return true; }
 
@@ -1748,6 +1749,16 @@ public:
                 ? ctx.effort_status_fn()
                 : "Use /effort auto|low|medium|high|xhigh|max|ultra.";
             emit_info_lines(ctx, body, "No effort information is available.");
+            return;
+        }
+        // The levels a session starts from are settings, not a session choice.
+        if (lowered == "defaults" || lowered == "settings") {
+            if (ctx.open_settings_category_fn && ctx.open_settings_category_fn("effort")) {
+                return;
+            }
+            ctx.append_history_fn(
+                "\n✗  Effort defaults are edited in the settings panel, which is not "
+                "available in this session.\n");
             return;
         }
 
@@ -1802,15 +1813,24 @@ class SettingsCommand : public Command {
 public:
     std::string get_name() const override { return "/settings"; }
     std::string get_description() const override {
-        return "Open the settings panel and edit user/workspace preferences";
+        return "Open the settings panel and edit user/workspace preferences; "
+               "name a category to open it directly";
     }
+    bool accepts_arguments() const override { return true; }
 
     void execute(const CommandContext& ctx) override {
         ctx.clear_input_fn();
 
         if (const auto arg = first_argument(ctx.text); arg.has_value()) {
-            ctx.append_history_fn(
-                "\n✗  `/settings` does not take arguments. Open the panel with `/settings`.\n");
+            if (!ctx.open_settings_category_fn) {
+                ctx.append_history_fn(
+                    "\n✗  The settings panel is not available in this session.\n");
+                return;
+            }
+            if (ctx.open_settings_category_fn(*arg)) return;
+            ctx.append_history_fn(std::format(
+                "\n✗  `/settings` has no category named `{}`. Open the panel with `/settings`.\n",
+                *arg));
             return;
         }
 

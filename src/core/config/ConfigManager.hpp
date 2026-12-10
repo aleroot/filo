@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -34,8 +36,10 @@ enum class ManagedSettingKey {
     UiTimestamps,
     UiSpinner,
     UiReasoning,
+    UiEffort,
     UiTheme,
     UiInputHeight,
+    ReasoningEffort,
     AutoCompactThreshold,
     ContextCompression,
     AdvisorModel,
@@ -73,8 +77,11 @@ struct ManagedSettings {
     std::optional<std::string> ui_timestamps;
     std::optional<std::string> ui_spinner;
     std::optional<std::string> ui_reasoning;
+    std::optional<std::string> ui_effort;
     std::optional<std::string> ui_theme;
     std::optional<std::string> ui_input_height;
+    /// The effort every provider starts from; see AppConfig::reasoning_effort.
+    std::optional<std::string> reasoning_effort;
     std::optional<std::string> auto_compact_threshold;
     std::optional<std::string> context_compression;
     /// The provider-side advisor the session asks for, empty for none.
@@ -85,8 +92,27 @@ struct ManagedSettings {
     std::optional<std::string> prompt_cache_keep_warm;
     std::optional<std::string> session_retention_days;
     std::optional<std::string> revert_history_days;
+    /// One provider's own effort, by provider name. Stored the way
+    /// config.json spells it: `"providers": {"<name>": {"reasoning_effort": …}}`.
+    std::map<std::string, std::string, std::less<>> provider_efforts;
 
     [[nodiscard]] bool empty() const;
+};
+
+/// A provider `reasoning_effort` that hands the choice back to the level set
+/// for all providers, over a level a lower configuration layer gave it.
+inline constexpr std::string_view kInheritedEffort = "inherit";
+
+/// The `ui_effort` values: name the effort in the footer's model badge on
+/// every turn, or only once /effort changed it for the session.
+inline constexpr std::string_view kUiEffortAlways = "always";
+inline constexpr std::string_view kUiEffortChanged = "changed";
+
+/// What decides the effort a provider applies when the session names none.
+enum class EffortOrigin {
+    Model,         ///< Nothing is configured: the model's own default.
+    Provider,      ///< The provider's own `reasoning_effort`.
+    AllProviders,  ///< The top-level `reasoning_effort`.
 };
 
 // ---------------------------------------------------------------------------
@@ -208,7 +234,12 @@ struct ProviderConfig {
     std::string auth_type{};        ///< "" / "oauth_google" / "oauth_claude" / etc.
 
     // Protocol extensions (flat; applied per api_type by ProviderFactory)
-    std::string reasoning_effort{}; ///< Provider effort, e.g. low/high/xhigh/max/ultra
+    /// Effort applied when the session names none: auto/off/low/…/ultra, or
+    /// kInheritedEffort. Once ConfigManager has loaded, a provider that sets
+    /// none carries the level set for all providers here, and
+    /// reasoning_effort_origin says which of the two it is.
+    std::string reasoning_effort{};
+    EffortOrigin reasoning_effort_origin = EffortOrigin::Model;
     std::string wire_api{};         ///< "chat_completions" / "responses" for OpenAI APIs
     std::string service_tier{};     ///< Responses API service_tier (e.g. "priority", "flex")
     std::string prompt_cache_ttl{}; ///< "" / "5m" or "1h"; honoured where the wire can request it
@@ -298,6 +329,12 @@ struct AppConfig {
     std::string ui_timestamps;
     std::string ui_spinner;
     std::string ui_reasoning;
+    // kUiEffortAlways | kUiEffortChanged.
+    std::string ui_effort;
+    // The effort every provider starts from when the session names none and
+    // the provider sets no `reasoning_effort` of its own: auto (the model's
+    // default), off, low, medium, high, xhigh, max or ultra.
+    std::string reasoning_effort;
     // auto | dark | light — see tui::theme_preference_options().
     std::string ui_theme;
     // Share of the terminal's rows the prompt box may grow to while a
@@ -429,6 +466,14 @@ public:
                                  std::optional<std::filesystem::path> working_dir = std::nullopt,
                                  std::string* error = nullptr);
 
+    /// Saves (or, with nullopt, clears) one provider's own `reasoning_effort`
+    /// in the scope's settings.json, then reloads the configuration.
+    bool persist_provider_effort(SettingsScope scope,
+                                 std::string_view provider,
+                                 std::optional<std::string> value,
+                                 std::optional<std::filesystem::path> working_dir = std::nullopt,
+                                 std::string* error = nullptr);
+
     bool persist_mcp_server(const McpServerConfig& server,
                             SettingsScope scope = SettingsScope::Workspace,
                             std::optional<std::filesystem::path> working_dir = std::nullopt,
@@ -482,6 +527,12 @@ private:
     ConfigManager() = default;
     void apply_config_override(const ConfigDocument& document,
                                const std::vector<std::string>& applied_profiles);
+    /// Rewrites the scope's settings.json with `change` applied to what it
+    /// holds, then reloads the configuration.
+    bool update_settings_file(SettingsScope scope,
+                              std::optional<std::filesystem::path> working_dir,
+                              std::string* error,
+                              const std::function<void(ManagedSettings&)>& change);
     AppConfig config_;
     ManagedSettings user_settings_;
     ManagedSettings workspace_settings_;

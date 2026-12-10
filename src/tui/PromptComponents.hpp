@@ -125,9 +125,9 @@ enum class ReviewPickerMode {
     std::string_view model_name,
     int mcp_server_count);
 
-/// Compact footer badge for the active provider/model, optionally including a
-/// non-default effort level. Empty `effort_level` means auto/provider default
-/// and is omitted so the badge stays `provider · model`. Internal value
+/// Compact footer badge for the active provider/model, optionally naming the
+/// effort level (see tui::effort_badge_label). An empty `effort_level` is
+/// omitted so the badge stays `provider · model`. Internal value
 /// `none` is shown as `off` to match the `/effort` command language. An empty
 /// `provider_name` leaves the provider out (narrow status bars).
 [[nodiscard]] std::string format_model_status_badge(
@@ -279,14 +279,16 @@ ftxui::Element render_authentication_recovery_panel(
 
 /// Second level of the /settings drill-down: the settings of one category.
 /// @p category_label is the breadcrumb shown next to the scope; a non-empty
-/// @p note is shown above the settings.
+/// @p note is shown above the settings. With @p max_visible_rows > 0 only
+/// that many rows are drawn, scrolled to keep the selected one in view.
 ftxui::Element render_settings_panel(std::string_view scope_label,
                                      std::string_view scope_path,
                                      std::string_view category_label,
                                      const std::vector<SettingsPanelRow>& rows,
                                      int selected_index,
                                      std::string_view status_message,
-                                     std::string_view note = {});
+                                     std::string_view note = {},
+                                     int max_visible_rows = 0);
 
 /// First level of the /settings drill-down: one row per category.
 ftxui::Element render_settings_categories_panel(std::string_view scope_label,

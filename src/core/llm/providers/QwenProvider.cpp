@@ -203,7 +203,7 @@ bool QwenProvider::repair_request(ChatRequest& request) {
         message = core::utils::str::to_lower_ascii_copy(state_->error_message);
         request.model = state_->model;
     }
-    if (is_reasoning_off_effort(request.effort.empty() ? options_.default_effort : request.effort)
+    if (is_reasoning_off_effort(request.effort.empty() ? configured_effort() : request.effort)
         && !HttpLLMProvider::reasoning_capabilities(request.model).supports(ReasoningCapability::Required)
         && rejects_disabled_thinking(message)) {
         std::lock_guard lock(state_->mutex);
@@ -282,6 +282,7 @@ void QwenProvider::reset_conversation_state() {
 
 std::shared_ptr<LLMProvider> QwenProvider::fork_for_parallel_request() const {
     auto fork = std::make_shared<QwenProvider>(options_);
+    fork->share_configured_effort(*this);
     std::lock_guard lock(state_->mutex);
     fork->state_->required_thinking_models = state_->required_thinking_models;
     return fork;

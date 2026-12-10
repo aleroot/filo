@@ -31,24 +31,6 @@ std::string read(const fs::path& path) {
     return core::utils::read_file(path).value_or("");
 }
 
-/// Unsets a variable for the enclosing scope and restores it afterwards.
-class ScopedUnsetEnv {
-public:
-    explicit ScopedUnsetEnv(std::string name) : name_(std::move(name)) {
-        if (const char* value = std::getenv(name_.c_str())) previous_ = value;
-        ::unsetenv(name_.c_str());
-    }
-    ~ScopedUnsetEnv() {
-        if (previous_) ::setenv(name_.c_str(), previous_->c_str(), 1);
-    }
-    ScopedUnsetEnv(const ScopedUnsetEnv&) = delete;
-    ScopedUnsetEnv& operator=(const ScopedUnsetEnv&) = delete;
-
-private:
-    std::string name_;
-    std::optional<std::string> previous_;
-};
-
 /// Destroyed last (declared first), after the environment is restored, so
 /// the singleton is left loaded from the real environment again.
 struct ReloadConfigOnExit {
@@ -70,7 +52,7 @@ struct ConfigFixture {
     fs::path project = root / "project";
     test_support::ScopedEnvVar xdg{"XDG_CONFIG_HOME", (root / "xdg").string()};
     test_support::ScopedEnvVar state{"XDG_STATE_HOME", (root / "state").string()};
-    ScopedUnsetEnv profile{"FILO_PROFILE"};
+    test_support::ScopedUnsetEnv profile{"FILO_PROFILE"};
     ConfigManager& manager = ConfigManager::get_instance();
 
     ConfigFixture() {

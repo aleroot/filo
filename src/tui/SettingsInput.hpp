@@ -15,6 +15,34 @@ namespace tui {
 /// "User" or "Workspace", as /settings names a scope.
 [[nodiscard]] std::string settings_scope_label(core::config::SettingsScope scope);
 
+/// Said when Backspace clears a row this scope does not set.
+inline constexpr std::string_view kAlreadyInheritingNotice =
+    "This scope is already inheriting the effective value.";
+
+/// "Could not save User setting: <error>".
+[[nodiscard]] std::string settings_save_failed(core::config::SettingsScope scope,
+                                               std::string_view error);
+
+/// "User setting saved: <what> -> <value>", `inherit` when the scope's value
+/// was cleared.
+[[nodiscard]] std::string settings_saved(core::config::SettingsScope scope,
+                                         std::string_view what,
+                                         const std::optional<std::string>& value);
+
+/// The selected row of a /settings page: Up/Down wrap around, 1-9 jump.
+class SettingsRowCursor {
+public:
+    [[nodiscard]] int selected() const noexcept { return selected_; }
+    void reset() noexcept { selected_ = 0; }
+    /// Keeps the selection on a row after the page's rows changed.
+    void clamp(std::size_t count) noexcept;
+    /// Moves the selection for Up, Down or a digit; false for any other event.
+    bool handle(const ftxui::Event& event, std::size_t count);
+
+private:
+    int selected_ = 0;
+};
+
 /// A /settings value that can also be typed, not only picked from the choices.
 struct SettingsCustomInput {
     /// Example input, shown while typing and when the text is refused.

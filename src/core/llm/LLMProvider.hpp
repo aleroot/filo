@@ -151,6 +151,36 @@ public:
     }
 
     /**
+     * @brief The effort this provider applies to a request that names none.
+     *
+     * Canonical, as parse_effort_selection returns it: "none" for off, a
+     * level, or empty when nothing is configured and the model's own default
+     * applies.
+     */
+    [[nodiscard]] virtual std::string configured_effort() const { return {}; }
+
+    /**
+     * @brief Replace configured_effort(), from the next request on.
+     *
+     * Reaches the instances already forked from this provider too, so a
+     * default changed while Filo runs applies to every conversation on it.
+     * A value parse_effort_selection does not know clears the level.
+     */
+    virtual void set_configured_effort([[maybe_unused]] std::string_view effort) {}
+
+    /**
+     * @brief The level published as @p model's default: by the provider's
+     *        catalog, else by the model's registry card.
+     *
+     * Empty when neither names one. Answers from what is already known: it
+     * never starts a discovery.
+     */
+    [[nodiscard]] virtual std::string catalog_default_effort(
+        [[maybe_unused]] std::string_view model) const noexcept {
+        return {};
+    }
+
+    /**
      * @brief The provider's advisor capability, when its wire has one.
      *
      * Null means the provider cannot run a second model inside a turn, so the

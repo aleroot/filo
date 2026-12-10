@@ -123,6 +123,10 @@ public:
     [[nodiscard]] bool should_estimate_cost() const override;
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
+    [[nodiscard]] std::string configured_effort() const override;
+    void set_configured_effort(std::string_view effort) override;
+    [[nodiscard]] std::string catalog_default_effort(
+        std::string_view model) const noexcept override;
     /// The wire protocol's advisor capability, when it has one.
     [[nodiscard]] std::shared_ptr<const IAdvisorSupport>
     advisor_support() const override;
@@ -186,6 +190,9 @@ protected:
     /// Live endpoint metadata only; lets provider policy distinguish a serving
     /// limit from conservative registry defaults without initiating discovery.
     [[nodiscard]] std::optional<ModelInfo> provider_model_info(std::string_view model) const;
+    /// Makes this fork read (and follow) the configured effort of the
+    /// provider it was made from.
+    void share_configured_effort(const HttpLLMProvider& origin);
 
 private:
     [[nodiscard]] std::string_view catalog_id() const noexcept;
@@ -259,7 +266,12 @@ private:
     HttpStreamTransportOptions                      transport_options_;
     std::optional<int32_t>                          context_window_limit_;
     /// Provider-configured effort, applied when the session names none.
-    std::string                                    configured_effort_;
+    /// Shared with every fork, so set_configured_effort reaches them all.
+    struct ConfiguredEffort {
+        std::mutex mutex;
+        std::string level;
+    };
+    std::shared_ptr<ConfiguredEffort>              configured_effort_;
     WebSocketTransportState                        websocket_;
     std::atomic_bool                               cancel_requested_{false};
 };

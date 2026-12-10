@@ -43,6 +43,10 @@ JsonValue settings_values(const JsonValue& settings) {
         router.set("default_policy", *policy);
         values.set("router", std::move(router));
     }
+    // settings.json sets the effort of providers, it never defines one: as a
+    // configuration layer its `providers` would create every name it holds.
+    // ConfigManager applies them to the providers that exist instead.
+    values.erase("providers");
     return values;
 }
 
@@ -68,7 +72,8 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
     };
     check(root, {"default_provider", "default_model_selection", "default_mode", "default_approval_mode",
                  "prompt_editor", "diff_comparer", "ui_banner", "ui_footer", "ui_model_info",
-                 "ui_context_usage", "ui_timestamps", "ui_spinner", "ui_reasoning", "ui_theme",
+                 "ui_context_usage", "ui_timestamps", "ui_spinner", "ui_reasoning", "ui_effort", "ui_theme",
+                 "reasoning_effort",
                  "context_compression", "advisor_model", "steering_mode", "prompt_cache_keep_warm", "active_profile",
                  "default_router_policy", "session_retention_days", "revert_history_days"}, string, "a string");
     check(root, {"tool_recovery", "strict_tool_schemas"}, boolean, "a boolean");

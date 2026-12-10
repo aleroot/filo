@@ -11,6 +11,7 @@
 #include <tuple>
 #include "core/llm/KimiModelTraits.hpp"
 #include "core/llm/ProviderDefinition.hpp"
+#include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/llm/routing/PolicyLoader.hpp"
 #include "core/logging/Logger.hpp"
 #include "core/utils/JsonUtils.hpp"
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <set>
 #include <map>
+#include <utility>
 
 namespace core::config {
 
@@ -74,7 +76,7 @@ struct ManagedSettingDescriptor {
     std::optional<std::string> ManagedSettings::*slot;
 };
 
-static constexpr std::array<ManagedSettingDescriptor, 23> kManagedSettingDescriptors{{
+static constexpr std::array<ManagedSettingDescriptor, 25> kManagedSettingDescriptors{{
     { ManagedSettingKey::DefaultMode, "default_mode", &ManagedSettings::default_mode },
     { ManagedSettingKey::DefaultApprovalMode,
       "default_approval_mode",
@@ -93,10 +95,14 @@ static constexpr std::array<ManagedSettingDescriptor, 23> kManagedSettingDescrip
     { ManagedSettingKey::UiTimestamps, "ui_timestamps", &ManagedSettings::ui_timestamps },
     { ManagedSettingKey::UiSpinner, "ui_spinner", &ManagedSettings::ui_spinner },
     { ManagedSettingKey::UiReasoning, "ui_reasoning", &ManagedSettings::ui_reasoning },
+    { ManagedSettingKey::UiEffort, "ui_effort", &ManagedSettings::ui_effort },
     { ManagedSettingKey::UiTheme, "ui_theme", &ManagedSettings::ui_theme },
     { ManagedSettingKey::UiInputHeight,
       "ui_input_height",
       &ManagedSettings::ui_input_height },
+    { ManagedSettingKey::ReasoningEffort,
+      "reasoning_effort",
+      &ManagedSettings::reasoning_effort },
     { ManagedSettingKey::AutoCompactThreshold,
       "auto_compact_threshold",
       &ManagedSettings::auto_compact_threshold },
@@ -227,8 +233,14 @@ void apply_managed_setting_value(ManagedSettingKey key,
         case ManagedSettingKey::UiReasoning:
             config.ui_reasoning = value;
             break;
+        case ManagedSettingKey::UiEffort:
+            config.ui_effort = value;
+            break;
         case ManagedSettingKey::UiTheme:
             config.ui_theme = value;
+            break;
+        case ManagedSettingKey::ReasoningEffort:
+            config.reasoning_effort = value;
             break;
         case ManagedSettingKey::UiInputHeight:
             apply_input_height_setting(value, config);
@@ -269,7 +281,7 @@ void apply_managed_setting_value(ManagedSettingKey key,
 } // namespace
 
 bool ManagedSettings::empty() const {
-    return std::ranges::none_of(
+    return provider_efforts.empty() && std::ranges::none_of(
         kManagedSettingDescriptors,
         [this](const ManagedSettingDescriptor& descriptor) {
             return (this->*(descriptor.slot)).has_value();
@@ -667,6 +679,7 @@ AppConfig make_default_config() {
     config.ui_timestamps = "show";
     config.ui_spinner = "show";
     config.ui_reasoning = "show";
+    config.ui_effort = std::string(kUiEffortAlways);
     config.ui_theme = "auto";
     config.ui_input_height_percent = kDefaultInputHeightPercent;
     config.auto_compact_threshold = 25000;
@@ -1227,6 +1240,14 @@ ManagedSettings parse_managed_settings_json(simdjson::padded_string json) {
             parsed.*(descriptor.slot) = std::string(value);
         }
     }
+    simdjson::dom::object providers;
+    if (!doc["providers"].get(providers)) {
+        for (const auto [name, provider] : providers) {
+            if (!provider["reasoning_effort"].get(value)) {
+                parsed.provider_efforts.emplace(std::string(name), std::string(value));
+            }
+        }
+    }
     return parsed;
 }
 
@@ -1254,6 +1275,22 @@ std::string serialize_managed_settings(const ManagedSettings& settings) {
         for (const auto& descriptor : kManagedSettingDescriptors) {
             append_field(descriptor.json_key, settings.*(descriptor.slot));
         }
+        if (!settings.provider_efforts.empty()) {
+            if (needs_comma) {
+                writer.comma();
+            }
+            writer.key("providers");
+            auto providers = writer.object();
+            bool first = true;
+            for (const auto& [name, effort] : settings.provider_efforts) {
+                if (!std::exchange(first, false)) {
+                    writer.comma();
+                }
+                writer.key(name);
+                auto provider = writer.object();
+                writer.kv_str("reasoning_effort", effort);
+            }
+        }
     }
 
     std::string output = std::move(writer).take();
@@ -1266,6 +1303,36 @@ void apply_managed_settings(const ManagedSettings& settings, AppConfig& config) 
         const auto& value = settings.*(descriptor.slot);
         if (value.has_value()) {
             apply_managed_setting_value(descriptor.key, *value, config);
+        }
+    }
+    // settings.json sets a provider's effort, it never defines a provider: a
+    // name no earlier layer configured is left alone here (load() gives it
+    // the level if a later layer turns out to define it).
+    for (const auto& [name, effort] : settings.provider_efforts) {
+        if (const auto it = config.providers.find(name); it != config.providers.end()) {
+            it->second.reasoning_effort = effort;
+        }
+    }
+}
+
+/// Settles what each provider applies when a session names no effort: its own
+/// `reasoning_effort` when that names a level (or `auto`, pinning the model's
+/// default), otherwise the level set for all providers.
+void resolve_provider_efforts(AppConfig& config) {
+    const auto shared = core::llm::parse_effort_selection(config.reasoning_effort);
+    const bool has_shared = shared.has_value() && !shared->empty();
+    for (auto& [name, provider] : config.providers) {
+        if (core::llm::parse_effort_selection(provider.reasoning_effort).has_value()) {
+            provider.reasoning_effort_origin = EffortOrigin::Provider;
+        } else if (has_shared) {
+            provider.reasoning_effort = config.reasoning_effort;
+            provider.reasoning_effort_origin = EffortOrigin::AllProviders;
+        } else {
+            if (core::llm::normalized_effort_token(provider.reasoning_effort)
+                == kInheritedEffort) {
+                provider.reasoning_effort.clear();
+            }
+            provider.reasoning_effort_origin = EffortOrigin::Model;
         }
     }
 }
@@ -1318,6 +1385,12 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
     }
     if (!doc["ui_reasoning"].get(value)) {
         parsed.ui_reasoning = std::string(value);
+    }
+    if (!doc["ui_effort"].get(value)) {
+        parsed.ui_effort = std::string(value);
+    }
+    if (!doc["reasoning_effort"].get(value)) {
+        parsed.reasoning_effort = std::string(value);
     }
     if (!doc["ui_theme"].get(value)) {
         parsed.ui_theme = std::string(value);
@@ -1696,6 +1769,12 @@ void merge_into(AppConfig& base, const AppConfig& overlay) {
     }
     if (!overlay.ui_reasoning.empty()) {
         base.ui_reasoning = overlay.ui_reasoning;
+    }
+    if (!overlay.ui_effort.empty()) {
+        base.ui_effort = overlay.ui_effort;
+    }
+    if (!overlay.reasoning_effort.empty()) {
+        base.reasoning_effort = overlay.reasoning_effort;
     }
     if (!overlay.ui_theme.empty()) {
         base.ui_theme = overlay.ui_theme;
@@ -2173,11 +2252,20 @@ void ConfigManager::load(std::optional<std::filesystem::path> working_dir) {
     }
     load_optional_config(global_config_path, config_, profiles_, selected_profile);
     load_optional_config(auth_overlay_path, config_, profiles_, selected_profile);
+    // The efforts settings.json saved for providers no layer has defined yet.
+    std::map<std::string, std::string> deferred_efforts;
+    const auto defer_unknown_efforts = [&](const ManagedSettings& settings) {
+        for (const auto& [name, effort] : settings.provider_efforts) {
+            if (!config_.providers.contains(name)) deferred_efforts.insert_or_assign(name, effort);
+        }
+    };
     user_settings_ = load_optional_managed_settings(user_settings_file, config_);
+    defer_unknown_efforts(user_settings_);
     load_optional_config(user_mcp_overlay, config_, profiles_, selected_profile);
     load_optional_config(user_subagent_overlay_path(config_dir), config_, profiles_, selected_profile);
     load_optional_config(project_config_path, config_, profiles_, selected_profile);
     workspace_settings_ = load_optional_managed_settings(workspace_settings_file, config_);
+    defer_unknown_efforts(workspace_settings_);
     load_optional_config(workspace_mcp_overlay, config_, profiles_, selected_profile);
     load_optional_config(workspace_subagent_overlay_path(cwd), config_, profiles_, selected_profile);
     load_optional_config(profile_overlay_path, config_, profiles_, selected_profile);
@@ -2215,6 +2303,15 @@ void ConfigManager::load(std::optional<std::filesystem::path> working_dir) {
         for (auto& server : config_.mcp_servers) server.config_source = config_source_;
     }
     inherit_kimi_oauth_for_code_presets(config_);
+    // A provider defined after its settings.json was read (a project's
+    // config.json, a profile) takes the saved effort unless that layer set one.
+    for (const auto& [name, effort] : deferred_efforts) {
+        if (const auto it = config_.providers.find(name);
+            it != config_.providers.end() && it->second.reasoning_effort.empty()) {
+            it->second.reasoning_effort = effort;
+        }
+    }
+    resolve_provider_efforts(config_);
 }
 
 void ConfigManager::apply_config_override(const ConfigDocument& document,
@@ -2282,17 +2379,24 @@ void ConfigManager::apply_config_override(const ConfigDocument& document,
         if (const auto& value = user.*(descriptor.slot)) user_settings_.*(descriptor.slot) = value;
         if (const auto& value = workspace.*(descriptor.slot)) workspace_settings_.*(descriptor.slot) = value;
     }
+    // The layers above left `providers` out of each settings.json: a saved
+    // effort goes to the provider that exists, the workspace's over the user's.
+    for (const auto* settings : {&user, &workspace}) {
+        for (const auto& [name, effort] : settings->provider_efforts) {
+            if (const auto it = config_.providers.find(name); it != config_.providers.end()) {
+                it->second.reasoning_effort = effort;
+            }
+        }
+    }
+    for (const auto& [name, effort] : user.provider_efforts) user_settings_.provider_efforts[name] = effort;
+    for (const auto& [name, effort] : workspace.provider_efforts) workspace_settings_.provider_efforts[name] = effort;
 }
 
-bool ConfigManager::persist_managed_setting(SettingsScope scope,
-                                            ManagedSettingKey key,
-                                            std::optional<std::string> value,
-                                            std::optional<std::filesystem::path> working_dir,
-                                            std::string* error) {
-    if (scope != SettingsScope::User && is_user_only_setting(key)) {
-        if (error) *error = "this setting applies to every project and can only be saved in user settings";
-        return false;
-    }
+bool ConfigManager::update_settings_file(
+    SettingsScope scope,
+    std::optional<std::filesystem::path> working_dir,
+    std::string* error,
+    const std::function<void(ManagedSettings&)>& change) {
     const fs::path cwd = working_dir.value_or(
         last_working_dir_.empty() ? fs::current_path() : last_working_dir_);
     const fs::path settings_path = get_settings_path(scope, cwd);
@@ -2312,8 +2416,7 @@ bool ConfigManager::persist_managed_setting(SettingsScope scope,
         }
     }
 
-    auto& slot = managed_setting_slot(next_settings, key);
-    slot = std::move(value);
+    change(next_settings);
 
     if (next_settings.empty()) {
         std::error_code remove_ec;
@@ -2340,6 +2443,39 @@ bool ConfigManager::persist_managed_setting(SettingsScope scope,
     load(cwd);
     if (error) error->clear();
     return true;
+}
+
+bool ConfigManager::persist_managed_setting(SettingsScope scope,
+                                            ManagedSettingKey key,
+                                            std::optional<std::string> value,
+                                            std::optional<std::filesystem::path> working_dir,
+                                            std::string* error) {
+    if (scope != SettingsScope::User && is_user_only_setting(key)) {
+        if (error) *error = "this setting applies to every project and can only be saved in user settings";
+        return false;
+    }
+    return update_settings_file(scope, std::move(working_dir), error, [&](ManagedSettings& settings) {
+        managed_setting_slot(settings, key) = std::move(value);
+    });
+}
+
+bool ConfigManager::persist_provider_effort(SettingsScope scope,
+                                            std::string_view provider,
+                                            std::optional<std::string> value,
+                                            std::optional<std::filesystem::path> working_dir,
+                                            std::string* error) {
+    if (provider.empty()) {
+        if (error) *error = "no provider was named";
+        return false;
+    }
+    return update_settings_file(scope, std::move(working_dir), error, [&](ManagedSettings& settings) {
+        if (value) {
+            settings.provider_efforts.insert_or_assign(std::string(provider), std::move(*value));
+        } else if (const auto it = settings.provider_efforts.find(provider);
+                   it != settings.provider_efforts.end()) {
+            settings.provider_efforts.erase(it);
+        }
+    });
 }
 
 std::optional<std::string> normalize_auto_compact_setting(std::string_view token) {

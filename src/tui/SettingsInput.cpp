@@ -3,12 +3,45 @@
 #include "core/config/ConfigManager.hpp"
 #include "core/context/ContextWindowTracker.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace tui {
 
 std::string settings_scope_label(core::config::SettingsScope scope) {
     return scope == core::config::SettingsScope::User ? "User" : "Workspace";
+}
+
+std::string settings_save_failed(core::config::SettingsScope scope, std::string_view error) {
+    return std::format("Could not save {} setting: {}", settings_scope_label(scope), error);
+}
+
+std::string settings_saved(core::config::SettingsScope scope,
+                           std::string_view what,
+                           const std::optional<std::string>& value) {
+    return std::format("{} setting saved: {} -> {}", settings_scope_label(scope), what,
+                       value.value_or("inherit"));
+}
+
+void SettingsRowCursor::clamp(std::size_t count) noexcept {
+    selected_ = std::clamp(selected_, 0, std::max(0, static_cast<int>(count) - 1));
+}
+
+bool SettingsRowCursor::handle(const ftxui::Event& event, std::size_t count) {
+    using ftxui::Event;
+    const int rows = static_cast<int>(count);
+    if (rows == 0) return false;
+    if (event == Event::ArrowUp || event == Event::ArrowDown) {
+        selected_ = (selected_ + (event == Event::ArrowUp ? rows - 1 : 1)) % rows;
+        return true;
+    }
+    for (int n = 1; n <= std::min(rows, 9); ++n) {
+        if (event == Event::Character(static_cast<char>('0' + n))) {
+            selected_ = n - 1;
+            return true;
+        }
+    }
+    return false;
 }
 
 void SettingsTextEntry::begin() {

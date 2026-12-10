@@ -277,6 +277,8 @@ set(FILO_CORE_SOURCES
     src/tui/ModelSelectionHistory.cpp
     src/tui/SubagentSettings.cpp
     src/tui/SubagentSettingsPage.cpp
+    src/tui/EffortSettings.cpp
+    src/tui/EffortSettingsPage.cpp
     src/tui/KeyInput.cpp
     src/tui/SessionPicker.cpp
     src/tui/ThreadRuntime.cpp
@@ -954,6 +956,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_config_manager.cpp
     tests/test_config_overlay.cpp
     tests/test_subagent_settings.cpp
+    tests/test_effort_settings.cpp
     tests/test_model_defaults_persistence.cpp
     tests/test_session_model_override.cpp
     tests/test_context_mentions.cpp

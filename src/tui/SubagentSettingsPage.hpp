@@ -2,6 +2,7 @@
 
 #include "SubagentSettings.hpp"
 #include "PromptComponents.hpp"
+#include "SettingsInput.hpp"
 
 #include <ftxui/component/event.hpp>
 
@@ -78,7 +79,7 @@ public:
     [[nodiscard]] const std::vector<SubagentSettingsRow>& rows(core::config::SettingsScope scope);
     /// rows() as the /settings panel draws them.
     [[nodiscard]] std::vector<SettingsPanelRow> panel_rows(core::config::SettingsScope scope);
-    [[nodiscard]] int selected() const noexcept { return selected_; }
+    [[nodiscard]] int selected() const noexcept { return cursor_.selected(); }
     /// Set when the scope's subagents.json could not be read.
     [[nodiscard]] const std::string& note(core::config::SettingsScope scope);
 
@@ -103,7 +104,7 @@ private:
     SubagentModelStore& store_;
     std::function<void()> on_saved_;
     std::map<core::config::SettingsScope, ScopeView> views_;
-    int selected_ = 0;
+    SettingsRowCursor cursor_;
 };
 
 } // namespace tui

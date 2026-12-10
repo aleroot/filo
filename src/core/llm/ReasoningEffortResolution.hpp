@@ -2,6 +2,7 @@
 
 #include "ReasoningCapabilities.hpp"
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -36,9 +37,17 @@ struct ReasoningEffortResolution {
 /// "disabled"), ignoring case and surrounding whitespace.
 [[nodiscard]] bool is_reasoning_off_effort(std::string_view effort);
 
-/// The effort levels a user can select, strongest last (`auto` and `off` aside).
-inline constexpr std::string_view kSelectableEffortLevels =
-    "auto, off, low, medium, high, xhigh, max, ultra";
+/// The effort levels a user can name, strongest last (`auto` and `off` aside).
+inline constexpr std::array<std::string_view, 6> kEffortLevels{
+    "low", "medium", "high", "xhigh", "max", "ultra"};
+
+/// Every effort a user can select, as help text lists them:
+/// "auto, off, low, medium, high, xhigh, max, ultra".
+[[nodiscard]] std::string selectable_effort_levels();
+
+/// An effort token as the selection parser compares it: lowercase, without
+/// spaces, `-` or `_` ("X-High" is "xhigh").
+[[nodiscard]] std::string normalized_effort_token(std::string_view token);
 
 /// Parse a user's effort selection (`/effort`, `--effort`) into the value an
 /// Agent carries: "" for auto (provider/catalog default), "none" for off,

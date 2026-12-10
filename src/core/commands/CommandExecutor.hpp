@@ -89,6 +89,9 @@ struct CommandContext {
     /// ("add" | "change"). Returns false when no browser is available.
     std::function<bool(std::string_view)> open_directory_picker_fn = {};
     std::function<bool()> open_settings_picker_fn = {};
+    /// Open the settings panel on one category ("effort", "ui"), named
+    /// without regard to case. False when there is no such category.
+    std::function<bool(std::string_view)> open_settings_category_fn = {};
     /// Browse runtimes currently loaded in this process.
     std::function<bool()> open_threads_picker_fn = {};
     /// Browse persisted conversation sessions (legacy /sessions behavior).

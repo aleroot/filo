@@ -93,6 +93,10 @@ const std::optional<std::string>& managed_overlay_value(
             return settings.ui_spinner;
         case core::config::ManagedSettingKey::UiReasoning:
             return settings.ui_reasoning;
+        case core::config::ManagedSettingKey::UiEffort:
+            return settings.ui_effort;
+        case core::config::ManagedSettingKey::ReasoningEffort:
+            return settings.reasoning_effort;
         case core::config::ManagedSettingKey::UiTheme:
             return settings.ui_theme;
         case core::config::ManagedSettingKey::UiInputHeight:
@@ -146,6 +150,10 @@ std::string effective_managed_value(const core::config::AppConfig& config,
             return config.ui_spinner;
         case core::config::ManagedSettingKey::UiReasoning:
             return config.ui_reasoning;
+        case core::config::ManagedSettingKey::UiEffort:
+            return config.ui_effort;
+        case core::config::ManagedSettingKey::ReasoningEffort:
+            return config.reasoning_effort;
         case core::config::ManagedSettingKey::UiTheme:
             return config.ui_theme;
         case core::config::ManagedSettingKey::UiInputHeight:
@@ -1543,6 +1551,16 @@ TEST_CASE("ConfigManager managed settings table covers every persisted setting",
             core::config::ManagedSettingKey::UiSpinner,
             "ui_spinner",
             "hide",
+        },
+        ManagedSettingCase{
+            core::config::ManagedSettingKey::UiEffort,
+            "ui_effort",
+            "changed",
+        },
+        ManagedSettingCase{
+            core::config::ManagedSettingKey::ReasoningEffort,
+            "reasoning_effort",
+            "xhigh",
         },
         ManagedSettingCase{
             core::config::ManagedSettingKey::UiTheme,

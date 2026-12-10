@@ -145,22 +145,33 @@ bool is_reasoning_off_effort(std::string_view effort) {
     return normalized == "off" || normalized == "none" || normalized == "disabled";
 }
 
-std::optional<std::string> parse_effort_selection(std::string_view requested) {
+std::string selectable_effort_levels() {
+    std::string levels = "auto, off";
+    for (const auto level : kEffortLevels) {
+        levels += ", ";
+        levels += level;
+    }
+    return levels;
+}
+
+std::string normalized_effort_token(std::string_view token) {
     std::string normalized;
-    normalized.reserve(requested.size());
-    for (const char ch : requested) {
+    normalized.reserve(token.size());
+    for (const char ch : token) {
         if (ch == '-' || ch == '_' || std::isspace(static_cast<unsigned char>(ch))) continue;
         normalized.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
+    return normalized;
+}
+
+std::optional<std::string> parse_effort_selection(std::string_view requested) {
+    std::string normalized = normalized_effort_token(requested);
     if (normalized.empty()) return std::nullopt;
     if (normalized == "auto" || normalized == "unset" || normalized == "default") {
         return std::string{};
     }
     if (is_reasoning_off_effort(normalized)) return std::string("none");
-    if (normalized == "low" || normalized == "medium" || normalized == "high"
-        || normalized == "xhigh" || normalized == "max" || normalized == "ultra") {
-        return normalized;
-    }
+    if (std::ranges::find(kEffortLevels, normalized) != kEffortLevels.end()) return normalized;
     return std::nullopt;
 }
 

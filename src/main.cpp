@@ -213,11 +213,11 @@ int main(int argc, char** argv) {
             "Reasoning effort for this process only: {}. Models without a level use "
             "the nearest one they offer; ultra follows the provider's own ultra mode "
             "where it has one. Same as /effort; does not change saved defaults.",
-            core::llm::kSelectableEffortLevels))
+            core::llm::selectable_effort_levels()))
         ->check([](const std::string& value) -> std::string {
             if (core::llm::parse_effort_selection(value)) return {};
             return std::format("unknown effort level '{}' (use one of: {})",
-                               value, core::llm::kSelectableEffortLevels);
+                               value, core::llm::selectable_effort_levels());
         });
     auto* advisor_opt = app.add_option(
         "--advisor",

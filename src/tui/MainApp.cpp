@@ -141,6 +141,7 @@
 #include "core/review/ReviewTargets.hpp"
 #include "core/commands/SkillTurnResolver.hpp"
 #include "core/utils/StringUtils.hpp"
+#include "tui/EffortSettingsPage.hpp"
 #include "tui/SettingsInput.hpp"
 #include "tui/SubagentSettingsPage.hpp"
 #include "tui/TerminalTheme.hpp"
@@ -1833,8 +1834,13 @@ RunResult run(RunOptions opts) {
             settings_categories.push_back(definition.category);
         }
     }
-    // Not managed settings: its page is SubagentSettingsPage.
+    // Not rows of managed settings: their pages are EffortSettingsPage and
+    // SubagentSettingsPage.
+    settings_categories.emplace_back(kEffortSettingsCategory);
     settings_categories.emplace_back(kAgentsSettingsCategory);
+    const auto is_effort_category = [&](std::size_t category) {
+        return settings_categories[category] == kEffortSettingsCategory;
+    };
     const auto is_agents_category = [&](std::size_t category) {
         return settings_categories[category] == kAgentsSettingsCategory;
     };
@@ -1851,6 +1857,9 @@ RunResult run(RunOptions opts) {
              "What saved conversations occupy on disk, and how long they and their revert "
              "history are kept."},
             {"Context", "Which project steering files load into the prompt."},
+            {std::string(kEffortSettingsCategory),
+             "The reasoning effort every provider starts from, each provider's own, and "
+             "whether the footer names it."},
             {std::string(kAgentsSettingsCategory),
              "Which model each subagent runs on, /review included."},
         };
@@ -3634,6 +3643,43 @@ RunResult run(RunOptions opts) {
     std::function<std::string()> apply_active_profile_live;
     std::function<std::string()> reload_mcp_live;
 
+    // What a provider and model say about the effort of a turn on them.
+    // Presentation only: every answer comes from what is already loaded.
+    auto effort_target_for = [&](std::string_view provider_name, std::string_view model_name) {
+        EffortTarget target;
+        target.provider = std::string(provider_name);
+        target.model = std::string(model_name);
+        try {
+            const auto provider = provider_manager.get_provider(target.provider);
+            target.configured = provider->configured_effort();
+            target.capabilities = provider->reasoning_capabilities(model_name);
+            target.catalog_default = provider->catalog_default_effort(model_name);
+        } catch (...) {
+            // Router and Auto name no registered provider: nothing is known.
+        }
+        const auto& providers = config_manager.get_config().providers;
+        if (const auto it = providers.find(target.provider); it != providers.end()) {
+            target.configured_origin = it->second.reasoning_effort_origin;
+        }
+        return target;
+    };
+    // The level the footer badge and the "model in use" notice name.
+    auto effort_label_for = [&](const EffortTarget& target) {
+        return effort_badge_label(
+            resolve_effective_effort(session_effort_value, target),
+            effort_badge_mode(config_manager.get_config().ui_effort));
+    };
+    // The badge's level. Asking the provider on every frame would copy its
+    // catalog each time, so the answer is kept until what decides it changes,
+    // and refreshed once a second besides: a catalog can publish the model's
+    // default after the badge first drew.
+    struct EffortBadgeCache {
+        std::string key;
+        std::chrono::steady_clock::time_point computed_at;
+        std::string label;
+    };
+    EffortBadgeCache effort_badge_cache;
+
     auto provider_for_current_thread = [&](std::string_view provider_name)
         -> std::expected<std::shared_ptr<core::llm::LLMProvider>, std::string> {
         std::shared_ptr<core::llm::LLMProvider> provider;
@@ -3705,7 +3751,8 @@ RunResult run(RunOptions opts) {
             }
         }
         return core::commands::format_model_in_use_notice(
-            label, context_tokens, session_effort_value);
+            label, context_tokens,
+            effort_label_for(effort_target_for(manual_provider_name, model_id)));
     };
 
     auto routing_in_use_notice = [&](std::string_view mode_label) {
@@ -4731,46 +4778,6 @@ RunResult run(RunOptions opts) {
         return rows;
     };
 
-    // Resolve model capabilities in the LLM layer. The TUI only renders the
-    // resulting effective value and its explanation.
-    auto reasoning_capabilities = [&](std::string_view provider_name,
-                                      std::string_view model_name) {
-        try {
-            return provider_manager.get_provider(std::string(provider_name))
-                ->reasoning_capabilities(model_name);
-        } catch (...) {
-            return core::llm::ReasoningCapabilities{};
-        }
-    };
-
-    auto format_effective_effort = [](
-        std::string_view configured,
-        const core::llm::ReasoningEffortResolution& resolution) -> std::string {
-        using Kind = core::llm::ReasoningEffortResolutionKind;
-        switch (resolution.kind) {
-        case Kind::ProviderDefault:
-            return "provider default";
-        case Kind::Exact:
-            return resolution.effective;
-        case Kind::UnsupportedProviderDefault:
-            return "provider default (off unsupported or unknown)";
-        case Kind::RequiredMinimum:
-            return "low (reasoning required on current model)";
-        case Kind::Mapped:
-            return std::format(
-                "{} ({} maps to {} on current model)",
-                resolution.effective,
-                configured,
-                resolution.effective);
-        case Kind::UnsupportedFallback:
-            return std::format(
-                "{} ({} unsupported on current model)",
-                resolution.effective,
-                configured);
-        }
-        return resolution.effective;
-    };
-
     // The provider and model the session currently runs. Every capability
     // the session shows is resolved against this pair.
     auto active_model_target = [&]() -> std::pair<std::string, std::string> {
@@ -4796,52 +4803,57 @@ RunResult run(RunOptions opts) {
         }
     };
 
-    auto describe_effort = [&]() -> std::string {
-        const std::string configured = session_effort_value.empty()
-            ? "auto"
-            : session_effort_value;
-        const bool manual_mode = model_selection_mode == ModelSelectionMode::Manual;
-        const std::string model_for_status = manual_mode
-            ? manual_model_name
-            : (active_model_name.empty() ? manual_model_name : active_model_name);
-        const std::string provider_for_status = manual_mode
-            ? manual_provider_name
-            : (active_provider_name.empty() ? manual_provider_name : active_provider_name);
-        const auto capabilities = reasoning_capabilities(
-            provider_for_status, model_for_status);
-        const auto resolution = core::llm::resolve_reasoning_effort(
-            session_effort_value, capabilities);
-        const std::string effective = format_effective_effort(
-            session_effort_value, resolution);
+    auto active_effort_target = [&]() {
+        const auto [provider, model] = active_model_target();
+        return effort_target_for(provider, model);
+    };
 
-        std::string applies_note =
-            "Applies when the active provider protocol supports effort for this model.";
-        if (capabilities.supports(core::llm::ReasoningCapability::ToggleOnly)) {
-            applies_note = capabilities.supports(core::llm::ReasoningCapability::Required)
-                ? "This model requires thinking; effort levels do not change its intensity."
-                : "This model supports thinking on/off; enabled effort levels all map to on.";
-        } else if (model_selection_mode == ModelSelectionMode::Manual
-            && !capabilities.supports_effort()) {
-            applies_note = std::format(
-                "Current manual provider '{}' does not support effort for this model.",
-                manual_provider_name);
-        } else if (model_selection_mode != ModelSelectionMode::Manual) {
-            applies_note =
-                "Router/auto mode applies effort only when the selected protocol reports support.";
+    auto effort_badge = [&]() -> const std::string& {
+        const auto [provider, model] = active_model_target();
+        std::string key = std::format("{}\x1f{}\x1f{}", provider, model, session_effort_value);
+        const auto now = std::chrono::steady_clock::now();
+        if (effort_badge_cache.key != key
+            || now - effort_badge_cache.computed_at > std::chrono::seconds(1)) {
+            effort_badge_cache.label = effort_label_for(effort_target_for(provider, model));
+            effort_badge_cache.key = std::move(key);
+            effort_badge_cache.computed_at = now;
         }
+        return effort_badge_cache.label;
+    };
 
-        return std::format(
-            "Configured effort: {}\n"
-            "        Effective for current model: {}\n"
-            "        Active provider: {}\n"
-            "        Active model: {}\n"
-            "        {}\n"
-            "        Levels: auto, off, low, medium, high, xhigh, max, ultra",
-            configured,
-            effective,
-            provider_for_status,
-            model_for_status.empty() ? std::string("<provider default>") : model_for_status,
-            applies_note);
+    auto describe_effort = [&]() -> std::string {
+        // The file a setting in effect was written in: the workspace's wins
+        // over the user's, and config.json or a profile is what remains.
+        const auto written_in = [&](const auto& set_in) -> std::string {
+            if (set_in(config_manager.get_settings_overlay(
+                    core::config::SettingsScope::Workspace))) {
+                return "workspace settings";
+            }
+            if (set_in(config_manager.get_settings_overlay(core::config::SettingsScope::User))) {
+                return "user settings";
+            }
+            return "config";
+        };
+
+        EffortStatus status;
+        status.session_effort = session_effort_value;
+        status.target = active_effort_target();
+        status.routed = model_selection_mode != ModelSelectionMode::Manual;
+        if (status.target.configured_origin == core::config::EffortOrigin::Provider) {
+            status.provider_setting_source =
+                written_in([&](const core::config::ManagedSettings& settings) {
+                    return settings.provider_efforts.contains(status.target.provider);
+                });
+        }
+        status.shared_level = core::llm::parse_effort_selection(
+            config_manager.get_config().reasoning_effort).value_or(std::string{});
+        if (!status.shared_level.empty()) {
+            status.shared_setting_source =
+                written_in([](const core::config::ManagedSettings& settings) {
+                    return settings.reasoning_effort.has_value();
+                });
+        }
+        return describe_effort_status(status);
     };
 
     auto switch_effort = [&](std::string_view requested) -> std::string {
@@ -4860,14 +4872,18 @@ RunResult run(RunOptions opts) {
         const auto parsed = core::llm::parse_effort_selection(trimmed);
         if (!parsed) {
             return std::format("Unknown effort level. Use one of: {}.",
-                               core::llm::kSelectableEffortLevels);
+                               core::llm::selectable_effort_levels());
         }
         const std::string& normalized = *parsed;
 
         if (normalized.empty()) {
             session_effort_value.clear();
             agent->set_effort_level(session_effort_value);
-            return "Set effort to auto (model catalog default).";
+            if (model_selection_mode != ModelSelectionMode::Manual) {
+                return "Set effort to auto: each routed provider applies its own default.";
+            }
+            return std::format("Set effort to auto: {}.",
+                               describe_effort_default(active_effort_target()));
         }
 
         if (normalized == "none") {
@@ -5568,6 +5584,10 @@ RunResult run(RunOptions opts) {
                 return settings.ui_spinner;
             case core::config::ManagedSettingKey::UiReasoning:
                 return settings.ui_reasoning;
+            case core::config::ManagedSettingKey::UiEffort:
+                return settings.ui_effort;
+            case core::config::ManagedSettingKey::ReasoningEffort:
+                return settings.reasoning_effort;
             case core::config::ManagedSettingKey::UiTheme:
                 return settings.ui_theme;
             case core::config::ManagedSettingKey::UiInputHeight:
@@ -5627,6 +5647,10 @@ RunResult run(RunOptions opts) {
                 return effective.ui_spinner;
             case core::config::ManagedSettingKey::UiReasoning:
                 return effective.ui_reasoning;
+            case core::config::ManagedSettingKey::UiEffort:
+                return effective.ui_effort;
+            case core::config::ManagedSettingKey::ReasoningEffort:
+                return effective.reasoning_effort;
             case core::config::ManagedSettingKey::UiTheme:
                 return effective.ui_theme;
             case core::config::ManagedSettingKey::UiInputHeight:
@@ -5701,6 +5725,29 @@ RunResult run(RunOptions opts) {
         config.ui_timestamps = after.ui_timestamps;
         config.ui_spinner = after.ui_spinner;
         config.ui_reasoning = after.ui_reasoning;
+        config.ui_effort = after.ui_effort;
+        config.reasoning_effort = after.reasoning_effort;
+        // A provider reads its default effort when it builds a request, and
+        // shares it with the instances forked from it: the new level applies
+        // to every open conversation from its next turn.
+        for (const auto& [name, provider] : after.providers) {
+            if (const auto mine = config.providers.find(name); mine != config.providers.end()) {
+                mine->second.reasoning_effort = provider.reasoning_effort;
+                mine->second.reasoning_effort_origin = provider.reasoning_effort_origin;
+            }
+            const auto was = before.providers.find(name);
+            if (was != before.providers.end()
+                && was->second.reasoning_effort == provider.reasoning_effort) {
+                continue;
+            }
+            try {
+                provider_manager.get_provider(name)->set_configured_effort(
+                    provider.reasoning_effort);
+            } catch (const std::exception&) {
+                // Configured but not registered (no usable definition): nothing runs on it.
+            }
+        }
+        effort_badge_cache.key.clear();
         config.ui_theme = after.ui_theme;
         config.ui_input_height_percent = after.ui_input_height_percent;
         config.context_compression = after.context_compression;
@@ -5786,22 +5833,18 @@ RunResult run(RunOptions opts) {
                                                     agent->workspace_snapshot().primary(),
                                                     &error)) {
             std::lock_guard lock(ui_mutex);
-            settings_panel_state.status_message = std::format(
-                "Could not save {} setting: {}",
-                settings_scope_label(scope),
-                error);
+            settings_panel_state.status_message = settings_save_failed(scope, error);
             wake_ui();
             return;
         }
 
         const auto after = config_manager.get_config();
-        std::string status = std::format(
-            "{} setting saved: {} -> {}",
-            settings_scope_label(scope),
+        std::string status = settings_saved(
+            scope,
             std::format("{} · {}", definition.category, definition.label),
-            value.has_value()
-                ? setting_choice_label(definition, *value)
-                : std::string("inherit"));
+            value.transform([&](const std::string& stored) {
+                return setting_choice_label(definition, stored);
+            }));
         if (const auto live_apply_warning = apply_effective_settings(before, after);
             live_apply_warning.has_value()) {
             status += std::format(" ({})", *live_apply_warning);
@@ -5810,6 +5853,80 @@ RunResult run(RunOptions opts) {
         {
             std::lock_guard lock(ui_mutex);
             settings_panel_state.status_message = std::move(status);
+        }
+        wake_ui();
+    };
+
+    // /settings → Effort lists the services the model picker selects from:
+    // the conversation's first, then every one with a usable credential or a
+    // level of its own in a settings file. Presets that are aliases of one
+    // service stay out, as they do in the picker.
+    auto effort_provider_facts = [&]() {
+        const auto& loaded = config_manager.get_config();
+        const auto [active_provider, active_model] = active_model_target();
+        std::vector<EffortProviderFacts> facts;
+        const auto add = [&](const std::string& name, bool only_with_credentials) {
+            if (std::ranges::contains(facts, name, &EffortProviderFacts::name)) return;
+            const auto configured = loaded.providers.find(name);
+            if (configured == loaded.providers.end()) return;
+            std::shared_ptr<core::llm::LLMProvider> provider;
+            try {
+                provider = provider_manager.get_provider(name);
+            } catch (const std::exception&) {
+                return;
+            }
+            if (only_with_credentials
+                && core::llm::credentials_missing(
+                    core::llm::provider_credential_state(provider))) {
+                return;
+            }
+            EffortProviderFacts entry;
+            entry.name = name;
+            entry.active = name == active_provider;
+            entry.model = entry.active ? active_model : configured->second.model;
+            entry.capabilities = provider->reasoning_capabilities(entry.model);
+            entry.catalog_default = provider->catalog_default_effort(entry.model);
+            facts.push_back(std::move(entry));
+        };
+        add(active_provider, false);
+        for (const auto& group :
+             core::llm::provider_catalog_groups(sorted_provider_names, preferred_sources)) {
+            for (const auto& source : group.sources) {
+                add(source.provider_name, true);
+            }
+        }
+        for (const auto scope :
+             {core::config::SettingsScope::User, core::config::SettingsScope::Workspace}) {
+            for (const auto& [name, _] : config_manager.get_settings_overlay(scope).provider_efforts) {
+                add(name, false);
+            }
+        }
+        return facts;
+    };
+    ConfigEffortSettingsStore effort_settings_store(
+        config_manager,
+        [&agent] { return agent->workspace_snapshot().primary(); },
+        effort_provider_facts);
+    EffortSettingsPage effort_settings_page(
+        effort_settings_store, [&](const core::config::AppConfig& before) {
+            return apply_effective_settings(before, config_manager.get_config())
+                .value_or(std::string{});
+        });
+
+    // What a key on the Effort page asked for.
+    auto apply_effort_settings_action = [&](EffortSettingsPage::Action action) {
+        using Kind = EffortSettingsPage::Action::Kind;
+        std::string status = std::move(action.message);
+        if (action.kind == Kind::Save) {
+            status = effort_settings_page.save(settings_panel_state.scope, action);
+        }
+        {
+            std::lock_guard lock(ui_mutex);
+            if (action.kind == Kind::Back) {
+                settings_panel_state.open_category = std::nullopt;
+            } else if (!status.empty()) {
+                settings_panel_state.status_message = std::move(status);
+            }
         }
         wake_ui();
     };
@@ -6170,9 +6287,14 @@ RunResult run(RunOptions opts) {
             menu.current_value = session_effort_value.empty()
                 ? std::string("auto")
                 : session_effort_value;
-            menu.help_text = "Esc closes this panel.";
+            menu.help_text =
+                "Esc closes this panel. The defaults are in /settings \u2192 Effort (/effort defaults).";
             menu.options = {
-                {.value = "auto", .label = "Auto", .description = "Use the model catalog default for the selected model."},
+                {.value = "auto", .label = "Auto",
+                 .description = model_selection_mode == ModelSelectionMode::Manual
+                     ? std::format("Follow the default: {}.",
+                                   describe_effort_default(active_effort_target()))
+                     : std::string("Follow each routed provider's default.")},
                 {.value = "low", .label = "Low", .description = "Prefer faster, lighter reasoning when supported."},
                 {.value = "medium", .label = "Medium", .description = "Use balanced reasoning effort when supported."},
                 {.value = "high", .label = "High", .description = "Use deeper reasoning effort when supported."},
@@ -6393,7 +6515,32 @@ RunResult run(RunOptions opts) {
             settings_panel_state.status_message =
                 "Edit scoped app preferences here. Use /model for provider and session routing choices.";
         }
+        effort_settings_page.open();
         measure_storage_usage();
+        wake_ui();
+        return true;
+    };
+
+    // `/settings effort`, `/effort defaults`: the panel, already on a category.
+    auto open_settings_category = [&](std::string_view name) -> bool {
+        const auto wanted = core::utils::str::to_lower_ascii_copy(
+            core::utils::str::trim_ascii_view(name));
+        const auto found = std::ranges::find_if(settings_categories, [&](const std::string& category) {
+            return core::utils::str::to_lower_ascii_copy(category) == wanted;
+        });
+        if (found == settings_categories.end() || !open_settings_picker()) {
+            return false;
+        }
+        const auto category = static_cast<std::size_t>(found - settings_categories.begin());
+        if (is_agents_category(category)) {
+            subagent_settings_page.open();
+        }
+        {
+            std::lock_guard lock(ui_mutex);
+            settings_panel_state.open_category = category;
+            settings_panel_state.category_selected = static_cast<int>(category);
+            settings_panel_state.selected = 0;
+        }
         wake_ui();
         return true;
     };
@@ -9105,6 +9252,7 @@ RunResult run(RunOptions opts) {
             .open_command_option_picker_fn = open_command_option_picker,
             .open_directory_picker_fn = open_workspace_directory_picker,
             .open_settings_picker_fn = open_settings_picker,
+            .open_settings_category_fn = open_settings_category,
             .open_threads_picker_fn = open_threads_picker,
             .open_sessions_picker_fn = open_sessions_picker,
             .start_new_thread_fn = [&]() {
@@ -10297,6 +10445,7 @@ RunResult run(RunOptions opts) {
         bool settings_reset = false;
         std::optional<std::string> settings_custom_text;
         std::optional<SubagentSettingsPage::Action> agents_action;
+        std::optional<EffortSettingsPage::Action> effort_action;
         {
             std::lock_guard lock(ui_mutex);
             if (settings_panel_state.active) {
@@ -10324,9 +10473,14 @@ RunResult run(RunOptions opts) {
                     if (is_agents_category(static_cast<std::size_t>(row))) {
                         subagent_settings_page.open();
                     }
+                    if (is_effort_category(static_cast<std::size_t>(row))) {
+                        effort_settings_page.open();
+                    }
                 };
                 const bool agents_page =
                     !overview && is_agents_category(*settings_panel_state.open_category);
+                const bool effort_page =
+                    !overview && is_effort_category(*settings_panel_state.open_category);
 
                 auto& text_entry = settings_panel_state.text_entry;
                 if (text_entry.active()) {
@@ -10344,6 +10498,9 @@ RunResult run(RunOptions opts) {
                     // Every other key is the page's: the rows below index
                     // managed settings, which this category has none of.
                     agents_action = subagent_settings_page.handle(
+                        event, settings_panel_state.scope);
+                } else if (effort_page && event != Event::Tab) {
+                    effort_action = effort_settings_page.handle(
                         event, settings_panel_state.scope);
                 } else if (event == Event::ArrowUp) {
                     move_selection(-1);
@@ -10414,6 +10571,10 @@ RunResult run(RunOptions opts) {
                 apply_subagent_settings_action(std::move(*agents_action));
                 return true;
             }
+            if (effort_action) {
+                apply_effort_settings_action(std::move(*effort_action));
+                return true;
+            }
             if (settings_selected_index.has_value()
                 && settings_scope.has_value()
                 && *settings_selected_index >= 0
@@ -10438,7 +10599,7 @@ RunResult run(RunOptions opts) {
                     } else {
                         std::lock_guard lock(ui_mutex);
                         settings_panel_state.status_message =
-                            "This scope is already inheriting the effective value.";
+                            std::string(kAlreadyInheritingNotice);
                     }
                 } else if (settings_cycle_direction.has_value() && !definition.choices.empty()) {
                     const std::string current_value = scoped_value.value_or(
@@ -12045,7 +12206,7 @@ RunResult run(RunOptions opts) {
                 rate_limit_info,
                 core::llm::provider_display_name(active_provider_name),
                 active_model_name,
-                session_effort_value,
+                effort_badge(),
                 is_subscription,
                 total,
                 cost,
@@ -12097,6 +12258,25 @@ RunResult run(RunOptions opts) {
                     subagent_settings_page.selected(),
                     settings_panel_status,
                     subagent_settings_page.note(settings_panel_scope));
+            } else if (settings_panel_open_category.has_value()
+                       && is_effort_category(*settings_panel_open_category)) {
+                // One row per provider can outgrow the terminal: draw as many
+                // as fit under the startup banner, and scroll the rest.
+                const std::string session_note = session_effort_value.empty()
+                    ? std::string{}
+                    : std::format(
+                          "This conversation runs at {} (/effort). The levels below apply "
+                          "once /effort is auto, and to every other conversation.",
+                          effort_badge());
+                bottom_el = render_settings_panel(
+                    settings_scope_label(settings_panel_scope),
+                    scope_path,
+                    kEffortSettingsCategory,
+                    effort_settings_page.panel_rows(settings_panel_scope),
+                    effort_settings_page.selected(),
+                    settings_panel_status,
+                    session_note,
+                    std::clamp((Terminal::Size().dimy - 26) / 2, 3, 12));
             } else if (settings_panel_open_category.has_value()) {
                 std::vector<SettingsPanelRow> settings_rows;
                 for (const int index :
@@ -12155,8 +12335,20 @@ RunResult run(RunOptions opts) {
                         set_in_scope = static_cast<int>(std::ranges::count_if(
                             agents, [](const auto& row) { return !row.inherited; }));
                     }
+                    std::string effort_summary;
+                    if (is_effort_category(category)) {
+                        const auto& effort_rows = effort_settings_page.rows(settings_panel_scope);
+                        row_count = effort_rows.size();
+                        set_in_scope = static_cast<int>(std::ranges::count_if(
+                            effort_rows, [](const auto& row) { return !row.inherited; }));
+                        if (!effort_rows.empty()) {
+                            effort_summary = std::format(
+                                " · all providers: {}", effort_rows.front().value);
+                        }
+                    }
                     std::string summary = std::format(
                         "{} {}", row_count, is_agents_category(category) ? "agents" : "settings");
+                    summary += effort_summary;
                     if (set_in_scope > 0) {
                         summary += std::format(" · {} set in this scope", set_in_scope);
                     }
@@ -12565,7 +12757,7 @@ RunResult run(RunOptions opts) {
                                 ? core::llm::provider_display_name(active_provider_name)
                                 : std::string_view{},
                             active_model_name,
-                            density.show_effort ? std::string_view(session_effort_value)
+                            density.show_effort ? std::string_view(effort_badge())
                                                 : std::string_view{}))
                             | bgcolor(FillYellowDark) | color(Color::Black)
                             | xflex_shrink);

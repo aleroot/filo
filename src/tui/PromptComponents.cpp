@@ -1586,15 +1586,33 @@ Element render_settings_panel(std::string_view scope_label,
                               const std::vector<SettingsPanelRow>& rows,
                               int selected_index,
                               std::string_view status_message,
-                              std::string_view note) {
+                              std::string_view note,
+                              int max_visible_rows) {
     Elements rendered_rows;
-    rendered_rows.reserve(rows.size() + 2);
+    rendered_rows.reserve(rows.size() + 4);
     if (!note.empty()) {
         rendered_rows.push_back(paragraph(std::string(note)) | color(ColorTextSecondary));
         rendered_rows.push_back(separator());
     }
 
-    for (std::size_t i = 0; i < rows.size(); ++i) {
+    // A page longer than the panel scrolls with the selection, keeping the
+    // rows around it in view and saying how many lie beyond either edge.
+    const std::size_t total = rows.size();
+    const std::size_t window = max_visible_rows > 0
+        ? std::min(total, static_cast<std::size_t>(max_visible_rows))
+        : total;
+    const std::size_t focus = static_cast<std::size_t>(
+        std::clamp(selected_index, 0, std::max(0, static_cast<int>(total) - 1)));
+    const std::size_t first = std::min(focus > window / 2 ? focus - window / 2 : 0,
+                                       total - window);
+    const auto more = [](std::size_t count, std::string_view arrow) {
+        return text(std::format("   {} {} more", arrow, count)) | color(ColorTextMuted);
+    };
+    if (first > 0) {
+        rendered_rows.push_back(more(first, "\u2191"));
+    }
+
+    for (std::size_t i = first; i < first + window; ++i) {
         const bool selected = static_cast<int>(i) == selected_index;
         const auto& row = rows[i];
         std::string label = std::format(" [{}] {}: {}", i + 1, row.label,
@@ -1611,6 +1629,9 @@ Element render_settings_panel(std::string_view scope_label,
                                description,
                                selected,
                                FillYellowDark));
+    }
+    if (first + window < total) {
+        rendered_rows.push_back(more(total - first - window, "\u2193"));
     }
 
     const auto* selected_row =
@@ -1639,7 +1660,7 @@ Element render_settings_panel(std::string_view scope_label,
         help,
         status_message,
         std::move(rendered_rows),
-        std::max(10, static_cast<int>(rows.size()) * 2 + (note.empty() ? 6 : 8)));
+        std::max(10, static_cast<int>(window) * 2 + (note.empty() ? 6 : 8)));
 }
 
 Element render_settings_categories_panel(std::string_view scope_label,
