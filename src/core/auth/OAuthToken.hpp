@@ -1,6 +1,9 @@
 #pragma once
 
+#include "core/utils/Crypto.hpp"
+
 #include <string>
+#include <string_view>
 #include <chrono>
 #include <vector>
 
@@ -56,5 +59,11 @@ struct OAuthToken {
         return {};
     }
 };
+
+/// Identifies a refresh token without carrying it: two tokens with equal
+/// fingerprints rotate one chain.
+[[nodiscard]] inline std::string refresh_token_fingerprint(std::string_view refresh_token) {
+    return core::utils::crypto::sha256_hex(refresh_token);
+}
 
 } // namespace core::auth

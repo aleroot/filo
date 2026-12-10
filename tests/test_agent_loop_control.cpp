@@ -14,6 +14,7 @@
 #include "core/memory/MemoryStore.hpp"
 #include "core/memory/MemorySystem.hpp"
 #include "core/memory/ToolRecoveryMemory.hpp"
+#include "core/session/ExecutionJournal.hpp"
 #include "core/session/SessionStore.hpp"
 #include "core/tools/ShellTool.hpp"
 #include "core/tools/Tool.hpp"
@@ -26,6 +27,8 @@
 #include "core/tools/WriteFileTool.hpp"
 
 #include <algorithm>
+#include <filesystem>
+#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -2162,7 +2165,13 @@ TEST_CASE("Agent retracts in-progress output when the transport resets an attemp
     auto agent = std::make_shared<core::agent::Agent>(
         provider,
         tool_manager,
-        test_support::make_workspace_session_context());
+        test_support::make_workspace_session_context(
+            core::context::SessionTransport::cli, "attempt-reset-journal"));
+    const auto journal_root = std::filesystem::temp_directory_path()
+        / ("filo-attempt-reset-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(journal_root);
+    auto journal = std::make_shared<core::session::ExecutionJournal>(journal_root);
+    agent->set_execution_journal(journal);
 
     std::mutex capture_mutex;
     std::string streamed_text;
@@ -2219,6 +2228,15 @@ TEST_CASE("Agent retracts in-progress output when the transport resets an attemp
     CHECK(history.back().tool_calls.empty());
     CHECK(history.back().continuation_items.empty());
     CHECK_FALSE(agent->last_turn_failed());
+
+    // The journal keeps why the attempt restarted, not only that it did.
+    std::vector<std::string> resets;
+    for (const auto& line : journal->records("attempt-reset-journal")) {
+        if (line.find(R"("event":"attempt_reset")") != std::string::npos) resets.push_back(line);
+    }
+    REQUIRE(resets.size() == 1);
+    CHECK_THAT(resets.front(), Catch::Matchers::ContainsSubstring("retrying after a generation failure (1/3)"));
+    std::filesystem::remove_all(journal_root);
 }
 
 TEST_CASE("Agent stops a reply whose reasoning is stuck in a loop", "[agent][loop][loop-guard]") {

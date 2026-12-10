@@ -38,16 +38,26 @@ public:
  */
 class ReauthenticationRequired final : public std::runtime_error {
 public:
-    ReauthenticationRequired(std::string provider_id, std::string message)
+    ReauthenticationRequired(std::string provider_id, std::string message,
+                             std::string rejected_refresh_fingerprint = {})
         : std::runtime_error(std::move(message))
-        , provider_id_(std::move(provider_id)) {}
+        , provider_id_(std::move(provider_id))
+        , rejected_refresh_fingerprint_(std::move(rejected_refresh_fingerprint)) {}
 
     [[nodiscard]] std::string_view provider_id() const noexcept {
         return provider_id_;
     }
 
+    /// refresh_token_fingerprint() of the refresh token the provider
+    /// rejected; empty when no refresh was attempted. Lets a store tell the
+    /// rejected login from one written since, without holding the secret.
+    [[nodiscard]] std::string_view rejected_refresh_fingerprint() const noexcept {
+        return rejected_refresh_fingerprint_;
+    }
+
 private:
     std::string provider_id_;
+    std::string rejected_refresh_fingerprint_;
 };
 
 [[nodiscard]] inline bool oauth_error_is_invalid_grant(

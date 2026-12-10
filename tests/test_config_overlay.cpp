@@ -5,6 +5,7 @@
 #include "core/auth/FileTokenStore.hpp"
 #include "core/auth/ConfigCredentialSource.hpp"
 #include "core/auth/OAuthCredentialSource.hpp"
+#include "core/auth/OAuthErrors.hpp"
 #include "core/config/ConfigSource.hpp"
 #include "core/auth/IOAuthFlow.hpp"
 #include "core/auth/KimiOAuthFlow.hpp"
@@ -420,6 +421,178 @@ TEST_CASE("Opening a config folds duplicated logins back into one store", "[conf
     auth.logout("openai", false, f.manager.get_config_source().get());
     CHECK(f.manager.get_config_source()->credential_directory("openai-pkce") == state);
     CHECK(personal.load("openai-pkce")->refresh_token == "live");
+}
+
+TEST_CASE("Two configs carrying one refresh token share a single login", "[config-overlay][oauth]") {
+    Fixture f;
+    // A bundle opened from a second path (or exported from one config and
+    // opened as another) carries the same refresh token as the first. The
+    // account is not on the fallback, so only the configs can share it.
+    auto expired = token("work");
+    expired.expires_at = 1;
+    const auto second_input = f.root / "second_back";
+    FileTokenStore(f.custom.string()).save("claude", expired);
+    FileTokenStore(second_input.string()).save("claude", expired);
+    f.select(f.custom);
+    const auto first = f.manager.get_config_source();
+    f.select(second_input);
+    const auto second = f.manager.get_config_source();
+
+    CHECK_FALSE(FileTokenStore(second->state_directory().string()).load("claude"));
+    CHECK(second->credential_directory("claude") == first->state_directory());
+    // One refresh serves both: the second rotates the token the first reads.
+    auto flow = std::make_shared<RefreshFlow>();
+    CHECK(credential(second, flow)->get_auth().headers.at("Authorization") == "Bearer rotated");
+    CHECK(credential(first, flow)->get_auth().headers.at("Authorization") == "Bearer rotated");
+    CHECK(flow->calls == 1);
+    // Reopening an unchanged bundle keeps reading the first config's login.
+    f.select(second_input);
+    CHECK(f.manager.get_config_source()->credential_directory("claude") == first->state_directory());
+
+    // The first config's bundle now carries another account: the second
+    // keeps the shared login, which moves to it whole, and stays usable.
+    FileTokenStore(f.custom.string()).save("claude", token("other-account"));
+    f.select(f.custom);
+    CHECK(FileTokenStore(first->state_directory().string()).load("claude")->account_id == "other-account");
+    CHECK(second->credential_directory("claude") == second->state_directory());
+    CHECK(credential(second, flow)->get_auth().headers.at("Authorization") == "Bearer rotated");
+    CHECK(flow->calls == 1);
+}
+
+namespace {
+
+/// A provider that has retired every refresh token it is shown.
+class RetiredRefreshFlow final : public core::auth::IOAuthFlow {
+public:
+    int calls = 0;
+    OAuthToken login() override { throw std::runtime_error("unexpected login"); }
+    OAuthToken refresh(std::string_view) override {
+        ++calls;
+        throw core::auth::OAuthRefreshRejected::by_provider("Claude");
+    }
+};
+
+std::shared_ptr<core::auth::ConfigCredentialSource> retired_credential(
+    std::shared_ptr<const core::config::ConfigSource> source, std::shared_ptr<RetiredRefreshFlow> flow) {
+    return std::make_shared<core::auth::ConfigCredentialSource>(std::move(source), "claude",
+        [flow](const fs::path& directory) {
+            auto manager = std::make_shared<core::auth::OAuthTokenManager>("claude", flow,
+                std::make_shared<FileTokenStore>(directory.string()), false);
+            return std::make_shared<core::auth::OAuthCredentialSource>(std::move(manager));
+        });
+}
+
+} // namespace
+
+TEST_CASE("A refresh token retired by another config's copy recovers from that copy", "[config-overlay][oauth]") {
+    Fixture f;
+    // The second config was opened from an older export of the first: the
+    // first has refreshed since, so the copy's refresh token is retired.
+    auto live = token("work");
+    live.refresh_token = "work-rotated";
+    auto retired = token("work");
+    bool via_rejected_request = false;
+    SECTION("while reading a token") { retired.expires_at = 1; }
+    SECTION("after the API rejected the access token") { via_rejected_request = true; }
+    const auto second_input = f.root / "second_back";
+    FileTokenStore(f.custom.string()).save("claude", live);
+    FileTokenStore(second_input.string()).save("claude", retired);
+    f.select(f.custom);
+    const auto first = f.manager.get_config_source();
+    f.select(second_input);
+    const auto second = f.manager.get_config_source();
+    // Different refresh tokens: nothing proves one chain when the config opens.
+    REQUIRE(second->credential_directory("claude") == second->state_directory());
+
+    auto flow = std::make_shared<RetiredRefreshFlow>();
+    auto source = retired_credential(second, flow);
+    if (via_rejected_request) CHECK(source->refresh_on_auth_failure());
+    CHECK(source->get_auth().headers.at("Authorization") == "Bearer work-access");
+    CHECK(flow->calls == 1);
+    CHECK(second->credential_directory("claude") == first->state_directory());
+    CHECK_FALSE(FileTokenStore(second->state_directory().string()).load("claude"));
+    CHECK(FileTokenStore(first->state_directory().string()).load("claude")->refresh_token == "work-rotated");
+    // A later sign-in repairs the login both configs read, not a store
+    // neither of them looks at.
+    CHECK(second->login_directory("claude") == first->state_directory());
+    // Once that store is gone, this config signs in on its own again.
+    fs::remove_all(first->state_directory());
+    CHECK(second->credential_directory("claude") == second->state_directory());
+    CHECK(second->login_directory("claude") == second->state_directory());
+}
+
+TEST_CASE("A config reading a login through a forwarding config keeps it when that config changes", "[config-overlay][oauth]") {
+    Fixture f;
+    const auto second_input = f.root / "second_back";
+    FileTokenStore(f.custom.string()).save("claude", token("work"));
+    FileTokenStore(second_input.string()).save("claude", token("work"));
+    f.select(f.custom);
+    const auto first = f.manager.get_config_source();
+    f.select(second_input);
+    const auto second = f.manager.get_config_source();
+    REQUIRE(second->credential_directory("claude") == first->state_directory());
+    // The fallback signs in to the same chain, and the first config folds
+    // into it: the second now reads the fallback through the first.
+    FileTokenStore(f.base.string()).save("claude", token("work"));
+    f.select(f.custom);
+    REQUIRE(first->credential_directory("claude") == f.base);
+    REQUIRE(second->credential_directory("claude") == f.base);
+
+    SECTION("the first config's bundle carries another account") {
+        FileTokenStore(f.custom.string()).save("claude", token("other-account"));
+        f.select(f.custom);
+        CHECK(first->credential_directory("claude") == first->state_directory());
+        CHECK(second->credential_directory("claude") == f.base);
+        CHECK(FileTokenStore(f.base.string()).load("claude")->account_id == "work");
+    }
+    SECTION("the store the first config forwards to is gone") {
+        write(first->state_directory() / "oauth_claude.json.inherited", (f.root / "gone").string());
+        FileTokenStore(f.custom.string()).save("claude", token("other-account"));
+        f.select(f.custom);
+        // No login (a sign-in is due) rather than the first config's new account.
+        CHECK(second->credential_directory("claude") == second->state_directory());
+        CHECK_FALSE(FileTokenStore(second->state_directory().string()).load("claude"));
+    }
+}
+
+TEST_CASE("A login written after the rejection is kept, not redirected", "[config-overlay][oauth]") {
+    Fixture f;
+    auto live = token("work");
+    live.refresh_token = "work-rotated";
+    const auto second_input = f.root / "second_back";
+    FileTokenStore(f.custom.string()).save("claude", live);
+    FileTokenStore(second_input.string()).save("claude", token("work"));
+    f.select(f.custom);
+    f.select(second_input);
+    const auto second = f.manager.get_config_source();
+    // Another process signed in again between the rejection of
+    // "work-refresh" and this recovery.
+    auto fresh = token("work");
+    fresh.refresh_token = "work-fresh-sign-in";
+    FileTokenStore(second->state_directory().string()).save("claude", fresh);
+
+    CHECK(second->adopt_live_login("claude", core::auth::refresh_token_fingerprint("work-refresh")));
+    CHECK(second->credential_directory("claude") == second->state_directory());
+    CHECK(FileTokenStore(second->state_directory().string()).load("claude")->refresh_token == "work-fresh-sign-in");
+}
+
+TEST_CASE("A retired refresh token never adopts another account's login", "[config-overlay][oauth]") {
+    Fixture f;
+    auto retired = token("work");
+    retired.expires_at = 1;
+    const auto second_input = f.root / "second_back";
+    FileTokenStore(f.custom.string()).save("claude", token("personal"));
+    FileTokenStore(f.base.string()).save("claude", token("someone-else"));
+    FileTokenStore(second_input.string()).save("claude", retired);
+    f.select(f.custom);
+    f.select(second_input);
+    const auto second = f.manager.get_config_source();
+
+    auto flow = std::make_shared<RetiredRefreshFlow>();
+    auto source = retired_credential(second, flow);
+    CHECK_THROWS_AS(source->get_auth(), core::auth::ReauthenticationRequired);
+    CHECK(second->credential_directory("claude") == second->state_directory());
+    CHECK(FileTokenStore(second->state_directory().string()).load("claude")->account_id == "work");
 }
 
 TEST_CASE("A bundle carrying this machine's own login reads it in place", "[config-overlay][oauth]") {

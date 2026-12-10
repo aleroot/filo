@@ -188,7 +188,76 @@ ConfigSource::Documents credential_groups(const ConfigSource::Documents& files) 
     return groups;
 }
 
-void reconcile_credentials(const fs::path& directory, const ConfigSource::Documents& files) {
+/// The store an inherited login of `state` lives in: the marker names it,
+/// empty meaning the fallback. A holder that itself handed the login on is
+/// followed. A holder that is gone leaves `state` without the login (a
+/// sign-in is due), never the fallback's possibly different account.
+fs::path login_holder(const fs::path& state, const fs::path& fallback, std::string_view id) {
+    const auto name = FileTokenStore::file_name(id);
+    fs::path at = state;
+    // A few hops at most; the bound only guards against a marker cycle.
+    for (int hop = 0; hop < 8; ++hop) {
+        if (fs::exists(at / name) || !fs::exists(inherited_marker(at, id))) return at;
+        const auto target = read_regular_file(inherited_marker(at, id));
+        if (target.empty()) return fallback;
+        std::error_code ec;
+        if (!fs::is_directory(target) || fs::equivalent(target, at, ec)) return state;
+        at = target;
+    }
+    return state;
+}
+
+/// The other configs' states next to `state`.
+std::vector<fs::path> sibling_states(const fs::path& state) {
+    std::vector<fs::path> siblings;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(state.parent_path(), ec)) {
+        if (entry.is_directory(ec) && !fs::equivalent(entry.path(), state, ec)) siblings.push_back(entry.path());
+    }
+    return siblings;
+}
+
+/// Before `holder` replaces or drops its login `id` (its own source
+/// changed), the configs that read that login through `holder` keep it.
+/// When `holder` keeps the token, the first of them takes it over and the
+/// others read it there, so it still has a single holder. When `holder`
+/// only forwards to another store, they read that store directly.
+void release_dependents(const fs::path& holder, std::string_view id, const fs::path& fallback) {
+    const auto name = FileTokenStore::file_name(id);
+    const bool holds = fs::exists(holder / name);
+    if (!holds && !fs::exists(inherited_marker(holder, id))) return;
+    std::optional<fs::path> heir;
+    std::error_code ec;
+    // A forwarding chain that ends nowhere leaves its dependents with no
+    // login (a marker naming the config itself): never the new account.
+    const bool stranded = !holds && fs::equivalent(login_holder(holder, fallback, id), holder, ec);
+    if (!holds && !stranded) heir = login_holder(holder, fallback, id);
+    for (const auto& sibling : sibling_states(holder)) {
+        // Another config's state is not ours to fail on: one that changes or
+        // cannot be read meanwhile is skipped.
+        try {
+            const auto marker = inherited_marker(sibling, id);
+            if (!fs::exists(marker) || fs::exists(sibling / name)) continue;
+            const auto target = read_regular_file(marker);
+            if (target.empty() || !fs::equivalent(target, holder, ec)) continue;
+            if (stranded || heir) {
+                const auto next = stranded ? sibling : *heir;
+                write_private(marker, fs::equivalent(next, fallback, ec) ? std::string{} : next.string());
+                continue;
+            }
+            // Companions first: a device id must never pair with another token.
+            for (const auto& companion : core::portability::credential_companion_files(id)) {
+                if (fs::exists(holder / companion)) write_private(sibling / companion, read_regular_file(holder / companion));
+            }
+            write_private(sibling / name, read_regular_file(holder / name));
+            fs::remove(marker);
+            heir = sibling;
+        } catch (const std::exception&) {
+        }
+    }
+}
+
+void reconcile_credentials(const fs::path& directory, const ConfigSource::Documents& files, const fs::path& fallback) {
     const auto metadata_path = directory / ".credential-sources.json";
     auto previous = ConfigSource::read_document(metadata_path).value_or(JsonValue::object());
     const auto groups = credential_groups(files);
@@ -211,6 +280,7 @@ void reconcile_credentials(const fs::path& directory, const ConfigSource::Docume
     std::vector<std::unique_ptr<core::auth::ITokenStoreLock>> locks;
     for (const auto& [id, _] : changed) locks.push_back(FileTokenStore(directory.string()).acquire_refresh_lock(id));
     const auto replace = [&](const std::string& id, const JsonValue* group) {
+        release_dependents(directory, id, fallback);
         const auto token_path = directory / FileTokenStore::file_name(id);
         const auto marker = selected_marker(directory, id);
         if (group) write_private(marker, "");
@@ -275,15 +345,78 @@ bool same_login(const core::auth::OAuthToken& a, const core::auth::OAuthToken& b
     return proven;
 }
 
+/// The logins `state` holds a token file for.
+std::vector<std::string> login_ids(const fs::path& state) {
+    std::vector<std::string> ids;
+    for (const auto& entry : fs::directory_iterator(state)) {
+        if (!entry.is_regular_file()) continue;
+        const auto id = FileTokenStore::provider_id_from_file_name(entry.path().filename().string());
+        if (id && FileTokenStore::is_valid_provider_id(*id)) ids.push_back(*id);
+    }
+    return ids;
+}
+
+bool one_chain(const core::auth::OAuthToken& a, const core::auth::OAuthToken& b) {
+    return !a.refresh_token.empty() && a.refresh_token == b.refresh_token;
+}
+
+/// Hands `state`'s login `id` to the store in `holder`: the state keeps only
+/// a marker naming it (empty for the fallback), so every config using the
+/// login rotates the one refresh token that holder keeps.
+void redirect_login(const fs::path& state, std::string_view id, const fs::path& holder, const fs::path& fallback) {
+    std::error_code ec;
+    write_private(inherited_marker(state, id), fs::equivalent(holder, fallback, ec) ? std::string{} : holder.string());
+    fs::remove(state / FileTokenStore::file_name(id));
+    fs::remove(selected_marker(state, id));
+    for (const auto& companion : core::portability::credential_companion_files(id)) fs::remove(state / companion);
+}
+
+/// Folds `state`'s copy of a login into `holder`, which keeps the newer
+/// access token when both still rotate one refresh token. A newer copy with
+/// a refresh token of its own is a separate sign-in and stays where it is.
+/// The caller holds both refresh locks and has checked the two are one login.
+void fold_login(const fs::path& state, const fs::path& holder, std::string_view id, const fs::path& fallback) {
+    FileTokenStore here(state.string());
+    FileTokenStore there(holder.string());
+    const auto mine = here.load(id);
+    const auto theirs = there.load(id);
+    if (!mine || !theirs) return;
+    const bool shared_chain = one_chain(*mine, *theirs);
+    if (mine->expires_at > theirs->expires_at && !shared_chain) return;
+    if (mine->expires_at > theirs->expires_at) {
+        // Companions first: a device id must never pair with another token.
+        for (const auto& companion : core::portability::credential_companion_files(id)) {
+            if (fs::exists(state / companion)) {
+                write_private(holder / companion, read_regular_file(state / companion));
+            }
+        }
+        const auto name = FileTokenStore::file_name(id);
+        write_private(holder / name, read_regular_file(state / name));
+    }
+    redirect_login(state, id, holder, fallback);
+}
+
+/// Runs `fold` holding the refresh locks of `id` in both stores, always
+/// taken in path order so two configs folding into each other cannot
+/// deadlock.
+template <typename Fold>
+void with_both_locks(const fs::path& a, const fs::path& b, std::string_view id, Fold&& fold) {
+    const auto& first = a.string() < b.string() ? a : b;
+    const auto& second = a.string() < b.string() ? b : a;
+    const auto first_lock = FileTokenStore(first.string()).acquire_refresh_lock(id);
+    const auto second_lock = FileTokenStore(second.string()).acquire_refresh_lock(id);
+    fold();
+}
+
 /// One login lives in exactly one store.
 ///
 /// Providers rotate refresh tokens on every refresh (OpenAI answers a second
-/// use with `refresh_token_reused`), so two stores holding the same login
-/// cannot both survive: whichever refreshes first silently kills the other.
-/// Earlier versions seeded config state by copying the fallback login, and a
-/// bundle exported from this machine carries a copy too. Every such duplicate
-/// is folded back into the fallback and the state then reads that store in
-/// place.
+/// use with `refresh_token_reused`, Claude with `invalid_grant`), so two
+/// stores holding the same login cannot both survive: whichever refreshes
+/// first silently kills the other. Earlier versions seeded config state by
+/// copying the fallback login, and a bundle exported from this machine
+/// carries a copy too. Every such duplicate is folded back into the fallback
+/// and the state then reads that store in place.
 ///
 /// An account match does not prove one rotation chain: the copy may be a
 /// separate sign-in to the same account, made on another machine. So a copy
@@ -293,48 +426,51 @@ bool same_login(const core::auth::OAuthToken& a, const core::auth::OAuthToken& b
 void unify_logins(const fs::path& state, const fs::path& fallback) {
     std::error_code ec;
     if (!fs::is_directory(fallback, ec) || fs::equivalent(state, fallback, ec)) return;
-    std::vector<std::string> ids;
-    for (const auto& entry : fs::directory_iterator(state)) {
-        if (!entry.is_regular_file()) continue;
-        const auto id = FileTokenStore::provider_id_from_file_name(entry.path().filename().string());
-        if (id && FileTokenStore::is_valid_provider_id(*id)) ids.push_back(*id);
-    }
-    for (const auto& id : ids) {
-        const auto name = FileTokenStore::file_name(id);
+    for (const auto& id : login_ids(state)) {
         // Never create the fallback: an absent login has nothing to share.
-        if (!fs::exists(fallback / name)) continue;
-        FileTokenStore here(state.string());
-        FileTokenStore there(fallback.string());
+        if (!fs::exists(fallback / FileTokenStore::file_name(id))) continue;
         // Compare before locking: a lock file is a write, and an unrelated
         // login must leave the fallback untouched.
         const auto shared = [&] {
-            const auto mine = here.load(id);
-            const auto theirs = there.load(id);
+            const auto mine = FileTokenStore(state.string()).load(id);
+            const auto theirs = FileTokenStore(fallback.string()).load(id);
             return mine && theirs && same_login(*mine, *theirs);
         };
         if (!shared()) continue;
-        // Same order everywhere: state, then fallback.
-        const auto here_lock = here.acquire_refresh_lock(id);
-        const auto there_lock = there.acquire_refresh_lock(id);
-        if (!shared()) continue;
-        const auto mine = here.load(id);
-        const auto theirs = there.load(id);
-        const auto companions = core::portability::credential_companion_files(id);
-        const bool one_chain = !mine->refresh_token.empty() && mine->refresh_token == theirs->refresh_token;
-        if (mine->expires_at > theirs->expires_at && !one_chain) continue;
-        if (mine->expires_at > theirs->expires_at) {
-            // Companions first: a device id must never pair with another token.
-            for (const auto& companion : companions) {
-                if (fs::exists(state / companion)) {
-                    write_private(fallback / companion, read_regular_file(state / companion));
-                }
+        with_both_locks(state, fallback, id, [&] {
+            if (shared()) fold_login(state, fallback, id, fallback);
+        });
+    }
+}
+
+/// The same duplication between two configs: a bundle opened from a second
+/// path, or exported from one config's state and opened as another, carries
+/// that state's refresh token. The account is not on this machine's
+/// fallback, so unify_logins leaves both copies, and the first refresh
+/// retires the other ("Claude rejected the saved refresh token"). Only a
+/// shared refresh token proves one chain; this state then reads the other.
+void unify_config_logins(const fs::path& state, const fs::path& fallback) {
+    for (const auto& id : login_ids(state)) {
+        for (const auto& sibling : sibling_states(state)) {
+            const auto shared = [&] {
+                const auto mine = FileTokenStore(state.string()).load(id);
+                const auto theirs = FileTokenStore(sibling.string()).load(id);
+                return mine && theirs && one_chain(*mine, *theirs);
+            };
+            // Another config's state is not ours to fail on: an unreadable
+            // one just shares nothing.
+            try {
+                if (!shared()) continue;
+                bool folded = false;
+                with_both_locks(state, sibling, id, [&] {
+                    if (!shared()) return;
+                    fold_login(state, sibling, id, fallback);
+                    folded = true;
+                });
+                if (folded) break;
+            } catch (const std::exception&) {
             }
-            write_private(fallback / name, read_regular_file(state / name));
         }
-        write_private(inherited_marker(state, id), "");
-        fs::remove(state / name);
-        fs::remove(selected_marker(state, id));
-        for (const auto& companion : companions) fs::remove(state / companion);
     }
 }
 
@@ -361,8 +497,9 @@ fs::path initialize_state(const fs::path& input, const fs::path& fallback, Confi
     // Re-read after locking so a waiting opener cannot restore an older source
     // snapshot over credentials installed by another process.
     files = read_validated_input(input);
-    reconcile_credentials(directory, files.credentials);
+    reconcile_credentials(directory, files.credentials, fallback);
     unify_logins(directory, fallback);
+    unify_config_logins(directory, fallback);
     return directory;
 }
 } // namespace
@@ -432,9 +569,9 @@ fs::path ConfigSource::credential_directory(std::string_view id) const {
     verify_available();
     if (!FileTokenStore::is_valid_provider_id(id)) throw std::runtime_error("invalid credential id");
     const auto name = FileTokenStore::file_name(id);
-    // A login handed to the fallback is read there until this config signs
-    // in or out on its own.
-    if (fs::exists(inherited_marker(state_, id)) && !fs::exists(state_ / name)) return fallback_;
+    // A login handed to another store is read there until this config
+    // signs in or out on its own.
+    if (fs::exists(inherited_marker(state_, id)) && !fs::exists(state_ / name)) return login_holder(state_, fallback_, id);
     // Inherit the fallback login in place, refreshes included. Never copy it:
     // a copied refresh token is a second holder of a single-use secret.
     if (!owns_credential(id)) return fs::exists(fallback_ / name) ? fallback_ : state_;
@@ -442,8 +579,51 @@ fs::path ConfigSource::credential_directory(std::string_view id) const {
     return state_;
 }
 
+bool ConfigSource::adopt_live_login(std::string_view id, std::string_view rejected_refresh_fingerprint) const {
+    verify_available();
+    if (!FileTokenStore::is_valid_provider_id(id)) throw std::runtime_error("invalid credential id");
+    // Held throughout: another process signing in or refreshing this
+    // config meanwhile must not have its new login redirected away.
+    const auto lock = FileTokenStore(state_.string()).acquire_refresh_lock(id);
+    const auto rejected_at = credential_directory(id);
+    const auto rejected = FileTokenStore(rejected_at.string()).load(id);
+    if (!rejected) return false;
+    // Signed in or refreshed since the rejection: the retry reads that.
+    if (!rejected_refresh_fingerprint.empty()
+        && core::auth::refresh_token_fingerprint(rejected->refresh_token) != rejected_refresh_fingerprint) {
+        return true;
+    }
+    std::error_code ec;
+    std::optional<fs::path> live_at;
+    std::optional<core::auth::OAuthToken> live;
+    auto candidates = sibling_states(state_);
+    candidates.push_back(fallback_);
+    for (const auto& candidate : candidates) {
+        if (fs::equivalent(candidate, rejected_at, ec) || fs::equivalent(candidate, state_, ec)) continue;
+        try {
+            auto token = FileTokenStore(candidate.string()).load(id);
+            // Its own refresh token: the rejected one is retired everywhere.
+            if (!token || one_chain(*token, *rejected) || !same_login(*token, *rejected)) continue;
+            if (!token->is_valid() && !token->has_refresh_token()) continue;
+            if (!live || token->expires_at > live->expires_at) {
+                live = std::move(token);
+                live_at = candidate;
+            }
+        } catch (const std::exception&) {
+            // Another config's unreadable state offers nothing to adopt.
+        }
+    }
+    if (!live_at) return false;
+    redirect_login(state_, id, *live_at, fallback_);
+    return true;
+}
+
 fs::path ConfigSource::login_directory(std::string_view id) const {
-    if (credential_directory(id) == fallback_) return fallback_;
+    // A login read in another store is repaired there, so the sign-in is
+    // what this config (and every config sharing the login) reads next. A
+    // holder that has gone resolves to this state, which then signs in.
+    const auto holder = credential_directory(id);
+    if (holder != state_ || fs::exists(inherited_marker(state_, id))) return holder;
     // A login this config neither supplies nor signed in or out of on its
     // own belongs to the fallback, even when the fallback has none yet.
     return owns_credential(id) ? state_ : fallback_;

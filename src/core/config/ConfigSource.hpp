@@ -37,9 +37,21 @@ public:
     /// place. Refresh tokens are single-use, so an inherited login is never
     /// copied: its refreshes rotate the fallback's token. Sign-ins go where
     /// login_directory says; a logout stays in this config's state. Opening
-    /// the config folds any
-    /// state copy of a fallback login back into one store (newest wins).
+    /// the config folds any state copy of a login another store holds (the
+    /// fallback, or another config's state with the same refresh token) back
+    /// into that store, and this config then reads it there.
     [[nodiscard]] std::filesystem::path credential_directory(std::string_view id) const;
+    /// Called when the provider rejected the refresh token of the login `id`
+    /// resolves to. Another store (the fallback or another config's state)
+    /// may hold a live login to the same account: typically the copy this
+    /// one was exported from, which refreshed first and so retired this
+    /// refresh token. This config then reads that store instead, and true is
+    /// returned; false when there is none and only a sign-in can help.
+    /// `rejected_refresh_fingerprint` (refresh_token_fingerprint of the
+    /// rejected token) tells it from a login written since, which is kept
+    /// and also answers true: the retry reads it.
+    [[nodiscard]] bool adopt_live_login(std::string_view id,
+                                        std::string_view rejected_refresh_fingerprint = {}) const;
     /// Where a new sign-in for `id` is written: the fallback, unless this
     /// config supplies that login or signed in or out of it on its own. So a
     /// sign-in to a provider the config does not carry repairs the default

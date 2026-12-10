@@ -3798,10 +3798,18 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         if (chunk.reset_attempt) {
             {
                 std::lock_guard lock(self->history_mutex_);
-                if (self->execution_journal_)
-                    self->journal_unlocked("attempt_reset", core::session::ExecutionJournal::message_payload(
+                if (self->execution_journal_) {
+                    auto payload = core::session::ExecutionJournal::message_payload(
                         core::llm::Message{.role = "assistant", .content = *assistant_response,
-                            .tool_calls = *tool_calls_accum, .reasoning_content = *reasoning_accum}));
+                            .tool_calls = *tool_calls_accum, .reasoning_content = *reasoning_accum});
+                    // Why the attempt restarts (the HTTP status, a cut stream,
+                    // a timeout): without it a retry is invisible afterwards.
+                    if (!chunk.content.empty()) {
+                        core::session::ExecutionJournal::add_member(
+                            payload, std::format(R"("reason":"{}")", core::utils::escape_json_string(chunk.content)));
+                    }
+                    self->journal_unlocked("attempt_reset", payload);
+                }
             }
             assistant_response->clear();
             reasoning_accum->clear();

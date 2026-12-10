@@ -118,7 +118,8 @@ OAuthToken OAuthTokenManager::refresh(const OAuthToken& current) {
         inherit_refresh_context(refreshed, current);
         return refreshed;
     } catch (const OAuthRefreshRejected& error) {
-        throw ReauthenticationRequired(provider_id_, error.what());
+        throw ReauthenticationRequired(
+            provider_id_, error.what(), refresh_token_fingerprint(current.refresh_token));
     }
 }
 
