@@ -16,12 +16,14 @@ namespace {
 
 /// Installed once as sys.stdout/sys.stderr. A write goes to the capture of
 /// the execute() call running on the writing thread, or of the call that
-/// started that thread while it runs; anything else reaches the real stream.
+/// started that thread while it runs; anything else is discarded, because
+/// the host's stdout is the user's terminal or a protocol channel, never a
+/// place for stray Python output.
 /// Swapping sys.stdout per call instead would make every call in the process
 /// wait for the one before it: the streams are global, and two overlapping
 /// swaps restore each other's buffers.
 constexpr const char* kStreamRouterSource = R"PY(
-import sys, threading
+import os, sys, threading
 
 class _Capture:
     __slots__ = ('streams', 'active', 'drains')
@@ -68,11 +70,21 @@ def _start(self, *args, **kwargs):
     return _original_start(self, *args, **kwargs)
 threading.Thread.start = _start
 
-_routers = (_Router(0, sys.stdout), _Router(1, sys.stderr))
+# A daemon thread outliving its call used to reach the real stdout here and
+# draw over the TUI, so the fallback discards instead.
+_discard = open(os.devnull, 'w')
+_routers = (_Router(0, _discard), _Router(1, _discard))
+
+# fd 0 is Filo's terminal too: input() would read the user's keystrokes.
+_no_input = open(os.devnull, 'r')
 
 def install():
-    # Also undoes code that replaced the streams, as restoring them did.
+    # Also undoes code that replaced the streams, as restoring them did. The
+    # dunder originals are the terminal: code "restoring" sys.stdout from
+    # sys.__stdout__ must get the router back, not the screen.
     sys.stdout, sys.stderr = _routers
+    sys.__stdout__, sys.__stderr__ = _routers
+    sys.stdin = sys.__stdin__ = _no_input
 
 def begin(out, err):
     install()
@@ -97,7 +109,7 @@ install()
 # over the screen. Children start in their own session, read /dev/null, and
 # what they print is captured into the call that started them, as the shell
 # tool does for its commands.
-import codecs, inspect, os, subprocess, time
+import codecs, functools, inspect, subprocess, time
 
 _popen_init = subprocess.Popen.__init__
 _popen_signature = inspect.signature(_popen_init)
@@ -178,6 +190,257 @@ def _system(command):
     return code << 8 if code >= 0 else -code
 
 os.system = _system
+
+# multiprocessing starts its workers and its resource tracker with
+# util.spawnv_passfds, which execs sys.executable keeping the parent's fds
+# 0-2: the Popen patch above never sees them, so they drew over the TUI.
+# Re-spawn them through that Popen. pass_fds with close_fds keeps exactly the
+# handles multiprocessing passed, at their numbers, and closes every other
+# descriptor inside the child, where no other thread can race it.
+import multiprocessing.util as _mp_util
+
+class _SpawnChild:
+    # The caller reaps these children itself, so poll() must not wait: it
+    # reports them finished once both output pipes reached EOF, or once the
+    # caller has reaped the process (its last output is then in the pipe),
+    # which is what end() joins drains on.
+    def __init__(self, count, pid):
+        self._filo_drains = [None] * count
+        self._done = [False] * count
+        self._pid = pid
+    def poll(self):
+        if all(self._done):
+            return 0
+        try:
+            os.kill(self._pid, 0)
+        except ProcessLookupError:
+            return 0
+        except OSError:
+            pass
+        return None
+
+def _spawn_drain(fd, capture, index, child, slot):
+    try:
+        _drain(fd, capture, index)
+    finally:
+        child._done[slot] = True
+
+def _child_stdio(actions, owned, pipes):
+    # File actions giving a child /dev/null as stdin and, as stdout/stderr,
+    # pipes drained into the calling call's capture (/dev/null without one).
+    null = os.open(os.devnull, os.O_RDWR)
+    owned.append(null)
+    actions.append((os.POSIX_SPAWN_DUP2, null, 0))
+    capture = _current()
+    for index, fd in enumerate((1, 2)):
+        if capture is None:
+            actions.append((os.POSIX_SPAWN_DUP2, null, fd))
+            continue
+        read_end, write_end = os.pipe()
+        pipes.append((index, read_end, write_end))
+        owned.append(write_end)
+        actions.append((os.POSIX_SPAWN_DUP2, write_end, fd))
+    return capture
+
+def _start_spawn_drains(pid, pipes, capture):
+    if not pipes:
+        return
+    child = _SpawnChild(len(pipes), pid)
+    for slot, (index, read_end, _) in enumerate(pipes):
+        thread = threading.Thread(target=_spawn_drain,
+                                  args=(read_end, capture, index, child, slot),
+                                  daemon=True)
+        thread.start()
+        child._filo_drains[slot] = thread
+    capture.drains.append(child)
+
+def _caller_reaps(process):
+    # The caller reaps this child with os.waitpid, maybe in a later call:
+    # subprocess must never poll it (end() would) or reap it (__del__ and
+    # _cleanup would), so the Popen is made inert and its drains are tracked
+    # by pid instead.
+    capture = _current()
+    if capture is not None and any(entry is process for entry in capture.drains):
+        capture.drains[:] = [entry for entry in capture.drains if entry is not process]
+        child = _SpawnChild(len(process._filo_drains), process.pid)
+        child._filo_drains = process._filo_drains
+        capture.drains.append(child)
+    process.returncode = 0
+    return process.pid
+
+def _isolated_spawnv_passfds(path, args, passfds):
+    process = subprocess.Popen(list(args), executable=path, close_fds=True,
+                               pass_fds=tuple(sorted(map(int, passfds))))
+    return _caller_reaps(process)
+
+_mp_util.spawnv_passfds = _isolated_spawnv_passfds
+
+# Code may also start processes below subprocess. Each path gets the same
+# isolation, or is refused where it would act on the host process itself.
+
+# os.posix_spawn / os.posix_spawnp: own session unless the caller chose a
+# process group, and Filo's stdio replaced first; the caller's own file
+# actions run after, so an explicit redirection still wins. subprocess must
+# not route through it, or its children would be isolated twice.
+subprocess._USE_POSIX_SPAWN = False
+
+def _isolated_posix_spawn(spawn):
+    def isolated(path, argv, env, **kwargs):
+        if not kwargs.get('setsid') and kwargs.get('setpgroup') is None:
+            kwargs['setsid'] = True
+        actions = []
+        owned = []
+        pipes = []
+        try:
+            capture = _child_stdio(actions, owned, pipes)
+            kwargs['file_actions'] = actions + list(kwargs.get('file_actions') or ())
+            pid = spawn(path, argv, env, **kwargs)
+        except BaseException:
+            for _, read_end, _ in pipes:
+                os.close(read_end)
+            raise
+        finally:
+            for fd in owned:
+                os.close(fd)
+        _start_spawn_drains(pid, pipes, capture)
+        return pid
+    return isolated
+
+for _name in ('posix_spawn', 'posix_spawnp'):
+    if hasattr(os, _name):
+        setattr(os, _name, _isolated_posix_spawn(getattr(os, _name)))
+
+# os.fork: the child is a copy of Filo holding its stdio and its session.
+# It leaves the session and gets /dev/null as fds 0-2 before the caller's
+# code runs, so whatever it then redirects or execs is its own choice.
+# multiprocessing's fork context goes through here too. os.forkpty (and so
+# pty.fork) is left alone: its child already has a session and a terminal of
+# its own.
+_os_fork = os.fork
+_host_pid = os.getpid()
+
+def _fork():
+    pid = _os_fork()
+    if pid == 0:
+        try:
+            _os_setsid()
+        except OSError:
+            pass
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        if null > 2:
+            os.close(null)
+    return pid
+
+os.fork = _fork
+
+# The child above already leads its own session, so its own os.setsid() (the
+# double-fork daemon recipe, python-daemon) would now fail with EPERM: in a
+# child that already leads its session, it succeeds without doing anything.
+_os_setsid = os.setsid
+
+def _setsid():
+    if os.getpid() != _host_pid and os.getsid(0) == os.getpid():
+        return None
+    return _os_setsid()
+
+os.setsid = _setsid
+
+# os.spawn*: fork + exec in os.py, never through subprocess. Run it as a
+# Popen, which the patch above isolates and captures.
+
+def _spawnvef(mode, file, args, env, func):
+    if not isinstance(args, (tuple, list)):
+        raise TypeError('argv must be a tuple or a list')
+    if not args or not args[0]:
+        raise ValueError('argv first element cannot be empty')
+    if func.__name__ in ('execv', 'execve') and os.sep not in file:
+        file = os.path.join(os.curdir, file)  # execv does not search PATH
+    process = subprocess.Popen(list(args), executable=file, env=env, close_fds=False)
+    if mode == os.P_WAIT:
+        return process.wait()
+    return _caller_reaps(process)
+
+if hasattr(os, '_spawnvef'):
+    os._spawnvef = _spawnvef
+
+# os.exec* in Filo's own process would replace Filo with the program, which
+# then owns the user's terminal. Children (after os.fork) may still exec.
+def _guarded_exec(original):
+    # wraps keeps the name: os.spawn* tells execv from execvp by it.
+    @functools.wraps(original)
+    def guarded(*args, **kwargs):
+        if os.getpid() == _host_pid:
+            raise RuntimeError(
+                'os.exec* would replace Filo itself; start the program with subprocess')
+        return original(*args, **kwargs)
+    return guarded
+
+for _name in ('execv', 'execve'):
+    setattr(os, _name, _guarded_exec(getattr(os, _name)))
+
+# pty.spawn copies the child's output to fd 1 and forwards fd 0, both Filo's
+# terminal, and sets that terminal raw. Run the child on its pseudo-terminal
+# the same way, but print its output through sys.stdout (the call's capture)
+# and give it end-of-input instead of the user's keystrokes.
+import pty as _pty
+
+def _pty_spawn(argv, master_read=None, stdin_read=None):
+    if isinstance(argv, str):
+        argv = (argv,)
+    pid, master_fd = _pty.fork()
+    if pid == _pty.CHILD:
+        try:
+            os.execlp(argv[0], *argv)
+        finally:
+            os._exit(127)
+    read = master_read or (lambda fd: os.read(fd, 1024))
+    decoder = codecs.getincrementaldecoder('utf-8')('replace')
+    try:
+        os.write(master_fd, b'\x04')
+        while True:
+            try:
+                data = read(master_fd)
+            except OSError:
+                data = b''  # EIO once the child has closed the terminal
+            if not data:
+                break
+            sys.stdout.write(decoder.decode(data))
+        sys.stdout.write(decoder.decode(b'', True))
+    finally:
+        os.close(master_fd)
+    return os.waitpid(pid, 0)[1]
+
+_pty.spawn = _pty_spawn
+)PY";
+
+/// The embedded interpreter reports the host binary as sys.executable, so
+/// anything that re-execs Python (multiprocessing spawn, pip, venv) would
+/// start Filo with Python's arguments. Point it at the interpreter this
+/// build links, preferring the venv the bootstrap selected.
+constexpr const char* kPythonExecutableSource = R"PY(
+import os as _os, sys as _sys
+_executable = ''
+if _sys.platform != 'win32':
+    _version = f'python{_sys.version_info.major}.{_sys.version_info.minor}'
+    _candidates = []
+    # Version-matched names first across prefixes: a venv built with another
+    # minor version must not win over the interpreter this build links. The
+    # unversioned tier prefers the base prefix for the same reason.
+    for _prefix in (_sys.prefix, _sys.base_prefix):
+        _candidates.append(_os.path.join(_prefix, 'bin', _version))
+    for _prefix in (_sys.base_prefix, _sys.prefix):
+        _candidates.append(_os.path.join(_prefix, 'bin', 'python3'))
+    _candidates.append(_os.path.join(_sys.base_prefix, 'Resources', 'Python.app',
+                                     'Contents', 'MacOS', 'Python'))
+    for _candidate in _candidates:
+        if _os.path.isfile(_candidate) and _os.access(_candidate, _os.X_OK):
+            _executable = _candidate
+            break
+if _executable:
+    _sys.executable = _executable
+    _sys._base_executable = _executable
 )PY";
 
 constexpr const char* kStreamRouterModule = "_filo_streams";
@@ -235,6 +498,15 @@ private:
 /// How often a call waiting for its scope checks whether it was cancelled.
 constexpr auto kScopePollInterval = std::chrono::milliseconds(50);
 
+/// Runs a bootstrap snippet. Initialization holds the GIL but no Python
+/// frame, so py::globals() is empty there and exec into it raises: each
+/// snippet gets its own globals with builtins and reports through @p locals.
+void exec_bootstrap(const char* source, py::dict& locals) {
+    py::dict globals;
+    globals["__builtins__"] = py::module_::import("builtins");
+    py::exec(source, globals, locals);
+}
+
 } // namespace
 
 PythonManager& PythonManager::get_instance() {
@@ -281,7 +553,7 @@ void PythonManager::ensure_initialized() {
     if (venv_env && *venv_env) {
         try {
             py::dict locals;
-            py::exec(R"(
+            exec_bootstrap(R"(
 import sys, os as _os
 _venv = _os.environ.get('FILO_PYTHON_VENV', '')
 if _venv and _os.path.isdir(_venv):
@@ -291,10 +563,22 @@ if _venv and _os.path.isdir(_venv):
         sys.path.insert(0, _sp)
     sys.prefix      = _venv
     sys.exec_prefix = _venv
-)", py::globals(), locals);
+)", locals);
         } catch (const py::error_already_set& e) {
             core::logging::warn("PythonManager: venv setup failed: {}", e.what());
         }
+    }
+
+    try {
+        py::dict locals;
+        exec_bootstrap(kPythonExecutableSource, locals);
+        if (py::str(locals["_executable"]).cast<std::string>().empty()) {
+            core::logging::warn("PythonManager: no standalone interpreter beside the embedded "
+                                "one; multiprocessing children stay off the terminal but "
+                                "cannot run");
+        }
+    } catch (const py::error_already_set& e) {
+        core::logging::warn("PythonManager: interpreter identity setup failed: {}", e.what());
     }
 
     try {
