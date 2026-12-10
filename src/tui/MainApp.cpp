@@ -13,6 +13,7 @@
 #include "FileSystemPickerView.hpp"
 #include "KeyInput.hpp"
 #include "MemoryMenu.hpp"
+#include "ModelCatalogWatch.hpp"
 #include "ModelPickerRows.hpp"
 #include "ModelPickerSink.hpp"
 #include "ModelSelectionHistory.hpp"
@@ -4187,7 +4188,7 @@ RunResult run(RunOptions opts) {
                     live += std::format(", +{} more", snapshot.models.size() - ids.size());
                 }
                 live_provider_models.push_back(std::move(live));
-            } else if (snapshot.refresh_in_progress) {
+            } else if (snapshot.awaiting_first_catalog()) {
                 live_provider_models.push_back(name + ": discovery running");
             }
         }
@@ -4386,7 +4387,11 @@ RunResult run(RunOptions opts) {
         config.default_provider,
     };
 
-    auto provider_model_rows = [&](std::string_view provider_name) {
+    // Never waits for the network: a catalog not fetched yet leaves the
+    // registry's rows and its id in `loading_catalogs`, so the page opens at
+    // once and is rebuilt when the fetch lands.
+    auto provider_model_rows = [&](std::string_view provider_name,
+                                   std::vector<std::string>& loading_catalogs) {
         std::vector<tui::ModelPickerRow> rows;
         std::unordered_set<std::string> seen_selections;
         std::unordered_set<std::string> seen_services;
@@ -4530,8 +4535,11 @@ RunResult run(RunOptions opts) {
                             : provider_manager.get_provider(source_provider),
                         source_provider,
                         {.timeout_ms = 2500},
-                        std::chrono::milliseconds{3000});
+                        std::chrono::milliseconds::zero());
                 } catch (const std::exception&) {
+                }
+                if (snapshot.awaiting_first_catalog()) {
+                    loading_catalogs.push_back(catalog_id);
                 }
             }
 
@@ -5221,6 +5229,10 @@ RunResult run(RunOptions opts) {
         return true;
     };
 
+    // Rebuilds a model page once the catalogs it opened without arrive.
+    tui::ModelCatalogWatch model_catalog_watch;
+    std::function<void(const std::string&)> reload_provider_model_page;
+
     // One provider's models with the row that switches to `focus` selected.
     // Without a focus it is the active model when that belongs to this
     // provider, else the first row. `history_position` is the
@@ -5230,7 +5242,8 @@ RunResult run(RunOptions opts) {
                                         std::optional<ModelSelectionSnapshot> focus,
                                         bool opened_from_providers,
                                         std::optional<std::size_t> history_position) -> bool {
-        auto rows = provider_model_rows(provider_name);
+        std::vector<std::string> loading_catalogs;
+        auto rows = provider_model_rows(provider_name, loading_catalogs);
         if (rows.empty()) {
             return false;
         }
@@ -5304,7 +5317,7 @@ RunResult run(RunOptions opts) {
         {
             std::lock_guard lock(ui_mutex);
             provider_model_picker_state.active = true;
-            provider_model_picker_state.provider_name = std::move(provider_name);
+            provider_model_picker_state.provider_name = provider_name;
             provider_model_picker_state.models = std::move(rows);
             provider_model_picker_state.selected = static_cast<int>(focus_row);
             provider_model_picker_state.history_position = history_position;
@@ -5312,8 +5325,38 @@ RunResult run(RunOptions opts) {
             model_provider_picker_state.active = false;
             model_picker_state.active = false;
         }
+        model_catalog_watch.watch(std::move(loading_catalogs), [&, provider = provider_name] {
+            post_ui_task([&, provider] { reload_provider_model_page(provider); });
+        });
         wake_ui();
         return true;
+    };
+
+    // Rebuilds `provider_name`'s page in place, keeping the selected model.
+    reload_provider_model_page = [&](const std::string& provider_name) {
+        std::optional<ModelSelectionSnapshot> focus;
+        bool opened_from_providers = false;
+        std::optional<std::size_t> history_position;
+        {
+            std::lock_guard lock(ui_mutex);
+            const auto& page = provider_model_picker_state;
+            if (!page.active || page.provider_name != provider_name) {
+                return;
+            }
+            const auto selected = static_cast<std::size_t>(page.selected);
+            // A placeholder row (empty selector) is not a model to keep.
+            if (selected < page.models.size() && !page.models[selected].selector.empty()) {
+                const auto& row = page.models[selected];
+                focus = ModelSelectionSnapshot{
+                    .mode = ModelSelectionMode::Manual,
+                    .manual_provider_name = row.source_provider,
+                    .manual_model_name = row.selector,
+                };
+            }
+            opened_from_providers = page.keys.escape_returns_to_providers;
+            history_position = page.history_position;
+        }
+        open_provider_model_page(provider_name, focus, opened_from_providers, history_position);
     };
 
     // The model page of `selection`'s provider, with its row selected.

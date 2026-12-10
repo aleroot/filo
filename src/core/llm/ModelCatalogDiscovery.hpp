@@ -84,6 +84,10 @@ struct ProviderModelCatalogSnapshot {
     std::vector<ModelInfo> models;
 
     [[nodiscard]] bool ok() const noexcept { return error.empty(); }
+    /// No models yet and a fetch in flight: the first catalog is on its way.
+    [[nodiscard]] bool awaiting_first_catalog() const noexcept {
+        return models.empty() && refresh_in_progress;
+    }
     [[nodiscard]] bool refresh_due(
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const noexcept;
 };
@@ -105,9 +109,12 @@ public:
                        std::vector<ModelInfo> models);
 
     [[nodiscard]] ProviderModelCatalogSnapshot snapshot(std::string_view provider_name) const;
+    /// Waits until @p provider_name has a settled snapshot, @p timeout
+    /// elapses or @p stop is requested, whichever comes first.
     [[nodiscard]] ProviderModelCatalogSnapshot wait_for_snapshot(
         std::string_view provider_name,
-        std::chrono::milliseconds timeout) const;
+        std::chrono::milliseconds timeout,
+        std::stop_token stop = {}) const;
     [[nodiscard]] std::optional<bool> contains_model(
         std::string_view provider_name,
         std::string_view model_id) const;

@@ -2193,6 +2193,38 @@ TEST_CASE("An unknown requested model can bypass a fresh catalog TTL",
     availability.record_result(provider, success, {});
 }
 
+// The model picker opens without the catalog and waits for it on a thread it
+// replaces whenever another page opens; that replacement joins the thread on
+// the UI thread, so the wait must end the moment a stop is requested.
+TEST_CASE("Waiting for a catalog ends as soon as a stop is requested",
+          "[llm][model-catalog][discovery]") {
+    constexpr std::string_view provider = "stoppable-wait-provider";
+    auto& availability = ModelCatalogAvailability::instance();
+    REQUIRE(availability.try_mark_refreshing(provider));
+
+    std::stop_source stop;
+    std::atomic_bool returned{false};
+    ProviderModelCatalogSnapshot snapshot;
+    std::jthread waiter([&] {
+        snapshot = availability.wait_for_snapshot(
+            provider, std::chrono::seconds{30}, stop.get_token());
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    CHECK_FALSE(returned.load());
+
+    const auto stopped_at = std::chrono::steady_clock::now();
+    stop.request_stop();
+    waiter.join();
+    CHECK(returned.load());
+    CHECK(snapshot.refresh_in_progress);
+    CHECK(std::chrono::steady_clock::now() - stopped_at < std::chrono::seconds{2});
+
+    ModelCatalogDiscoveryResult success;
+    success.attempted = true;
+    availability.record_result(provider, success, {});
+}
+
 TEST_CASE("Forced discovery still respects transient failure backoff",
           "[llm][model-catalog][discovery]") {
     constexpr std::string_view provider = "forced-refresh-backoff-provider";

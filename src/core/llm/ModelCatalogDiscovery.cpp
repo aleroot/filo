@@ -206,10 +206,11 @@ ProviderModelCatalogSnapshot ModelCatalogAvailability::snapshot(
 
 ProviderModelCatalogSnapshot ModelCatalogAvailability::wait_for_snapshot(
     std::string_view provider_name,
-    std::chrono::milliseconds timeout) const {
+    std::chrono::milliseconds timeout,
+    std::stop_token stop) const {
     const std::string key(provider_name);
     std::unique_lock lock(mutex_);
-    snapshot_cv_.wait_for(lock, timeout, [&] {
+    snapshot_cv_.wait_for(lock, stop, timeout, [&] {
         const auto it = providers_.find(key);
         return it != providers_.end()
             && it->second.checked
@@ -242,8 +243,7 @@ ProviderModelCatalogSnapshot request_model_catalog_snapshot(
         snapshot = availability.snapshot(catalog_id);
     }
 
-    if (snapshot.models.empty()
-        && snapshot.refresh_in_progress
+    if (snapshot.awaiting_first_catalog()
         && wait_timeout > std::chrono::milliseconds::zero()) {
         snapshot = availability.wait_for_snapshot(
             catalog_id,
