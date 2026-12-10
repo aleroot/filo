@@ -368,6 +368,42 @@ TEST_CASE("ConfigManager merges subagent overrides and custom profiles", "[confi
     fs::remove_all(sandbox);
 }
 
+TEST_CASE("A subagent's reasoning_effort is parsed, layered and validated", "[config][effort]") {
+    const fs::path sandbox = make_temp_dir("filo_config_subagent_effort");
+    const fs::path xdg_home = sandbox / "xdg";
+    const fs::path project_dir = sandbox / "project";
+    ScopedEnvVar xdg("XDG_CONFIG_HOME", xdg_home.string());
+
+    write_text(xdg_home / "filo" / "config.json", R"({
+        "subagents": {
+            "general": { "reasoning_effort": "X-High" },
+            "explore": { "reasoning_effort": "low" },
+            "code-review": { "reasoning_effort": "auto" },
+            "memory": { "reasoning_effort": "off" },
+            "reader": { "reasoning_effort": "extreme" }
+        }
+    })");
+    write_text(project_dir / ".filo" / "config.json", R"({
+        "subagents": {
+            "general": { "model": "gpt-6.2" },
+            "explore": { "reasoning_effort": "high" }
+        }
+    })");
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.load(project_dir);
+    const auto& subagents = manager.get_config().subagents;
+
+    // An overlay that leaves the effort out keeps the base's.
+    CHECK(subagents.at("general").reasoning_effort == std::optional<std::string>("xhigh"));
+    CHECK(subagents.at("explore").reasoning_effort == std::optional<std::string>("high"));
+    CHECK(subagents.at("code-review").reasoning_effort == std::optional<std::string>(""));
+    CHECK(subagents.at("memory").reasoning_effort == std::optional<std::string>("none"));
+    CHECK_FALSE(subagents.at("reader").reasoning_effort.has_value());
+
+    fs::remove_all(sandbox);
+}
+
 TEST_CASE("ConfigManager applies active profile overlays with inheritance", "[config][profiles]") {
     const fs::path sandbox = make_temp_dir("filo_config_profiles_apply");
     const fs::path xdg_home = sandbox / "xdg";

@@ -421,7 +421,7 @@ void run_agent_review_turn(const CommandContext& ctx,
         review_callbacks.provider_name_override = reviewer->selection.provider;
         review_callbacks.model_override = reviewer->selection.model;
     }
-    review_callbacks.effort_override = std::string(core::review::kReviewEffort);
+    review_callbacks.effort_override = reviewer->selection.effort;
     review_callbacks.max_tokens_override = core::review::kReviewMaxOutputTokens;
     review_callbacks.response_format_override = core::llm::ResponseFormat{
         .type = core::llm::ResponseFormat::Type::JsonObject,

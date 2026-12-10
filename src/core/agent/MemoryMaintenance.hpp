@@ -139,6 +139,8 @@ using CommitExists = std::function<bool(std::string_view)>;
 struct MaintainerSelection {
     std::string provider;
     std::string model;
+    /// subagents.memory.reasoning_effort; empty = the provider's configured effort.
+    std::string effort = {};
 };
 [[nodiscard]] MaintainerSelection resolve_memory_maintainer(
     const core::config::AppConfig& config,

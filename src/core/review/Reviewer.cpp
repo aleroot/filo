@@ -33,10 +33,12 @@ select_reviewer(const core::config::AppConfig& config,
                 std::string_view session_model) {
     std::string provider;
     std::string model;
+    std::string effort = std::string(kReviewEffort);
     if (const auto it = config.subagents.find(std::string(kReviewerProfile));
         it != config.subagents.end()) {
         provider = it->second.provider;
         model = it->second.model;
+        effort = it->second.reasoning_effort.value_or(effort);
     }
     const bool other_provider = !provider.empty() && provider != session_provider;
     if (provider.empty()) provider = std::string(session_provider);
@@ -53,7 +55,7 @@ select_reviewer(const core::config::AppConfig& config,
             "Review provider '{}' has no model; set subagents.{}.model.",
             provider, kReviewerProfile));
     }
-    return ReviewerSelection{std::move(provider), std::move(model)};
+    return ReviewerSelection{std::move(provider), std::move(model), std::move(effort)};
 }
 
 std::string reviewer_label(const ReviewerSelection& reviewer,

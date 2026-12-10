@@ -11,6 +11,9 @@ namespace core::tools::read {
 struct ReaderProfileSelection {
     std::string provider;
     std::string model;
+    /// `subagents.reader.reasoning_effort`, whichever model answers; empty =
+    /// the provider's configured effort (none on its structured requests).
+    std::string effort = {};
 };
 
 /// Pure resolution policy for the reader worker, kept free of singletons and

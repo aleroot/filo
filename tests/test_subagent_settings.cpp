@@ -231,6 +231,20 @@ TEST_CASE("The Agents page lists built-ins first and marks what the scope sets",
     CHECK(tui::describe_subagent_choice({"openai", ""}) == "openai · its default model");
 }
 
+TEST_CASE("The Agents page shows a subagent's configured effort", "[tui][settings][subagents][effort]") {
+    core::config::AppConfig config;
+    config.subagents["code-review"].model = "gpt-6.1-terra";
+    config.subagents["code-review"].reasoning_effort = "high";
+    config.subagents["general"].reasoning_effort = "";
+    const auto rows = tui::subagent_settings_rows(config, {});
+    const auto row = [&](std::string_view name) {
+        return std::ranges::find(rows, name, &tui::SubagentSettingsRow::name)->value;
+    };
+    CHECK(row("code-review") == "gpt-6.1-terra · effort high");
+    CHECK(row("general") == "Conversation's model · effort auto");
+    CHECK(row("explore") == "Conversation's model");
+}
+
 TEST_CASE("The Agents page turns keys into picks, clears and notices",
           "[tui][settings][subagents]") {
     FakeStore store;

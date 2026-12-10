@@ -117,6 +117,9 @@ public:
         std::shared_ptr<core::llm::LLMProvider> provider;
         std::string provider_name;
         std::string model_name;
+        /// The profile's `reasoning_effort` ("" = the model's default); unset
+        /// runs the worker at the parent turn's effort.
+        std::optional<std::string> effort;
         std::optional<core::llm::ResponseFormat> response_format;
         std::vector<core::llm::Tool> tools;
         bool allow_task_tool = false;
@@ -180,6 +183,7 @@ private:
         std::string prompt;
         std::string provider_override;
         std::string model_override;
+        std::optional<std::string> effort = {};
         std::optional<core::llm::ResponseFormat> response_format = {};
         std::unordered_set<std::string> allowed_tools;
         bool use_allow_list = false;

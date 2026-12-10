@@ -475,7 +475,7 @@ std::string SubagentOrchestrator::execute_task(
             .cancellation_requested = context.cancellation_requested,
             .permission_check = adapt_permission_check(context, run.read_only_shell),
             .on_event = context.on_subagent_event,
-            .effort = context.effort,
+            .effort = run.effort.value_or(context.effort),
             .advisor = context.advisor,
             .execution_journal = context.execution_journal,
             .execution_lease = subagent_slot,
@@ -583,6 +583,7 @@ SubagentOrchestrator::Profile SubagentOrchestrator::profile_from(const AgentDefi
         .prompt = definition.prompt,
         .provider_override = definition.provider,
         .model_override = definition.model,
+        .effort = definition.effort,
         .response_format = std::nullopt,
         .allowed_tools = {},
         .use_allow_list = definition.tools.has_value(),
@@ -771,6 +772,7 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
         .provider = std::move(resolved_provider),
         .provider_name = std::move(provider_name),
         .model_name = std::move(model_name),
+        .effort = profile->effort,
         .response_format = profile->response_format,
         .tools = std::move(tools),
         .allow_task_tool = profile->allow_task_tool,
@@ -836,6 +838,7 @@ void SubagentOrchestrator::apply_config_overrides(
         if (!config_profile.prompt.empty()) it->prompt = config_profile.prompt;
         if (!config_profile.provider.empty()) it->provider_override = config_profile.provider;
         if (!config_profile.model.empty()) it->model_override = config_profile.model;
+        if (config_profile.reasoning_effort.has_value()) it->effort = config_profile.reasoning_effort;
         if (config_profile.response_format.has_value()) {
             it->response_format = config_profile.response_format;
         }
@@ -900,11 +903,14 @@ std::string SubagentOrchestrator::build_task_description(
                 ? "inherit parent"
                 : std::string_view(profile.model_override);
             description += std::format(
-                "- {}: {} [provider: {}; model: {}; model steps: {}{}{}{}]\n",
+                "- {}: {} [provider: {}; model: {}{}; model steps: {}{}{}{}]\n",
                 profile.name,
                 profile.description,
                 provider,
                 model,
+                profile.effort
+                    ? std::format("; effort: {}", profile.effort->empty() ? "auto" : *profile.effort)
+                    : std::string(),
                 profile.max_steps,
                 profile.read_only_tools ? "; read-only, shell limited to commands that change nothing" : "",
                 profile.allow_task_tool ? "; may delegate to subagents" : "",

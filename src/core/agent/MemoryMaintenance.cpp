@@ -532,6 +532,7 @@ MaintainerSelection resolve_memory_maintainer(const core::config::AppConfig& con
     const auto it = config.subagents.find(std::string(kMemoryMaintainerProfile));
     if (it == config.subagents.end()) return selection;
     const auto& configured = it->second;
+    selection.effort = configured.reasoning_effort.value_or("");
     if (!configured.provider.empty() && configured.provider != conversation_provider) {
         selection.provider = configured.provider;
         selection.model = configured.model;
@@ -654,6 +655,7 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
                 .cancellation_requested = request.cancellation_requested,
                 // Every tool it holds is read-only; the shell is gated.
                 .permission_check = [](std::string_view, std::string_view) { return true; },
+                .effort = selection.effort,
                 .isolated_context = true,
             });
             tool_calls += static_cast<std::size_t>(result.tool_calls_total);

@@ -259,6 +259,11 @@ struct SubagentConfig {
     std::string prompt = {};
     std::string provider;
     std::string model = {};
+    /// `reasoning_effort`, canonical as parse_effort_selection returns it:
+    /// "" for auto (the model's default), "none" for off, else the level.
+    /// Unset keeps what the subagent runs at without it (a task worker the
+    /// parent turn's effort, a review medium).
+    std::optional<std::string> reasoning_effort = {};
     std::optional<core::llm::ResponseFormat> response_format = {};
 
     std::optional<std::vector<std::string>> allowed_tools = {};

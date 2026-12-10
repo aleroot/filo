@@ -865,3 +865,55 @@ TEST_CASE("A worker pinned to another provider never borrows the conversation's 
     REQUIRE_FALSE(unset.has_value());
     CHECK_THAT(unset.error(), Catch::Matchers::ContainsSubstring("subagents.general.model"));
 }
+
+TEST_CASE("A worker runs at its profile's effort, else at the parent turn's",
+          "[agent][orchestration][effort]") {
+    core::tools::ToolManager tools;
+    core::config::AppConfig config;
+    config.subagents["general"].reasoning_effort = "high";
+    config.subagents["auto-worker"].reasoning_effort = "";
+    core::agent::SubagentOrchestrator orchestrator(tools, &config);
+    const auto plan_for = [&](std::string_view worker) {
+        return orchestrator.build_execution_plan({
+            .worker = worker,
+            .inherited_provider = std::make_shared<RecordingProvider>(),
+            .inherited_provider_name = "conversation",
+            .inherited_model = "conversation-model",
+            .prefer_inherited_provider = true,
+        });
+    };
+
+    const auto general = plan_for("general");
+    REQUIRE(general.has_value());
+    CHECK(general->effort == std::optional<std::string>("high"));
+    const auto automatic = plan_for("auto-worker");
+    REQUIRE(automatic.has_value());
+    CHECK(automatic->effort == std::optional<std::string>(""));
+    const auto explore = plan_for("explore");
+    REQUIRE(explore.has_value());
+    CHECK_FALSE(explore->effort.has_value());
+
+    const std::string description = orchestrator.task_tool_definition().function.description;
+    CHECK_THAT(description, Catch::Matchers::ContainsSubstring("model: inherit parent; effort: high;"));
+    CHECK_THAT(description, Catch::Matchers::ContainsSubstring("effort: auto;"));
+}
+
+TEST_CASE("An agent definition sets its effort only from a trusted directory",
+          "[agent][definitions][effort]") {
+    Sandbox sandbox("definition_effort");
+    write_file(sandbox.root / "deep.md",
+               "---\nname: deep\ndescription: Thinks hard.\nreasoning-effort: Max\n---\nPersona.\n");
+    write_file(sandbox.root / "typo.md",
+               "---\nname: typo\ndescription: Misspelt.\nreasoning-effort: maximum\n---\nPersona.\n");
+
+    const auto deep = core::agent::AgentDefinitionRegistry::parse_file(sandbox.root / "deep.md");
+    REQUIRE(deep.has_value());
+    CHECK(deep->effort == std::optional<std::string>("max"));
+    const auto typo = core::agent::AgentDefinitionRegistry::parse_file(sandbox.root / "typo.md");
+    REQUIRE(typo.has_value());
+    CHECK_FALSE(typo->effort.has_value());
+    const auto untrusted =
+        core::agent::AgentDefinitionRegistry::parse_file(sandbox.root / "deep.md", {}, false);
+    REQUIRE(untrusted.has_value());
+    CHECK_FALSE(untrusted->effort.has_value());
+}

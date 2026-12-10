@@ -196,7 +196,8 @@ enum class Verification { Done, Interrupted, TimedOut };
 // warning saying why.
 [[nodiscard]] Verification verify_blocking_findings(TurnRunner& runner,
                                                     Report& report,
-                                                    const std::vector<std::string>& tools) {
+                                                    const std::vector<std::string>& tools,
+                                                    const std::string& effort) {
     std::vector<std::size_t> unchecked;
     for (std::size_t i = 0; i < report.findings.size(); ++i) {
         if (blocks_merge(report.findings[i])) unchecked.push_back(i);
@@ -210,6 +211,7 @@ enum class Verification { Done, Interrupted, TimedOut };
         .prompt = build_verification_prompt(listed),
         .max_tokens = kReviewMaxOutputTokens,
         .max_steps = kSmallReviewMaxStepsPerTurn,
+        .effort = effort,
         .json_object = false,
         .allowed_tools = tools,
         .continue_conversation = true,
@@ -491,6 +493,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
             const auto plan_response = runner.run(TurnRunner::Request{
                 .prompt = build_plan_prompt(input, group),
                 .max_tokens = kPlanMaxOutputTokens,
+                .effort = options_.effort,
                 .json_object = false,
                 .allowed_tools = read_only_tools,
             });
@@ -528,6 +531,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                     : build_review_prompt(input, group, risks, with_tools),
                 .max_tokens = kReviewMaxOutputTokens,
                 .max_steps = group.needs_plan ? kReviewMaxStepsPerTurn : kSmallReviewMaxStepsPerTurn,
+                .effort = options_.effort,
                 .json_object = !with_tools,
                 .allowed_tools = with_tools ? read_only_tools : std::vector<std::string>{},
                 .continue_conversation = follow_up,
@@ -680,7 +684,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
         // code on disk is the version under review: a later edit there must
         // not refute a finding about staged or committed work.
         if (review_response.tools_run == 0 && input.worktree_is_reviewed) {
-            switch (verify_blocking_findings(*answer_runner, parsed, read_only_tools)) {
+            switch (verify_blocking_findings(*answer_runner, parsed, read_only_tools, options_.effort)) {
             case Verification::Interrupted:
                 outcome.interrupted = true;
                 return;

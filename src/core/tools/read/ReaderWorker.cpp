@@ -34,7 +34,7 @@ std::expected<WorkerProfile, std::string> configured_profile() {
             provider = core::llm::ProviderFactory::create_provider(selection->provider, settings->second);
     }
     if (!provider) return std::unexpected("Configured reader provider is unavailable; no automatic provider fallback.");
-    return WorkerProfile{std::move(provider), selection->provider, selection->model};
+    return WorkerProfile{std::move(provider), selection->provider, selection->model, selection->effort};
 }
 // A cancelled provider is given a bounded chance to unwind cooperatively so the
 // common case still reports usage and joins its thread.
@@ -100,6 +100,7 @@ std::expected<Answer, std::string> ReaderWorker::answer(
         .temperature = 0.0f,
         .max_tokens = 1400,
         .response_format = {.type = core::llm::ResponseFormat::Type::JsonObject},
+        .effort = profile.effort,
         .session_id = invocation.session_context.session_id,
         .transport_turn_id = invocation.tool_call_id + ":reader",
         .stream_include_usage = true,

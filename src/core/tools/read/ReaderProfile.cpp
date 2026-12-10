@@ -46,18 +46,20 @@ using core::llm::routing::RouterConfig;
 
 std::expected<ReaderProfileSelection, std::string>
 resolve_reader_profile(const core::config::AppConfig& config) {
+    std::string effort;
     if (const auto it = config.subagents.find(std::string(kReaderProfile));
         it != config.subagents.end()) {
         const auto& profile = it->second;
+        effort = profile.reasoning_effort.value_or("");
         if (profile.enabled.value_or(true)
             && !profile.provider.empty() && !profile.model.empty()) {
-            return ReaderProfileSelection{profile.provider, profile.model};
+            return ReaderProfileSelection{profile.provider, profile.model, std::move(effort)};
         }
     }
     if (const auto name = active_policy_name(config.router)) {
         const auto& policy = config.router.policies.at(*name);
         if (const RouteCandidate* candidate = fast_tier_candidate(policy))
-            return ReaderProfileSelection{candidate->provider, candidate->model};
+            return ReaderProfileSelection{candidate->provider, candidate->model, std::move(effort)};
     }
     return std::unexpected(
         "Configure subagents.reader.provider and model, or pin a fast-tier "

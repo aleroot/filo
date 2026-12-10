@@ -319,6 +319,11 @@ TEST_CASE("The maintenance model is chosen like a subagent's", "[memory][mainten
     selection = resolve_memory_maintainer(config, "openai", "gpt-6.1-terra");
     CHECK(selection.provider == "claude");
     CHECK(selection.model == "claude-haiku-5-5");
+    CHECK(selection.effort.empty());
+
+    config.subagents["memory"].reasoning_effort = "high";
+    selection = resolve_memory_maintainer(config, "openai", "gpt-6.1-terra");
+    CHECK(selection.effort == "high");
 }
 
 TEST_CASE("Maintenance is opt-in and its setting persists", "[memory][maintenance][settings]") {

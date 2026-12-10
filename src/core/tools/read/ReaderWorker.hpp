@@ -10,6 +10,7 @@ struct WorkerProfile {
     std::shared_ptr<core::llm::LLMProvider> provider;
     std::string provider_name;
     std::string model;
+    std::string effort = {};
 };
 struct Citation {
     std::size_t source = 0; // zero-based source index, never model-supplied URI

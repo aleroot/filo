@@ -40,6 +40,9 @@ public:
         /// Why a hedged unit's review came from the hedge runner, prefixed to
         /// the quiet turn's error (for example the configured reviewer's name).
         std::string hedge_label = {};
+        /// The effort of every unit turn (risk pass, review, verification);
+        /// one value, so a unit's turns share their cached conversation.
+        std::string effort = std::string(kReviewEffort);
     };
 
     explicit Engine(Options options);

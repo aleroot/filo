@@ -631,6 +631,7 @@ SubagentConfig merge_subagent(const SubagentConfig& base, const SubagentConfig& 
     if (!overlay.prompt.empty()) merged.prompt = overlay.prompt;
     if (!overlay.provider.empty()) merged.provider = overlay.provider;
     if (!overlay.model.empty()) merged.model = overlay.model;
+    if (overlay.reasoning_effort.has_value()) merged.reasoning_effort = overlay.reasoning_effort;
     if (overlay.response_format.has_value()) merged.response_format = overlay.response_format;
     if (overlay.allowed_tools.has_value()) merged.allowed_tools = overlay.allowed_tools;
     if (overlay.use_allow_list.has_value()) merged.use_allow_list = overlay.use_allow_list;
@@ -1024,13 +1025,23 @@ ProviderConfig parse_provider(simdjson::dom::object provider_obj, ProviderConfig
     return provider;
 }
 
-SubagentConfig parse_subagent(simdjson::dom::object subagent_obj, SubagentConfig subagent = {}) {
+SubagentConfig parse_subagent(std::string_view name,
+                              simdjson::dom::object subagent_obj,
+                              SubagentConfig subagent = {}) {
 
     std::string_view value;
     if (!subagent_obj["description"].get(value)) subagent.description = std::string(value);
     if (!subagent_obj["prompt"].get(value)) subagent.prompt = std::string(value);
     if (!subagent_obj["provider"].get(value)) subagent.provider = std::string(value);
     if (!subagent_obj["model"].get(value)) subagent.model = std::string(value);
+    if (!subagent_obj["reasoning_effort"].get(value)) {
+        if (auto effort = core::llm::parse_effort_selection(value)) {
+            subagent.reasoning_effort = std::move(*effort);
+        } else {
+            core::logging::warn("subagents.{}.reasoning_effort '{}' is not one of {}; ignored",
+                                name, value, core::llm::selectable_effort_levels());
+        }
+    }
 
     simdjson::dom::object format_object;
     if (!subagent_obj["response_format"].get(format_object)) {
@@ -1467,7 +1478,8 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
                     normalize_subagent_name(std::string(field.key));
                 if (!normalized_name.empty()) {
                     auto& subagent = parsed.subagents[normalized_name];
-                    subagent = parse_subagent(subagent_obj, defaults ? std::move(subagent) : SubagentConfig{});
+                    subagent = parse_subagent(normalized_name, subagent_obj,
+                                              defaults ? std::move(subagent) : SubagentConfig{});
                 }
             }
         }

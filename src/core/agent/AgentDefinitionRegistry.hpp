@@ -22,6 +22,7 @@ namespace core::agent {
  * | `isolated`                | Run without project instructions, skill catalog, memories  |
  * | `max-steps`               | Default model-step budget                                  |
  * | `provider`, `model`       | Where the worker runs (default: the parent's)              |
+ * | `reasoning-effort`        | Effort level (default: the parent turn's)                  |
  * | `enabled`                 | `false` skips the file                                     |
  *
  * Other keys (a host's own metadata such as `license` or `color`) are ignored.
@@ -39,7 +40,7 @@ namespace core::agent {
  *    hosts, so it contributes its name, description, persona and step budget,
  *    and may narrow its tools with `tools`. It cannot grant itself anything:
  *    the worker is read-only, isolated, cannot delegate and runs on the
- *    parent's provider and model. The user lifts any of that for one persona
+ *    parent's provider, model and effort. The user lifts any of that for one persona
  *    in `subagents.<name>`, which always wins over the file.
  */
 struct AgentDefinition {
@@ -55,6 +56,8 @@ struct AgentDefinition {
     std::optional<int> max_steps;
     std::string provider;
     std::string model;
+    /// Canonical as parse_effort_selection returns it; nullopt = unset.
+    std::optional<std::string> effort;
     std::filesystem::path source;
     /// The bundle the file ships in; empty for the user's own definitions.
     std::filesystem::path plugin_root;

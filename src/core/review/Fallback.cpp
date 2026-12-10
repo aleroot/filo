@@ -59,6 +59,7 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
                                           bool stop_after_provider_failure,
                                           const ReviewRunOptions& options,
                                           Engine::HedgeRunnerFactory make_hedge_runner,
+                                          std::string effort,
                                           std::string hedge_label = {}) {
     Engine engine({
         .runner = std::make_unique<AgentTurnRunner>(review_agent, options.cancellation_requested),
@@ -68,6 +69,7 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
         .stop_after_provider_failure = stop_after_provider_failure,
         .make_hedge_runner = std::move(make_hedge_runner),
         .hedge_label = std::move(hedge_label),
+        .effort = std::move(effort),
     });
     return engine.run(input);
 }
@@ -113,9 +115,11 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
     }
     // The configured reviewer's campaign; units where it goes quiet are raced
     // on the conversation's model, which is then named for them.
-    auto run_primary = [&](const std::shared_ptr<core::agent::Agent>& agent, bool distinct_reviewer) {
+    auto run_primary = [&](const std::shared_ptr<core::agent::Agent>& agent,
+                           bool distinct_reviewer,
+                           const std::string& effort) {
         runs.primary = run_campaign(agent, input, distinct_reviewer, options,
-                                    hedge_factory(session_agent, root), runs.reviewer);
+                                    hedge_factory(session_agent, root), effort, runs.reviewer);
         if (runs.primary->hedged_files > 0) runs.fallback_reviewer = conversation_label(*session_agent);
     };
     auto configured = resolve_reviewer(*session_agent);
@@ -125,13 +129,13 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             runs.error = "review requires an active provider";
             return runs;
         }
-        run_primary(agent, false);
+        run_primary(agent, false, configured->selection.effort);
         return runs;
     }
     if (configured) {
         runs.reviewer = configured->label;
         if (auto agent = pointed_at(make_review_agent(*session_agent, *configured), root)) {
-            run_primary(agent, true);
+            run_primary(agent, true, configured->selection.effort);
         } else {
             runs.fallback_reason = std::format("{} has no provider", configured->label);
         }
@@ -161,8 +165,8 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
         }
         return runs;
     }
-    auto agent = pointed_at(
-        make_review_agent(*session_agent, conversation_reviewer(*session_agent)), root);
+    const auto fallback = conversation_reviewer(*session_agent);
+    auto agent = pointed_at(make_review_agent(*session_agent, fallback), root);
     if (!agent) {
         runs.error = runs.fallback_reason.empty()
             ? std::string("review requires an active provider")
@@ -178,7 +182,8 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             .reason = runs.fallback_reason,
         });
     }
-    runs.fallback = run_campaign(agent, rerun, false, options, hedge_factory(session_agent, root));
+    runs.fallback = run_campaign(agent, rerun, false, options, hedge_factory(session_agent, root),
+                                 fallback.selection.effort);
     return runs;
 }
 

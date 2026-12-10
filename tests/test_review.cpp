@@ -623,6 +623,21 @@ TEST_CASE("select_reviewer follows subagents.code-review and falls back to the c
         REQUIRE_FALSE(selected.has_value());
         CHECK_THAT(selected.error(), ContainsSubstring("subagents.code-review.model"));
     }
+    SECTION("the review runs at medium unless the profile names an effort") {
+        auto selected = select_reviewer(config, "openai", "gpt-6.2");
+        REQUIRE(selected.has_value());
+        CHECK(selected->effort == kReviewEffort);
+        config.subagents["code-review"].reasoning_effort = "xhigh";
+        selected = select_reviewer(config, "openai", "gpt-6.2");
+        REQUIRE(selected.has_value());
+        CHECK(selected->effort == "xhigh");
+        // An effort alone does not make the reviewer another model.
+        CHECK(reviewer_label(*selected, "openai", "gpt-6.2").empty());
+        config.subagents["code-review"].reasoning_effort = "";
+        selected = select_reviewer(config, "openai", "gpt-6.2");
+        REQUIRE(selected.has_value());
+        CHECK(selected->effort.empty());
+    }
 }
 
 TEST_CASE("finding_id is short, stable, and tells findings apart", "[review][findings]") {
@@ -1639,6 +1654,30 @@ TEST_CASE("review prompt lists changed ranges and withholds tools by default",
     CHECK_THAT(prompt, ContainsSubstring("Findings outside those ranges are discarded"));
     CHECK_THAT(prompt, ContainsSubstring("Return only the review JSON"));
     CHECK(prompt.find("Read-only tools") == std::string::npos);
+}
+
+TEST_CASE("engine runs the risk pass and the review at the configured effort",
+          "[review][engine][effort]") {
+    std::string large_patch =
+        "diff --git a/big.cpp b/big.cpp\n"
+        "--- a/big.cpp\n"
+        "+++ b/big.cpp\n"
+        "@@ -1,1 +1,60 @@\n";
+    for (int i = 0; i < 60; ++i) {
+        large_patch += std::format("+int v{} = {};\n", i, i);
+    }
+
+    auto runner = std::make_unique<ScriptedRunner>();
+    auto* scripted = runner.get();
+    Engine engine({.runner = std::move(runner), .summarize = false, .effort = "xhigh"});
+
+    CampaignInput input;
+    input.snapshot.patch = large_patch;
+    const auto result = engine.run(input);
+    REQUIRE(result.error.empty());
+    REQUIRE(scripted->requests.size() == 2);
+    CHECK(scripted->requests[0].effort == "xhigh");
+    CHECK(scripted->requests[1].effort == "xhigh");
 }
 
 TEST_CASE("engine grants read-only tools on large groups and continues the risk pass",

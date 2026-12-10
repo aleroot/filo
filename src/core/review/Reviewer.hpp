@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Types.hpp"
+
 #include "../config/ConfigManager.hpp"
 
 #include <expected>
@@ -24,6 +26,10 @@ inline constexpr std::string_view kReviewerProfile = "code-review";
 struct ReviewerSelection {
     std::string provider;
     std::string model;
+    /// The effort every review turn but the summary runs at:
+    /// `subagents.code-review.reasoning_effort` when set ("" = the model's
+    /// default), else kReviewEffort.
+    std::string effort = std::string(kReviewEffort);
 };
 
 /// Pure resolution, free of provider state:

@@ -97,17 +97,21 @@ subagent_settings_rows(const core::config::AppConfig& config,
     rows.reserve(names.size());
     for (auto& name : names) {
         std::string description;
+        std::string effort;
         if (const auto it = config.subagents.find(name); it != config.subagents.end()) {
             description = it->second.description;
+            if (const auto& level = it->second.reasoning_effort) {
+                effort = std::format(" · effort {}", level->empty() ? "auto" : *level);
+            }
         }
         if (auto note = extra_note(name); !note.empty()) {
             description += description.empty() ? note : " " + note;
         }
         rows.push_back(SubagentSettingsRow{
             .name = name,
-            .value = name == core::tools::read::kReaderProfile
+            .value = (name == core::tools::read::kReaderProfile
                 ? describe_reader(config)
-                : describe_subagent_choice(effective_subagent_choice(config, name)),
+                : describe_subagent_choice(effective_subagent_choice(config, name))) + effort,
             .description = std::move(description),
             .inherited = !scoped.contains(name),
         });

@@ -638,6 +638,20 @@ TEST_CASE("Reader profile prefers explicit subagents.reader configuration", "[re
     const auto selection = resolve(config);
     CHECK(selection.provider == "ollama");
     CHECK(selection.model == "qwen3");
+    CHECK(selection.effort.empty());
+}
+
+TEST_CASE("Reader effort applies to whichever model answers", "[read][reader-profile][effort]") {
+    core::config::AppConfig config;
+    config.subagents["reader"] = {.provider = "ollama", .model = "qwen3", .reasoning_effort = "low"};
+    CHECK(resolve(config).effort == "low");
+
+    config.subagents["reader"] = {.reasoning_effort = "none"};
+    config.router.default_policy = "main";
+    config.router.policies["main"] = {.name = "main", .defaults = {candidate("openai", "gpt-6-luna", "fast")}};
+    const auto routed = resolve(config);
+    CHECK(routed.model == "gpt-6-luna");
+    CHECK(routed.effort == "none");
 }
 
 TEST_CASE("Reader profile falls back to the routing fast-tier candidate", "[read][reader-profile]") {

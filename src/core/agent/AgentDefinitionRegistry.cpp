@@ -1,5 +1,6 @@
 #include "AgentDefinitionRegistry.hpp"
 
+#include "../llm/ReasoningEffortResolution.hpp"
 #include "../logging/Logger.hpp"
 #include "../tools/Frontmatter.hpp"
 #include "../tools/SkillRegistry.hpp"
@@ -9,6 +10,7 @@
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
+#include <format>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -87,10 +89,11 @@ AgentDefinitionRegistry::parse_file(const fs::path& file,
                         "enable it with subagents.<name>.allow_task_tool");
             definition.allow_task_tool = false;
         }
-        if (reader.has_any({"read-only", "read_only", "isolated", "provider", "model"})) {
-            core::logging::debug("Agent definition '{}': read-only, isolated, provider and "
-                                 "model are set by Filo for plugin and additional-workspace "
-                                 "personas",
+        if (reader.has_any({"read-only", "read_only", "isolated", "provider", "model",
+                            "reasoning-effort", "reasoning_effort"})) {
+            core::logging::debug("Agent definition '{}': read-only, isolated, provider, "
+                                 "model and effort are set by Filo for plugin and "
+                                 "additional-workspace personas",
                                  file.string());
         }
         definition.read_only = true;
@@ -109,6 +112,13 @@ AgentDefinitionRegistry::parse_file(const fs::path& file,
     definition.isolated = reader.flag({"isolated"}).value_or(false);
     definition.provider = reader.text({"provider"}).value_or("");
     definition.model = reader.text({"model"}).value_or("");
+    if (const auto effort = reader.text({"reasoning-effort", "reasoning_effort"})) {
+        definition.effort = core::llm::parse_effort_selection(*effort);
+        if (!definition.effort) {
+            reader.warn(std::format("'reasoning-effort' must be one of {}; ignored",
+                                    core::llm::selectable_effort_levels()));
+        }
+    }
     definition.prompt = document->body;
     return definition;
 }
