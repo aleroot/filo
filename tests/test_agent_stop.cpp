@@ -86,6 +86,8 @@ public:
     void complete() {
         auto callback = std::move(pending_callback);
         if (callback) {
+            // An answer: an empty reply would be asked again.
+            callback(core::llm::StreamChunk::make_content("done"));
             callback(core::llm::StreamChunk::make_final());
         }
     }

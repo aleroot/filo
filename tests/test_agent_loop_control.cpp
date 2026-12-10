@@ -578,10 +578,23 @@ public:
 
 class LoopingReasoningProvider final : public core::llm::LLMProvider {
 public:
+    explicit LoopingReasoningProvider(int looping_calls) : looping_calls_(looping_calls) {}
+
     void stream_response(
-        const core::llm::ChatRequest&,
+        const core::llm::ChatRequest& request,
         std::function<void(const core::llm::StreamChunk&)> callback) override {
-        callback(core::llm::StreamChunk::make_content("Let me look. "));
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+        }
+        if (calls.fetch_add(1) >= looping_calls_) {
+            callback(core::llm::StreamChunk::make_content("Done."));
+            callback(core::llm::StreamChunk::make_final("end_turn"));
+            return;
+        }
+        cancelled.store(false);
+        sent.store(0);
+        callback(core::llm::StreamChunk::make_content("Looking at it. "));
         for (int i = 0; i < 1000 && !cancelled.load(); ++i) {
             sent.fetch_add(1);
             callback(core::llm::StreamChunk::make_reasoning("Now.\nWriting.\nGo.\n"));
@@ -590,8 +603,19 @@ public:
     }
     void cancel() override { cancelled.store(true); }
 
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
     std::atomic<bool> cancelled{false};
     std::atomic<int> sent{0};
+    std::atomic<int> calls{0};
+
+private:
+    const int looping_calls_;
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
 };
 
 class RecoveringMaxOutputProvider final : public core::llm::LLMProvider {
@@ -1253,14 +1277,15 @@ private:
 
 void send_and_wait(const std::shared_ptr<core::agent::Agent>& agent,
                    const std::string& prompt,
-                   core::agent::Agent::TurnCallbacks callbacks) {
+                   core::agent::Agent::TurnCallbacks callbacks,
+                   std::function<void(const std::string&)> on_text = [](const std::string&) {}) {
     std::mutex done_mutex;
     std::condition_variable done_cv;
     bool done = false;
 
     agent->send_message(
         prompt,
-        [](const std::string&) {},
+        std::move(on_text),
         [](const std::string&, const std::string&) {},
         [&]() {
             {
@@ -2239,56 +2264,78 @@ TEST_CASE("Agent retracts in-progress output when the transport resets an attemp
     std::filesystem::remove_all(journal_root);
 }
 
-TEST_CASE("Agent stops a reply whose reasoning is stuck in a loop", "[agent][loop][loop-guard]") {
-    auto provider = std::make_shared<LoopingReasoningProvider>();
+namespace {
+
+/// Runs one turn and returns what it streamed.
+std::string run_looping_turn(const std::shared_ptr<core::agent::Agent>& agent) {
+    std::mutex capture_mutex;
+    std::string streamed_text;
+    send_and_wait(agent, "write the file", {}, [&](const std::string& chunk) {
+        std::lock_guard lock(capture_mutex);
+        streamed_text += chunk;
+    });
+    std::lock_guard lock(capture_mutex);
+    return streamed_text;
+}
+
+} // namespace
+
+TEST_CASE("Agent goes on from before a reply loop", "[agent][loop][loop-guard]") {
+    auto provider = std::make_shared<LoopingReasoningProvider>(/*looping_calls=*/1);
     auto& tool_manager = core::tools::ToolManager::get_instance();
     auto agent = std::make_shared<core::agent::Agent>(
         provider,
         tool_manager,
         test_support::make_workspace_session_context());
 
-    std::mutex capture_mutex;
-    std::string streamed_text;
-    std::mutex done_mutex;
-    std::condition_variable done_cv;
-    bool done = false;
-
-    agent->send_message(
-        "write the file",
-        [&](const std::string& chunk) {
-            std::lock_guard lock(capture_mutex);
-            streamed_text += chunk;
-        },
-        [](const std::string&, const std::string&) {},
-        [&]() {
-            {
-                std::lock_guard lock(done_mutex);
-                done = true;
-            }
-            done_cv.notify_one();
-        });
-
-    {
-        std::unique_lock lock(done_mutex);
-        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return done; }));
-    }
+    const std::string streamed = run_looping_turn(agent);
 
     // Three units per chunk: the 256-unit window fills on the 86th chunk.
-    CHECK(provider->cancelled.load());
     CHECK(provider->sent.load() == 86);
-    {
-        std::lock_guard lock(capture_mutex);
-        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring("Let me look."));
-        CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring(
-            "the model's reasoning was stuck in a loop"));
-    }
+    CHECK(provider->calls.load() == 2);
+    CHECK_THAT(streamed, Catch::Matchers::ContainsSubstring("the model's reasoning was stuck in a loop"));
+    CHECK_THAT(streamed, Catch::Matchers::ContainsSubstring("Continuing from before the loop (1/2)"));
+    CHECK_FALSE(agent->last_turn_failed());
+
+    // The second request carries the answer before the loop and the notice,
+    // never the loop itself.
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    const auto& replay = requests[1].messages;
+    REQUIRE(replay.size() >= 2);
+    CHECK(replay[replay.size() - 2].role == "assistant");
+    CHECK_THAT(replay[replay.size() - 2].content, Catch::Matchers::StartsWith("Looking at it."));
+    CHECK(replay[replay.size() - 2].reasoning_content.find("Writing.") == std::string::npos);
+    CHECK(replay.back().role == "user");
+    CHECK_THAT(replay.back().content, Catch::Matchers::ContainsSubstring("repeating near-identical content"));
+
+    const auto history = agent->get_history();
+    REQUIRE_FALSE(history.empty());
+    CHECK(history.back().content == "Done.");
+}
+
+TEST_CASE("Agent ends a turn whose replies keep looping", "[agent][loop][loop-guard]") {
+    auto provider = std::make_shared<LoopingReasoningProvider>(/*looping_calls=*/100);
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+
+    const std::string streamed = run_looping_turn(agent);
+
+    // Two recoveries, then the third loop ends the turn.
+    CHECK(provider->calls.load() == 3);
+    CHECK(provider->cancelled.load());
+    CHECK_THAT(streamed, Catch::Matchers::ContainsSubstring("(2/2)"));
+    CHECK_THAT(streamed, Catch::Matchers::ContainsSubstring("Ask again."));
     CHECK(agent->last_turn_failed());
     const auto history = agent->get_history();
     REQUIRE_FALSE(history.empty());
     CHECK(history.back().role == "assistant");
-    // The looped reply leaves the history; only the notice remains.
-    CHECK(history.back().reasoning_content.empty());
-    CHECK_THAT(history.back().content, !Catch::Matchers::ContainsSubstring("Let me look."));
+    // The looped reasoning leaves the history; the answer before it and the notice remain.
+    CHECK(history.back().reasoning_content.find("Writing.") == std::string::npos);
+    CHECK_THAT(history.back().content, Catch::Matchers::StartsWith("Looking at it."));
     CHECK_THAT(history.back().content, Catch::Matchers::ContainsSubstring("stuck in a loop"));
 }
 
@@ -3344,6 +3391,102 @@ TEST_CASE("A Codex-instructed turn reads a message the user sends while it runs"
     CHECK(messages[messages.size() - 2].role == "assistant");
     CHECK(messages.back().role == "user");
     CHECK(messages.back().content == "use Postgres");
+}
+
+TEST_CASE("A reply with no answer and no tool call is asked again", "[agent][turn][empty-stop]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&, const auto& callback) {
+        if (index == 0) {
+            callback(core::llm::StreamChunk::make_reasoning("Thinking it over."));
+        } else {
+            callback(core::llm::StreamChunk::make_content("Answer."));
+        }
+        callback(core::llm::StreamChunk::make_final("end_turn"));
+    };
+    send_and_wait(agent, "hello");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[1].messages.back().role == "user");
+    CHECK_THAT(requests[1].messages.back().content,
+               Catch::Matchers::ContainsSubstring("ended without an answer or a tool call"));
+    const auto history = agent->get_history();
+    CHECK(history.back().content == "Answer.");
+    for (const auto& message : history) {
+        CHECK(message.content.find("no visible text or tool calls") == std::string::npos);
+    }
+}
+
+TEST_CASE("A reply that keeps coming back empty ends after three retries", "[agent][turn][empty-stop]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    provider->respond = [&](std::size_t, const core::llm::ChatRequest&, const auto& callback) {
+        callback(core::llm::StreamChunk::make_final("end_turn"));
+    };
+    send_and_wait(agent, "hello");
+
+    CHECK(provider->requests_snapshot().size() == 4);
+    CHECK_THAT(agent->get_history().back().content,
+               Catch::Matchers::ContainsSubstring("no visible text or tool calls"));
+}
+
+TEST_CASE("A refusal with no text is not asked again", "[agent][turn][empty-stop]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    provider->respond = [&](std::size_t, const core::llm::ChatRequest&, const auto& callback) {
+        callback(core::llm::StreamChunk::make_final("refusal"));
+    };
+    send_and_wait(agent, "hello");
+    CHECK(provider->requests_snapshot().size() == 1);
+}
+
+TEST_CASE("A reply that announces its next step and ends is asked to go on",
+          "[agent][turn][unexpected-stop]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&, const auto& callback) {
+        callback(core::llm::StreamChunk::make_content(
+            index < 3 ? "The parser drops a token. Let me check the tokenizer." : "Fixed."));
+        callback(core::llm::StreamChunk::make_final("end_turn"));
+    };
+    send_and_wait(agent, "fix the parser");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE_FALSE(requests.front().tools.empty());
+    // Asked twice, then the third announcement ends the turn as it stands.
+    REQUIRE(requests.size() == 3);
+    CHECK_THAT(requests[1].messages.back().content,
+               Catch::Matchers::ContainsSubstring("You said you would continue"));
+    CHECK(agent->get_history().back().content == "The parser drops a token. Let me check the tokenizer.");
+}
+
+TEST_CASE("An output limit hit while reasoning asks for the next step only", "[agent][turn][claude]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&, const auto& callback) {
+        if (index == 0) {
+            callback(core::llm::StreamChunk::make_reasoning("Planning every file in detail..."));
+            callback(core::llm::StreamChunk::make_final("max_tokens"));
+            return;
+        }
+        callback(core::llm::StreamChunk::make_content("Wrote the first file."));
+        callback(core::llm::StreamChunk::make_final("end_turn"));
+    };
+    send_and_wait(agent, "write the project");
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    CHECK_THAT(requests[1].messages.back().content,
+               Catch::Matchers::ContainsSubstring("while still reasoning"));
 }
 
 TEST_CASE("A turn whose prompt says nothing about mid-turn messages refuses them",

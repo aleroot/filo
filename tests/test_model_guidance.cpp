@@ -66,14 +66,27 @@ private:
 
 TEST_CASE("Model guidance recognizes GPT-5 and later under any vendor prefix",
           "[context][model_guidance]") {
-    for (const std::string_view model :
-         {"gpt-5", "gpt-5.6-terra", "gpt-6-luna", "gpt-6.2-sol", "gpt-5.2-codex",
-          "openai/gpt-6.2", "GPT-6.1-Terra", "gpt-10"}) {
+    for (const std::string_view model : {"gpt-5", "gpt-5.6-terra", "gpt-5.2-codex"}) {
         CAPTURE(model);
         const auto* profile = core::context::find_model_guidance(model);
         REQUIRE(profile != nullptr);
         CHECK(profile->name == "openai_gpt");
     }
+    // GPT-6 and later also hear to work inline before delegating.
+    const auto* gpt5 = core::context::find_model_guidance("gpt-5.6-terra");
+    for (const std::string_view model :
+         {"gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "openai/gpt-6.2", "GPT-6.1-Terra", "gpt-10"}) {
+        CAPTURE(model);
+        const auto* profile = core::context::find_model_guidance(model);
+        REQUIRE(profile != nullptr);
+        CHECK(profile->name == "openai_gpt6");
+        CHECK_THAT(std::string(profile->instructions), Catch::Matchers::StartsWith(std::string(gpt5->instructions)));
+        CHECK_THAT(std::string(profile->instructions), Catch::Matchers::EndsWith(
+            "Do not open with a subagent that explores, and do not delegate a single part, a small "
+            "edit, or a direct question."));
+        CHECK(profile->rule_overrides.data() == gpt5->rule_overrides.data());
+    }
+    CHECK(gpt5->instructions.find("Work inline first") == std::string_view::npos);
     for (const std::string_view model :
          {"", "gpt-", "gpt-4o", "gpt-4.1-mini", "gpt-oss-120b", "o3", "chatgpt-4o-latest",
           "router", "auto", "claude-opus-5-5", "gemini-4-hydrogen", "glm-5.3", "qwen4-max",

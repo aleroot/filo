@@ -17,6 +17,7 @@
 #include "../llm/OneShotCompletion.hpp"
 #include "../llm/ReasoningEffortResolution.hpp"
 #include "../llm/ReplyLoopGuard.hpp"
+#include "UnfinishedReply.hpp"
 #include "../logging/Logger.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../scm/EphemeralWorktree.hpp"
@@ -93,7 +94,17 @@ constexpr int kMaxContentFilterRetryLimit = 3;
 constexpr int kMaxAdvisorResumes = 3;
 constexpr std::string_view kMaxOutputRecoveryPrompt =
     "Output token limit hit. Resume directly with the next unfinished action or text. "
-    "Do not apologize or recap. If a tool call was cut off, emit the complete tool call again.";
+    "Do not apologize or recap. If a tool call was cut off, emit it again in smaller pieces: "
+    "write a minimal working version of a large file first and extend it with later edits.";
+/// After a cut that came while the model was still reasoning: everything it
+/// planned, tool calls included, is gone, and planning the whole task again
+/// fails the same way (oh-my-pi length-stop-retry.md).
+constexpr std::string_view kMaxOutputReasoningRecoveryPrompt =
+    "Your previous response hit the output limit while still reasoning, so it produced no "
+    "answer and no tool call. Planning the whole task again in your reasoning fails the same "
+    "way. Reason only about the next step, then take it. For a large deliverable (a file, a "
+    "document, a long answer), write a minimal working version now and extend it with later "
+    "edits.";
 constexpr std::string_view kTransportCutRecoveryPrompt =
     "The connection dropped mid-response. Resume directly with the next unfinished text. "
     "Do not apologize or recap; continue from where the answer stopped, and do not repeat "
@@ -109,6 +120,28 @@ constexpr std::string_view kContentFilterGuidancePrompt =
     "repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later "
     "wakes. Briefly explain the limitation and offer a permitted alternative. Continue "
     "unrelated authorized work.";
+/// How many times one turn may go on from before a loop in the reply.
+constexpr int kMaxReplyLoopRecoveryLimit = 2;
+/// After a reply cut for looping (oh-my-pi thinking-loop-continuation.md).
+constexpr std::string_view kReplyLoopRecoveryPrompt =
+    "Your previous response was cut off because it began repeating near-identical content "
+    "without progress; what you wrote before the repetition is kept. Stop deliberating and "
+    "respond now: if the next step needs a tool, call it; otherwise give your complete final "
+    "answer. Do not repeat or resume the repeated content.";
+/// How many times one turn may ask again after a reply with nothing in it.
+constexpr int kMaxEmptyStopRetryLimit = 3;
+/// After a reply with no answer and no tool call (oh-my-pi empty-stop-retry.md).
+constexpr std::string_view kEmptyStopRetryPrompt =
+    "Your previous response ended without an answer or a tool call, and the task is not "
+    "finished. Continue with the next required tool call, or with a final answer for the user.";
+/// How many times one turn may ask again after a reply that announced its
+/// next action and then ended.
+constexpr int kMaxUnexpectedStopRetryLimit = 2;
+/// After such a reply (oh-my-pi unexpected-stop-retry.md).
+constexpr std::string_view kUnexpectedStopRetryPrompt =
+    "You said you would continue with a tool call or another action, but your response ended "
+    "there. The task is not finished: make the next tool call now, without repeating your "
+    "earlier analysis. If no tool is needed, give the final answer now.";
 
 /// How the agent goes on with a turn the provider left open: what the notice
 /// says happened, what the model is asked, and how often one turn may do it.
@@ -280,6 +313,14 @@ void sanitize_tool_arguments(core::llm::Message& message) {
 
 [[nodiscard]] std::string provider_notice_subject(std::string_view provider_name) {
     return provider_name.empty() ? std::string("Model") : std::string(provider_name);
+}
+
+/// Keeps the first @p bytes of @p text, backed off to a whole UTF-8 character,
+/// without the blanks they end in.
+void keep_prefix(std::string& text, std::size_t bytes) {
+    std::size_t end = std::min(bytes, text.size());
+    while (end > 0 && end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) --end;
+    text.resize(core::utils::str::trim_right_view(std::string_view(text).substr(0, end), " \t\r\n").size());
 }
 
 [[nodiscard]] std::string empty_response_detail(std::string_view stop_reason,
@@ -3744,11 +3785,14 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
     };
     auto pending_continuation = std::make_shared<ContinuationSlot>();
+    // Set when the loop guard cut the reply; the final handler goes on from
+    // before the loop.
+    auto reply_loop = std::make_shared<std::optional<core::llm::ReplyLoopTrip>>();
 
     auto on_stream_chunk =
         [self, provider, assistant_response, tool_calls_accum, reasoning_accum,
          reasoning_protocol_accum,
-         continuation_accum,
+         continuation_accum, reply_loop,
          tool_cost_attribution, text_callback, tool_callback, done_callback, turn_callbacks,
          already_stopped, turn_state,
          step_session_context, provider_name_snapshot,
@@ -4130,7 +4174,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     provider_notice_subject(provider_name_snapshot),
                     turn_state->max_output_recovery_count,
                     kMaxOutputRecoveryLimit),
-                kMaxOutputRecoveryPrompt);
+                asst_msg.content.empty() && !chunk.incomplete_tool_call
+                    ? kMaxOutputReasoningRecoveryPrompt
+                    : kMaxOutputRecoveryPrompt);
             return;
         }
 
@@ -4154,6 +4200,33 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     turn_state->transport_cut_recovery_count,
                     kMaxTransportCutRecoveryLimit),
                 kTransportCutRecoveryPrompt);
+            return;
+        }
+
+        // The reply fell into a loop and was cut. What came before the loop
+        // stays and the model is asked to act on it now, as oh-my-pi's
+        // thinking-loop guard does; a turn that keeps looping ends.
+        if (const auto trip = *reply_loop; trip.has_value() && !self->is_stop_requested()) {
+            const std::string subject = provider_notice_subject(provider_name_snapshot);
+            if (turn_state->reply_loop_recovery_count < kMaxReplyLoopRecoveryLimit) {
+                ++turn_state->reply_loop_recovery_count;
+                resume_after_cut(
+                    std::format("\n[{}: {}. Continuing from before the loop ({}/{}).]\n",
+                                subject, core::llm::reply_loop_description(*trip),
+                                turn_state->reply_loop_recovery_count, kMaxReplyLoopRecoveryLimit),
+                    kReplyLoopRecoveryPrompt);
+                return;
+            }
+            const std::string notice = "\n[" + core::llm::reply_loop_message(*trip) + "]\n";
+            asst_msg.content += notice;
+            text_callback(notice);
+            self->turn_failed_.store(true, std::memory_order_release);
+            static_cast<void>(self->apply_to_history_if_turn_current(
+                turn_state,
+                [&](std::vector<core::llm::Message>& history) {
+                    history.push_back(asst_msg);
+                }));
+            done_callback();
             return;
         }
 
@@ -4186,6 +4259,29 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 subject, recovery.what_happened);
             asst_msg.content += notice;
             text_callback(notice);
+        }
+
+        // The reply ended with no answer and no tool call while nothing says
+        // why (a refusal, a paused server tool or a cut are handled above).
+        // Asked again instead of ending the turn on nothing, as oh-my-pi does.
+        if (!chunk.is_error
+            && asst_msg.tool_calls.empty()
+            && core::utils::str::trim_ascii_view(asst_msg.content).empty()
+            && !should_recover_truncated_turn(chunk.stop_reason, chunk.incomplete_tool_call)
+            && chunk.stop_reason != "refusal"
+            && chunk.stop_reason != "pause_turn"
+            && chunk.open_turn == core::llm::OpenTurn::None
+            && turn_state->empty_stop_retry_count < kMaxEmptyStopRetryLimit
+            && !self->is_stop_requested()) {
+            ++turn_state->empty_stop_retry_count;
+            resume_after_cut(
+                std::format(
+                    "\n[{} ended its reply without an answer or a tool call; asking it to continue ({}/{}).]\n",
+                    provider_notice_subject(provider_name_snapshot),
+                    turn_state->empty_stop_retry_count,
+                    kMaxEmptyStopRetryLimit),
+                kEmptyStopRetryPrompt);
+            return;
         }
 
         if (chunk.is_error && chunk.transport_cut) {
@@ -4294,6 +4390,21 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
           };
           if (self->steering_pending()) {
             take_another_step();
+            return;
+          }
+
+          // The reply said what it would do next and ended there. Asked to
+          // go on (oh-my-pi's unexpected-stop retry) while it has tools.
+          if (!shared_request->tools.empty()
+              && turn_state->unexpected_stop_retry_count < kMaxUnexpectedStopRetryLimit
+              && announces_next_action(asst_msg.content)) {
+            ++turn_state->unexpected_stop_retry_count;
+            continue_with(
+                std::format("{} announced its next step and stopped; asking it to go on ({}/{})",
+                            provider_notice_subject(provider_name_snapshot),
+                            turn_state->unexpected_stop_retry_count,
+                            kMaxUnexpectedStopRetryLimit),
+                std::string(kUnexpectedStopRetryPrompt));
             return;
           }
 
@@ -5129,31 +5240,31 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
     }
 
-    // A reply stuck in a loop would run on to its output limit. It is ended
-    // with an error, and the looped output leaves the history so the next
-    // request does not show the model its own loop.
+    // A reply stuck in a loop would run on to its output limit. It is cut,
+    // the looped output leaves the history so the next request does not show
+    // the model its own loop, and the turn goes on from before the loop.
     auto loop_guard = std::make_shared<core::llm::ReplyLoopGuard>();
     auto loop_tripped = std::make_shared<bool>(false);
     auto guarded_chunk =
-        [provider, on_stream_chunk, loop_guard, loop_tripped, assistant_response,
+        [provider, on_stream_chunk, loop_guard, loop_tripped, assistant_response, reply_loop,
          reasoning_accum, reasoning_protocol_accum, tool_calls_accum, continuation_accum](
             const core::llm::StreamChunk& chunk) {
         if (*loop_tripped) return;
         if (chunk.reset_attempt) {
             loop_guard->reset();
         } else if (!chunk.is_error && !chunk.transport_cut) {
-            if (const auto trip = loop_guard->feed(chunk)) {
+            if (auto trip = loop_guard->feed(chunk)) {
                 *loop_tripped = true;
-                core::logging::warn("[Agent] {} loop detected; stopping the reply",
+                core::logging::warn("[Agent] {} loop detected; cutting the reply",
                                     trip->reasoning ? "Reasoning" : "Text");
                 provider->cancel();
-                assistant_response->clear();
-                reasoning_accum->clear();
-                reasoning_protocol_accum->clear();
+                keep_prefix(trip->reasoning ? *reasoning_accum : *assistant_response, trip->loop_start);
+                if (reasoning_accum->empty()) reasoning_protocol_accum->clear();
+                // Calls and signed reasoning from the cut reply cannot be kept.
                 tool_calls_accum->clear();
                 continuation_accum->clear();
-                on_stream_chunk(core::llm::StreamChunk::make_error(
-                    "\n[" + core::llm::reply_loop_message(*trip) + "]\n"));
+                *reply_loop = std::move(*trip);
+                on_stream_chunk(core::llm::StreamChunk::make_final("reply_loop"));
                 return;
             }
         }

@@ -25,6 +25,10 @@ inline constexpr int kMiniMaxConservativeContextWindow = 512000;
 // M4's working window in MiniMax Code's delivered catalog (`limit.context`,
 // with `context_window_options` [400000, 1000000]).
 inline constexpr int kMiniMaxM4ContextWindow = 400000;
+// MiniMax Code's `limit.output` for every curated model, near the documented
+// recommendation of 131072. The Messages reference allows up to 262144 for M4
+// and 524288 for M3.1-Flash and M3 (oh-my-pi sends M4's 262144); thinking
+// counts toward it, so a larger value only lengthens a runaway reply.
 inline constexpr int kMiniMaxOutputLimit = 128000;
 // MiniMax Code's `max_request_body_bytes` for the Messages endpoint.
 inline constexpr std::size_t kMiniMaxRequestBodyLimit = 64 * 1024 * 1024;

@@ -661,6 +661,14 @@ private:
         int turn_continuation_count = 0;
         // How many times this turn asked again after a content filter.
         int content_filter_retry_count = 0;
+        // How many times this turn went on from before a reply loop.
+        int reply_loop_recovery_count = 0;
+        // How many times this turn asked again after a reply with no answer
+        // and no tool call.
+        int empty_stop_retry_count = 0;
+        // How many times this turn asked again after a reply that announced
+        // its next action and then ended.
+        int unexpected_stop_retry_count = 0;
         std::string transport_turn_id;
         std::optional<core::context::PromptPlan> prompt_plan;
         ToolCallDeduplicator deduplicator;

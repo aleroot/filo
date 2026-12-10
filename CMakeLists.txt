@@ -467,6 +467,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/HistoryCompactionPlanner.cpp
     src/core/agent/SemanticHistoryEditor.cpp
     src/core/agent/ToolCallDeduplicator.cpp
+    src/core/agent/UnfinishedReply.cpp
     src/core/agent/ScriptToolHost.cpp
     src/core/agent/ToolCallPlanner.cpp
     src/core/agent/ToolOutputHistory.cpp
@@ -907,6 +908,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_verification.cpp
     tests/test_reasoning_capabilities.cpp
     tests/test_reply_loop_guard.cpp
+    tests/test_unfinished_reply.cpp
     tests/test_goal_graph.cpp
     tests/test_issue_queue.cpp
     tests/test_tools.cpp

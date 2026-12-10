@@ -859,7 +859,8 @@ TEST_CASE("SkillCommand::execute dispatches direct agent fallback asynchronously
     REQUIRE(provider->requests.empty());
 
     (*deferred_task)();
-    REQUIRE(provider->requests.size() == 1);
+    // The dummy's empty reply is asked again; the first request is the skill's.
+    REQUIRE_FALSE(provider->requests.empty());
     REQUIRE(provider->requests.front().messages.back().content == "Run fallback prompt.");
 }
 

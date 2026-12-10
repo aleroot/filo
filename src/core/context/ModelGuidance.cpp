@@ -27,21 +27,32 @@ namespace {
     return true;
 }
 
-/// gpt-5, gpt-5.6-terra, gpt-6.2-sol, openai/gpt-6...; not gpt-4o or gpt-oss.
-[[nodiscard]] bool is_openai_gpt_5_or_later(std::string_view model_id) noexcept {
+/// The generation of an OpenAI GPT id (gpt-5.6-terra → 5, openai/gpt-6 → 6),
+/// or 0 for anything else.
+[[nodiscard]] int openai_gpt_generation(std::string_view model_id) noexcept {
     if (const auto slash = model_id.rfind('/'); slash != std::string_view::npos) {
         model_id.remove_prefix(slash + 1);
     }
     constexpr std::string_view kPrefix = "gpt-";
     if (model_id.size() <= kPrefix.size()
         || !equals_ignoring_ascii_case(model_id.substr(0, kPrefix.size()), kPrefix)) {
-        return false;
+        return 0;
     }
     model_id.remove_prefix(kPrefix.size());
     int generation = 0;
     const auto parsed =
         std::from_chars(model_id.data(), model_id.data() + model_id.size(), generation);
-    return parsed.ec == std::errc{} && generation >= 5;
+    return parsed.ec == std::errc{} ? generation : 0;
+}
+
+/// gpt-5, gpt-5.6-terra, gpt-6.2-sol, openai/gpt-6...; not gpt-4o or gpt-oss.
+[[nodiscard]] bool is_openai_gpt_5_or_later(std::string_view model_id) noexcept {
+    return openai_gpt_generation(model_id) >= 5;
+}
+
+/// gpt-6, gpt-6.2-astra, openai/gpt-6.2-sol...
+[[nodiscard]] bool is_openai_gpt_6_or_later(std::string_view model_id) noexcept {
+    return openai_gpt_generation(model_id) >= 6;
 }
 
 constexpr std::array kOpenAIGptRules{
@@ -63,7 +74,7 @@ constexpr std::array kOpenAIGptRules{
     },
 };
 
-constexpr std::string_view kOpenAIGptInstructions =
+constexpr char kOpenAIGptInstructionText[] =
     "\n\n[Model guidance]\n"
     "- When the user asks for new work or a fix, own it end to end: implement, verify, and "
     "report the result. Do not stop at a plan, a description of what you could do, an offer "
@@ -77,10 +88,41 @@ constexpr std::string_view kOpenAIGptInstructions =
     "anything still pending that you can do.\n"
     "- The current mode's limits still apply: in PLAN or RESEARCH mode, finishing the work "
     "means a complete plan or answer, not edits.";
+constexpr std::string_view kOpenAIGptInstructions = kOpenAIGptInstructionText;
+
+// GPT-6 delegates on its own and over-delegates under prompts written for
+// other models: a subagent to scout before any search of its own, one
+// subagent for one small job. oh-my-pi gives the GPT-6 line a "restrained"
+// delegation tier for this (catalog rules classes/openai.kdl delegation-bias,
+// prompts/system/system-prompt.md).
+constexpr char kGpt6DelegationText[] =
+    "\n- Work inline first. Delegate to a subagent only when two or more independent parts of "
+    "the work each need more than a handful of your own tool calls, or reading them yourself "
+    "would flood your context, and decide after your own first searches and reads, never "
+    "before them. Do not open with a subagent that explores, and do not delegate a single part, "
+    "a small edit, or a direct question.";
+
+template <std::size_t A, std::size_t B>
+[[nodiscard]] consteval std::array<char, A + B - 1> join(const char (&a)[A], const char (&b)[B]) {
+    std::array<char, A + B - 1> joined{};
+    for (std::size_t i = 0; i + 1 < A; ++i) joined[i] = a[i];
+    for (std::size_t i = 0; i < B; ++i) joined[A - 1 + i] = b[i];
+    return joined;
+}
+
+constexpr auto kOpenAIGpt6InstructionText = join(kOpenAIGptInstructionText, kGpt6DelegationText);
+constexpr std::string_view kOpenAIGpt6Instructions(kOpenAIGpt6InstructionText.data(),
+                                                   kOpenAIGpt6InstructionText.size() - 1);
 
 // ── Registry ───────────────────────────────────────────────────────────────
 // First match wins: list narrower profiles before broader ones.
 constexpr std::array kProfiles{
+    ModelGuidance{
+        .name = "openai_gpt6",
+        .matches = is_openai_gpt_6_or_later,
+        .rule_overrides = kOpenAIGptRules,
+        .instructions = kOpenAIGpt6Instructions,
+    },
     ModelGuidance{
         .name = "openai_gpt",
         .matches = is_openai_gpt_5_or_later,
