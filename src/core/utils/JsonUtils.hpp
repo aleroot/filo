@@ -384,6 +384,14 @@ enum class RootRole {
     std::string_view schema,
     RootRole root_role = RootRole::Container);
 
+/// The `type` ensure_property_types gives a schema object that names none:
+/// from its enum/const values, then its structural keywords, else "string".
+[[nodiscard]] std::string_view inferred_type_name(simdjson::dom::object schema);
+
+/// True when the schema object combines others (anyOf/oneOf/allOf/not/
+/// if-then-else/$ref), so its type comes from them rather than inference.
+[[nodiscard]] bool has_schema_combinator(simdjson::dom::object schema);
+
 } // namespace json::schema
 } // namespace json
 

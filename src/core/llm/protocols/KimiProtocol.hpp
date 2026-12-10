@@ -58,7 +58,11 @@
  */
 
 #include "OpenAIProtocol.hpp"
+#include "../KimiUsageClient.hpp"
 #include <chrono>
+#include <future>
+#include <memory>
+#include <optional>
 #include <string_view>
 
 namespace core::llm::protocols {
@@ -95,8 +99,11 @@ class KimiProtocol : public OpenAIProtocol {
 public:
     // Match official kimi-cli behavior: always request usage in streaming mode.
     explicit KimiProtocol(
-        PromptCacheTtl cache_ttl = PromptCacheTtl::Standard)
-        : OpenAIProtocol(/*stream_usage=*/true), cache_ttl_(cache_ttl) {}
+        PromptCacheTtl cache_ttl = PromptCacheTtl::Standard,
+        std::shared_ptr<IKimiUsageSource> usage = {})
+        : OpenAIProtocol(/*stream_usage=*/true),
+          cache_ttl_(cache_ttl),
+          usage_(usage ? std::move(usage) : make_kimi_usage_source()) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "kimi"; }
     /// Kimi's own ids (`functions.<name>:<index>`) can pass 40 characters and
@@ -128,8 +135,19 @@ public:
         return kimi_stream_timeouts();
     }
 
+    /// kimi-code retries a failed request up to 10 attempts, 0.5 s doubling
+    /// to 32 s with 25% jitter, honoring Retry-After (core/llm/policy/retry.ts).
+    [[nodiscard]] transport::RetryPolicy stream_retry_policy()
+        const noexcept override {
+        transport::RetryPolicy policy;
+        policy.max_retries = 9;
+        policy.maximum_backoff = std::chrono::seconds(32);
+        return policy;
+    }
+
+    /// A fresh instance: a clone shares the usage source, never a reading.
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
-        return std::make_unique<KimiProtocol>(*this);
+        return std::make_unique<KimiProtocol>(cache_ttl_, usage_);
     }
 
     /**
@@ -206,12 +224,17 @@ public:
      */
     void on_response(const HttpResponse& response) override;
 
+    /// Starts this attempt's `/usages` reading on Kimi Code endpoints.
+    void prepare_headers(cpr::Header& headers,
+                         const ChatRequest& request,
+                         std::string_view base_url) override;
+
     /**
-     * @brief Optionally enrich rate-limit state via Kimi Code `/usages`.
+     * @brief Fold the Kimi Code `/usages` quota (5h / 7d / monthly windows,
+     *        Extra Usage balance, plan name) into the rate-limit state.
      *
-     * Mirrors kimi-cli behavior: when running against Kimi Code managed
-     * endpoints (`.../coding/...`), fetches package window usage data when
-     * header-derived quota info is incomplete.
+     * Kimi Code (`.../coding/...`) answers chat requests with no rate-limit
+     * headers, so this reading is what the status line shows.
      */
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
@@ -245,6 +268,8 @@ protected:
 private:
     RateLimitInfo last_rate_limit_;
     PromptCacheTtl cache_ttl_ = PromptCacheTtl::Standard;
+    std::shared_ptr<IKimiUsageSource> usage_;
+    std::future<std::optional<RateLimitInfo>> usage_prefetch_;
 };
 
 } // namespace core::llm::protocols

@@ -391,6 +391,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/MiniMaxPromptCache.cpp
     src/core/llm/MiniMaxModelTraits.cpp
     src/core/llm/MiniMaxUsageClient.cpp
+    src/core/llm/KimiUsageClient.cpp
     src/core/llm/protocols/GeminiProtocol.cpp
     src/core/llm/protocols/GeminiCodeAssistProtocol.cpp
     src/core/llm/protocols/GeminiAntigravityProtocol.cpp

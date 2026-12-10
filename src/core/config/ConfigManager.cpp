@@ -453,7 +453,7 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
         return LoginProfileMapping{
             .provider_name = "kimi",
             .auth_type = "oauth_kimi",
-            .default_model = "k3",
+            .default_model = "k3.1-pro",
         };
     }
     if (normalized == "minimax" || normalized == "minimax-m-plan") {
@@ -707,7 +707,9 @@ AppConfig make_default_config() {
     add_provider("claude",         "claude-sonnet-5");
     add_provider("gemini",         "gemini-2.5-flash");
     add_provider("kimi",           "kimi-k3", "max");
-    add_provider("kimi-code",      "k3", "max", {}, "https://api.kimi.ai/coding/v1");
+    // k3 leaves Kimi Code on 2026-12-18; with no effort configured, the
+    // request carries the catalog's own default, as kimi-code does.
+    add_provider("kimi-code",      "k3.1-pro", {}, {}, "https://api.kimi.ai/coding/v1");
     add_provider("kimi-code-fast", "kimi-for-coding-highspeed", {}, {},
                  "https://api.kimi.ai/coding/v1");
     add_provider("kimi-k2-6",      "kimi-k2.6");
@@ -775,7 +777,7 @@ std::string default_config_json() {
         "gemini":         { "model": "gemini-2.5-flash" },
         "gemini-oauth":   { "model": "gemini-2.5-flash", "auth_type": "oauth_google" },
         "kimi":           { "model": "kimi-k3", "reasoning_effort": "max" },
-        "kimi-code":     { "model": "k3", "reasoning_effort": "max", "base_url": "https://api.kimi.ai/coding/v1" },
+        "kimi-code":     { "model": "k3.1-pro", "base_url": "https://api.kimi.ai/coding/v1" },
         "kimi-code-fast":{ "model": "kimi-for-coding-highspeed", "base_url": "https://api.kimi.ai/coding/v1" },
         "kimi-k2-6":      { "model": "kimi-k2.6" },
         "kimi-k2-5":      { "model": "kimi-k2.5" },

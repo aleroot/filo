@@ -796,7 +796,8 @@ TEST_CASE("ConfigManager writes Grok-first defaults for a fresh install", "[conf
     REQUIRE(config.providers.at("kimi").model == "kimi-k3");
     REQUIRE(config.providers.at("kimi").reasoning_effort == "max");
     REQUIRE(config.providers.contains("kimi-code"));
-    REQUIRE(config.providers.at("kimi-code").model == "k3");
+    REQUIRE(config.providers.at("kimi-code").model == "k3.1-pro");
+    REQUIRE(config.providers.at("kimi-code").reasoning_effort.empty());
     REQUIRE(config.providers.at("kimi-code").base_url == "https://api.kimi.ai/coding/v1");
     REQUIRE(config.providers.contains("kimi-code-fast"));
     REQUIRE(config.providers.at("kimi-code-fast").model == "kimi-for-coding-highspeed");
@@ -867,7 +868,7 @@ TEST_CASE("ConfigManager persist_login_profile('kimi') selects oauth_kimi and K3
     REQUIRE(config.default_model_selection == "manual");
     REQUIRE(config.providers.contains("kimi"));
     REQUIRE(config.providers.at("kimi").auth_type == "oauth_kimi");
-    REQUIRE(config.providers.at("kimi").model == "k3");
+    REQUIRE(config.providers.at("kimi").model == "k3.1-pro");
     REQUIRE(config.providers.at("kimi-code").auth_type == "oauth_kimi");
     REQUIRE(config.providers.at("kimi-code-fast").auth_type == "oauth_kimi");
     REQUIRE(config.providers.at("kimi-for-coding").auth_type == "oauth_kimi");

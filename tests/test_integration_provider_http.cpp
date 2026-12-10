@@ -404,7 +404,7 @@ TEST_CASE("Kimi Code subscription sends the completion budget the window leaves"
     REQUIRE(received.size() == 1);
     const auto& wire = received.front();
     CHECK(wire.get_header_value("X-Msh-Platform") == "kimi_code_cli");
-    CHECK(wire.get_header_value("X-Msh-Version") == "2.3.1");
+    CHECK(wire.get_header_value("X-Msh-Version") == "2.9.1");
 
     simdjson::dom::parser parser;
     const auto body = parser.parse(wire.body);
@@ -1375,18 +1375,32 @@ TEST_CASE("KimiProtocol uploads local videos as files and serializes ms referenc
                Catch::Matchers::ContainsSubstring("[Attached video unavailable: " + (dir / "gone.mp4").string()));
 }
 
-TEST_CASE("Kimi protocol enriches a header-only 5h window with weekly usage",
+TEST_CASE("Kimi protocol reads the /usages quota model and plan name",
           "[integration][kimi][rate_limit][enrich]") {
     httplib::Server server;
-    std::atomic<int> requests{0};
+    std::atomic<int> usage_reads{0};
+    std::atomic<int> profile_reads{0};
     std::string authorization;
+    std::string device;
     server.Get("/coding/v1/usages",
                [&](const httplib::Request& req, httplib::Response& res) {
-                   ++requests;
+                   ++usage_reads;
                    authorization = req.get_header_value("Authorization");
+                   device = req.get_header_value("X-Msh-Device-Id");
+                   // The legacy `limits` row (integer percent) must lose to
+                   // the `usages` ratios kimi-code reads since #3787.
                    res.set_content(
-                       R"({"usage":{"limit":"100","used":"31","remaining":"69","resetTime":"2026-07-31T13:04:40Z"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","used":"76","remaining":"24","resetTime":"2026-07-26T07:04:40Z"}}]})",
+                       R"({"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","remaining":"100"}}],)"
+                       R"("usages":{"limit_5h":{"used_ratio":0.76,"reset_time":"2026-07-26T07:04:40Z"},)"
+                       R"("limit_7d":{"used_ratio":"0.31","reset_time":"2026-07-31T13:04:40Z"},)"
+                       R"("limit_month_total":{"used_ratio":0.5,"reset_time":"2026-08-11T00:00:00Z"}}})",
                        "application/json");
+               });
+    server.Get("/coding/v1/me",
+               [&](const httplib::Request&, httplib::Response& res) {
+                   ++profile_reads;
+                   res.set_content(R"({"user_level":25,"user_level_name":"Pro"})",
+                                   "application/json");
                });
 
     const int port = server.bind_to_any_port("127.0.0.1");
@@ -1399,30 +1413,35 @@ TEST_CASE("Kimi protocol enriches a header-only 5h window with weekly usage",
     ScopedServerStop stop_server(server);
     wait_until_running(server);
 
+    const std::string base_url = std::format("http://127.0.0.1:{}/coding/v1", port);
+    cpr::Header headers{{"Authorization", "Bearer test-token"},
+                        {"X-Msh-Device-Id", "device-under-test"}};
     KimiProtocol protocol;
-    protocol.on_response(HttpResponse{
-        200,
-        "{}",
-        cpr::Header{
-            {"x-ratelimit-unified-5h-utilization", "0.76"},
-            {"x-ratelimit-limit-tokens", "100"},
-            {"x-ratelimit-remaining-tokens", "24"},
-        }});
-    protocol.enrich_rate_limit(
-        std::format("http://127.0.0.1:{}/coding/v1", port),
-        cpr::Header{{"Authorization", "Bearer test-token"}},
-        HttpResponse{200, "{}", {}});
+    ChatRequest request;
+    request.model = "k3.1-pro";
+    protocol.prepare_headers(headers, request, base_url);
+    protocol.on_response(HttpResponse{200, "{}", cpr::Header{}});
+    protocol.enrich_rate_limit(base_url, headers, HttpResponse{200, "{}", {}});
 
     const auto info = protocol.last_rate_limit();
-    REQUIRE(requests.load() == 1);
+    REQUIRE(usage_reads.load() == 1);
+    REQUIRE(profile_reads.load() == 1);
     REQUIRE(authorization == "Bearer test-token");
-    REQUIRE(info.usage_windows.size() == 2);
+    REQUIRE(device == "device-under-test");
+    REQUIRE(info.usage_windows.size() == 3);
     CHECK(info.usage_windows[0].label == "5h");
-    CHECK(info.usage_windows[0].utilization
-          == Catch::Approx(0.76f).epsilon(0.001f));
+    CHECK(info.usage_windows[0].utilization == Catch::Approx(0.76f).epsilon(0.001f));
     CHECK(info.usage_windows[1].label == "7d");
-    CHECK(info.usage_windows[1].utilization
-          == Catch::Approx(0.31f).epsilon(0.001f));
+    CHECK(info.usage_windows[1].utilization == Catch::Approx(0.31f).epsilon(0.001f));
+    CHECK(info.usage_windows[2].label == "30d");
+    CHECK(info.subscription.tier_label == "Kimi Pro");
+
+    // A second response within the minute reuses the reading.
+    KimiProtocol next;
+    next.prepare_headers(headers, request, base_url);
+    next.enrich_rate_limit(base_url, headers, HttpResponse{200, "{}", {}});
+    CHECK(usage_reads.load() == 1);
+    CHECK(next.last_rate_limit().usage_windows.size() == 3);
 }
 
 TEST_CASE("Z.ai protocol enriches usage windows from dashboard quota endpoint",

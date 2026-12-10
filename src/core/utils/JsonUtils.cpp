@@ -821,6 +821,14 @@ void write_schema_with_property_types(JsonWriter& writer,
 
 namespace json::schema {
 
+std::string_view inferred_type_name(simdjson::dom::object schema) {
+    return type_name(infer_property_type(schema));
+}
+
+bool has_schema_combinator(simdjson::dom::object schema) {
+    return core::utils::has_schema_combinator(schema);
+}
+
 std::string ensure_property_types(std::string_view schema,
                                   RootRole root_role) {
     simdjson::dom::parser parser;

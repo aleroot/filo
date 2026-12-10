@@ -26,6 +26,8 @@
 #include "core/auth/OAuthTokenManager.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include "core/llm/KimiModelTraits.hpp"
+#include "core/llm/KimiUsageClient.hpp"
+#include <simdjson.h>
 #include "core/tools/Tool.hpp"
 
 using namespace core::llm;
@@ -941,7 +943,8 @@ TEST_CASE("KimiProtocol - root input_schema is treated as a container",
 
     const auto payload = protocol.serialize(req);
 
-    REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("parameters":{})"));
+    // MFJS: "tools.function.parameters.type is required and must be object".
+    REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("parameters":{"type":"object"})"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("parameters":{"type":"string"})"));
 }
 
@@ -990,8 +993,10 @@ TEST_CASE("KimiProtocol - tool input_schema local refs are preserved",
 
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
         R"("mode":{"$ref":"#/definitions/Mode"})"));
+    // MFJS rejects an untyped definition ("At path '$defs.A': type is not
+    // defined"), so the target is typed while the $ref stays as written.
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
-        R"("definitions":{"Mode":{"enum":["fast","safe"]}})"));
+        R"("definitions":{"Mode":{"enum":["fast","safe"],"type":"string"}})"));
 }
 
 TEST_CASE("KimiProtocol - builtin tools use Kimi builtin_function format",
@@ -1479,34 +1484,39 @@ TEST_CASE("KimiProtocol on_response - parses case-insensitive headers and defaul
     REQUIRE(info.tokens_remaining == 120000);
 }
 
-TEST_CASE("KimiProtocol enrich_rate_limit - skips usage endpoint call when headers are already complete",
+TEST_CASE("KimiProtocol enrich_rate_limit - folds the /usages reading into header state",
           "[kimi][rate_limit][enrich]") {
-    KimiProtocol protocol;
+    int reads = 0;
+    std::string seen_base;
+    auto usage = make_kimi_usage_source([&](std::string_view base, const cpr::Header&) {
+        ++reads;
+        seen_base = std::string(base);
+        return parse_kimi_usages(
+            R"({"usages":{"limit_5h":{"used_ratio":0.4,"reset_time":"2026-12-10T09:47:17Z"}}})");
+    });
+    KimiProtocol protocol(PromptCacheTtl::Standard, usage);
     cpr::Header headers;
-    headers["x-ratelimit-limit-requests"] = "100";
-    headers["x-ratelimit-remaining-requests"] = "90";
-    headers["x-ratelimit-limit-tokens"] = "300000";
-    headers["x-ratelimit-remaining-tokens"] = "250000";
     headers["x-ratelimit-unified-5h-utilization"] = "0.25";
-    headers["x-ratelimit-unified-7d-utilization"] = "0.40";
-
     protocol.on_response(HttpResponse{200, "{}", headers});
-    const auto before = protocol.last_rate_limit();
-    REQUIRE(before.tokens_limit == 300000);
-    REQUIRE(before.tokens_remaining == 250000);
-    REQUIRE(before.usage_windows.size() == 2);
+    REQUIRE(protocol.last_rate_limit().usage_windows.size() == 1);
 
-    // With complete rate-limit headers, enrich_rate_limit should return early and
-    // not mutate the current snapshot.
-    protocol.enrich_rate_limit(
-        "https://api.kimi.com/coding/v1",
-        cpr::Header{{"Authorization", "Bearer test-token"}},
-        HttpResponse{200, "{}", {}});
+    protocol.enrich_rate_limit("https://api.kimi.ai/coding/v1",
+                               cpr::Header{{"Authorization", "Bearer test-token"}},
+                               HttpResponse{200, "{}", {}});
+    const auto info = protocol.last_rate_limit();
+    CHECK(reads == 1);
+    CHECK(seen_base == "https://api.kimi.ai/coding/v1");
+    REQUIRE(info.usage_windows.size() == 1);
+    CHECK(info.usage_windows[0].label == "5h");
+    CHECK(info.usage_windows[0].utilization == Catch::Approx(0.4f));
 
-    const auto after = protocol.last_rate_limit();
-    REQUIRE(after.tokens_limit == before.tokens_limit);
-    REQUIRE(after.tokens_remaining == before.tokens_remaining);
-    REQUIRE(after.usage_windows.size() == before.usage_windows.size());
+    // The public API has no /usages endpoint; nothing is read there.
+    KimiProtocol public_api(PromptCacheTtl::Standard, usage);
+    public_api.enrich_rate_limit("https://api.moonshot.ai/v1",
+                                 cpr::Header{{"Authorization", "Bearer test-token"}},
+                                 HttpResponse{200, "{}", {}});
+    CHECK(reads == 1);
+    CHECK(public_api.last_rate_limit().usage_windows.empty());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1801,7 +1811,7 @@ TEST_CASE("KimiOAuthFlow - common headers match managed Kimi Code platform",
     const auto headers = core::auth::KimiOAuthFlow::getCommonHeaders(session.device_id());
 
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
-    REQUIRE(headers.at("X-Msh-Version") == "2.3.1");
+    REQUIRE(headers.at("X-Msh-Version") == "2.9.1");
     REQUIRE_FALSE(headers.at("X-Msh-Device-Name").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Device-Model").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Os-Version").empty());
@@ -1842,7 +1852,7 @@ TEST_CASE("KimiProtocol - headers identify Kimi CLI and preserve OAuth device id
 
     const auto headers = protocol.build_headers(auth);
 
-    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.3.1");
+    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.9.1");
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
     REQUIRE(headers.at("X-Msh-Device-Id") == "device-from-jwt");
     REQUIRE(headers.at("Authorization") == "Bearer token");
@@ -2163,4 +2173,210 @@ TEST_CASE("KimiSerializer - no trailing commas with multiple messages", "[kimi][
     auto payload = Serializer::serialize(req);
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(",]"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(",}"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Kimi Code /usages quota model (kimi-code #3787)
+// ─────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Kimi /usages - quota model windows as a Pro plan reports them",
+          "[kimi][rate_limit][usages]") {
+    // Shape observed live on api.kimi.ai/coding/v1 for a Pro plan: the legacy
+    // `limits` row (coarse integer percent) sits beside the `usages` ratios.
+    const auto info = parse_kimi_usages(R"({
+        "limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},
+                   "detail":{"limit":"100","remaining":"100","resetTime":"2026-12-10T09:47:18.755602Z"}}],
+        "usages":{
+            "limit_5h":{"used_ratio":0.0029,"reset_time":"2026-12-10T09:47:17Z"},
+            "limit_month_total":{"used_ratio":0.0071,"reset_time":"2027-01-11T00:00:00Z"},
+            "limit_month_code":{"used_ratio":0.0002,"reset_time":"2027-01-11T00:00:00Z"}}})");
+    REQUIRE(info.has_value());
+    REQUIRE(info->usage_windows.size() == 2);
+    CHECK(info->usage_windows[0].label == "5h");
+    CHECK(info->usage_windows[0].utilization == Catch::Approx(0.0029f));
+    CHECK(info->usage_windows[0].resets_at == 1796896037);
+    CHECK(info->usage_windows[1].label == "30d");
+    CHECK(info->usage_windows[1].utilization == Catch::Approx(0.0071f));
+    CHECK(info->usage_windows[1].resets_at == 1799625600);
+    CHECK_FALSE(info->is_rate_limited);
+    CHECK_FALSE(info->subscription.supplemental_credits.has_value());
+}
+
+TEST_CASE("Kimi /usages - weekly window, string ratios, exhaustion and Extra Usage",
+          "[kimi][rate_limit][usages]") {
+    const auto info = parse_kimi_usages(R"({
+        "usages":{"limit_5h":{"used_ratio":"1"},"limit_7d":{"used_ratio":0.2,"reset_time":""},
+                  "limit_month_total":"half"},
+        "boosterWallet":{"balance":{"type":"BOOSTER","amount":"1000000000","amountLeft":420000000},
+                         "monthlyChargeLimit":{"priceInCents":"2000","currency":"USD"}}})");
+    REQUIRE(info.has_value());
+    REQUIRE(info->usage_windows.size() == 2);
+    CHECK(info->usage_windows[0].label == "5h");
+    CHECK(info->usage_windows[0].utilization == Catch::Approx(1.0f));
+    CHECK(info->usage_windows[1].label == "7d");
+    CHECK(info->usage_windows[1].resets_at == 0);
+    CHECK(info->is_rate_limited);
+    REQUIRE(info->subscription.supplemental_credits.has_value());
+    CHECK(info->subscription.supplemental_credits->available);
+    CHECK(info->subscription.supplemental_credits->balance == "$4.20 of $10.00 left");
+
+    // No window at all is unknown, not zero usage.
+    CHECK_FALSE(parse_kimi_usages(R"({"limits":[]})").has_value());
+    CHECK_FALSE(parse_kimi_usages(R"({"usages":{}})").has_value());
+    CHECK_FALSE(parse_kimi_usages("not json").has_value());
+}
+
+TEST_CASE("Kimi /me - plan label", "[kimi][rate_limit][usages]") {
+    CHECK(parse_kimi_plan_label(R"({"user_level":25,"user_level_name":"Pro"})") == "Kimi Pro");
+    CHECK(parse_kimi_plan_label(R"({"user_level":0,"user_level_name":""})").empty());
+    CHECK(parse_kimi_plan_label("").empty());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Thinking effort from the live catalog
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+ModelReasoningProfile kimi_catalog_profile(std::vector<std::string> efforts,
+                                           std::optional<std::string> fallback) {
+    ModelReasoningProfile profile;
+    profile.effort = ReasoningCapabilities{ReasoningCapability::Effort}
+        | ReasoningCapability::Required | ReasoningCapability::MaxEffort;
+    profile.manual_thinking = true;
+    profile.complete = true;
+    profile.supported_efforts = std::move(efforts);
+    profile.catalog_default_effort = std::move(fallback);
+    return profile;
+}
+} // namespace
+
+TEST_CASE("KimiProtocol - catalog default and listed efforts reach the wire",
+          "[kimi][serializer][effort]") {
+    const std::string thinking = R"("thinking":{"type":"enabled","effort":")";
+    SECTION("kimi-for-coding (K2.8) takes an effort once its catalog lists levels") {
+        for (const auto& [requested, expected] :
+             std::array<std::pair<std::string_view, std::string_view>, 5>{{
+                 {"", "max"}, {"low", "low"}, {"medium", "high"}, {"xhigh", "max"}, {"off", "max"},
+             }}) {
+            CAPTURE(requested);
+            auto req = make_simple_request("kimi-for-coding");
+            req.effort = requested;
+            req.catalog_reasoning = kimi_catalog_profile({"low", "high", "max"}, "max");
+            REQUIRE_THAT(KimiProtocol{}.serialize(req),
+                         Catch::Matchers::ContainsSubstring(
+                             thinking + std::string(expected) + R"(","keep":"all"})"));
+        }
+    }
+    SECTION("without a catalog it stays a type-only switch") {
+        auto req = make_simple_request("kimi-for-coding");
+        req.effort = "low";
+        REQUIRE_THAT(KimiProtocol{}.serialize(req),
+                     Catch::Matchers::ContainsSubstring(R"("thinking":{"type":"enabled","keep":"all"})"));
+    }
+    SECTION("a model whose catalog lists no level gets none") {
+        auto req = make_simple_request("kimi-for-coding-highspeed");
+        req.effort = "max";
+        auto profile = kimi_catalog_profile({}, std::nullopt);
+        req.catalog_reasoning = profile;
+        REQUIRE_THAT(KimiProtocol{}.serialize(req),
+                     Catch::Matchers::ContainsSubstring(R"("thinking":{"type":"enabled","keep":"all"})"));
+    }
+    SECTION("k3.1-pro defaults to the catalog's level") {
+        auto req = make_simple_request("k3.1-pro");
+        req.catalog_reasoning = kimi_catalog_profile({"low", "high", "max"}, "low");
+        REQUIRE_THAT(KimiProtocol{}.serialize(req),
+                     Catch::Matchers::ContainsSubstring(thinking + R"(low","keep":"all"})"));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Moonshot flavored JSON Schema (MFJS)
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+std::string kimi_tool_parameters(std::string input_schema) {
+    auto req = make_simple_request("k3.1-pro");
+    Tool tool;
+    tool.type = "function";
+    tool.function.name = "probe";
+    tool.function.description = "probe";
+    tool.function.input_schema = std::move(input_schema);
+    req.tools.push_back(tool);
+    const std::string payload = KimiProtocol{}.serialize(req);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(payload).get(doc) == simdjson::SUCCESS);
+    simdjson::dom::element parameters;
+    REQUIRE(doc["tools"].at(0)["function"]["parameters"].get(parameters) == simdjson::SUCCESS);
+    return simdjson::minify(parameters);
+}
+} // namespace
+
+TEST_CASE("KimiProtocol - tool schemas satisfy Moonshot's MFJS validator",
+          "[kimi][serializer][tools][mfjs]") {
+    // Each input below was rejected live with HTTP 400 "not a valid moonshot
+    // flavored json schema" before normalization.
+    SECTION("draft-07 tuple items become prefixItems") {
+        const auto schema = kimi_tool_parameters(
+            R"({"type":"object","properties":{"a":{"type":"array","items":[{"type":"string"},{"enum":[1,2]}],"additionalItems":false}}})");
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(
+            R"("prefixItems":[{"type":"string"},{"enum":[1,2],"type":"integer"}])"));
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("maxItems":2)"));
+        CHECK_THAT(schema, !Catch::Matchers::ContainsSubstring(R"("items")"));
+        CHECK_THAT(schema, !Catch::Matchers::ContainsSubstring("additionalItems"));
+    }
+    SECTION("an open tuple keeps its rest schema as items") {
+        const auto schema = kimi_tool_parameters(
+            R"({"type":"object","properties":{"a":{"type":"array","items":[{"type":"string"}],"additionalItems":{"enum":["x"]}}}})");
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("items":{"enum":["x"],"type":"string"})"));
+    }
+    SECTION("boolean items") {
+        CHECK_THAT(kimi_tool_parameters(
+                       R"({"type":"object","properties":{"a":{"type":"array","items":true}}})"),
+                   !Catch::Matchers::ContainsSubstring(R"("items")"));
+        const auto closed = kimi_tool_parameters(
+            R"({"type":"object","properties":{"a":{"type":"array","prefixItems":[{"type":"string"}],"items":false,"maxItems":5}}})");
+        CHECK_THAT(closed, Catch::Matchers::ContainsSubstring(R"("maxItems":1)"));
+        CHECK_THAT(closed, !Catch::Matchers::ContainsSubstring(R"("items")"));
+        // A tighter maxItems than the tuple length survives.
+        CHECK_THAT(kimi_tool_parameters(
+                       R"({"type":"object","properties":{"a":{"type":"array","items":[{"type":"string"},{"type":"string"},{"type":"string"}],"additionalItems":false,"maxItems":2}}})"),
+                   Catch::Matchers::ContainsSubstring(R"("maxItems":2)"));
+    }
+    SECTION("untyped $defs, definitions and additionalProperties get a type") {
+        const auto schema = kimi_tool_parameters(
+            R"({"type":"object","properties":{"a":{"$ref":"#/$defs/A"},"b":{"$ref":"#/definitions/B"}},)"
+            R"("additionalProperties":{"enum":["x"]},"$defs":{"A":{"enum":["x","y"]}},"definitions":{"B":{"const":3}}})");
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("A":{"enum":["x","y"],"type":"string"})"));
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("B":{"const":3,"type":"integer"})"));
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("additionalProperties":{"enum":["x"],"type":"string"})"));
+        // A $ref is typed by its target, so it is left alone.
+        CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("a":{"$ref":"#/$defs/A"})"));
+    }
+}
+
+TEST_CASE("KimiProtocol - quota 429 names the exhausted plan and the trace id",
+          "[kimi][errors]") {
+    const KimiProtocol protocol;
+    const HttpResponse quota{
+        429,
+        R"({"error":{"type":"exceeded_current_quota_error","message":"You have reached your usage limit."}})",
+        cpr::Header{{"x-trace-id", "abc123"}}};
+    const auto message = protocol.format_error_message(quota);
+    CHECK_THAT(message, Catch::Matchers::ContainsSubstring("Plan quota exhausted"));
+    CHECK_THAT(message, Catch::Matchers::ContainsSubstring("You have reached your usage limit."));
+    CHECK_THAT(message, Catch::Matchers::ContainsSubstring("(trace id abc123)"));
+    CHECK_FALSE(protocol.is_retryable(quota));
+
+    const HttpResponse busy{429, R"({"error":{"type":"rate_limit_reached_error","message":"slow down"}})", {}};
+    CHECK_THAT(protocol.format_error_message(busy), Catch::Matchers::ContainsSubstring("Rate limit exceeded"));
+    CHECK(protocol.is_retryable(busy));
+}
+
+TEST_CASE("KimiProtocol - retry budget matches kimi-code", "[kimi][retry]") {
+    const auto policy = KimiProtocol{}.stream_retry_policy();
+    CHECK(policy.max_retries == 9);
+    CHECK(policy.initial_backoff == std::chrono::milliseconds(500));
+    CHECK(policy.maximum_backoff == std::chrono::seconds(32));
+    CHECK(policy.jitter_ratio == Catch::Approx(0.25));
 }

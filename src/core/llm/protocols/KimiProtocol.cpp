@@ -2,11 +2,13 @@
 #include "OpenAIUsage.hpp"
 #include "SseUtils.hpp"
 #include "../KimiModelTraits.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "../ModelRegistry.hpp"
 #include "../../auth/KimiOAuthFlow.hpp"
 #include "../../auth/KimiSessionStore.hpp"
 #include "../../logging/Logger.hpp"
 #include "../../utils/JsonUtils.hpp"
+#include "../../utils/JsonWriter.hpp"
 #include "../../utils/StringUtils.hpp"
 #include "../../utils/AsciiUtils.hpp"
 #include "../../utils/TimeUtils.hpp"
@@ -20,11 +22,13 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -70,15 +74,55 @@ struct KimiThinkingRequestPolicy {
     bool supported = false;
     bool enabled = false;
     bool preserve_history = false;
+    /// The effort goes on the wire (K3, or a catalog that lists levels).
+    bool send_effort = false;
     std::string effort;
     KimiThinkingDialect dialect = KimiThinkingDialect::None;
 };
 
+/// Strength order of the effort words Kimi catalogs use.
+[[nodiscard]] int kimi_effort_rank(std::string_view effort) noexcept {
+    constexpr std::array<std::string_view, 5> kOrder{"low", "medium", "high", "xhigh", "max"};
+    const auto it = std::ranges::find(kOrder, effort);
+    return it == kOrder.end() ? -1 : static_cast<int>(it - kOrder.begin());
+}
+
+/// `effort` as one of the levels the live catalog lists for the model: the
+/// level itself, else the weakest listed level above it, else the strongest
+/// listed. The endpoint rejects an unlisted level with a bare
+/// "Invalid request Error" (k3.1-pro and kimi-for-coding list low/high/max).
+[[nodiscard]] std::string snap_kimi_effort(std::string effort,
+                                           const std::vector<std::string>& listed) {
+    if (listed.empty() || std::ranges::find(listed, effort) != listed.end()) return effort;
+    const int wanted = kimi_effort_rank(effort);
+    std::string above;
+    std::string strongest;
+    for (const auto& level : listed) {
+        const int rank = kimi_effort_rank(level);
+        if (rank < 0) continue;
+        if (rank > wanted && (above.empty() || rank < kimi_effort_rank(above))) above = level;
+        if (strongest.empty() || rank > kimi_effort_rank(strongest)) strongest = level;
+    }
+    if (!above.empty()) return above;
+    return strongest.empty() ? effort : strongest;
+}
+
 [[nodiscard]] KimiThinkingRequestPolicy resolve_kimi_thinking_policy(
     const ChatRequest& req) {
-    const ReasoningCapabilities capabilities =
-        kimi_reasoning_capabilities(req.model);
+    // The serving endpoint's catalog is the authority on what a model takes:
+    // kimi-code sends the levels it lists and, with none chosen, its default
+    // ("cloud-recommended default thinking effort").
+    const ModelReasoningProfile* catalog =
+        req.catalog_reasoning && req.catalog_reasoning->complete
+            ? &*req.catalog_reasoning : nullptr;
+    const ReasoningCapabilities capabilities = catalog && catalog->effort.supports_effort()
+        ? catalog->effort
+        : kimi_reasoning_capabilities(req.model);
     if (!capabilities.supports_effort()) return {};
+    const std::vector<std::string> listed =
+        catalog ? catalog->supported_efforts : std::vector<std::string>{};
+    const std::string catalog_default = catalog && catalog->catalog_default_effort
+        ? normalize_kimi_effort(*catalog->catalog_default_effort) : std::string{};
 
     KimiThinkingRequestPolicy policy;
     policy.supported = true;
@@ -86,12 +130,15 @@ struct KimiThinkingRequestPolicy {
     if (is_kimi_k3_model(req.model)) {
         policy.enabled = true;
         policy.preserve_history = true;
+        policy.send_effort = true;
         policy.effort = normalize_kimi_effort(req.effort);
         if (policy.effort.empty() || policy.effort == "off") {
-            policy.effort = is_kimi_public_k3_model(req.model) ? "max" : "high";
-        } else if (policy.effort == "medium") {
+            policy.effort = !catalog_default.empty() ? catalog_default
+                : is_kimi_public_k3_model(req.model) ? "max" : "high";
+        } else if (listed.empty() && policy.effort == "medium") {
             policy.effort = "high";
         }
+        policy.effort = snap_kimi_effort(std::move(policy.effort), listed);
         policy.dialect = is_kimi_public_k3_model(req.model)
             ? KimiThinkingDialect::PublicK3Effort
             : KimiThinkingDialect::ThinkingObject;
@@ -101,7 +148,7 @@ struct KimiThinkingRequestPolicy {
     policy.effort = normalize_kimi_effort(req.effort);
     if (capabilities.supports(ReasoningCapability::Required)
         && (policy.effort.empty() || policy.effort == "off")) {
-        policy.effort = "high";
+        policy.effort = catalog_default.empty() ? "high" : catalog_default;
     }
     if (policy.effort.empty()) {
         return policy;
@@ -109,6 +156,10 @@ struct KimiThinkingRequestPolicy {
 
     policy.dialect = KimiThinkingDialect::ThinkingObject;
     policy.enabled = policy.effort != "off";
+    // K2.x thinking is switched by type alone and can reject an effort field;
+    // a model whose catalog lists levels (kimi-for-coding, K2.8) takes one.
+    policy.send_effort = policy.enabled && !listed.empty();
+    if (policy.send_effort) policy.effort = snap_kimi_effort(std::move(policy.effort), listed);
     // append_kimi_thinking emits keep:"all" whenever thinking is enabled.
     // Keep message serialization derived from the same decision so the top-
     // level mode and assistant transcript can never drift apart.
@@ -349,19 +400,6 @@ parse_optional_float_header(const cpr::Header& headers, std::string_view key) no
     return info;
 }
 
-struct KimiUsageSnapshot {
-    int32_t tokens_limit = 0;
-    int32_t tokens_remaining = 0;
-    bool has_tokens_summary = false;
-    std::vector<UsageWindow> windows;
-};
-
-struct CachedUsageSnapshot {
-    KimiUsageSnapshot value;
-    std::chrono::steady_clock::time_point expires_at;
-};
-
-constexpr auto kUsageSnapshotTtl = std::chrono::seconds(20);
 constexpr int kVideoUploadTimeoutMs = 10 * 60 * 1000;
 constexpr std::size_t kVideoUploadCacheMaxEntries = 128;
 
@@ -490,64 +528,6 @@ void cache_video_upload_id(std::string key, std::string id) {
     g_video_upload_cache[std::move(key)] = std::move(id);
 }
 
-[[nodiscard]] std::optional<int32_t>
-parse_int_string(std::string_view value) noexcept {
-    value = core::utils::str::trim_ascii_view(value);
-    if (value.empty()) return std::nullopt;
-    int32_t parsed = 0;
-    const auto [ptr, ec] =
-        std::from_chars(value.data(), value.data() + value.size(), parsed);
-    if (ec != std::errc{} || ptr != value.data() + value.size()) {
-        return std::nullopt;
-    }
-    return parsed;
-}
-
-[[nodiscard]] std::optional<int32_t>
-parse_int_element(simdjson::dom::element element) noexcept {
-    int64_t as_i64 = 0;
-    if (element.get(as_i64) == simdjson::SUCCESS) {
-        if (as_i64 < std::numeric_limits<int32_t>::min()
-            || as_i64 > std::numeric_limits<int32_t>::max()) {
-            return std::nullopt;
-        }
-        return static_cast<int32_t>(as_i64);
-    }
-
-    double as_double = 0.0;
-    if (element.get(as_double) == simdjson::SUCCESS) {
-        if (as_double < static_cast<double>(std::numeric_limits<int32_t>::min())
-            || as_double > static_cast<double>(std::numeric_limits<int32_t>::max())) {
-            return std::nullopt;
-        }
-        return static_cast<int32_t>(as_double);
-    }
-
-    std::string_view as_str;
-    if (element.get(as_str) == simdjson::SUCCESS) {
-        return parse_int_string(as_str);
-    }
-    return std::nullopt;
-}
-
-[[nodiscard]] std::optional<int32_t>
-parse_int_field(const simdjson::dom::object* obj, std::string_view key) noexcept {
-    if (obj == nullptr) return std::nullopt;
-    simdjson::dom::element element;
-    if ((*obj)[key].get(element) != simdjson::SUCCESS) return std::nullopt;
-    return parse_int_element(element);
-}
-
-[[nodiscard]] std::optional<std::string>
-parse_string_field(const simdjson::dom::object* obj, std::string_view key) {
-    if (obj == nullptr) return std::nullopt;
-    std::string_view value;
-    if ((*obj)[key].get(value) != simdjson::SUCCESS) return std::nullopt;
-    value = core::utils::str::trim_ascii_view(value);
-    if (value.empty()) return std::nullopt;
-    return std::string(value);
-}
-
 [[nodiscard]] std::string lower_ascii(std::string_view value) {
     std::string out;
     out.reserve(value.size());
@@ -578,15 +558,153 @@ parse_string_field(const simdjson::dom::object* obj, std::string_view key) {
     return {};
 }
 
+// Moonshot validates tool parameters as "Moonshot flavored JSON Schema"
+// (MFJS) and rejects the request outright (HTTP 400) for any schema position
+// without a `type`, including `$defs` entries and `additionalProperties`, and
+// for an `items` that is not an object (draft-07 tuple arrays, `true`,
+// `false`). Probed live on api.kimi.ai/coding/v1 (2026-12); kimi-code
+// normalizes the same shapes in packages/core/.../kimi/schema.ts (#5761).
+// Keywords whose value is one schema / a map of schemas / a list of schemas.
+constexpr std::array<std::string_view, 9> kKimiSchemaKeys{
+    "items", "additionalProperties", "not", "if", "then", "else",
+    "contains", "propertyNames", "unevaluatedProperties"};
+constexpr std::array<std::string_view, 5> kKimiSchemaMapKeys{
+    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas"};
+constexpr std::array<std::string_view, 4> kKimiSchemaListKeys{
+    "anyOf", "oneOf", "allOf", "prefixItems"};
+
+void write_kimi_schema(core::utils::JsonWriter& writer,
+                       simdjson::dom::element element,
+                       bool needs_type,
+                       std::string_view fallback_type = {});
+
+[[nodiscard]] bool is_false(simdjson::dom::element element) {
+    bool value = true;
+    return element.get(value) == simdjson::SUCCESS && !value;
+}
+
+void write_kimi_schema_list(core::utils::JsonWriter& writer, simdjson::dom::array list) {
+    auto scope = writer.array();
+    bool first = true;
+    for (const auto item : list) {
+        if (!first) writer.comma();
+        write_kimi_schema(writer, item, true);
+        first = false;
+    }
+}
+
+void write_kimi_schema(core::utils::JsonWriter& writer,
+                       simdjson::dom::element element,
+                       bool needs_type,
+                       std::string_view fallback_type) {
+    simdjson::dom::object object;
+    if (element.get(object) != simdjson::SUCCESS) {
+        writer.raw(simdjson::to_string(element));
+        return;
+    }
+
+    // Tuple forms become `prefixItems` plus an object (or absent) `items`;
+    // a closed tuple becomes a `maxItems` bound.
+    simdjson::dom::element items;
+    simdjson::dom::array tuple;
+    const bool has_items = object["items"].get(items) == simdjson::SUCCESS;
+    const bool is_tuple = has_items && items.get(tuple) == simdjson::SUCCESS;
+    const bool items_is_bool = has_items && items.is_bool();
+    simdjson::dom::array prefix;
+    const bool has_prefix = object["prefixItems"].get(prefix) == simdjson::SUCCESS;
+    simdjson::dom::element additional;
+    const bool has_additional = object["additionalItems"].get(additional) == simdjson::SUCCESS;
+    std::optional<int64_t> max_items;
+    if (int64_t current = 0; object["maxItems"].get(current) == simdjson::SUCCESS) {
+        max_items = current;
+    }
+    std::optional<simdjson::dom::element> rest_items;
+    std::optional<int64_t> bound;
+    if (is_tuple) {
+        if (has_additional && additional.is_object()) {
+            rest_items = additional;
+        } else if (has_additional && is_false(additional)) {
+            bound = static_cast<int64_t>(tuple.size());
+        }
+    } else if (items_is_bool && is_false(items)) {
+        bound = has_prefix ? static_cast<int64_t>(prefix.size()) : 0;
+    }
+    if (bound && max_items) bound = std::min(*bound, *max_items);
+
+    auto scope = writer.object();
+    bool first = true;
+    const auto next = [&](std::string_view key) -> core::utils::JsonWriter& {
+        if (!first) writer.comma();
+        first = false;
+        return writer.key(key);
+    };
+    bool has_type = false;
+    for (const auto field : object) {
+        const std::string_view key = field.key;
+        if (key == "additionalItems" || (key == "items" && (is_tuple || items_is_bool))
+            || (key == "maxItems" && bound)) {
+            continue;
+        }
+        has_type = has_type || key == "type";
+        simdjson::dom::object map;
+        simdjson::dom::array list;
+        if (std::ranges::find(kKimiSchemaKeys, key) != kKimiSchemaKeys.end()
+            && field.value.is_object()) {
+            next(key);
+            write_kimi_schema(writer, field.value, true);
+        } else if (std::ranges::find(kKimiSchemaMapKeys, key) != kKimiSchemaMapKeys.end()
+                   && field.value.get(map) == simdjson::SUCCESS) {
+            next(key);
+            auto members = writer.object();
+            bool first_member = true;
+            for (const auto member : map) {
+                if (!first_member) writer.comma();
+                first_member = false;
+                writer.key(member.key);
+                write_kimi_schema(writer, member.value, true);
+            }
+        } else if (std::ranges::find(kKimiSchemaListKeys, key) != kKimiSchemaListKeys.end()
+                   && field.value.get(list) == simdjson::SUCCESS) {
+            next(key);
+            write_kimi_schema_list(writer, list);
+        } else {
+            next(key).raw(simdjson::to_string(field.value));
+        }
+    }
+    if (is_tuple && !has_prefix) {
+        next("prefixItems");
+        write_kimi_schema_list(writer, tuple);
+    }
+    if (rest_items) {
+        next("items");
+        write_kimi_schema(writer, *rest_items, true);
+    }
+    if (bound) next("maxItems").number(*bound);
+    if (needs_type && !has_type && !core::utils::json::schema::has_schema_combinator(object)) {
+        next("type").str(fallback_type.empty()
+            ? core::utils::json::schema::inferred_type_name(object)
+            : fallback_type);
+    }
+}
+
 [[nodiscard]] std::string normalize_kimi_tool_schema(
     std::string_view schema,
     bool normalize_root_property) {
-    namespace schema_utils = core::utils::json::schema;
-    return schema_utils::ensure_property_types(
-        schema,
-        normalize_root_property ? schema_utils::RootRole::Property
-                                : schema_utils::RootRole::Container);
+    simdjson::dom::parser parser;
+    parser.number_as_string(true);
+    simdjson::padded_string padded(schema);
+    simdjson::dom::element root;
+    if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
+        return std::string(schema);
+    }
+    core::utils::JsonWriter writer(schema.size() + 128);
+    // MFJS requires `"type":"object"` on a parameters root; a property
+    // schema's type is inferred like any other position.
+    write_kimi_schema(writer, root, true,
+                      normalize_root_property ? std::string_view{} : "object");
+    return std::move(writer).take();
 }
+
 
 [[nodiscard]] std::optional<std::string> serialize_kimi_builtin_tool(const Tool& tool) {
     const auto& def = tool.function;
@@ -653,315 +771,23 @@ parse_string_field(const simdjson::dom::object* obj, std::string_view key) {
     return kCachedHeaders;
 }
 
-[[nodiscard]] std::string label_from_duration(int32_t duration, std::string_view time_unit) {
-    if (duration <= 0) return {};
-    const std::string lower = lower_ascii(time_unit);
-    if (lower.find("minute") != std::string::npos) {
-        if (duration % 60 == 0) {
-            return std::format("{}h", duration / 60);
-        }
-        return std::format("{}m", duration);
-    }
-    if (lower.find("hour") != std::string::npos) {
-        return std::format("{}h", duration);
-    }
-    if (lower.find("day") != std::string::npos) {
-        return std::format("{}d", duration);
-    }
-    return std::format("{}s", duration);
-}
-
-[[nodiscard]] std::string infer_kimi_window_label(
-    const simdjson::dom::object* item,
-    const simdjson::dom::object* detail,
-    const simdjson::dom::object* window,
-    int index) {
-    static constexpr std::array<std::string_view, 3> kLabelKeys{
-        "name", "title", "scope"
-    };
-    for (const auto key : kLabelKeys) {
-        if (auto label = parse_string_field(item, key); label.has_value()) {
-            return *label;
-        }
-        if (auto label = parse_string_field(detail, key); label.has_value()) {
-            return *label;
-        }
-    }
-
-    const std::optional<int32_t> duration =
-        parse_int_field(window, "duration").has_value()
-            ? parse_int_field(window, "duration")
-            : (parse_int_field(item, "duration").has_value()
-                ? parse_int_field(item, "duration")
-                : parse_int_field(detail, "duration"));
-    std::optional<std::string> time_unit =
-        parse_string_field(window, "timeUnit").has_value()
-            ? parse_string_field(window, "timeUnit")
-            : (parse_string_field(item, "timeUnit").has_value()
-                ? parse_string_field(item, "timeUnit")
-                : parse_string_field(detail, "timeUnit"));
-
-    if (duration.has_value()) {
-        const std::string label = label_from_duration(
-            *duration, time_unit.value_or(""));
-        if (!label.empty()) return label;
-    }
-
-    return std::format("window{}", index + 1);
-}
-
-[[nodiscard]] std::optional<float>
-utilization_from_limit_detail(const simdjson::dom::object* detail) noexcept {
-    const auto limit_opt = parse_int_field(detail, "limit");
-    if (!limit_opt.has_value() || *limit_opt <= 0) return std::nullopt;
-    const int32_t limit = *limit_opt;
-
-    std::optional<int32_t> used_opt = parse_int_field(detail, "used");
-    if (!used_opt.has_value()) {
-        if (const auto remaining = parse_int_field(detail, "remaining");
-            remaining.has_value()) {
-            used_opt = std::max<int32_t>(0, limit - *remaining);
-        }
-    }
-    const int32_t used = std::max<int32_t>(0, used_opt.value_or(0));
-    const float utilization = static_cast<float>(used)
-                            / static_cast<float>(limit);
-    return std::clamp(utilization, 0.0f, 1.5f);
-}
-
-[[nodiscard]] int64_t parse_kimi_reset_field(const simdjson::dom::object* obj) noexcept {
-    if (!obj) return 0;
-    static constexpr std::array<std::string_view, 6> kResetKeys{
-        "resetTime", "reset_time", "nextResetTime", "resets_at", "resetsAt", "expires_at"
-    };
-    for (const auto& key : kResetKeys) {
-        if (const auto sv = parse_string_field(obj, key); sv.has_value() && !sv->empty()) {
-            if (const int64_t parsed = core::utils::time::parse_timestamp_or_duration(*sv); parsed > 0) {
-                return parsed;
-            }
-        }
-        if (const auto num = parse_int_field(obj, key); num.has_value() && *num > 0) {
-            int64_t val = *num;
-            if (val > 100'000'000'000LL) val /= 1000LL;
-            return val;
-        }
-    }
-    if (const auto reset_in = parse_int_field(obj, "resetsInSeconds"); reset_in.has_value() && *reset_in > 0) {
-        const auto now_sec = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        return now_sec + *reset_in;
-    }
-    return 0;
-}
-
-[[nodiscard]] std::optional<KimiUsageSnapshot>
-parse_kimi_usage_payload(std::string_view payload) {
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    simdjson::padded_string padded(payload);
-    if (parser.parse(padded).get(doc) != simdjson::SUCCESS) {
-        return std::nullopt;
-    }
-
-    KimiUsageSnapshot snapshot;
-
-    simdjson::dom::object usage_obj;
-    if (doc["usage"].get(usage_obj) == simdjson::SUCCESS) {
-        if (const auto limit = parse_int_field(&usage_obj, "limit");
-            limit.has_value() && *limit > 0) {
-            snapshot.has_tokens_summary = true;
-            snapshot.tokens_limit = *limit;
-
-            if (const auto remaining = parse_int_field(&usage_obj, "remaining");
-                remaining.has_value()) {
-                snapshot.tokens_remaining = std::max<int32_t>(0, *remaining);
-            } else if (const auto used = parse_int_field(&usage_obj, "used");
-                       used.has_value()) {
-                snapshot.tokens_remaining = std::max<int32_t>(0, *limit - *used);
-            } else {
-                snapshot.tokens_remaining = *limit;
-            }
-
-            // Kimi Code's current /usages schema exposes the weekly
-            // subscription quota in the root `usage` object. Rolling windows
-            // such as 5h live in limits[]. Both counters may be JSON strings.
-            const int64_t usage_reset = parse_kimi_reset_field(&usage_obj);
-            if (const auto utilization =
-                    utilization_from_limit_detail(&usage_obj);
-                utilization.has_value()) {
-                snapshot.windows.push_back(UsageWindow{
-                    .label = "7d",
-                    .utilization = *utilization,
-                    .resets_at = usage_reset,
-                });
-            }
-        }
-    }
-
-    simdjson::dom::array limits;
-    if (doc["limits"].get(limits) == simdjson::SUCCESS) {
-        int index = 0;
-        for (simdjson::dom::element limit_element : limits) {
-            simdjson::dom::object item_obj;
-            if (limit_element.get(item_obj) != simdjson::SUCCESS) {
-                ++index;
-                continue;
-            }
-
-            simdjson::dom::object detail_obj = item_obj;
-            simdjson::dom::object nested_detail;
-            if (item_obj["detail"].get(nested_detail) == simdjson::SUCCESS) {
-                detail_obj = nested_detail;
-            }
-
-            simdjson::dom::object window_obj;
-            const simdjson::dom::object* window_ptr = nullptr;
-            if (item_obj["window"].get(window_obj) == simdjson::SUCCESS) {
-                window_ptr = &window_obj;
-            }
-
-            int64_t item_reset = parse_kimi_reset_field(&detail_obj);
-            if (item_reset == 0) item_reset = parse_kimi_reset_field(&item_obj);
-            if (item_reset == 0 && window_ptr) item_reset = parse_kimi_reset_field(window_ptr);
-
-            const auto utilization = utilization_from_limit_detail(&detail_obj);
-            if (utilization.has_value()) {
-                snapshot.windows.push_back(UsageWindow{
-                    .label = infer_kimi_window_label(
-                        &item_obj, &detail_obj, window_ptr, index),
-                    .utilization = *utilization,
-                    .resets_at = item_reset,
-                });
-            }
-            ++index;
-        }
-    }
-
-    if (!snapshot.has_tokens_summary && snapshot.windows.empty()) {
-        return std::nullopt;
-    }
-    return snapshot;
-}
-
-[[nodiscard]] bool should_query_kimi_usages_endpoint(std::string_view base_url) {
-    // Match kimi-cli behavior: usage endpoint is available on Kimi Code
-    // managed platform base URLs (*/coding/*), regardless of OAuth/API key.
-    return is_kimi_code_endpoint_path(base_url);
-}
-
-[[nodiscard]] std::string trim_trailing_slash(std::string_view url) {
-    while (!url.empty() && url.back() == '/') {
-        url.remove_suffix(1);
-    }
-    return std::string(url);
-}
-
-[[nodiscard]] std::string usage_cache_key(std::string_view base_url,
-                                          const cpr::Header& request_headers) {
-    // Scope cache to endpoint + auth identity so we don't leak usage state
-    // between different accounts in the same process.
-    std::string key = trim_trailing_slash(base_url);
-    const auto auth_header = find_header_case_insensitive(request_headers, "Authorization");
-    const std::size_t auth_hash = std::hash<std::string_view>{}(
-        auth_header.has_value() ? *auth_header : std::string_view{});
-    key += "|auth:";
-    key += std::to_string(auth_hash);
-    return key;
-}
-
-[[nodiscard]] std::unordered_map<std::string, CachedUsageSnapshot>& kimi_usage_cache() {
-    static std::unordered_map<std::string, CachedUsageSnapshot> cache;
-    return cache;
-}
-
-[[nodiscard]] std::mutex& kimi_usage_cache_mutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-[[nodiscard]] std::optional<KimiUsageSnapshot>
-load_cached_kimi_usage_snapshot(const std::string& key) {
-    const auto now = std::chrono::steady_clock::now();
-    std::scoped_lock lock(kimi_usage_cache_mutex());
-    auto& cache = kimi_usage_cache();
-    auto it = cache.find(key);
-    if (it == cache.end()) return std::nullopt;
-    if (it->second.expires_at <= now) {
-        cache.erase(it);
-        return std::nullopt;
-    }
-    return it->second.value;
-}
-
-void store_cached_kimi_usage_snapshot(std::string key,
-                                      const KimiUsageSnapshot& snapshot) {
-    const auto expires_at = std::chrono::steady_clock::now() + kUsageSnapshotTtl;
-    std::scoped_lock lock(kimi_usage_cache_mutex());
-    auto& cache = kimi_usage_cache();
-    cache[std::move(key)] = CachedUsageSnapshot{snapshot, expires_at};
-}
-
-[[nodiscard]] std::optional<KimiUsageSnapshot>
-fetch_kimi_usage_snapshot(std::string_view base_url,
-                          const cpr::Header& request_headers) {
-    std::string url = trim_trailing_slash(base_url);
-    url += "/usages";
-
-    cpr::Header headers = request_headers;
-    headers["Accept"] = "application/json";
-
-    const cpr::Response response = cpr::Get(
-        cpr::Url{url},
-        headers,
-        cpr::Timeout{1500});
-
-    if (response.error.code != cpr::ErrorCode::OK) {
-        return std::nullopt;
-    }
-    if (response.status_code != 200 || response.text.empty()) {
-        return std::nullopt;
-    }
-    return parse_kimi_usage_payload(response.text);
-}
-
-void merge_kimi_usage_snapshot(RateLimitInfo& info, const KimiUsageSnapshot& snapshot) {
-    if (snapshot.has_tokens_summary && info.tokens_limit <= 0) {
-        info.tokens_limit = snapshot.tokens_limit;
-        info.tokens_remaining = snapshot.tokens_remaining;
-    }
-
-    for (const auto& incoming : snapshot.windows) {
-        auto existing = std::find_if(
-            info.usage_windows.begin(),
-            info.usage_windows.end(),
-            [&](const UsageWindow& current) {
-                return current.label == incoming.label;
-            });
-        if (existing != info.usage_windows.end()) {
-            existing->utilization = incoming.utilization;
-            if (incoming.resets_at > 0) {
-                existing->resets_at = incoming.resets_at;
-            }
+/// Fold the `/usages` reading into the header-derived state: its windows
+/// replace same-labelled header windows, and its plan details are kept.
+void merge_kimi_usage(RateLimitInfo& info, RateLimitInfo usage) {
+    for (auto& incoming : usage.usage_windows) {
+        const auto existing = std::ranges::find(
+            info.usage_windows, incoming.label, &UsageWindow::label);
+        if (existing == info.usage_windows.end()) {
+            info.usage_windows.push_back(std::move(incoming));
         } else {
-            info.usage_windows.push_back(incoming);
+            existing->utilization = incoming.utilization;
+            if (incoming.resets_at > 0) existing->resets_at = incoming.resets_at;
         }
     }
+    info.is_rate_limited |= usage.is_rate_limited;
+    info.subscription = std::move(usage.subscription);
 }
 
-[[nodiscard]] bool has_usage_window(
-    const RateLimitInfo& info,
-    std::string_view label) {
-    return std::ranges::any_of(
-        info.usage_windows,
-        [&](const UsageWindow& window) {
-            return window.label == label;
-        });
-}
-
-/// Reads one usage object through the shared OpenAI usage parser, so Kimi's
-/// cache read/write and reasoning counters stay wired exactly like every
-/// other OpenAI-compatible stream. A usage shell that reports no tokens keeps
-/// the caller looking at other candidates (e.g. `choices[i].usage`).
 [[nodiscard]] bool read_usage_object(simdjson::dom::object usage_obj,
                                      ParseResult& out) {
     ParseResult parsed;
@@ -1343,7 +1169,7 @@ void KimiProtocol::append_extra_fields(std::string& payload, const ChatRequest& 
     append_kimi_thinking(
         payload,
         "enabled",
-        is_kimi_k3_model(req.model) ? thinking.effort : std::string_view{});
+        thinking.send_effort ? thinking.effort : std::string_view{});
 }
 
 ReasoningCapabilities KimiProtocol::reasoning_capabilities(
@@ -1410,6 +1236,8 @@ cpr::Header KimiProtocol::build_headers(const core::auth::AuthInfo& auth) const 
     return headers;
 }
 
+[[nodiscard]] bool kimi_quota_exhausted(const HttpResponse& response) noexcept;
+
 std::string KimiProtocol::format_error_message(const HttpResponse& response) const {
     const int code = response.status_code;
     
@@ -1431,12 +1259,17 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
         }
     }
     
+    // Moonshot support traces a failure by the x-trace-id it answered with.
+    const auto trace_id = find_header_case_insensitive(response.headers, "x-trace-id");
+    const std::string trace = trace_id && !trace_id->empty()
+        ? std::format(" (trace id {})", *trace_id) : std::string{};
+
     switch (code) {
         case 400:
             return "[Kimi API Error 400: Bad request. " +
                    (kimi_message.empty() 
                        ? std::string("The request body is malformed or contains invalid parameters.")
-                       : kimi_message) + "]";
+                       : kimi_message) + "]" + trace;
         
         case 401:
             return "[Kimi API Error 401: Authentication failed. "
@@ -1453,7 +1286,9 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
         case 403:
             return "[Kimi API Error 403: Permission denied. Your account may not have access to "
                    "this model or feature, or your quota may be exhausted. "
-                   "Visit https://platform.moonshot.cn to check remaining credits and access.]";
+                   + (kimi_message.empty() ? std::string{} : kimi_message + " ")
+                   + "Check your plan at https://www.kimi.com/code (Kimi Code) or "
+                     "https://platform.moonshot.ai (API keys).]" + trace;
         
         case 404:
             return "[Kimi API Error 404: Model or endpoint not found. Verify the model name "
@@ -1461,23 +1296,18 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
                    "the Kimi Code subscription endpoint uses k3.]";
         
         case 429: {
-            const std::string lower = core::utils::str::to_lower_ascii_copy(kimi_message);
-            const bool quota = lower.find("exceeded_current_quota_error") != std::string::npos
-                || lower.find("exceeded your current") != std::string::npos
-                || lower.find("account balance") != std::string::npos
-                || lower.find("insufficient balance") != std::string::npos
-                || lower.find("please recharge") != std::string::npos
-                || lower.find("in arrears") != std::string::npos;
-            if (quota) {
+            // The structured code sits in error.type, not in the message.
+            if (kimi_quota_exhausted(response)) {
                 return "[Kimi API Error 429: Plan quota exhausted. "
                        "This is not a transient rate limit — wait for the "
-                       "weekly/5h window to reset, or upgrade the Kimi Code plan. "
+                       "5-hour, weekly or monthly window to reset (the status "
+                       "line shows each), or upgrade the Kimi Code plan. "
                        + (kimi_message.empty() ? std::string{} : kimi_message)
-                       + "]";
+                       + "]" + trace;
             }
             return "[Kimi API Error 429: Rate limit exceeded. Please reduce request frequency. "
                    + (kimi_message.empty() ? std::string{} : kimi_message)
-                   + "]";
+                   + "]" + trace;
         }
         
         case 500:
@@ -1499,11 +1329,11 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
         default:
             if (code >= 500) {
                 return "[Kimi API Error " + std::to_string(code) + ": Server error. "
-                       "This is a temporary issue on Moonshot AI's side. Please retry.]";
+                       "This is a temporary issue on Moonshot AI's side. Please retry.]" + trace;
             } else if (code >= 400) {
                 return "[Kimi API Error " + std::to_string(code) + ": Client error. " +
                        (kimi_message.empty() ? "" : "Details: " + kimi_message + " ") + 
-                       "See https://platform.moonshot.cn for API documentation.]";
+                       "See https://platform.moonshot.ai for API documentation.]" + trace;
             }
             return "[Kimi API Error " + std::to_string(code) + "]";
     }
@@ -1555,31 +1385,43 @@ void KimiProtocol::on_response(const HttpResponse& response) {
     last_rate_limit_ = parse_rate_limit_headers(response.headers, response.status_code);
 }
 
+void KimiProtocol::prepare_headers(cpr::Header& headers,
+                                   const ChatRequest&,
+                                   std::string_view base_url) {
+    // The quota is shown after the reply, and an expired reading costs a
+    // round trip. Taken while the model generates, it never delays the turn.
+    // Every attempt starts its own reading so it describes the reply it
+    // accompanies; the worker is detached and reports through a promise, so a
+    // cancelled or failed request never waits for the usage endpoint.
+    usage_prefetch_ = {};
+    if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return;
+    try {
+        auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
+        auto future = reading->get_future();
+        std::thread([reading, usage = usage_, base = std::string(base_url), headers] {
+            const core::utils::DetachedWorkTracker::Guard detached_guard{
+                core::utils::DetachedWorkTracker::instance()};
+            try {
+                reading->set_value(usage->read(base, headers));
+            } catch (...) {
+                reading->set_exception(std::current_exception());
+            }
+        }).detach();
+        usage_prefetch_ = std::move(future);
+    } catch (...) { /* enrich_rate_limit reads it instead. */ }
+}
+
 void KimiProtocol::enrich_rate_limit(std::string_view base_url,
                                      const cpr::Header& request_headers,
-                                     const HttpResponse& response) {
-    if (response.status_code != 200) return;
-    if (!should_query_kimi_usages_endpoint(base_url)) return;
-
-    const bool needs_enrichment =
-        !has_usage_window(last_rate_limit_, "5h")
-        || !has_usage_window(last_rate_limit_, "7d")
-        || (last_rate_limit_.tokens_limit <= 0
-            && last_rate_limit_.tokens_remaining <= 0);
-    if (!needs_enrichment) return;
-
-    const std::string cache_key = usage_cache_key(base_url, request_headers);
-    if (const auto cached = load_cached_kimi_usage_snapshot(cache_key);
-        cached.has_value()) {
-        merge_kimi_usage_snapshot(last_rate_limit_, *cached);
-        return;
-    }
-
-    if (const auto usage = fetch_kimi_usage_snapshot(base_url, request_headers);
-        usage.has_value()) {
-        store_cached_kimi_usage_snapshot(cache_key, *usage);
-        merge_kimi_usage_snapshot(last_rate_limit_, *usage);
-    }
+                                     const HttpResponse&) {
+    // Kimi Code answers with no rate-limit headers; `/usages` is the only
+    // quota source (kimi-code reads it for /usage and its status line).
+    if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return;
+    try {
+        auto usage = usage_prefetch_.valid() ? usage_prefetch_.get()
+                                             : usage_->read(base_url, request_headers);
+        if (usage) merge_kimi_usage(last_rate_limit_, std::move(*usage));
+    } catch (...) { /* Usage is best-effort and must not fail generation. */ }
 }
 
 ParseResult KimiProtocol::parse_event(std::string_view raw_event) {
