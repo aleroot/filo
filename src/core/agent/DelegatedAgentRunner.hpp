@@ -98,6 +98,10 @@ public:
         bool isolated_context = false;
         /// resume_state holds the spawning agent's conversation, not this worker's.
         bool forked_context = false;
+        /// A task worker: its prompt carries worker_completion::rules(), and
+        /// when it answers with steps to spare it is asked once to check its
+        /// report against the task before the report goes back.
+        bool completion_check = false;
     };
 
     struct Result {

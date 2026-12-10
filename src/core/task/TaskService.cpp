@@ -555,6 +555,7 @@ std::string TaskService::execute(std::string_view json_args,
         .execution_journal = std::make_shared<core::session::ExecutionJournal>(),
         .execution_lease = gate,
         .isolated_context = plan->isolated,
+        .completion_check = true,
     });
     gate->pending_run = run_result.settled;
     const auto evidence = collect_run_evidence(run_result.history, *worker_context);

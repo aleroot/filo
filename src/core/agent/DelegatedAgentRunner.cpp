@@ -2,14 +2,18 @@
 
 #include "AgentMode.hpp"
 #include "ToolRecovery.hpp"
+#include "WorkerCompletion.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../utils/DetachedWorkTracker.hpp"
 
 #include <atomic>
 #include <condition_variable>
+#include <format>
 #include <thread>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 namespace core::agent {
 
@@ -41,6 +45,11 @@ struct RunState {
     std::string final_text;
     bool has_final_response = false;
     bool threw = false;
+    /// The completion check's turn failed; the report from before it stands.
+    bool completion_check_failed = false;
+    /// The report a worker gave before its completion check; final_text then
+    /// holds the check's reply, which worker_completion::resolve_report merges.
+    std::optional<std::string> checked_report;
 
     std::mutex event_mutex;
     bool events_closed = false;
@@ -58,7 +67,8 @@ struct RunState {
     if (request.max_steps <= 0 && request.worker_name.empty()
         && request.worker_description.empty()
         && request.worker_prompt.empty()
-        && !request.forked_context) {
+        && !request.forked_context
+        && !request.completion_check) {
         return request.prompt;
     }
 
@@ -86,6 +96,10 @@ struct RunState {
         prompt += request.worker_prompt;
         prompt += "\n\n";
     }
+    if (request.completion_check) {
+        prompt += worker_completion::rules();
+        prompt += "\n\n";
+    }
     if (request.max_steps > 0) {
         prompt += "Budget: " + std::to_string(request.max_steps)
             + " model steps, including a final step reserved for your summary. "
@@ -101,6 +115,39 @@ struct RunState {
     prompt += "[Task]\n";
     prompt += request.prompt;
     return prompt;
+}
+
+using TurnRunner = std::function<void(core::llm::Message)>;
+
+/// Asks a task worker that answered with steps to spare to check its report
+/// against the task once (worker_completion). The report is kept aside in the
+/// run state, so a timeout or a failure during the check still returns it.
+void run_completion_check(Agent& agent, RunState& state, int max_steps, const TurnRunner& run_turn) {
+    worker_completion::TurnOutcome outcome{
+        .failed = state.threw || agent.last_turn_failed(),
+        .stopped = agent.is_stop_requested() || state.stop_requested.load(std::memory_order_acquire),
+        .budget_reached = state.budget_exhausted.load(std::memory_order_acquire),
+        .steps_used = state.steps.load(std::memory_order_acquire),
+        .max_steps = max_steps,
+        .tool_calls = state.tool_calls_total.load(std::memory_order_acquire),
+    };
+    {
+        std::lock_guard lock(state.streamed_mutex);
+        outcome.answered = state.has_final_response;
+        if (!worker_completion::should_check(outcome)) return;
+        state.checked_report = std::exchange(state.final_text, {});
+    }
+
+    agent.set_loop_limits({.max_steps_per_turn = max_steps - outcome.steps_used});
+    core::llm::Message check{.role = "user", .content = std::string(worker_completion::check_prompt())};
+    check.synthetic = true;
+    run_turn(std::move(check));
+
+    const bool failed = agent.last_turn_failed() && !state.hard_step_limit.load(std::memory_order_acquire);
+    if (!failed) return;
+    std::lock_guard lock(state.streamed_mutex);
+    state.final_text.clear();
+    state.completion_check_failed = true;
 }
 
 } // namespace
@@ -230,6 +277,8 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
          allowed_tools = std::move(request.allowed_tools),
          cancellation_requested = std::move(worker_cancel_requested),
          ledger_actor = std::move(ledger_actor),
+         max_steps = request.max_steps,
+         completion_check = request.completion_check,
          emit_event]() mutable {
           // Counted because this thread is detached below whenever a cancellation
           // or a timeout cannot wait for it, so a caller that is about to destroy
@@ -237,103 +286,103 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
           const core::utils::DetachedWorkTracker::Guard detached_guard{
               core::utils::DetachedWorkTracker::instance()};
           try {
-            agent->send_message(
-                delegated_prompt,
-                [run_state, emit_event](const std::string& chunk) {
-                    {
-                        std::lock_guard lock(run_state->streamed_mutex);
-                        run_state->streamed_text += chunk;
-                    }
+            const auto on_text = [run_state, emit_event](const std::string& chunk) {
+                {
+                    std::lock_guard lock(run_state->streamed_mutex);
+                    run_state->streamed_text += chunk;
+                }
+                emit_event(SubagentEvent{
+                    .kind = SubagentEvent::Kind::TextDelta,
+                    .text_delta = chunk,
+                    .steps = run_state->steps.load(std::memory_order_relaxed),
+                    .tool_calls = run_state->tool_calls_total.load(std::memory_order_relaxed),
+                    .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
+                });
+            };
+            const core::agent::Agent::TurnCallbacks callbacks{
+                .on_step_begin = [run_state, emit_event]() {
+                    const int steps = run_state->steps.fetch_add(1, std::memory_order_relaxed) + 1;
                     emit_event(SubagentEvent{
-                        .kind = SubagentEvent::Kind::TextDelta,
-                        .text_delta = chunk,
+                        .kind = SubagentEvent::Kind::Progress,
+                        .steps = steps,
+                        .tool_calls = run_state->tool_calls_total.load(std::memory_order_relaxed),
+                        .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
+                    });
+                },
+                .on_tool_start = [run_state, emit_event](const core::llm::ToolCall& tool_call) {
+                    emit_event(SubagentEvent{
+                        .kind = SubagentEvent::Kind::ToolStarted,
+                        .tool_call_id = tool_call.id,
+                        .tool_name = tool_call.function.name,
+                        .tool_arguments = tool_call.function.arguments,
                         .steps = run_state->steps.load(std::memory_order_relaxed),
                         .tool_calls = run_state->tool_calls_total.load(std::memory_order_relaxed),
                         .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
                     });
                 },
-                [](const std::string&, const std::string&) {},
-                [run_state]() {
-                    run_state->finish(false);
+                .on_tool_finish = [run_state, emit_event](const core::llm::ToolCall& tool_call,
+                                              const core::llm::Message& tool_result) {
+                    const int total = run_state->tool_calls_total.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!recovery::result_indicates_error(tool_result.content)) {
+                        run_state->tool_calls_success.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        run_state->failed_tool_calls.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    emit_event(SubagentEvent{
+                        .kind = SubagentEvent::Kind::ToolFinished,
+                        .tool_call_id = tool_call.id,
+                        .tool_name = tool_call.function.name,
+                        .tool_arguments = tool_call.function.arguments,
+                        .tool_result = tool_result.content,
+                        .steps = run_state->steps.load(std::memory_order_relaxed),
+                        .tool_calls = total,
+                        .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
+                    });
                 },
-                core::agent::Agent::TurnCallbacks{
-                    .on_step_begin = [run_state, emit_event]() {
-                        const int steps = run_state->steps.fetch_add(1, std::memory_order_relaxed) + 1;
-                        emit_event(SubagentEvent{
-                            .kind = SubagentEvent::Kind::Progress,
-                            .steps = steps,
-                            .tool_calls = run_state->tool_calls_total.load(std::memory_order_relaxed),
-                            .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
-                        });
-                    },
-                    .on_tool_start = [run_state, emit_event](const core::llm::ToolCall& tool_call) {
-                        emit_event(SubagentEvent{
-                            .kind = SubagentEvent::Kind::ToolStarted,
-                            .tool_call_id = tool_call.id,
-                            .tool_name = tool_call.function.name,
-                            .tool_arguments = tool_call.function.arguments,
-                            .steps = run_state->steps.load(std::memory_order_relaxed),
-                            .tool_calls = run_state->tool_calls_total.load(std::memory_order_relaxed),
-                            .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
-                        });
-                    },
-                    .on_tool_finish = [run_state, emit_event](const core::llm::ToolCall& tool_call,
-                                                  const core::llm::Message& tool_result) {
-                        const int total = run_state->tool_calls_total.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (!recovery::result_indicates_error(tool_result.content)) {
-                            run_state->tool_calls_success.fetch_add(1, std::memory_order_relaxed);
-                        } else {
-                            run_state->failed_tool_calls.fetch_add(1, std::memory_order_relaxed);
-                        }
-                        emit_event(SubagentEvent{
-                            .kind = SubagentEvent::Kind::ToolFinished,
-                            .tool_call_id = tool_call.id,
-                            .tool_name = tool_call.function.name,
-                            .tool_arguments = tool_call.function.arguments,
-                            .tool_result = tool_result.content,
-                            .steps = run_state->steps.load(std::memory_order_relaxed),
-                            .tool_calls = total,
-                            .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
-                        });
-                    },
-                    .provider_override = std::move(provider),
-                    .provider_name_override = std::move(provider_name),
-                    .model_override = std::move(model),
-                    .effort_override = std::move(effort),
-                    .response_format_override = std::move(response_format),
-                    .allowed_tools = std::move(allowed_tools),
-                    .ledger_actor = std::move(ledger_actor),
-                    .allow_efficiency_rotation = false,
-                    .reserve_final_step = true,
-                    .on_step_budget_event = [run_state](Agent::StepBudgetEvent event) {
-                        run_state->budget_exhausted.store(true, std::memory_order_relaxed);
-                        if (event == Agent::StepBudgetEvent::Exhausted) {
-                            run_state->hard_step_limit.store(true, std::memory_order_relaxed);
-                        }
-                    },
-                    .on_final_response = [run_state](const std::string& text) {
-                        std::lock_guard lock(run_state->streamed_mutex);
-                        run_state->has_final_response = true;
-                        run_state->final_text = text;
-                    },
-                    .advisor_override = std::move(advisor),
-                    .cancellation_requested = std::move(cancellation_requested),
-                });
+                .provider_override = std::move(provider),
+                .provider_name_override = std::move(provider_name),
+                .model_override = std::move(model),
+                .effort_override = std::move(effort),
+                .response_format_override = std::move(response_format),
+                .allowed_tools = std::move(allowed_tools),
+                .ledger_actor = std::move(ledger_actor),
+                .allow_efficiency_rotation = false,
+                .reserve_final_step = true,
+                .on_step_budget_event = [run_state](Agent::StepBudgetEvent event) {
+                    run_state->budget_exhausted.store(true, std::memory_order_relaxed);
+                    if (event == Agent::StepBudgetEvent::Exhausted) {
+                        run_state->hard_step_limit.store(true, std::memory_order_relaxed);
+                    }
+                },
+                .on_final_response = [run_state](const std::string& text) {
+                    std::lock_guard lock(run_state->streamed_mutex);
+                    run_state->has_final_response = true;
+                    run_state->final_text = text;
+                },
+                .advisor_override = std::move(advisor),
+                .cancellation_requested = std::move(cancellation_requested),
+            };
+            // One turn, returning once the agent reports it ended.
+            const TurnRunner run_turn = [&agent, &on_text, &callbacks](core::llm::Message message) {
+                auto turn_ended = std::make_shared<std::promise<void>>();
+                auto ended = turn_ended->get_future();
+                agent->send_message(
+                    std::move(message), on_text, [](const std::string&, const std::string&) {},
+                    [turn_ended]() { turn_ended->set_value(); }, callbacks);
+                ended.wait();
+            };
+            run_turn(core::llm::Message{.role = "user", .content = delegated_prompt});
+            if (completion_check) run_completion_check(*agent, *run_state, max_steps, run_turn);
           } catch (const std::exception& error) {
-            {
-                std::lock_guard lock(run_state->streamed_mutex);
-                run_state->threw = true;
-                run_state->streamed_text += std::string("Worker execution failed: ") + error.what();
-            }
-            run_state->finish(false);
+            std::lock_guard lock(run_state->streamed_mutex);
+            run_state->threw = true;
+            run_state->streamed_text += std::string("Worker execution failed: ") + error.what();
           } catch (...) {
-            {
-                std::lock_guard lock(run_state->streamed_mutex);
-                run_state->threw = true;
-                run_state->streamed_text += "Worker execution failed with an unknown exception.";
-            }
-            run_state->finish(false);
+            std::lock_guard lock(run_state->streamed_mutex);
+            run_state->threw = true;
+            run_state->streamed_text += "Worker execution failed with an unknown exception.";
           }
+          run_state->finish(false);
           run_state->finish(true);
         });
 
@@ -372,12 +421,15 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
     {
         std::lock_guard lock(run_state->streamed_mutex);
         result.streamed_text = run_state->streamed_text;
-        result.final_text = run_state->final_text;
+        result.final_text = run_state->checked_report
+            ? worker_completion::resolve_report(*run_state->checked_report, run_state->final_text)
+            : run_state->final_text;
         if (result.stop_reason == Result::StopReason::Interrupted) {
             const bool hard_limit = run_state->hard_step_limit.load(std::memory_order_acquire);
             if (agent->is_stop_requested()) {
                 result.stop_reason = Result::StopReason::Cancelled;
-            } else if (run_state->threw || (agent->last_turn_failed() && !hard_limit)) {
+            } else if (run_state->threw
+                       || (agent->last_turn_failed() && !hard_limit && !run_state->completion_check_failed)) {
                 result.stop_reason = Result::StopReason::Failed;
             } else if (run_state->budget_exhausted.load(std::memory_order_acquire)) {
                 result.stop_reason = Result::StopReason::StepLimit;
@@ -391,12 +443,17 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
     result.steps = run_state->steps.load(std::memory_order_acquire);
     result.tool_calls_total = run_state->tool_calls_total.load(std::memory_order_acquire);
     result.tool_calls_success = run_state->tool_calls_success.load(std::memory_order_acquire);
-    if (result.final_text.empty()) {
-        result.final_text = result.streamed_text.empty()
-            ? "The worker stopped before producing a final answer; resume from the saved state."
-            : result.streamed_text;
+    if (result.final_text.empty()) result.final_text = result.streamed_text;
+    if (result.timed_out()) {
+        // What the worker found before the deadline still reaches its parent.
+        constexpr std::string_view kTimedOut =
+            "Worker timed out. Progress was saved; resume when the worker has stopped.";
+        result.final_text = result.final_text.empty()
+            ? std::string(kTimedOut)
+            : std::format("{}\n\nWhat it reported before the timeout:\n{}", kTimedOut, result.final_text);
+    } else if (result.final_text.empty()) {
+        result.final_text = "The worker stopped before producing a final answer; resume from the saved state.";
     }
-    if (result.timed_out()) result.final_text = "Worker timed out. Progress was saved; resume when the worker has stopped.";
 
     emit_event(SubagentEvent{
         .kind = result.cancelled() ? SubagentEvent::Kind::Cancelled

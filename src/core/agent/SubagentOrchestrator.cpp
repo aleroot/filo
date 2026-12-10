@@ -481,6 +481,7 @@ std::string SubagentOrchestrator::execute_task(
             .execution_lease = subagent_slot,
             .isolated_context = run.isolated,
             .forked_context = forked_context,
+            .completion_check = true,
         });
         if (serial_provider_lock.owns_lock()) pending_serial_run_ = result.settled;
         return result;
@@ -1059,12 +1060,7 @@ std::string SubagentOrchestrator::render_success_json(
     int tool_calls,
     int failed_tool_calls) const {
 
-    const std::string output = std::format(
-        "task_id: {}\n\n<task_result>\n{}\n</task_result>",
-        session.id,
-        result_text);
-
-    core::utils::JsonWriter writer(1024 + result_text.size() + output.size());
+    core::utils::JsonWriter writer(1024 + result_text.size());
     {
         auto _obj = writer.object();
         writer.kv_str("task_id", session.id);
@@ -1087,8 +1083,6 @@ std::string SubagentOrchestrator::render_success_json(
         writer.kv_str("description", session.description);
         writer.comma();
         writer.kv_str("result", result_text);
-        writer.comma();
-        writer.kv_str("output", output);
         writer.comma();
         writer.kv_num("steps", steps);
         writer.comma();

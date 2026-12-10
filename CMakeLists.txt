@@ -457,6 +457,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/AutoQualityLedger.cpp
     src/core/agent/AutoTurnCoordinator.cpp
     src/core/agent/DelegatedAgentRunner.cpp
+    src/core/agent/WorkerCompletion.cpp
     src/core/agent/MemoryMaintenance.cpp
     src/core/agent/CompactionFiles.cpp
     src/core/agent/HistoryCompactor.cpp
@@ -911,6 +912,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_reasoning_capabilities.cpp
     tests/test_reply_loop_guard.cpp
     tests/test_unfinished_reply.cpp
+    tests/test_worker_completion.cpp
     tests/test_sleep_tool.cpp
     tests/test_response_item_ids.cpp
     tests/test_goal_graph.cpp
