@@ -215,9 +215,11 @@ TEST_CASE("MiniMax M4 always thinks and sends max effort unless another is chose
             CHECK_THAT(payload, ContainsSubstring(R"("effort":"low")"));
         }
     }
-    // A provider-level default still wins over the catalog default.
-    MiniMaxProtocol configured(true, "high");
+    // A provider-level default still wins over the catalog default (the
+    // provider seam stands it into req.effort).
+    MiniMaxProtocol configured(true);
     auto req = request("MiniMax-M4");
+    req.effort = "high";
     configured.prepare_request(req);
     CHECK_THAT(configured.serialize(req), ContainsSubstring(R"("effort":"high")"));
     // Thinking counts toward max_tokens, so a short budget lowers the default.
@@ -249,8 +251,8 @@ TEST_CASE("MiniMax M4 works at 400k and opts into 1M like MiniMax Code", "[minim
     CHECK(minimax_working_context_window("MiniMax-M4", 512000) == 512000);
     CHECK(minimax_working_context_window("MiniMax-M3", 400000) == 400000);
     CHECK(minimax_working_context_window("MiniMax-M4", 300000) == 400000);
-    CHECK_NOTHROW(MiniMaxProtocol(true, {}, {}, 400000));
-    CHECK_THROWS(MiniMaxProtocol(true, {}, {}, 300000));
+    CHECK_NOTHROW(MiniMaxProtocol(true, {}, 400000));
+    CHECK_THROWS(MiniMaxProtocol(true, {}, 300000));
     MiniMaxProtocol plan(true);
     const auto result = plan.model_catalog("minimax-m-plan")->parse_models_response(
         R"({"data":[{"id":"MiniMax-M4"},{"id":"MiniMax-M3.1-Flash"}]})");
@@ -261,7 +263,7 @@ TEST_CASE("MiniMax M4 works at 400k and opts into 1M like MiniMax Code", "[minim
     REQUIRE(m4 != result.models.end());
     CHECK(m4->context_window == kMiniMaxM4ContextWindow);
     CHECK(m4->provider == "minimax-m-plan");
-    const auto wide = MiniMaxProtocol(true, {}, {}, kMiniMaxContextWindow).model_catalog("minimax-m-plan")
+    const auto wide = MiniMaxProtocol(true, {}, kMiniMaxContextWindow).model_catalog("minimax-m-plan")
         ->parse_models_response(R"({"data":[{"id":"MiniMax-M4"}]})");
     REQUIRE(wide.models.size() == 1);
     CHECK(wide.models.front().context_window == kMiniMaxContextWindow);
@@ -309,7 +311,7 @@ TEST_CASE("MiniMax M4 quota ignores the 5-hour window it does not consume", "[mi
     REQUIRE(source->read(kMiniMaxBaseUrl, key, {}));
     CHECK(fetched == std::vector<std::string>{"MiniMax-M4", std::string(kMiniMaxDefaultModel)});
     auto usage = std::make_shared<UsageFixture>();
-    MiniMaxProtocol plan(true, {}, usage);
+    MiniMaxProtocol plan(true, usage);
     auto req = request("MiniMax-M4");
     plan.prepare_request(req);
     plan.enrich_rate_limit(kMiniMaxBaseUrl, key, {200, {}, key});
@@ -335,7 +337,7 @@ TEST_CASE("MiniMax quota readings follow each attempt and never hold up a failed
 
     SECTION("a retry reports the reading taken for it, not the first attempt's") {
         auto usage = std::make_shared<SlowUsage>(std::chrono::milliseconds(0));
-        MiniMaxProtocol plan(true, {}, usage);
+        MiniMaxProtocol plan(true, usage);
         cpr::Header headers = key;
         plan.prepare_headers(headers, req, kMiniMaxBaseUrl);
         for (int i = 0; i < 400 && usage->reads == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -348,7 +350,7 @@ TEST_CASE("MiniMax quota readings follow each attempt and never hold up a failed
         auto usage = std::make_shared<SlowUsage>(std::chrono::milliseconds(1500));
         const auto started = std::chrono::steady_clock::now();
         {
-            MiniMaxProtocol plan(true, {}, usage);
+            MiniMaxProtocol plan(true, usage);
             cpr::Header headers = key;
             plan.prepare_headers(headers, req, kMiniMaxBaseUrl);
         }
@@ -517,11 +519,11 @@ TEST_CASE("MiniMax sparse discovery preserves curated limits and separate plan i
     // user opts into the 1M window. The model can still serve 1M.
     CHECK(m3->context_window == kMiniMaxConservativeContextWindow);
     CHECK(m3->max_context_window == kMiniMaxContextWindow);
-    const auto wide = MiniMaxProtocol(true, {}, {}, kMiniMaxContextWindow).model_catalog("minimax-m-plan");
+    const auto wide = MiniMaxProtocol(true, {}, kMiniMaxContextWindow).model_catalog("minimax-m-plan");
     const auto widened = wide->parse_models_response(R"({"data":[{"id":"MiniMax-M3"}]})");
     REQUIRE(widened.models.size() == 1);
     CHECK(widened.models[0].context_window == kMiniMaxContextWindow);
-    const auto narrow = MiniMaxProtocol(true, {}, {}, kMiniMaxConservativeContextWindow)
+    const auto narrow = MiniMaxProtocol(true, {}, kMiniMaxConservativeContextWindow)
                             .model_catalog("minimax-m-plan");
     const auto narrowed = narrow->parse_models_response(R"({"data":[{"id":"MiniMax-M3.1-Flash"}]})");
     REQUIRE(narrowed.models.size() == 1);
@@ -579,9 +581,11 @@ TEST_CASE("MiniMax lowers thinking effort when the output budget is short", "[mi
     CHECK(minimax_effort_ceiling(8192) == "medium");
     CHECK(minimax_effort_ceiling(32768) == "high");
     CHECK(minimax_effort_ceiling(32769).empty());
-    MiniMaxProtocol protocol(true, "max");
+    MiniMaxProtocol protocol(true);
     const auto effort_for = [&](std::optional<int> max_tokens, std::string effort) {
-        auto req = request(); req.max_tokens = max_tokens; req.effort = std::move(effort);
+        auto req = request(); req.max_tokens = max_tokens;
+        // The provider seam stands the configured "max" in when the turn names none.
+        req.effort = effort.empty() ? std::string("max") : std::move(effort);
         protocol.prepare_request(req);
         return protocol.serialize(req);
     };
@@ -921,7 +925,7 @@ TEST_CASE("MiniMax plan endpoints accept the official base URL with trailing sla
 
 TEST_CASE("MiniMax usage enrichment is subscription-only and shared across clones", "[minimax][quota]") {
     auto usage = std::make_shared<UsageFixture>();
-    MiniMaxProtocol plan(true, "max", usage), api(false, {}, usage);
+    MiniMaxProtocol plan(true, usage), api(false, usage);
     const cpr::Header headers;
     api.enrich_rate_limit({}, headers, {200, {}, headers});
     CHECK(usage->reads == 0);

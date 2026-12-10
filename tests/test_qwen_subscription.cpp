@@ -217,13 +217,14 @@ TEST_CASE("Qwen Subscription sends the thinking switch with a budget and no effo
         CHECK(body["reasoning_effort"].error() == simdjson::NO_SUCH_FIELD);
         CHECK(body["reasoning"].error() == simdjson::NO_SUCH_FIELD);
     }
-    SECTION("The configured default applies when the turn leaves effort unset") {
-        const auto body = parse(parser, protocols::QwenSubscriptionProtocol{"low"}.serialize(
-            request_for("qwen4-plus")));
+    SECTION("The configured effort applies when the turn leaves effort unset") {
+        auto req = request_for("qwen4-plus");
+        req.effort = "low";  // the provider seam stands in the configured effort
+        const auto body = parse(parser, protocols::QwenSubscriptionProtocol{}.serialize(req));
         CHECK(body["thinking_budget"].get_int64().value() == 4096);
     }
     SECTION("Off disables thinking without a budget") {
-        const auto body = parse(parser, protocols::QwenSubscriptionProtocol{"high"}.serialize(
+        const auto body = parse(parser, protocols::QwenSubscriptionProtocol{}.serialize(
             request_for("qwen4-plus", "none")));
         CHECK_FALSE(body["enable_thinking"].get_bool().value());
         CHECK(body["thinking_budget"].error() == simdjson::NO_SUCH_FIELD);

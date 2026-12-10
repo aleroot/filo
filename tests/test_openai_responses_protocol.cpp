@@ -8,6 +8,7 @@
 #include "core/tools/SleepTool.hpp"
 #include "core/llm/CodexUsageClient.hpp"
 #include "core/llm/LLMProvider.hpp"
+#include "core/llm/HttpLLMProvider.hpp"
 #include "core/llm/ModelRegistry.hpp"
 #include "core/llm/OpenAIEndpointUtils.hpp"
 #include "core/llm/PlanCreditPricing.hpp"
@@ -487,6 +488,82 @@ TEST_CASE("OpenAIResponsesProtocol - clamps private Codex effort tiers",
     req.effort = "off";
     CHECK_THAT(codex.serialize(req),
                Catch::Matchers::ContainsSubstring(R"("reasoning":{"summary":"auto"})"));
+}
+
+TEST_CASE("HttpLLMProvider - configured effort stands in for an unset session effort",
+          "[openai][responses][provider][effort]") {
+    // The single seam: providers.<name>.reasoning_effort is applied to the
+    // outbound request by the provider, whatever the protocol. Observed here
+    // through the durable effort-update item (no network: empty provider name
+    // skips catalog discovery, and the GPT-6.2 bundled seed accepts the item).
+    auto make_provider = [](std::string configured) {
+        return HttpLLMProvider(
+            "https://chatgpt.com/backend-api/codex",
+            nullptr, "gpt-6.2-sol",
+            std::make_unique<CodexResponsesProtocol>(),
+            core::config::ApiType::OpenAI, "", {}, {}, {}, {}, {},
+            std::move(configured));
+    };
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+
+    // The configured effort overrides the model's catalog default (low).
+    auto configured = make_provider("high");
+    auto items = configured.conversation_control_items(req);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].payload
+          == R"({"type":"configuration_update","reasoning":{"effort":"high"}})");
+
+    // An explicit session effort still wins over the configured effort.
+    req.effort = "medium";
+    items = configured.conversation_control_items(req);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].payload
+          == R"({"type":"configuration_update","reasoning":{"effort":"medium"}})");
+
+    // With no configured effort the catalog default applies.
+    req.effort.clear();
+    auto unconfigured = make_provider("");
+    items = unconfigured.conversation_control_items(req);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].payload
+          == R"({"type":"configuration_update","reasoning":{"effort":"low"}})");
+
+    // Structured-output helper calls are exempt: the configured effort must not
+    // force thinking onto their tight budgets, so the catalog default stands.
+    req.response_format = {.type = ResponseFormat::Type::JsonObject};
+    items = configured.conversation_control_items(req);
+    REQUIRE(items.size() == 1);
+    CHECK(items[0].payload
+          == R"({"type":"configuration_update","reasoning":{"effort":"low"}})");
+}
+
+TEST_CASE("HttpLLMProvider - configured effort is parsed like a session selection",
+          "[openai][responses][provider][effort]") {
+    auto make_provider = [](std::string configured) {
+        return HttpLLMProvider(
+            "https://chatgpt.com/backend-api/codex",
+            nullptr, "gpt-6.2-sol",
+            std::make_unique<CodexResponsesProtocol>(),
+            core::config::ApiType::OpenAI, "", {}, {}, {}, {}, {},
+            std::move(configured));
+    };
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+    auto payload_of = [&](const std::string& configured) {
+        auto items = make_provider(configured).conversation_control_items(req);
+        REQUIRE(items.size() == 1);
+        return items[0].payload;
+    };
+    // "auto" means unset, so the catalog default (low) stands, as for session auto.
+    CHECK(payload_of("auto")
+          == R"({"type":"configuration_update","reasoning":{"effort":"low"}})");
+    // Case and whitespace are canonicalized.
+    CHECK(payload_of(" High ")
+          == R"({"type":"configuration_update","reasoning":{"effort":"high"}})");
+    // An unrecognized value is ignored, leaving the catalog default.
+    CHECK(payload_of("bogus")
+          == R"({"type":"configuration_update","reasoning":{"effort":"low"}})");
 }
 
 TEST_CASE("OpenAIResponsesProtocol - GPT-6.2 drops rejected reasoning efforts",

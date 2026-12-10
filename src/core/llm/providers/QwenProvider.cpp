@@ -64,15 +64,19 @@ QwenProvider::QwenProvider(Options options, std::shared_ptr<State> state)
     : HttpLLMProvider(options.base_url, options.credentials, options.model,
                       make_protocol(options, state), config::ApiType::DashScope,
                       options.provider_name, {}, options.model_selector,
-                      options.service_id, options.transport)
+                      options.service_id, options.transport,
+                      /*context_window_limit=*/{}, options.default_effort)
     , options_(std::move(options)), state_(std::move(state)) {}
 
 std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
     const Options& options, const std::shared_ptr<State>& state) {
     using namespace protocols;
     const std::string catalog = options.service_id.empty() ? options.provider_name : options.service_id;
+    // Vendor plan default only. The provider-configured effort is applied to
+    // request.effort by the transport (HttpLLMProvider) before the protocol runs.
+    const std::string effort = (options.token_plan || options.responses) ? "high" : "";
     const DashScopeRequestLifecycle lifecycle{
-        .prepare = [state, catalog, default_effort = options.default_effort](ChatRequest& request) {
+        .prepare = [state, catalog, default_effort = effort](ChatRequest& request) {
             // The transport has already resolved the model, refreshed its
             // catalog, and normalized media. Reuse that snapshot; no second
             // discovery, transport hook, or generic request metadata is needed.
@@ -107,8 +111,6 @@ std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
             state->prompt_tokens = tokens;
         },
     };
-    const std::string effort = options.default_effort.empty() && (options.token_plan || options.responses)
-        ? "high" : options.default_effort;
     // Alibaba Model Studio (aliyuncs.com) serves qwen3.8 with all five effort
     // tiers; QwenCloud hosts only offer low/medium/xhigh (Qwen Code presets).
     const bool full_effort_ladder = !is_qwencloud_endpoint(options.base_url)

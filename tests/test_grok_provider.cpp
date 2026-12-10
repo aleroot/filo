@@ -34,7 +34,7 @@ static ChatRequest make_simple_request(std::string model = "grok-code-fast-1",
 // ─────────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("GrokSerializer - model is serialized correctly", "[grok][serializer]") {
-    auto payload = GrokProtocol{GrokReasoningEffort::None}.serialize(make_simple_request("grok-code-fast-1"));
+    auto payload = GrokProtocol{}.serialize(make_simple_request("grok-code-fast-1"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("model":"grok-code-fast-1")"));
 }
 
@@ -74,50 +74,63 @@ TEST_CASE("GrokSerializer - reasoning_effort None omits the field", "[grok][seri
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort Low serialized correctly", "[grok][serializer][reasoning]") {
-    auto payload = GrokProtocol{GrokReasoningEffort::Low}.serialize(make_simple_request("grok-3-mini"));
+    auto req = make_simple_request("grok-3-mini");
+    req.effort = "low";
+    auto payload = GrokProtocol{}.serialize(req);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"low")"));
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort Medium is coerced to a supported value", "[grok][serializer][reasoning]") {
-    auto payload = GrokProtocol{GrokReasoningEffort::Medium}.serialize(make_simple_request("grok-3-mini"));
+    auto req = make_simple_request("grok-3-mini");
+    req.effort = "medium";
+    auto payload = GrokProtocol{}.serialize(req);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
+
+    // Case/whitespace variants normalize the same way the encoder does.
+    req.effort = " Medium ";
+    REQUIRE_THAT(GrokProtocol{}.serialize(req),
+                 Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort High serialized correctly", "[grok][serializer][reasoning]") {
-    auto payload = GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-3-mini"));
+    auto req = make_simple_request("grok-3-mini");
+    req.effort = "high";
+    auto payload = GrokProtocol{}.serialize(req);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort precedes temperature in payload", "[grok][serializer][reasoning]") {
     auto req = make_simple_request("grok-3-mini");
     req.temperature = 0.5f;
-    auto payload = GrokProtocol{GrokReasoningEffort::High}.serialize(req);
+    req.effort = "high";
+    auto payload = GrokProtocol{}.serialize(req);
     // Both fields must be present
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("temperature")"));
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort is omitted for grok-code-fast-1", "[grok][serializer][reasoning]") {
-    auto payload = GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-code-fast-1"));
+    auto req = make_simple_request("grok-code-fast-1");
+    req.effort = "high";
+    auto payload = GrokProtocol{}.serialize(req);
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("reasoning_effort"));
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort is omitted for grok-4 (would cause API error)", "[grok][serializer][reasoning]") {
     // xAI docs: grok-4 does NOT accept reasoning_effort; API returns 400 if sent
-    REQUIRE_THAT(GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-4")),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
-    REQUIRE_THAT(GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-4.5")),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
-    REQUIRE_THAT(GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-4-fast-non-reasoning")),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
-    REQUIRE_THAT(GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-4.20-reasoning")),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
-    REQUIRE_THAT(GrokProtocol{GrokReasoningEffort::High}.serialize(make_simple_request("grok-4.20-non-reasoning")),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
+    for (const auto* model : {"grok-4", "grok-4.5", "grok-4-fast-non-reasoning",
+                              "grok-4.20-reasoning", "grok-4.20-non-reasoning"}) {
+        auto req = make_simple_request(model);
+        req.effort = "high";
+        REQUIRE_THAT(GrokProtocol{}.serialize(req),
+                     !Catch::Matchers::ContainsSubstring("reasoning_effort"));
+    }
 }
 
 TEST_CASE("GrokSerializer - reasoning_effort Low works on grok-3-mini-fast", "[grok][serializer][reasoning]") {
-    auto payload = GrokProtocol{GrokReasoningEffort::Low}.serialize(make_simple_request("grok-3-mini-fast"));
+    auto req = make_simple_request("grok-3-mini-fast");
+    req.effort = "low";
+    auto payload = GrokProtocol{}.serialize(req);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"low")"));
 }
 
@@ -148,7 +161,8 @@ TEST_CASE("grok_supports_reasoning_effort matches xAI model support", "[grok][re
 TEST_CASE("GrokSerializer - temperature omitted when not set", "[grok][serializer]") {
     auto req = make_simple_request();
     // req.temperature not set
-    REQUIRE_THAT(GrokProtocol{GrokReasoningEffort::High}.serialize(req), !Catch::Matchers::ContainsSubstring("temperature"));
+    req.effort = "high";
+    REQUIRE_THAT(GrokProtocol{}.serialize(req), !Catch::Matchers::ContainsSubstring("temperature"));
 }
 
 TEST_CASE("GrokSerializer - temperature included when set", "[grok][serializer]") {
@@ -600,7 +614,7 @@ TEST_CASE("GrokProvider - constructs with default model", "[grok][provider]") {
         "https://api.x.ai/v1",
         make_grok_creds("xai-test-key-abc"),
         "grok-code-fast-1",
-        std::make_unique<GrokProtocol>(GrokReasoningEffort::None)));
+        std::make_unique<GrokProtocol>()));
 }
 
 TEST_CASE("GrokProvider - constructs with explicit model", "[grok][provider]") {
@@ -608,15 +622,16 @@ TEST_CASE("GrokProvider - constructs with explicit model", "[grok][provider]") {
         "https://api.x.ai/v1",
         make_grok_creds("xai-test-key-abc"),
         "grok-3-mini",
-        std::make_unique<GrokProtocol>(GrokReasoningEffort::None)));
+        std::make_unique<GrokProtocol>()));
 }
 
-TEST_CASE("GrokProvider - constructs with reasoning effort", "[grok][provider]") {
+TEST_CASE("GrokProvider - constructs with configured reasoning effort", "[grok][provider]") {
     REQUIRE_NOTHROW(HttpLLMProvider(
         "https://api.x.ai/v1",
         make_grok_creds("xai-test-key-abc"),
         "grok-3-mini",
-        std::make_unique<GrokProtocol>(GrokReasoningEffort::Medium)));
+        std::make_unique<GrokProtocol>(),
+        core::config::ApiType::OpenAI, "grok", {}, {}, {}, {}, {}, "medium"));
 }
 
 TEST_CASE("GrokProvider - constructs with empty API key", "[grok][provider]") {
@@ -625,7 +640,7 @@ TEST_CASE("GrokProvider - constructs with empty API key", "[grok][provider]") {
         "https://api.x.ai/v1",
         make_grok_creds(""),
         "grok-code-fast-1",
-        std::make_unique<GrokProtocol>(GrokReasoningEffort::None)));
+        std::make_unique<GrokProtocol>()));
 }
 
 TEST_CASE("GrokProvider - satisfies LLMProvider interface", "[grok][provider]") {
@@ -633,7 +648,7 @@ TEST_CASE("GrokProvider - satisfies LLMProvider interface", "[grok][provider]") 
         "https://api.x.ai/v1",
         make_grok_creds("xai-test-key-abc"),
         "grok-code-fast-1",
-        std::make_unique<GrokProtocol>(GrokReasoningEffort::None));
+        std::make_unique<GrokProtocol>());
     // Verify static polymorphism: HttpLLMProvider IS-A LLMProvider
     LLMProvider& base = provider;
     (void)base;
@@ -646,7 +661,7 @@ TEST_CASE("GrokProvider - can be stored as shared_ptr<LLMProvider>", "[grok][pro
             "https://api.x.ai/v1",
             make_grok_creds("xai-test-key-abc"),
             "grok-3-mini",
-            std::make_unique<GrokProtocol>(GrokReasoningEffort::Medium));
+            std::make_unique<GrokProtocol>());
     REQUIRE(prov != nullptr);
 }
 
@@ -702,7 +717,7 @@ TEST_CASE("GrokProtocol - name returns grok", "[grok][protocol]") {
 }
 
 TEST_CASE("GrokProtocol - clone creates independent copy", "[grok][protocol]") {
-    GrokProtocol original(GrokReasoningEffort::High);
+    GrokProtocol original;
     auto cloned = original.clone();
     
     REQUIRE(cloned != nullptr);
@@ -1111,27 +1126,32 @@ TEST_CASE("GrokResponsesProtocol sends the full effort ladder for Grok 4.7",
 
 TEST_CASE("GrokResponsesProtocol normalizes configured xhigh by model",
           "[grok][serializer][responses][reasoning]") {
-    GrokResponsesProtocol proto{/*service_tier=*/{}, /*enable_hosted_tools=*/true, "xhigh"};
-    const auto grok46 = proto.serialize(make_simple_request("grok-4.6"));
+    GrokResponsesProtocol proto;
+    auto req46 = make_simple_request("grok-4.6");
+    req46.effort = "xhigh";
+    const auto grok46 = proto.serialize(req46);
     REQUIRE_THAT(grok46, Catch::Matchers::ContainsSubstring(
         R"("reasoning":{"effort":"xhigh"})"));
 
-    const auto grok45 = proto.serialize(make_simple_request("grok-4.5"));
+    auto req45 = make_simple_request("grok-4.5");
+    req45.effort = "xhigh";
+    const auto grok45 = proto.serialize(req45);
     REQUIRE_THAT(grok45, Catch::Matchers::ContainsSubstring(
         R"("reasoning":{"effort":"high"})"));
 }
 
-TEST_CASE("GrokResponsesProtocol applies default effort when session leaves it unset",
+TEST_CASE("GrokResponsesProtocol sends the effort carried by the request",
           "[grok][serializer][responses]") {
-    GrokResponsesProtocol proto{/*service_tier=*/{}, /*enable_hosted_tools=*/true, "medium"};
-    const auto payload = proto.serialize(make_simple_request("grok-4.5"));
+    GrokResponsesProtocol proto;
+    auto req = make_simple_request("grok-4.5");
+    req.effort = "medium";
+    const auto payload = proto.serialize(req);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning":{"effort":"medium"})"));
 }
 
-TEST_CASE("GrokResponsesProtocol prefers the catalog default over the provider fallback",
+TEST_CASE("GrokResponsesProtocol prefers the catalog default when no effort is set",
           "[grok][serializer][responses][reasoning]") {
-    GrokResponsesProtocol proto{
-        /*service_tier=*/{}, /*enable_hosted_tools=*/true, "high"};
+    GrokResponsesProtocol proto;
     auto req = make_simple_request("grok-4.7");
     core::llm::ModelReasoningProfile catalog;
     catalog.catalog_default_effort = "low";
@@ -1148,8 +1168,7 @@ TEST_CASE("GrokResponsesProtocol prefers the catalog default over the provider f
 
 TEST_CASE("GrokResponsesProtocol omits effort when the catalog leaves the server default",
           "[grok][serializer][responses][reasoning]") {
-    GrokResponsesProtocol proto{
-        /*service_tier=*/{}, /*enable_hosted_tools=*/true, "high"};
+    GrokResponsesProtocol proto;
     auto req = make_simple_request("grok-4.7");
     core::llm::ModelReasoningProfile catalog;
     catalog.catalog_default_effort = "";
@@ -1159,10 +1178,11 @@ TEST_CASE("GrokResponsesProtocol omits effort when the catalog leaves the server
         R"("reasoning":{"effort")"));
 }
 
-TEST_CASE("GrokResponsesProtocol default effort is ignored for unsupported models",
+TEST_CASE("GrokResponsesProtocol effort is ignored for unsupported models",
           "[grok][serializer][responses]") {
-    GrokResponsesProtocol proto{/*service_tier=*/{}, /*enable_hosted_tools=*/true, "high"};
+    GrokResponsesProtocol proto;
     auto request = make_simple_request("grok-4");
+    request.effort = "high";
     SECTION("without catalog metadata") {}
     SECTION("catalog effort cannot override the vendor model policy") {
         request.catalog_reasoning = core::llm::ModelReasoningProfile{
@@ -1368,7 +1388,6 @@ TEST_CASE("Grok Responses enriches only its own rate-limit state",
     GrokResponsesProtocol protocol{
         /*service_tier=*/{},
         /*enable_hosted_tools=*/true,
-        /*default_effort=*/{},
         source,
     };
 

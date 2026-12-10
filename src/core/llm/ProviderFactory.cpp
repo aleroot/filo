@@ -396,12 +396,11 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
 
         if (wire == OpenAIWireApi::Responses) {
             if (canonical_type.starts_with("grok")) {
-                // reasoning_effort is the fallback when the session leaves it
-                // unset. Hosted web_search and x_search are on by default.
+                // Hosted web_search and x_search are on by default. The
+                // configured effort is applied by the provider seam.
                 protocol = std::make_unique<protocols::GrokResponsesProtocol>(
                     config.service_tier,
-                    /*enable_hosted_tools=*/true,
-                    config.reasoning_effort);
+                    /*enable_hosted_tools=*/true);
             } else if (base_url == openai_endpoint::kChatGptCodexBaseUrl) {
                 client_identity_source = make_codex_client_identity_source(config_dir);
                 protocol = std::make_unique<protocols::CodexResponsesProtocol>(
@@ -432,25 +431,19 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
                 protocol = std::make_unique<protocols::ZaiProtocol>(
                     config.stream_usage);
             } else if (canonical_type.starts_with("grok")) {
-                protocols::GrokReasoningEffort effort = protocols::GrokReasoningEffort::None;
-                if (config.reasoning_effort == "low")    effort = protocols::GrokReasoningEffort::Low;
-                if (config.reasoning_effort == "medium") effort = protocols::GrokReasoningEffort::Medium;
-                if (config.reasoning_effort == "high")   effort = protocols::GrokReasoningEffort::High;
                 protocol = std::make_unique<protocols::GrokProtocol>(
-                    effort, config.stream_usage);
+                    config.stream_usage);
             } else if (canonical_type == "mistral") {
                 protocol = std::make_unique<protocols::MistralProtocol>();
             } else if (is_qwen_subscription) {
-                protocol = std::make_unique<protocols::QwenSubscriptionProtocol>(
-                    config.reasoning_effort);
+                protocol = std::make_unique<protocols::QwenSubscriptionProtocol>();
             } else if (canonical_type.starts_with("mimo") || is_mimo_endpoint(base_url)) {
                 // Covers every preset prefix (mimo and the three regional
                 // mimo-token-plan gateways) and any user-defined provider
                 // pointed at a MiMo host: all share this contract, and the
                 // generic protocol would drop the reasoning replay MiMo
                 // requires in thinking mode.
-                protocol = std::make_unique<protocols::MimoProtocol>(
-                    config.reasoning_effort);
+                protocol = std::make_unique<protocols::MimoProtocol>();
             } else {
                 const auto system_layout =
                     openai_endpoint::extract_host_lower(base_url) == "api.openai.com"
@@ -562,7 +555,8 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
         HttpStreamTransportOptions{},
         config.context_window > 0
             ? std::optional<int32_t>(config.context_window)
-            : std::nullopt);
+            : std::nullopt,
+        config.reasoning_effort);
 }
 
 } // namespace core::llm

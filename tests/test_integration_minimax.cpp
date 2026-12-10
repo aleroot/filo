@@ -287,7 +287,7 @@ TEST_CASE("MiniMax M Plan reads its quota while the model generates", "[integrat
     });
     auto provider = std::make_shared<HttpLLMProvider>(
         fixture.url(), core::auth::ApiKeyCredentialSource::as_custom_header("sk-cp-fixture", "x-api-key"),
-        "MiniMax-M4", std::make_unique<MiniMaxProtocol>(true, std::string{}, usage),
+        "MiniMax-M4", std::make_unique<MiniMaxProtocol>(true, usage),
         core::config::ApiType::Anthropic, "minimax-m-plan");
     ChatRequest req; req.messages = {{.role = "user", .content = "Hello"}};
     provider->stream_response(req, [&](const auto& chunk) { CHECK_FALSE(chunk.is_error); });

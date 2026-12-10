@@ -96,7 +96,8 @@ public:
                     std::shared_ptr<const IModelCatalogSelector>    model_catalog_selector = {},
                     std::string                                    service_id = {},
                     HttpStreamTransportOptions                     transport_options = {},
-                    std::optional<int32_t>                         context_window_limit = {});
+                    std::optional<int32_t>                         context_window_limit = {},
+                    std::string                                    configured_effort = {});
     ~HttpLLMProvider() override;
 
     void stream_response(const ChatRequest&                    request,
@@ -212,6 +213,14 @@ private:
     /// with. Shared by the request path and the control-item path so both
     /// see exactly the same metadata.
     void project_live_catalog(ChatRequest& request, std::string_view model) const;
+    /// The one place the provider-configured effort (`reasoning_effort`) is
+    /// applied: it stands in for an unset session effort on every outbound
+    /// request, whatever the wire protocol. Protocols then shape it like any
+    /// session effort and fall back to their vendor/catalog default only when
+    /// neither is set. Uniform order: session -> config -> vendor default.
+    /// Structured-output helper calls are exempt so a configured level cannot
+    /// force thinking onto their tight token budgets.
+    void apply_configured_effort(ChatRequest& request) const;
 
     struct WebSocketTransportState {
         WebSocketTransportState();
@@ -249,6 +258,8 @@ private:
     std::shared_ptr<const IModelCatalogSelector>    model_catalog_selector_;
     HttpStreamTransportOptions                      transport_options_;
     std::optional<int32_t>                          context_window_limit_;
+    /// Provider-configured effort, applied when the session names none.
+    std::string                                    configured_effort_;
     WebSocketTransportState                        websocket_;
     std::atomic_bool                               cancel_requested_{false};
 };

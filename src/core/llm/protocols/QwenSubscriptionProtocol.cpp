@@ -165,8 +165,7 @@ std::string QwenSubscriptionProtocol::serialize(const ChatRequest& req) const {
         ? Serializer::EmptyAssistantContentPolicy::EmptyString
         : Serializer::EmptyAssistantContentPolicy::EmptyStringWhenReasoning;
 
-    const std::string_view effort = req.effort.empty()
-        ? std::string_view(default_effort_) : std::string_view(req.effort);
+    const std::string_view effort = req.effort;
     const auto budget = subscription::thinking_budget(effort, req.model);
     std::string payload;
     if (const int cap = qwen_non_thinking_output_limit(req.model);

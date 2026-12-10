@@ -266,16 +266,18 @@ TEST_CASE("MiMo sends the thinking opt-out only when thinking is off",
         req.effort = "off";
         CHECK_THAT(MimoProtocol().serialize(req), Catch::Matchers::ContainsSubstring(std::string(kDisabled)));
     }
-    SECTION("a provider default of off applies to requests that name no effort") {
-        CHECK_THAT(MimoProtocol("none").serialize(req),
+    SECTION("a configured off applies to requests that name no effort") {
+        // The provider seam stands the configured effort into req.effort.
+        req.effort = "none";
+        CHECK_THAT(MimoProtocol().serialize(req),
                    Catch::Matchers::ContainsSubstring(std::string(kDisabled)));
         req.effort = "high";
-        CHECK_THAT(MimoProtocol("none").serialize(req), !Catch::Matchers::ContainsSubstring("thinking"));
+        CHECK_THAT(MimoProtocol().serialize(req), !Catch::Matchers::ContainsSubstring("thinking"));
     }
     SECTION("JSON helper calls do not spend their budget thinking") {
         req.response_format = {.type = ResponseFormat::Type::JsonObject};
         req.max_tokens = 1400;
-        CHECK_THAT(MimoProtocol("high").serialize(req),
+        CHECK_THAT(MimoProtocol().serialize(req),
                    Catch::Matchers::ContainsSubstring(std::string(kDisabled)));
         // An explicit request level still wins.
         req.effort = "high";

@@ -103,11 +103,9 @@ struct MimoGatewayError {
  * reasoning counts against `max_completion_tokens`, so their small budget
  * would be spent thinking and truncate the JSON the caller waits for.
  */
-[[nodiscard]] bool thinking_enabled(const ChatRequest& req,
-                                    std::string_view default_effort) {
+[[nodiscard]] bool thinking_enabled(const ChatRequest& req) {
     if (!req.effort.empty()) return !is_reasoning_off_effort(req.effort);
-    if (req.response_format.is_structured()) return false;
-    return !is_reasoning_off_effort(default_effort);
+    return !req.response_format.is_structured();
 }
 
 } // namespace
@@ -138,7 +136,7 @@ std::string MimoProtocol::serialize(const ChatRequest& req) const {
         payload.pop_back();
         // Thinking is on by default; only the opt-out goes on the wire.
         if (is_mimo_model(req.model)
-            && !thinking_enabled(req, default_effort_)) {
+            && !thinking_enabled(req)) {
             payload += R"(,"thinking":{"type":"disabled"})";
         }
         append_extra_fields(payload, req);

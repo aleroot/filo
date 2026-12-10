@@ -293,26 +293,13 @@ namespace {
 GrokResponsesProtocol::GrokResponsesProtocol(
     std::string service_tier,
     bool enable_hosted_tools,
-    std::string default_effort,
     std::shared_ptr<IGrokBillingUsageSource> billing_usage_source)
     : OpenAIResponsesProtocol(/*include_reasoning_encrypted=*/true,
                               std::move(service_tier))
     , enable_hosted_tools_(enable_hosted_tools)
-    , default_effort_(std::move(default_effort))
     , billing_usage_source_(billing_usage_source
           ? std::move(billing_usage_source)
           : make_grok_billing_usage_source()) {}
-
-void GrokProtocol::append_extra_fields(std::string&       payload,
-                                        const ChatRequest& req) const {
-    if (effort_ == GrokReasoningEffort::None) return;
-    if (!grok_supports_reasoning_effort(req.model)) return;
-
-    const char* effort_str = (effort_ == GrokReasoningEffort::Low) ? "low" : "high";
-    payload += R"(,"reasoning_effort":")";
-    payload += effort_str;
-    payload += '"';
-}
 
 void GrokProtocol::on_response(const HttpResponse& response) {
     last_rate_limit_ = parse_rate_limit_headers(response.headers);
@@ -363,6 +350,15 @@ void GrokResponsesProtocol::enrich_rate_limit(
 std::string GrokProtocol::serialize(const ChatRequest& request) const {
     ChatRequest prepared = request;
     prepare_grok_images(prepared);
+    // grok-3-mini accepts only low/high; the generic OpenAI encoder would
+    // otherwise pass medium through. Normalize case/whitespace exactly as the
+    // encoder does before comparing. The effort itself (session or the
+    // provider-configured one) arrives in prepared.effort.
+    std::string effort = core::utils::str::to_lower_ascii_copy(prepared.effort);
+    std::erase_if(effort, [](unsigned char ch) { return std::isspace(ch); });
+    if (grok_supports_reasoning_effort(prepared.model) && effort == "medium") {
+        prepared.effort = "high";
+    }
     return OpenAIProtocol::serialize(prepared);
 }
 
@@ -395,15 +391,10 @@ std::string GrokResponsesProtocol::serialize(const ChatRequest& request) const {
     std::string normalized_effort;
     if (grok_responses_supports_effort(request.model)) {
         std::string_view raw_effort = request.effort;
-        if (raw_effort.empty()) {
-            if (request.catalog_reasoning
-                && request.catalog_reasoning->catalog_default_effort
-                       .has_value()) {
-                raw_effort =
-                    *request.catalog_reasoning->catalog_default_effort;
-            } else {
-                raw_effort = default_effort_;
-            }
+        if (raw_effort.empty()
+            && request.catalog_reasoning
+            && request.catalog_reasoning->catalog_default_effort.has_value()) {
+            raw_effort = *request.catalog_reasoning->catalog_default_effort;
         }
         normalized_effort = normalize_grok_responses_effort(
             raw_effort, request.model);

@@ -24,9 +24,8 @@ namespace core::llm::protocols {
 
 class QwenSubscriptionProtocol final : public OpenAIProtocol {
 public:
-    explicit QwenSubscriptionProtocol(std::string default_effort = {})
-        : OpenAIProtocol(/*stream_usage=*/true)
-        , default_effort_(std::move(default_effort)) {}
+    QwenSubscriptionProtocol()
+        : OpenAIProtocol(/*stream_usage=*/true) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "qwen_subscription"; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
@@ -38,11 +37,8 @@ public:
     [[nodiscard]] std::unique_ptr<ModelCatalogProvider> model_catalog(
         std::string_view provider_name) const override;
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
-        return std::make_unique<QwenSubscriptionProtocol>(default_effort_);
+        return std::make_unique<QwenSubscriptionProtocol>();
     }
-
-private:
-    std::string default_effort_;
 };
 
 } // namespace core::llm::protocols

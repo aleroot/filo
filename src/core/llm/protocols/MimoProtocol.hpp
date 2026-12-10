@@ -41,10 +41,10 @@ mimo_stream_timeouts() noexcept {
 class MimoProtocol final : public OpenAIProtocol {
 public:
     /// Stream usage is always requested so Token Plan consumption is visible.
-    /// @param default_effort  Provider-configured effort for requests that name none.
-    explicit MimoProtocol(std::string default_effort = {})
-        : OpenAIProtocol(/*stream_usage=*/true),
-          default_effort_(std::move(default_effort)) {}
+    /// The provider-configured effort arrives in `ChatRequest::effort` (the
+    /// provider applies it when the session names none), like every protocol.
+    MimoProtocol()
+        : OpenAIProtocol(/*stream_usage=*/true) {}
 
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] std::string_view name() const noexcept override { return "mimo"; }
@@ -70,9 +70,6 @@ public:
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<MimoProtocol>(*this);
     }
-
-private:
-    std::string default_effort_;
 };
 
 } // namespace core::llm::protocols

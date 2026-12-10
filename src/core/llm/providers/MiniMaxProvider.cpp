@@ -54,8 +54,11 @@ bool minimax_leaked_tool_call_markup(std::string_view text) noexcept {
 MiniMaxProvider::MiniMaxProvider(Options options)
     : HttpLLMProvider(options.base_url, options.credentials, options.model,
         std::make_unique<protocols::MiniMaxProtocol>(
-            options.subscription, options.default_effort, nullptr, options.context_window),
-        core::config::ApiType::Anthropic, options.provider_name), options_(std::move(options)) {}
+            options.subscription, nullptr, options.context_window),
+        core::config::ApiType::Anthropic, options.provider_name,
+        /*client_identity_source=*/{}, /*model_catalog_selector=*/{}, /*service_id=*/{},
+        /*transport_options=*/{}, /*context_window_limit=*/{}, options.default_effort),
+      options_(std::move(options)) {}
 
 void MiniMaxProvider::stream_response(const ChatRequest& request,
                                       std::function<void(const StreamChunk&)> callback) {

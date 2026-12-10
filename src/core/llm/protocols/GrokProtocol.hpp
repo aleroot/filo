@@ -59,14 +59,6 @@
 namespace core::llm::protocols {
 
 /**
- * @brief Reasoning effort level for models that support it (e.g. grok-3-mini).
- *
- * `None` omits the field entirely, letting the API use its own default.
- * `Medium` is kept as a backwards-compatible alias for `High`.
- */
-enum class GrokReasoningEffort { None, Low, Medium, High };
-
-/**
  * @brief Return true if @p model accepts the Chat Completions `reasoning_effort`
  *        field.
  *
@@ -136,15 +128,11 @@ enum class GrokReasoningEffort { None, Low, Medium, High };
 class GrokProtocol : public OpenAIProtocol {
 public:
     /**
-     * @param effort        Reasoning effort level.  Pass `None` to omit the field
-     *                      entirely (default; suitable for models that don't support it).
      * @param stream_usage  Append `stream_options:{include_usage:true}` to
      *                      streaming requests (mirrors OpenAIProtocol).
      */
-    explicit GrokProtocol(GrokReasoningEffort effort = GrokReasoningEffort::None,
-                          bool stream_usage = false)
-        : OpenAIProtocol(stream_usage)
-        , effort_(effort) {}
+    explicit GrokProtocol(bool stream_usage = false)
+        : OpenAIProtocol(stream_usage) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "grok"; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
@@ -220,13 +208,7 @@ public:
      */
     [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override { return last_rate_limit_; }
 
-protected:
-    /// Append `"reasoning_effort"` when the model supports it.
-    void append_extra_fields(std::string&       payload,
-                              const ChatRequest& req) const override;
-
 private:
-    GrokReasoningEffort effort_;
     RateLimitInfo       last_rate_limit_;  ///< Cached from on_response()
     
     // Helper to safely parse integer headers
@@ -258,13 +240,9 @@ public:
      * @param enable_hosted_tools When true (default), advertises the xAI hosted
      *                           `web_search` and `x_search` tools so the model
      *                           can use server-side live/X search.
-     * @param default_effort     Fallback when the session and catalog leave
-     *                           effort unset. Ignored when the model has no
-     *                           Responses effort knob.
      */
     explicit GrokResponsesProtocol(std::string service_tier = {},
                                    bool enable_hosted_tools = true,
-                                   std::string default_effort = {},
                                    std::shared_ptr<IGrokBillingUsageSource>
                                        billing_usage_source = {});
 
@@ -284,7 +262,6 @@ public:
         auto cloned = std::make_unique<GrokResponsesProtocol>(
             default_service_tier_,
             enable_hosted_tools_,
-            default_effort_,
             billing_usage_source_);
         share_continuity_state_with(*cloned);
         return cloned;
@@ -346,7 +323,6 @@ private:
     }
 
     bool enable_hosted_tools_;
-    std::string default_effort_;
     std::shared_ptr<IGrokBillingUsageSource> billing_usage_source_;
     RateLimitInfo grok_rate_limit_;
     bool stream_retry_vetoed_ = false;

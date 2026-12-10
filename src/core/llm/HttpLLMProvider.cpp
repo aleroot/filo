@@ -1,6 +1,7 @@
 #include "HttpLLMProvider.hpp"
 #include "ModelMetadata.hpp"
 #include "ModelRegistry.hpp"
+#include "ReasoningEffortResolution.hpp"
 #include "protocols/ApiProtocol.hpp"
 #include "transport/CurlWebSocketTransport.hpp"
 #include "transport/HttpHeaderUtils.hpp"
@@ -240,7 +241,8 @@ HttpLLMProvider::HttpLLMProvider(std::string                                    
                                  std::shared_ptr<const IModelCatalogSelector>    model_catalog_selector,
                                  std::string                                    service_id,
                                  HttpStreamTransportOptions                     transport_options,
-                                 std::optional<int32_t>                         context_window_limit)
+                                 std::optional<int32_t>                         context_window_limit,
+                                 std::string                                    configured_effort)
     : base_url_(std::move(base_url))
     , cred_source_(std::move(cred_source))
     , default_model_(std::move(default_model))
@@ -252,6 +254,10 @@ HttpLLMProvider::HttpLLMProvider(std::string                                    
     , model_catalog_selector_(std::move(model_catalog_selector))
     , transport_options_(transport_options)
     , context_window_limit_(context_window_limit)
+    // Same parser as a session /effort selection, so a configured level behaves
+    // identically: "auto"/"unset"/"default" mean unset, "off" maps to none,
+    // case/whitespace are canonicalized, and an unrecognized value is ignored.
+    , configured_effort_(parse_effort_selection(configured_effort).value_or(""))
 {}
 
 HttpLLMProvider::~HttpLLMProvider() = default;
@@ -274,6 +280,16 @@ std::string HttpLLMProvider::card_model(std::string_view model) const {
 
 std::string HttpLLMProvider::continuation_service() const {
     return provider_name_ + "|" + base_url_;
+}
+
+void HttpLLMProvider::apply_configured_effort(ChatRequest& request) const {
+    // Structured-output calls (the reader/review helpers) run on tight token
+    // budgets; the configured effort must not force thinking on them. An
+    // explicit session effort still applies.
+    if (request.response_format.is_structured()) return;
+    if (request.effort.empty() && !configured_effort_.empty()) {
+        request.effort = configured_effort_;
+    }
 }
 
 void HttpLLMProvider::cancel() {
@@ -542,7 +558,9 @@ std::vector<ContinuationItem> HttpLLMProvider::conversation_control_items(
     ChatRequest effective;
     effective.model = model;
     effective.effort = request.effort;
+    effective.response_format = request.response_format;
     project_live_catalog(effective, model);
+    apply_configured_effort(effective);
 
     auto items = protocol_->conversation_control_items(effective);
     for (auto& item : items) {
@@ -750,7 +768,8 @@ std::shared_ptr<LLMProvider> HttpLLMProvider::fork_for_parallel_request() const 
         model_catalog_selector_,
         service_id_,
         transport_options_,
-        context_window_limit_);
+        context_window_limit_,
+        configured_effort_);
 }
 
 void HttpLLMProvider::reset_conversation_state() {
@@ -811,6 +830,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
             });
         }
         project_live_catalog(effective_request, metadata_model);
+        apply_configured_effort(effective_request);
         const auto metadata_info = resolved_model_info(metadata_model);
         // Same reasoning as the projections above: copy this endpoint's concrete
         // output limit onto the request, so serializers that require or honor

@@ -131,12 +131,11 @@ std::string describe_minimax_error(int http_status, std::string_view body) {
     return message;
 }
 
-MiniMaxProtocol::MiniMaxProtocol(bool subscription, std::string default_effort,
+MiniMaxProtocol::MiniMaxProtocol(bool subscription,
                                std::shared_ptr<IMiniMaxUsageSource> usage, int context_window)
     // MiniMax speaks Anthropic's shape but has no Anthropic server tools, so
     // it offers no advisor capability.
     : AnthropicProtocol(kMiniMaxOutputLimit, nullptr), context_window_(context_window), subscription_(subscription),
-      default_effort_(std::move(default_effort)),
       usage_(usage ? std::move(usage) : make_minimax_usage_source()) {
     // 0 keeps each model's working default. The explicit choices are the
     // windows MiniMax Code offers.
@@ -153,7 +152,6 @@ void MiniMaxProtocol::prepare_request(ChatRequest& req) {
     if (!info || (subscription_ && !is_minimax_plan_model(req.model))) {
         throw std::invalid_argument("Select a supported MiniMax model for this provider.");
     }
-    if (req.effort.empty()) req.effort = default_effort_;
     quota_model_ = req.model;
     // JSON-object callers (reader, review) instruct and validate JSON
     // themselves, as with every other Messages endpoint. A schema is a
@@ -242,7 +240,7 @@ std::string MiniMaxProtocol::serialize_payload(const ChatRequest& req, bool eage
         if (!info) throw std::invalid_argument("Unknown MiniMax model policy.");
         if (info->wire.thinking_always_on) {
             const auto configured = core::utils::str::to_lower_ascii_copy(
-                core::utils::str::trim_ascii_copy(request.effort.empty() ? default_effort_ : request.effort));
+                core::utils::str::trim_ascii_copy(request.effort));
             // No selection uses the catalog default as MiniMax Code does: M4
             // sends its `default_effort` (max) explicitly, while Flash's
             // `default` sends no output_config and leaves it to the server.
@@ -394,7 +392,7 @@ ParseResult MiniMaxProtocol::parse_event(std::string_view raw_event) {
     return result;
 }
 std::unique_ptr<ApiProtocolBase> MiniMaxProtocol::clone() const {
-    return std::make_unique<MiniMaxProtocol>(subscription_, default_effort_, usage_, context_window_);
+    return std::make_unique<MiniMaxProtocol>(subscription_, usage_, context_window_);
 }
 void MiniMaxProtocol::on_response(const HttpResponse& response) {
     rate_limit_ = {};

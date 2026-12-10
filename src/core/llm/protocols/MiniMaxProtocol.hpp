@@ -18,7 +18,7 @@ namespace core::llm::protocols {
 /// MiniMax policy over the vendor-neutral Messages encoder/parser.
 class MiniMaxProtocol final : public AnthropicProtocol {
 public:
-    explicit MiniMaxProtocol(bool subscription = false, std::string default_effort = {},
+    explicit MiniMaxProtocol(bool subscription = false,
                              std::shared_ptr<IMiniMaxUsageSource> usage = {},
                              int context_window = 0);
     std::string model_id(std::string_view model) const override;
@@ -68,7 +68,6 @@ private:
     std::string serialize_payload(const ChatRequest& req, bool eager_tool_input) const;
     int context_window_;
     bool subscription_;
-    std::string default_effort_;
     std::shared_ptr<IMiniMaxUsageSource> usage_;
     RateLimitInfo rate_limit_;
     /// Model of the request in flight; M Plan quota windows depend on it.
