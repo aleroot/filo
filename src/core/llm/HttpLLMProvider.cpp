@@ -33,6 +33,7 @@ namespace {
     void settle_open_turn(protocols::ParseResult& result, bool continue_open_turns) {
         if (continue_open_turns || result.open_turn == OpenTurn::None) return;
         result.open_turn = OpenTurn::None;
+        result.open_turn_guidance.clear();
         if (!result.open_turn_error.empty()) {
             result.chunks.push_back(StreamChunk::make_error(std::move(result.open_turn_error)));
         }
@@ -1055,7 +1056,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                     if (parsed.done && !terminal_chunk) {
                                         terminal_chunk = StreamChunk::make_final(
                                             parsed.stop_reason, parsed.incomplete_tool_call,
-                                            parsed.open_turn);
+                                            parsed.open_turn, parsed.open_turn_guidance);
                                     }
                                 } else {
                                     for (const auto& chunk : parsed.chunks) {
@@ -1389,7 +1390,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                     if (result.done) {
                         done_signalled = true;
                         callback(StreamChunk::make_final(result.stop_reason, result.incomplete_tool_call,
-                                                         result.open_turn));
+                                                         result.open_turn, result.open_turn_guidance));
                     }
                 };
 

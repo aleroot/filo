@@ -84,8 +84,7 @@ namespace {
 constexpr int kMaxOutputRecoveryLimit = 3;
 /// How many times one turn may resume a cut answer.
 constexpr int kMaxTransportCutRecoveryLimit = 3;
-/// How many times one turn may continue after the provider left it open
-/// (end_turn=false, or an interrupted response).
+/// How many times one turn may continue after the provider left it open.
 constexpr int kMaxTurnContinuationLimit = 5;
 /// How many times one turn may ask again after a content filter blocked the
 /// response, as Filo's other recoveries do.
@@ -109,17 +108,6 @@ constexpr std::string_view kTransportCutRecoveryPrompt =
     "The connection dropped mid-response. Resume directly with the next unfinished text. "
     "Do not apologize or recap; continue from where the answer stopped, and do not repeat "
     "what you already wrote.";
-constexpr std::string_view kTurnContinuationPrompt =
-    "The response stopped before the task was finished. Continue directly with the next "
-    "unfinished action or text. Do not apologize or recap, and do not repeat what you "
-    "already wrote.";
-/// codex-rs prompts CONTENT_FILTER_GUIDANCE, appended after each block.
-constexpr std::string_view kContentFilterGuidancePrompt =
-    "Your previous response was blocked by a content filter. Do not treat this as a "
-    "transient failure or try to reproduce or work around the blocked content through "
-    "repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later "
-    "wakes. Briefly explain the limitation and offer a permitted alternative. Continue "
-    "unrelated authorized work.";
 /// How many times one turn may go on from before a loop in the reply.
 constexpr int kMaxReplyLoopRecoveryLimit = 2;
 /// After a reply cut for looping (oh-my-pi thinking-loop-continuation.md).
@@ -144,11 +132,11 @@ constexpr std::string_view kUnexpectedStopRetryPrompt =
     "earlier analysis. If no tool is needed, give the final answer now.";
 
 /// How the agent goes on with a turn the provider left open: what the notice
-/// says happened, what the model is asked, and how often one turn may do it.
+/// says happened and how often one turn may do it. What the model is asked
+/// comes from the provider (StreamChunk::open_turn_guidance).
 struct OpenTurnRecovery {
     std::string_view what_happened;
     std::string_view next_action;
-    std::string_view prompt;
     int limit = 0;
 };
 
@@ -157,16 +145,24 @@ struct OpenTurnRecovery {
         return {
             .what_happened = "blocked the response with a content filter",
             .next_action = "asking for a permitted alternative",
-            .prompt = kContentFilterGuidancePrompt,
             .limit = kMaxContentFilterRetryLimit,
         };
     }
     return {
         .what_happened = "stopped before finishing the turn",
         .next_action = "continuing automatically",
-        .prompt = kTurnContinuationPrompt,
         .limit = kMaxTurnContinuationLimit,
     };
+}
+
+[[nodiscard]] constexpr std::string_view open_turn_name(core::llm::OpenTurn open_turn) noexcept {
+    switch (open_turn) {
+        case core::llm::OpenTurn::Unfinished: return "unfinished";
+        case core::llm::OpenTurn::Interrupted: return "interrupted";
+        case core::llm::OpenTurn::ContentFiltered: return "content_filtered";
+        case core::llm::OpenTurn::None: break;
+    }
+    return {};
 }
 
 class TurnCompletionState final {
@@ -3315,8 +3311,8 @@ bool Agent::record_conversation_control_items(
                 pending.push_back(item);
             }
             if (pending.empty()) return;
-            // The change rides on the message the selection was made for, the
-            // way codex-rs records it after the accepted input.
+            // The change rides on the message the selection was made for,
+            // after the accepted input.
             auto last_user = std::ranges::find_if(
                 history.rbegin(), history.rend(),
                 [](const core::llm::Message& message) { return message.role == "user"; });
@@ -3983,10 +3979,17 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                         auto object = event.object();
                         event.kv_str("provider", provider_name_snapshot).comma();
                         event.kv_str("model", model).comma();
+                        if (!shared_request->effort.empty()) {
+                            event.kv_str("effort", shared_request->effort).comma();
+                        }
                         write_token_usage(event, usage);
                         event.comma();
                         event.kv_bool("failed", chunk.is_error).comma();
                         event.kv_str("stop_reason", chunk.stop_reason).comma();
+                        // Why the provider left the turn open, when it did.
+                        if (const auto open = open_turn_name(chunk.open_turn); !open.empty()) {
+                            event.kv_str("open_turn", open).comma();
+                        }
                         event.kv_bool("incomplete_tool_call", chunk.incomplete_tool_call).comma();
                         event.kv_bool("cost_estimated", should_estimate_cost).comma();
                         event.kv_num("cost_micro_usd", core::budget::estimate_cost_micro_usd(usage, model, should_estimate_cost));
@@ -4126,9 +4129,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
 
         // Resume a turn whose answer was cut short: the partial answer stays
-        // in the history, the model is asked to continue from it, and the
-        // turn carries on with a fresh request. Shared by the two ways an
-        // answer can end early — the output limit and the transport.
+        // in the history, the model is asked to continue from it (unless
+        // @p prompt is empty: then the request is simply sent again), and the
+        // turn carries on with a fresh request.
         const auto resume_after_cut = [&](std::string status,
                                           std::string_view prompt) {
             if (turn_callbacks.on_status_log) {
@@ -4145,6 +4148,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                             || !asst_msg.continuation_items.empty()) {
                             history.push_back(asst_msg);
                         }
+                        if (prompt.empty()) return;
                         history.push_back(core::llm::Message{
                             .role = "user",
                             .content = std::string(prompt),
@@ -4230,11 +4234,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             return;
         }
 
-        // The provider left the turn open: end_turn=false, an interrupted
-        // response, or one a content filter blocked. Continue from what
-        // arrived, as the Codex client does, instead of ending the turn on a
-        // partial answer (a blocked one after telling the model why). Calls
-        // in flight run through the tool path, which also continues the turn.
+        // The provider left the turn open: the model paused before finishing,
+        // the server interrupted it, or a content filter blocked the answer.
+        // The turn goes on from what arrived instead of ending on a partial
+        // answer, with whatever the provider asks the model to hear first.
+        // Calls in flight run through the tool path, which also continues it.
         if (!chunk.is_error
             && chunk.open_turn != core::llm::OpenTurn::None
             && asst_msg.tool_calls.empty()
@@ -4250,7 +4254,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     std::format("\n[{} {}; {} ({}/{}).]\n",
                                 subject, recovery.what_happened, recovery.next_action,
                                 recoveries, recovery.limit),
-                    recovery.prompt);
+                    chunk.open_turn_guidance);
                 return;
             }
             const std::string notice = std::format(

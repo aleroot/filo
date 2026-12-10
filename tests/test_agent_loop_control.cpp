@@ -717,7 +717,13 @@ public:
         const int call = calls_.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (call <= open_calls_) {
             callback(core::llm::StreamChunk::make_content("part " + std::to_string(call) + ". "));
-            callback(core::llm::StreamChunk::make_final("", false, open_turn_));
+            // A provider names what the model hears first, as the Responses
+            // protocol does after a content filter.
+            callback(core::llm::StreamChunk::make_final(
+                "", false, open_turn_,
+                open_turn_ == core::llm::OpenTurn::ContentFiltered
+                    ? "Your previous response was blocked by a content filter."
+                    : ""));
             return;
         }
 
@@ -2345,8 +2351,14 @@ TEST_CASE("Agent continues a turn the provider left open", "[agent][loop][respon
     auto agent = std::make_shared<core::agent::Agent>(
         provider,
         tool_manager,
-        test_support::make_workspace_session_context());
+        test_support::make_workspace_session_context(
+            core::context::SessionTransport::cli, "open-turn-journal"));
     agent->set_active_provider_name("openai");
+    const auto journal_root = std::filesystem::temp_directory_path()
+        / ("filo-open-turn-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(journal_root);
+    auto journal = std::make_shared<core::session::ExecutionJournal>(journal_root);
+    agent->set_execution_journal(journal);
 
     std::mutex capture_mutex;
     std::string streamed_text;
@@ -2393,7 +2405,9 @@ TEST_CASE("Agent continues a turn the provider left open", "[agent][loop][respon
                    Catch::Matchers::ContainsSubstring("continuing automatically (1/5)"));
     }
 
-    // Each continuation asks the model to go on from what arrived.
+    // Each continuation sends the conversation again as it stands, as Codex
+    // samples again after end_turn=false: what arrived ends it, and no
+    // message is added in the model's or the user's name.
     const auto requests = provider->requests_snapshot();
     REQUIRE(requests.size() == 3);
     // The transport hands an open turn back only to a caller that asked.
@@ -2401,9 +2415,21 @@ TEST_CASE("Agent continues a turn the provider left open", "[agent][loop][respon
         CHECK(request.continue_open_turns);
     }
     REQUIRE_FALSE(requests[1].messages.empty());
-    CHECK(requests[1].messages.back().role == "user");
-    CHECK_THAT(requests[1].messages.back().content,
-               Catch::Matchers::ContainsSubstring("stopped before the task was finished"));
+    CHECK(requests[1].messages.back().role == "assistant");
+    CHECK(requests[1].messages.back().content == "part 1. ");
+    CHECK(requests[2].messages.back().content == "part 2. ");
+    CHECK(requests[2].messages.size() == requests[0].messages.size() + 2);
+
+    // The journal keeps why each response left the turn open.
+    std::size_t open_usages = 0;
+    for (const auto& line : journal->records("open-turn-journal")) {
+        if (line.find(R"("event":"usage")") != std::string::npos
+            && line.find(R"("open_turn":"unfinished")") != std::string::npos) {
+            ++open_usages;
+        }
+    }
+    CHECK(open_usages == 2);
+    std::filesystem::remove_all(journal_root);
 }
 
 TEST_CASE("Agent asks for a permitted alternative after a content filter",
@@ -2456,7 +2482,7 @@ TEST_CASE("Agent asks for a permitted alternative after a content filter",
         CHECK_THAT(status_logs.front(), Catch::Matchers::ContainsSubstring("(1/3)"));
     }
 
-    // The retry tells the model why it was blocked (codex-rs guidance).
+    // The retry tells the model what the provider asked it to hear.
     const auto requests = provider->requests_snapshot();
     REQUIRE(requests.size() == 2);
     REQUIRE_FALSE(requests[1].messages.empty());

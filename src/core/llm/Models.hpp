@@ -586,6 +586,9 @@ struct StreamChunk {
     // Why the provider left the turn open, if it did. The agent continues
     // the turn from what arrived instead of ending it.
     OpenTurn open_turn = OpenTurn::None;
+    // What the provider asks the model when that turn goes on. Empty: the
+    // conversation is sent again as it stands, and the model resumes.
+    std::string open_turn_guidance = {};
     std::vector<ContinuationItem> continuation_items = {}; // Opaque signed/encrypted reasoning state
     std::optional<AuthenticationRecoveryRequest> authentication_recovery = {};
     // A provider-side advisor consultation the provider reported. The core
@@ -609,7 +612,8 @@ struct StreamChunk {
     [[nodiscard]] static StreamChunk make_final(
         std::string stop_reason = {},
         bool incomplete_tool_call = false,
-        OpenTurn open_turn = OpenTurn::None) {
+        OpenTurn open_turn = OpenTurn::None,
+        std::string open_turn_guidance = {}) {
         return StreamChunk{
             .content = {},
             .reasoning_content = {},
@@ -619,6 +623,7 @@ struct StreamChunk {
             .is_error = false,
             .incomplete_tool_call = incomplete_tool_call,
             .open_turn = open_turn,
+            .open_turn_guidance = std::move(open_turn_guidance),
         };
     }
     [[nodiscard]] static StreamChunk make_error(std::string message) {

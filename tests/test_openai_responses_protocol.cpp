@@ -1735,6 +1735,8 @@ TEST_CASE("OpenAIResponsesProtocol - an interrupted response continues the turn"
         "\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}");
     CHECK(interrupted.done);
     CHECK(interrupted.open_turn == OpenTurn::Interrupted);
+    // Resumed with no new input.
+    CHECK(interrupted.open_turn_guidance.empty());
     // A caller that cannot continue the turn gets this error instead.
     CHECK_THAT(interrupted.open_turn_error, Catch::Matchers::ContainsSubstring("interrupted"));
     CHECK_FALSE(interrupted.stream_error);
@@ -1757,6 +1759,9 @@ TEST_CASE("OpenAIResponsesProtocol - a filtered response continues the turn",
     CHECK(filtered.done);
     CHECK(filtered.open_turn == OpenTurn::ContentFiltered);
     CHECK_THAT(filtered.open_turn_error, Catch::Matchers::ContainsSubstring("content_filter"));
+    // The model hears why before the turn goes on (codex-rs CONTENT_FILTER_GUIDANCE).
+    CHECK_THAT(filtered.open_turn_guidance,
+               Catch::Matchers::StartsWith("Your previous response was blocked by a content filter."));
     CHECK_FALSE(filtered.stream_error);
     for (const auto& chunk : filtered.chunks) {
         CHECK_FALSE(chunk.is_error);

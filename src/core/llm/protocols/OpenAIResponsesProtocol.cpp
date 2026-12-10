@@ -1169,6 +1169,19 @@ void extract_usage_from_completed(simdjson::dom::element doc, ParseResult& resul
     return OpenTurn::None;
 }
 
+/// What the model is told when its turn goes on: codex-rs samples again with
+/// no new input after end_turn=false or an interrupted response, and after a
+/// content-filter block adds its CONTENT_FILTER_GUIDANCE
+/// (prompts/src/model_messages.rs).
+[[nodiscard]] std::string_view open_turn_guidance(OpenTurn open_turn) noexcept {
+    if (open_turn != OpenTurn::ContentFiltered) return {};
+    return "Your previous response was blocked by a content filter. Do not treat this as a "
+           "transient failure or try to reproduce or work around the blocked content through "
+           "repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later "
+           "wakes. Briefly explain the limitation and offer a permitted alternative. Continue "
+           "unrelated authorized work.";
+}
+
 [[nodiscard]] std::string parse_response_id(simdjson::dom::element doc) {
     simdjson::dom::object response_obj;
     if (doc["response"].get(response_obj) != simdjson::SUCCESS) return {};
@@ -3171,6 +3184,7 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
             // on from what arrived. Only a caller that cannot continue it
             // sees the error.
             result.open_turn = open_turn;
+            result.open_turn_guidance = std::string(open_turn_guidance(open_turn));
             result.open_turn_error = std::move(error);
             return result;
         }
