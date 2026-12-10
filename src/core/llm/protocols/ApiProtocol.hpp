@@ -387,6 +387,18 @@ public:
     build_headers(const core::auth::AuthInfo& auth) const = 0;
 
     /**
+     * @brief Headers for the model catalog request (the API's model list).
+     *
+     * Defaults to build_headers(). A protocol overrides it when its message
+     * headers carry options the catalog endpoint refuses, e.g. Anthropic
+     * beta flags `/v1/models` rejects with HTTP 400.
+     */
+    [[nodiscard]] virtual cpr::Header
+    build_model_catalog_headers(const core::auth::AuthInfo& auth) const {
+        return build_headers(auth);
+    }
+
+    /**
      * @brief Construct the full request URL for a streaming call.
      *
      * Most protocols append a fixed path to @p base_url (e.g. `/chat/completions`).

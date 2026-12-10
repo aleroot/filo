@@ -29,8 +29,10 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace core::llm::protocols {
 
@@ -1079,14 +1081,21 @@ ReasoningCapabilities ClaudeProtocol::reasoning_capabilities(
     }
 }
 
-cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) const {
-    auto headers = AnthropicProtocol::build_headers(auth);
+namespace {
+
+[[nodiscard]] bool is_oauth_session(const core::auth::AuthInfo& auth) {
+    const auto oauth = auth.properties.find("oauth");
+    return oauth != auth.properties.end() && oauth->second == "1";
+}
+
+/// Claude Code's client identity on @p headers, then the credential's own
+/// headers, with @p betas and the credential's betas in one de-duplicated
+/// `anthropic-beta`. Every Claude Code request goes through here, so each
+/// one presents the same client.
+[[nodiscard]] cpr::Header with_claude_code_identity(cpr::Header headers,
+                                                    std::span<const std::string_view> betas,
+                                                    const core::auth::AuthInfo& auth) {
     claude::apply_client_headers(headers);
-    // Claude Code carries billing attribution in the first system block only.
-    headers.try_emplace("x-claude-code-request-class", "main");
-    // Claude Code 2.1.322 sends this on every main request; `[]` is its value
-    // without account-specific flags.
-    headers.try_emplace("x-claude-code-sandy-plover", "[]");
 
     std::string anthropic_beta;
     const auto append_beta_unique = [&](std::string_view beta) {
@@ -1110,18 +1119,9 @@ cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) cons
         anthropic_beta += candidate;
     };
 
-    const auto oauth = auth.properties.find("oauth");
-    for (const auto beta : claude::main_request_betas(
-             last_requested_model_,
-             oauth != auth.properties.end() && oauth->second == "1",
-             request_structured_output_)) {
+    for (const auto beta : betas) {
         append_beta_unique(beta);
     }
-    for (const auto flag : advisor_feature_flags_for_request()) {
-        append_beta_unique(flag);
-    }
-    if (request_uses_context_1m_) append_beta_unique(ANTHROPIC_BETA_CONTEXT_1M);
-    if (request_server_fallback_) append_beta_unique(claude::kServerSideFallbackBeta);
 
     for (const auto& [k, raw_v] : auth.headers) {
         if (core::utils::ascii::iequals(k, "anthropic-beta") && !raw_v.empty()) {
@@ -1144,6 +1144,39 @@ cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) cons
     }
 
     return headers;
+}
+
+} // namespace
+
+cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) const {
+    auto headers = AnthropicProtocol::build_headers(auth);
+    // Claude Code carries billing attribution in the first system block only.
+    headers.try_emplace("x-claude-code-request-class", "main");
+    // Claude Code 2.1.322 sends this on every main request; `[]` is its value
+    // without account-specific flags.
+    headers.try_emplace("x-claude-code-sandy-plover", "[]");
+
+    auto betas = claude::main_request_betas(
+        last_requested_model_, is_oauth_session(auth), request_structured_output_);
+    for (const auto flag : advisor_feature_flags_for_request()) {
+        betas.push_back(flag);
+    }
+    if (request_uses_context_1m_) betas.push_back(ANTHROPIC_BETA_CONTEXT_1M);
+    if (request_server_fallback_) betas.push_back(claude::kServerSideFallbackBeta);
+
+    return with_claude_code_identity(std::move(headers), betas, auth);
+}
+
+cpr::Header ClaudeProtocol::build_model_catalog_headers(const core::auth::AuthInfo& auth) const {
+    // A subscription token is only accepted with the OAuth beta; the message
+    // betas are refused here ("Unexpected value(s) ... for the
+    // `anthropic-beta` header").
+    std::vector<std::string_view> betas;
+    if (is_oauth_session(auth)) betas.push_back(claude::kOAuthBeta);
+    return with_claude_code_identity(
+        cpr::Header{{"anthropic-version", "2023-06-01"}, {"Accept", "application/json"}},
+        betas,
+        auth);
 }
 
 PromptCacheProfile ClaudeProtocol::prompt_cache_profile(std::string_view model) const noexcept {

@@ -314,7 +314,7 @@ ModelCatalogDiscoveryResult discover_and_register_models(
 
     discovery.attempted = true;
 
-    cpr::Header headers = protocol.build_headers(auth);
+    cpr::Header headers = protocol.build_model_catalog_headers(auth);
     headers["Accept"] = "application/json";
 
     std::vector<ModelInfo> available_models;

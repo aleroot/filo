@@ -106,6 +106,9 @@ public:
     /// it has none.
     std::string serialize(const ChatRequest& req) const override;
     cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
+    /// Claude Code's identity with only the betas the credential needs: the
+    /// message betas are refused by `/v1/models` (HTTP 400).
+    cpr::Header build_model_catalog_headers(const core::auth::AuthInfo& auth) const override;
     /// Claude Code's messages URL carries `?beta=true`.
     std::string build_url(std::string_view base_url, std::string_view model) const override;
     /// Request-scoped Claude Code headers: session, prompt and client request ids.

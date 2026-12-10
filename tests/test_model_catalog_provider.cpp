@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <format>
 #include <mutex>
 #include <thread>
 
@@ -2539,6 +2540,82 @@ TEST_CASE("An Antigravity session sends the SKU its catalog family and effort se
 
     server.stop();
     worker.join();
+}
+
+// Regression: the Claude catalog was requested with every message beta, and
+// api.anthropic.com/v1/models answers an unknown one with HTTP 400
+// ("Unexpected value(s) `tool-provenance-2026-10-26` for the `anthropic-beta`
+// header"), so a Claude subscription never got its live model list.
+TEST_CASE("Claude subscription discovery sends only the betas the model list accepts",
+          "[llm][model-catalog][discovery][claude]") {
+    struct ClaudeSubscription final : core::auth::ICredentialSource {
+        core::auth::AuthInfo get_auth() override {
+            core::auth::AuthInfo auth;
+            auth.headers["Authorization"] = "Bearer subscription-token";
+            auth.properties["oauth"] = "1";
+            return auth;
+        }
+    };
+
+    httplib::Server server;
+    std::mutex seen_mutex;
+    std::string seen_betas;
+    std::string seen_authorization;
+    std::string seen_user_agent;
+    server.Get("/v1/models", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string betas = req.get_header_value("anthropic-beta");
+        {
+            std::lock_guard lock(seen_mutex);
+            seen_betas = betas;
+            seen_authorization = req.get_header_value("Authorization");
+            seen_user_agent = req.get_header_value("User-Agent");
+        }
+        std::size_t start = 0;
+        while (start <= betas.size() && !betas.empty()) {
+            const auto comma = betas.find(',', start);
+            const auto beta = betas.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (beta != "oauth-2025-04-20") {
+                res.status = 400;
+                res.set_content(std::format(
+                    R"({{"type":"error","error":{{"type":"invalid_request_error","message":"Unexpected value(s) `{}` for the `anthropic-beta` header."}}}})",
+                    beta), "application/json");
+                return;
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        res.set_content(
+            R"({"data":[{"type":"model","id":"claude-live-1","display_name":"Claude Live 1","max_input_tokens":1000000,"max_tokens":128000}],"has_more":false})",
+            "application/json");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port < 0) SKIP("Local socket bind/listen is unavailable in this environment.");
+    std::thread worker([&] { server.listen_after_bind(); });
+    for (int i = 0; i < 200 && !server.is_running(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+
+    constexpr std::string_view provider = "claude-subscription-catalog";
+    core::llm::protocols::ClaudeProtocol protocol;
+    const auto result = discover_and_register_models(
+        provider,
+        core::config::ApiType::Anthropic,
+        "http://127.0.0.1:" + std::to_string(port),
+        std::make_shared<ClaudeSubscription>(),
+        protocol);
+
+    server.stop();
+    worker.join();
+
+    CAPTURE(result.error, seen_betas);
+    CHECK(result.ok());
+    CHECK(result.fetched == 1);
+    CHECK(seen_betas == "oauth-2025-04-20");
+    CHECK(seen_authorization == "Bearer subscription-token");
+    CHECK(seen_user_agent.starts_with("claude-cli/"));
+    const auto snapshot = ModelCatalogAvailability::instance().snapshot(provider);
+    REQUIRE(snapshot.models.size() == 1);
+    CHECK(snapshot.models[0].canonical_id == "claude-live-1");
 }
 
 TEST_CASE("Discovery reads the ChatGPT catalog only through the Codex protocol",
