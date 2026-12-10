@@ -72,7 +72,7 @@ PlannedToolCall plan_tool_call(const core::llm::ToolCall& call,
 
     if (name == kGetCurrentTime || name == kWriteTodos || name == kReadToolResult
         || name == kConversation || name == kRequestUserInputAsync
-        || name == kSendMessageToUserAsync) {
+        || name == kSendMessageToUserAsync || name == kSleep) {
         accesses = no_tool_access();
     } else if (name == kAskUserQuestion) {
         accesses = all_tool_access();

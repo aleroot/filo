@@ -1007,6 +1007,9 @@ RunDiagnostics run_for_test(const RunOptions& options,
                  history_after.data() + history_before,
                  history_after.size() - history_before)) {
             if (msg.role == "assistant" && !msg.content.empty()) {
+                // Each step's text is its own paragraph (a progress note,
+                // then the answer), not the continuation of the last one.
+                if (!diagnostics.final_text_response.empty()) diagnostics.final_text_response += "\n\n";
                 diagnostics.final_text_response += msg.content;
             }
         }

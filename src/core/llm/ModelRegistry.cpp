@@ -663,8 +663,9 @@ constexpr int32_t kGpt62LongContextThreshold = 272'000;
         .explicit_delegation = true,
     };
     // codex-rs models.json gpt-6.2-sol / gpt-6.2-astra: the async user
-    // messaging tools their instructions name.
-    info.experimental_supported_tools = {"request_user_input_async", "send_message_to_user_async"};
+    // messaging tools their instructions name, and the clock.
+    info.experimental_supported_tools = {"request_user_input_async", "send_message_to_user_async",
+                                         "clock"};
     // GPT-6.2 bills a top-level `instructions` field at the full input rate on
     // every request, API key and ChatGPT sign-in alike, while the same text as
     // a leading developer message caches; GPT-6.1 caches both

@@ -35,9 +35,11 @@ public:
     /// sends while a turn runs. Only then may such a message join the turn
     /// instead of waiting for it to end.
     [[nodiscard]] virtual bool describes_mid_turn_messages() const noexcept { return false; }
-    /// Tools beyond the standard set that this prompt directs the model to
-    /// reach the user with (served by the Agent). Empty by default.
-    [[nodiscard]] virtual std::vector<std::string> user_messaging_tools() const { return {}; }
+    /// Tools beyond the standard set that the model this prompt is written
+    /// for was trained to call, served by the Agent. A framing lists a tool
+    /// whose effect reaches the model mid-turn (a reply to a question, a wait
+    /// that new input ends) only when it describes mid-turn messages.
+    [[nodiscard]] virtual std::vector<std::string> harness_tools() const { return {}; }
     /// Whether @p other writes every layer the way this framing does, so a
     /// prompt built with either is the same.
     [[nodiscard]] virtual bool same_as(const PromptFraming& other) const noexcept = 0;

@@ -5,6 +5,7 @@
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
 #include "core/llm/protocols/ReasoningEffortRejection.hpp"
 #include "core/tools/AsyncUserMessages.hpp"
+#include "core/tools/SleepTool.hpp"
 #include "core/llm/CodexUsageClient.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/ModelRegistry.hpp"
@@ -17,10 +18,22 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <regex>
 #include <simdjson.h>
 
 using namespace core::llm;
 using namespace core::llm::protocols;
+
+namespace {
+
+/// @p payload without the ids CodexResponsesProtocol gives the items it sends
+/// (ResponseItemIds), for checks of the layout alone.
+[[nodiscard]] std::string without_item_ids(std::string payload) {
+    static const std::regex id(R"re("id":"[a-z]+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",)re");
+    return std::regex_replace(payload, id, "");
+}
+
+} // namespace
 
 namespace {
 
@@ -348,7 +361,7 @@ TEST_CASE("OpenAIResponsesProtocol omits reasoning.summary on the public API",
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("reasoning")"));
 }
 
-TEST_CASE("CodexResponsesProtocol honors catalog reasoning summaries",
+TEST_CASE("CodexResponsesProtocol asks for an auto reasoning summary like the Codex terminal client",
           "[openai][responses][codex][serializer][reasoning]") {
     CodexResponsesProtocol protocol;
     ChatRequest req;
@@ -358,14 +371,21 @@ TEST_CASE("CodexResponsesProtocol honors catalog reasoning summaries",
     const std::string payload = protocol.serialize(req);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning":{"summary":"auto"})"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("effort")"));
+    // codex-rs ConcurrentReasoningSummaries: a summary streams with sequential cutoff.
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        R"("stream_options":{"reasoning_summary_delivery":"sequential_cutoff"})"));
     req.catalog_reasoning.emplace();
     req.catalog_reasoning->summary_supported = false;
-    CHECK_THAT(protocol.serialize(req), !Catch::Matchers::ContainsSubstring(R"("summary")"));
+    const std::string unsupported = protocol.serialize(req);
+    CHECK_THAT(unsupported, !Catch::Matchers::ContainsSubstring(R"("summary")"));
+    CHECK_THAT(unsupported, !Catch::Matchers::ContainsSubstring("stream_options"));
+    // Codex 0.174+ sends `auto` whatever the catalog's default summary is.
     req.catalog_reasoning->summary_supported = true;
-    req.catalog_reasoning->default_summary = "detailed";
-    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(R"("summary":"detailed")"));
-    req.catalog_reasoning->default_summary = "none";
-    CHECK_THAT(protocol.serialize(req), !Catch::Matchers::ContainsSubstring(R"("summary")"));
+    for (const auto* catalog_default : {"none", "detailed"}) {
+        CAPTURE(catalog_default);
+        req.catalog_reasoning->default_summary = catalog_default;
+        CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(R"("summary":"auto")"));
+    }
 }
 
 TEST_CASE("Codex Responses Lite carries tools in input and advertises its wire mode",
@@ -705,11 +725,11 @@ TEST_CASE("CodexResponsesProtocol - builds Responses websocket request",
     REQUIRE(headers.at("session_id") == "thread-123");
     REQUIRE(headers.at("session-id") == "thread-123");
     REQUIRE(headers.at("thread-id") == "thread-123");
-    REQUIRE(headers.at("version") == "0.170.0");
+    REQUIRE(headers.at("version") == "0.175.0");
     // codex-rs get_codex_user_agent: the originator and version, then the
     // platform the client runs on.
     const auto& agent = headers.at("User-Agent");
-    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.170.0 ("));
+    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.175.0 ("));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
                             core::utils::client_platform().architecture));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
@@ -787,7 +807,7 @@ TEST_CASE("CodexResponsesProtocol - sends each prompt layer with the role Codex 
         .content = "\n\nCurrent task plan"});
     req.messages = {{.role = "user", .content = "Fix it."}};
 
-    const std::string payload = protocol.serialize(req);
+    const std::string payload = without_item_ids(protocol.serialize(req));
     const auto text = [](std::string_view value) {
         return std::format(R"({{"type":"input_text","text":"{}"}})", value);
     };
@@ -1046,7 +1066,7 @@ TEST_CASE("CodexResponsesProtocol - compresses incremental websocket input",
 
     const auto first_payload = protocol.serialize_websocket_request(first);
     REQUIRE_THAT(first_payload, Catch::Matchers::ContainsSubstring(R"("run tests")"));
-    REQUIRE_THAT(first_payload, Catch::Matchers::ContainsSubstring(R"("input":[{"type":"message")"));
+    REQUIRE_THAT(without_item_ids(first_payload), Catch::Matchers::ContainsSubstring(R"("input":[{"type":"message")"));
 
     auto tool_call = protocol.parse_event(
         "event: response.output_item.done\n"
@@ -1255,7 +1275,7 @@ TEST_CASE("Codex compacts natively with a compaction_trigger and replays the che
     retained.continuation_items.push_back(checkpoint);
     next.messages.push_back(retained);
     next.messages.push_back(Message{.role = "user", .content = "and add a test"});
-    const std::string replay = protocol.serialize(next);
+    const std::string replay = without_item_ids(protocol.serialize(next));
     CHECK_THAT(replay, Catch::Matchers::ContainsSubstring(
         R"("text":"fix the bug"}]},{"type":"compaction","id":"cmp_123","encrypted_content":"ENC=="},{"type":"message","role":"user")"));
     CHECK_THAT(replay, !Catch::Matchers::ContainsSubstring("compaction_trigger"));
@@ -2145,10 +2165,10 @@ TEST_CASE("GPT-6.2 uses the bundled Codex deployment until the live catalog publ
 
     codex.prepare_request(request);
     const auto payload = codex.serialize(request);
-    // rust-v0.170.0: Responses Lite, verbosity low, summary none, default effort low.
+    // rust-v0.170.0 seed: Responses Lite, verbosity low, default effort low.
+    // The terminal client asks for an `auto` summary over the seed's `none`.
     CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
-        R"("reasoning":{"effort":"low","context":"all_turns"})"));
-    CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("summary"));
+        R"("reasoning":{"effort":"low","summary":"auto","context":"all_turns"})"));
     CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(R"("text":{"verbosity":"low"})"));
     CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(R"("type":"additional_tools")"));
     CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("service_tier"));
@@ -3037,6 +3057,59 @@ TEST_CASE("A script model asks the user through Codex's request_user_input",
     CHECK_THAT(direct, Catch::Matchers::ContainsSubstring(
         R"("type":"function_call","call_id":"call_q","name":"AskUserQuestion")"));
     CHECK_THAT(direct, !Catch::Matchers::ContainsSubstring("request_user_input"));
+}
+
+TEST_CASE("A script model reads the time and waits through Codex's clock namespace",
+          "[openai][responses][serializer][exec][clock]") {
+    OpenAIResponsesProtocol protocol;
+    ChatRequest req = code_mode_request();
+    req.tools.push_back(Tool{.function = {.name = "get_current_time", .description = "Time."}});
+    req.tools.push_back(Tool{.function = core::tools::sleep_definition()});
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(simdjson::padded_string(protocol.serialize(req))).get(doc) == simdjson::SUCCESS);
+    simdjson::dom::array tools;
+    REQUIRE(doc["tools"].get(tools) == simdjson::SUCCESS);
+    // codex-rs current_time.rs / sleep.rs: a `clock` namespace beside exec.
+    CHECK(tool_names(tools) == std::vector<std::string>{"custom/exec", "function/wait", "namespace/clock"});
+    const auto clock = tools.at(2);
+    CHECK(std::string_view(clock["description"]) == "Tools for reading and waiting on time.");
+    CHECK(std::string_view(clock["tools"].at(0)["name"]) == "curr_time");
+    CHECK(std::string_view(clock["tools"].at(1)["name"]) == "sleep");
+    // A script still reads the time under Filo's name; the wait is never scripted.
+    const std::string exec_description(std::string_view(tools.at(0)["description"]));
+    CHECK_THAT(exec_description, Catch::Matchers::ContainsSubstring("get_current_time"));
+    CHECK_THAT(exec_description, !Catch::Matchers::ContainsSubstring("sleep("));
+
+    // A call in the namespace runs as Filo's tool and replays as the model made it.
+    for (const auto* item : {
+             R"json({"type":"function_call","call_id":"call_t","namespace":"clock","name":"curr_time","arguments":"{}"})json",
+             R"json({"type":"function_call","call_id":"call_t","name":"clock.curr_time","arguments":"{}"})json"}) {
+        CAPTURE(item);
+        const auto parsed = protocol.parse_event(
+            std::string(R"({"type":"response.output_item.done","item":)") + item + "}");
+        REQUIRE(parsed.chunks.size() == 1);
+        REQUIRE(parsed.chunks[0].tools.size() == 1);
+        CHECK(parsed.chunks[0].tools[0].function.name == "get_current_time");
+    }
+    ToolCall wait;
+    wait.id = "call_s";
+    wait.function.name = "sleep";
+    wait.function.arguments = R"({"duration_ms":1000})";
+    req.messages.push_back(Message{.role = "assistant", .tool_calls = {wait}});
+    req.messages.push_back(Message{.role = "tool", .content = "Sleep completed.", .tool_call_id = "call_s"});
+    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(
+        R"("type":"function_call","call_id":"call_s","name":"sleep","namespace":"clock")"));
+
+    // Responses Lite declares the namespace beside `functions`.
+    req.catalog_wire_protocol = "responses_lite";
+    CodexResponsesProtocol codex;
+    REQUIRE(parser.parse(simdjson::padded_string(codex.serialize(req))).get(doc) == simdjson::SUCCESS);
+    simdjson::dom::array input;
+    REQUIRE(doc["input"].get(input) == simdjson::SUCCESS);
+    const auto declared = (*input.begin())["tools"];
+    CHECK(std::string_view(declared.at(0)["name"]) == "functions");
+    CHECK(std::string_view(declared.at(1)["name"]) == "clock");
 }
 #endif
 

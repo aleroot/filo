@@ -253,13 +253,14 @@ TEST_CASE("Each model gets the framing it was trained on, and nothing else decid
     using core::context::prompt_framing_for;
     const auto codex = prompt_framing_for("gpt-6.2-astra", "BUILD", nullptr);
     CHECK(codex->describes_mid_turn_messages());
-    CHECK(codex->user_messaging_tools()
-          == std::vector<std::string>{"request_user_input_async", "send_message_to_user_async"});
+    // The catalog's `clock` adds the wait; the current time is standard.
+    CHECK(codex->harness_tools()
+          == std::vector<std::string>{"request_user_input_async", "send_message_to_user_async", "sleep"});
     CHECK_THAT(codex->runtime("BUILD"), Catch::Matchers::StartsWith("You are Codex"));
 
     const auto filo = prompt_framing_for("claude-opus-5-5", "BUILD", nullptr);
     CHECK_FALSE(filo->describes_mid_turn_messages());
-    CHECK(filo->user_messaging_tools().empty());
+    CHECK(filo->harness_tools().empty());
 
     // Equal framings are recognised, so the prompt is not rebuilt for nothing.
     CHECK(codex->same_as(*prompt_framing_for("gpt-6.2-astra", "BUILD", nullptr)));

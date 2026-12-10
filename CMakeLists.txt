@@ -370,6 +370,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/OpenAIUsage.cpp
     src/core/llm/protocols/ReasoningEffortRejection.cpp
     src/core/llm/protocols/OpenAIResponsesProtocol.cpp
+    src/core/llm/protocols/ResponseItemIds.cpp
     src/core/llm/protocols/MistralProtocol.cpp
     src/core/llm/protocols/MimoProtocol.cpp
     src/core/llm/protocols/KimiProtocol.cpp
@@ -615,6 +616,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/ReviewTool.cpp
     src/core/tools/ExecTool.cpp
     src/core/tools/AsyncUserMessages.cpp
+    src/core/tools/SleepTool.cpp
     src/core/tools/ConversationTool.cpp
     src/core/tools/BuiltinToolRegistry.cpp
     src/core/tools/ToolManager.cpp
@@ -909,6 +911,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_reasoning_capabilities.cpp
     tests/test_reply_loop_guard.cpp
     tests/test_unfinished_reply.cpp
+    tests/test_sleep_tool.cpp
+    tests/test_response_item_ids.cpp
     tests/test_goal_graph.cpp
     tests/test_issue_queue.cpp
     tests/test_tools.cpp

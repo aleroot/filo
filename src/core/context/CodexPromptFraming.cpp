@@ -99,11 +99,12 @@ CodexPromptFraming::CodexPromptFraming(CodexPrompt prompt,
     // `send_user_message_async` is the older catalog name of
     // `request_user_input_async`.
     if (lists(core::tools::names::kRequestUserInputAsync) || lists("send_user_message_async")) {
-        user_messaging_tools_.emplace_back(core::tools::names::kRequestUserInputAsync);
+        harness_tools_.emplace_back(core::tools::names::kRequestUserInputAsync);
     }
     if (lists(core::tools::names::kSendMessageToUserAsync)) {
-        user_messaging_tools_.emplace_back(core::tools::names::kSendMessageToUserAsync);
+        harness_tools_.emplace_back(core::tools::names::kSendMessageToUserAsync);
     }
+    if (lists("clock")) harness_tools_.emplace_back(core::tools::names::kSleep);
 }
 
 bool CodexPromptFraming::same_as(const PromptFraming& other) const noexcept {
@@ -111,7 +112,7 @@ bool CodexPromptFraming::same_as(const PromptFraming& other) const noexcept {
     return codex != nullptr
         && codex->prompt_.instructions == prompt_.instructions
         && codex->prompt_.collaboration == prompt_.collaboration
-        && codex->user_messaging_tools_ == user_messaging_tools_;
+        && codex->harness_tools_ == harness_tools_;
 }
 
 std::string CodexPromptFraming::runtime(std::string_view mode) const {

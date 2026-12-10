@@ -4,6 +4,11 @@
 #include "core/llm/Models.hpp"
 #include "core/tools/AsyncUserMessages.hpp"
 #include "core/tools/ExecTool.hpp"
+#include "core/tools/read/ImageFile.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -142,7 +147,7 @@ text(ALL_TOOLS.map(t => t.name).join(","));
 await tools.mcp__docs_server_lookup({q: 1});
 )");
     REQUIRE(outcome.completed);
-    CHECK(output_of(outcome) == "undefined\nread,grep_search,mcp__docs_server_lookup");
+    CHECK(output_of(outcome) == "undefined\nread,view_image,grep_search,mcp__docs_server_lookup");
     REQUIRE(script.host.batches.size() == 1);
     // The host is told the tool's real name, not the identifier.
     CHECK(script.host.batches[0][0].tool_name == "mcp__docs-server.lookup");
@@ -371,6 +376,35 @@ TEST_CASE("A tool's output schema becomes the type its call resolves to", "[exec
     CHECK_THAT(description, ContainsSubstring("read(args: {\n}): Promise<unknown>; };"));
 }
 
+TEST_CASE("A script views an image file through Codex's view_image", "[exec][view-image]") {
+    const auto alias = core::tools::resolve_script_alias(
+        "view_image", R"({"path":"shots/ui.png","detail":"original"})", "/repo");
+    REQUIRE(alias.has_value());
+    CHECK(alias->tool_name == "read");
+    CHECK(alias->arguments == R"({"path":"shots/ui.png"})");
+    CHECK(alias->result == core::tools::ScriptToolAlias::Result::ImageUrl);
+    REQUIRE(core::tools::script_alias_definition("view_image").has_value());
+
+    const auto dir = std::filesystem::temp_directory_path() / ("filo-view-image-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    // The smallest PNG header read_image_file accepts: 2x1 pixels.
+    std::string png("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x02\0\0\0\x01\x08\x06\0\0\0", 29);
+    std::ofstream(dir / "ui.png", std::ios::binary) << png;
+    std::ofstream(dir / "notes.txt") << "text";
+
+    const auto read = core::tools::read::read_image_file("ui.png", dir / "ui.png");
+    REQUIRE(read.has_value());
+    const auto result = core::tools::script_alias_result(*alias, *read);
+    CHECK_THAT(result, StartsWith(R"({"image_url":"data:image/png;base64,)"));
+    CHECK_THAT(result, ContainsSubstring(R"("detail":"original"})"));
+
+    // Another file is no image; a failed read passes through.
+    CHECK_THAT(core::tools::script_alias_result(*alias, R"({"content":"text"})"),
+               ContainsSubstring("view_image reads image files only"));
+    CHECK(core::tools::script_alias_result(*alias, R"({"error":"missing"})") == R"({"error":"missing"})");
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("Scripts reach run_terminal_command as Codex's exec_command and write_stdin", "[exec]") {
     const std::vector<core::llm::Tool> offered{
         tool("run_terminal_command", "Run a command.", {{"command", "string", "Bash.", true}}),
@@ -378,10 +412,12 @@ TEST_CASE("Scripts reach run_terminal_command as Codex's exec_command and write_
         tool("AskUserQuestion", "Ask."),
     };
     const auto surface = core::tools::script_tool_surface(offered);
-    REQUIRE(surface.size() == 3);
+    REQUIRE(surface.size() == 4);
     CHECK(surface[0].function.name == "exec_command");
     CHECK(surface[1].function.name == "write_stdin");
     CHECK(surface[2].function.name == "read");
+    // Codex's view_image joins read.
+    CHECK(surface[3].function.name == "view_image");
 
     const std::string description = core::tools::tool_script_description(offered);
     CHECK_THAT(description, ContainsSubstring("### `exec_command`"));

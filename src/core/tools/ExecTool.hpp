@@ -89,12 +89,17 @@ inline constexpr std::uint64_t kDefaultExecYieldMs = 10'000;
 
 /// Whether a script model calls @p tool_name beside exec rather than from a
 /// script (codex-rs ToolExposure::DirectModelOnly): the tools that talk to
-/// the user.
+/// the user, and the wait that their messages end.
 [[nodiscard]] bool is_direct_only_tool(std::string_view tool_name) noexcept;
 
+/// Codex's `view_image` (codex-rs core/src/tools/handlers/view_image_spec.rs):
+/// a script loads an image file as a data URL, then shows it with `image()`.
+/// Each call reads the file with `read`.
+[[nodiscard]] ToolDefinition view_image_definition();
+
 /// The tools a script reaches: @p offered, with `run_terminal_command`
-/// presented as `exec_command` and `write_stdin`, and without the direct-only
-/// tools.
+/// presented as `exec_command` and `write_stdin`, `read` joined by
+/// `view_image`, and without the direct-only tools.
 [[nodiscard]] std::vector<core::llm::Tool> script_tool_surface(
     const std::vector<core::llm::Tool>& offered);
 
@@ -105,16 +110,27 @@ inline constexpr std::uint64_t kDefaultExecYieldMs = 10'000;
 /// A script call to a tool presented under another name, rewritten for the
 /// tool that runs it.
 struct ScriptToolAlias {
+    /// The shape of the result the script reads.
+    enum class Result {
+        /// Codex's unified exec result (exec_command, write_stdin).
+        UnifiedExec,
+        /// `{image_url, detail}` (view_image).
+        ImageUrl,
+    };
+
     std::string tool_name;
     std::string arguments;
     std::uint64_t max_output_tokens = 0;
     /// A write to a session needs no approval of its own: the command that
     /// started it was approved.
     bool pre_approved = false;
+    Result result = Result::UnifiedExec;
+    /// The detail an ImageUrl result reports (`high` or `original`).
+    std::string detail;
 };
 
-/// The Filo call behind a script's `exec_command` or `write_stdin` call, or
-/// nothing when @p tool_name is not an alias. @p arguments are the validated
+/// The Filo call behind a script's `exec_command`, `write_stdin` or
+/// `view_image` call, or nothing when @p tool_name is not an alias. @p arguments are the validated
 /// arguments of the alias. Without `workdir` a command runs in
 /// @p default_workdir, as Codex runs it in the turn cwd. Yield times are
 /// clamped the way codex-rs unified_exec clamps them.
@@ -123,10 +139,11 @@ struct ScriptToolAlias {
     std::string_view arguments,
     std::string_view default_workdir);
 
-/// The result the script reads, in the shape of Codex's unified exec result:
+/// The result the script reads. A command reads Codex's unified exec result:
 /// `{wall_time_seconds, exit_code?, session_id?, original_token_count?,
 /// output}`, with the output cut in the middle to the alias's token budget.
-/// A result that is not a command result (an error) passes through.
+/// `view_image` reads `{image_url, detail}`, or an error when the file is not
+/// an image. A result that is neither (an error) passes through.
 [[nodiscard]] std::string script_alias_result(const ScriptToolAlias& alias,
                                               std::string_view result);
 

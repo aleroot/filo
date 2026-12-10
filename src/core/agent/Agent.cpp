@@ -26,6 +26,7 @@
 #include "../session/SessionStore.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../tools/AsyncUserMessages.hpp"
+#include "../tools/SleepTool.hpp"
 #include "../tools/ReviewTool.hpp"
 #include "../tools/ToolArgumentUtils.hpp"
 #include "../tools/ToolPolicy.hpp"
@@ -2673,6 +2674,7 @@ std::optional<core::tools::ToolDefinition> Agent::resolve_tool_definition(
     if (tool_name == names::kSendMessageToUserAsync) {
         return core::tools::send_message_to_user_async_definition();
     }
+    if (tool_name == names::kSleep) return core::tools::sleep_definition();
     return skill_manager_.get_tool_definition(tool_name);
 }
 
@@ -2753,6 +2755,18 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
         return orchestrator_.execute_task(arguments, scope.provider, run_context);
     }
     if (name == names::kWriteTodos) return todo_tool_.execute(arguments, scope.session_context);
+    if (name == names::kSleep) {
+        const auto duration = core::tools::sleep_duration(arguments);
+        if (!duration) {
+            return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(duration.error()));
+        }
+        // The computer stays awake: the model waits on work that runs on.
+        const auto started = std::chrono::steady_clock::now();
+        const auto end = core::tools::sleep_until_woken(*duration, [&] {
+            return steering_pending() || is_stop_requested() || (scope.cancelled && scope.cancelled());
+        });
+        return core::tools::sleep_result(std::chrono::steady_clock::now() - started, end);
+    }
     if (core::tools::is_async_user_message_tool(name)) {
         auto message = core::tools::async_user_message(name, arguments);
         if (!message) {
@@ -3631,12 +3645,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             std::lock_guard lock(history_mutex_);
             framing = prompt_framing_;
         }
-        // A reply to these arrives mid-turn, so only a prompt that describes
-        // mid-turn messages gets them.
-        const auto user_messaging_tools = framing && framing->describes_mid_turn_messages()
-            ? framing->user_messaging_tools()
-            : std::vector<std::string>{};
-        for (const auto& name : user_messaging_tools) {
+        // The framing decides which of these its prompt makes sense of.
+        const auto harness_tools = framing ? framing->harness_tools() : std::vector<std::string>{};
+        for (const auto& name : harness_tools) {
             if (!tool_is_allowed_for_turn(name, turn_callbacks)) continue;
             if (auto definition = resolve_tool_definition(name)) {
                 request.tools.push_back(core::llm::Tool{.function = std::move(*definition)});

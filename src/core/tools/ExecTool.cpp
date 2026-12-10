@@ -2,7 +2,9 @@
 
 #include "ToolNames.hpp"
 #include "ToolSchema.hpp"
+#include "read/ImageFile.hpp"
 #include "../llm/Models.hpp"
+#include "../utils/Base64.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/StringUtils.hpp"
 
@@ -1255,12 +1257,35 @@ ToolDefinition write_stdin_definition() {
 bool is_direct_only_tool(std::string_view tool_name) noexcept {
     return tool_name == names::kAskUserQuestion
         || tool_name == names::kRequestUserInputAsync
-        || tool_name == names::kSendMessageToUserAsync;
+        || tool_name == names::kSendMessageToUserAsync
+        || tool_name == names::kSleep;
+}
+
+ToolDefinition view_image_definition() {
+    return ToolDefinition{
+        .name = std::string(names::kViewImage),
+        .title = "View Image",
+        .description = "View a local image file from the filesystem when visual inspection is "
+                       "needed. Use this for images already available on disk.",
+        .input_schema =
+            R"({"type":"object","properties":{)"
+            R"("path":{"type":"string","description":"Local filesystem path to an image file."},)"
+            R"("detail":{"type":"string","enum":["high","original"],)"
+            R"("description":"Image detail level. Defaults to `high`; use `original` to preserve exact resolution."}},)"
+            R"("required":["path"],"additionalProperties":false})",
+        .output_schema =
+            R"({"type":"object","properties":{)"
+            R"("image_url":{"type":"string","description":"Data URL for the loaded image."},)"
+            R"("detail":{"type":"string","enum":["high","original"],)"
+            R"("description":"Image detail hint returned by view_image."}},)"
+            R"("required":["image_url","detail"],"additionalProperties":false})",
+        .annotations = {.read_only_hint = true},
+    };
 }
 
 std::vector<core::llm::Tool> script_tool_surface(const std::vector<core::llm::Tool>& offered) {
     std::vector<core::llm::Tool> surface;
-    surface.reserve(offered.size() + 1);
+    surface.reserve(offered.size() + 2);
     for (const auto& tool : offered) {
         if (is_direct_only_tool(tool.function.name)) continue;
         if (tool.function.name == names::kRunTerminalCommand) {
@@ -1269,6 +1294,9 @@ std::vector<core::llm::Tool> script_tool_surface(const std::vector<core::llm::To
             continue;
         }
         surface.push_back(tool);
+        if (names::is_read_tool(tool.function.name)) {
+            surface.push_back(core::llm::Tool{.function = view_image_definition()});
+        }
     }
     return surface;
 }
@@ -1276,12 +1304,32 @@ std::vector<core::llm::Tool> script_tool_surface(const std::vector<core::llm::To
 std::optional<ToolDefinition> script_alias_definition(std::string_view tool_name) {
     if (tool_name == names::kExecCommand) return exec_command_definition();
     if (tool_name == names::kWriteStdin) return write_stdin_definition();
+    if (tool_name == names::kViewImage) return view_image_definition();
     return std::nullopt;
 }
 
 std::optional<ScriptToolAlias> resolve_script_alias(std::string_view tool_name,
                                                     std::string_view arguments,
                                                     std::string_view default_workdir) {
+    if (tool_name == names::kViewImage) {
+        // The image is read the way `read` reads one; the script gets it back
+        // as a data URL.
+        simdjson::dom::parser parser;
+        const simdjson::padded_string padded(arguments);
+        simdjson::dom::object object;
+        std::string_view path;
+        std::string_view detail = "high";
+        if (parser.parse(padded).get(object) == simdjson::SUCCESS) {
+            std::ignore = object["path"].get(path);
+            std::ignore = object["detail"].get(detail);
+        }
+        return ScriptToolAlias{
+            .tool_name = std::string(names::kRead),
+            .arguments = R"({"path":")" + core::utils::escape_json_string(path) + R"("})",
+            .result = ScriptToolAlias::Result::ImageUrl,
+            .detail = std::string(detail),
+        };
+    }
     const bool command = tool_name == names::kExecCommand;
     if (!command && tool_name != names::kWriteStdin) return std::nullopt;
     ScriptToolAlias alias{
@@ -1331,7 +1379,29 @@ std::optional<ScriptToolAlias> resolve_script_alias(std::string_view tool_name,
     return alias;
 }
 
+namespace {
+
+/// `{image_url, detail}` for the image a `read` result describes; an error
+/// for any other file. A failed read passes through.
+[[nodiscard]] std::string image_url_result(const ScriptToolAlias& alias, std::string_view result) {
+    if (is_tool_error(result)) return std::string(result);
+    std::string described(result);
+    const auto image = read::load_described_image(described);
+    if (!image) {
+        // The read's error when the file changed, else the file is no image.
+        if (is_tool_error(described)) return described;
+        return R"({"error":"view_image reads image files only; use read for other files."})";
+    }
+    return R"({"image_url":")"
+        + core::utils::escape_json_string(core::llm::make_data_url(
+            image->mime_type, core::utils::Base64::encode(image->bytes)))
+        + R"(","detail":")" + core::utils::escape_json_string(alias.detail) + "\"}";
+}
+
+} // namespace
+
 std::string script_alias_result(const ScriptToolAlias& alias, std::string_view result) {
+    if (alias.result == ScriptToolAlias::Result::ImageUrl) return image_url_result(alias, result);
     simdjson::dom::parser parser;
     const simdjson::padded_string padded(result);
     simdjson::dom::object document;

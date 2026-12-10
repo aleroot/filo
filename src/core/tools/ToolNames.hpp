@@ -47,6 +47,11 @@ inline constexpr std::string_view kWriteStdin = "write_stdin";
 // Codex's asynchronous user messaging tools (AsyncUserMessages.hpp).
 inline constexpr std::string_view kRequestUserInputAsync = "request_user_input_async";
 inline constexpr std::string_view kSendMessageToUserAsync = "send_message_to_user_async";
+// Waits, ending early when the user sends a message (SleepTool.hpp).
+inline constexpr std::string_view kSleep = "sleep";
+// The name an exec script views an image file by: a `read` of the file whose
+// result is the image as a data URL (ExecTool.hpp).
+inline constexpr std::string_view kViewImage = "view_image";
 
 // Display titles of the tools the Agent serves itself. They are never
 // registered in ToolManager, so its title lookup falls back to
@@ -55,6 +60,7 @@ inline constexpr std::string_view kWriteTodosTitle = "Plan";
 inline constexpr std::string_view kReadToolResultTitle = "Read Tool Result";
 inline constexpr std::string_view kTaskTitle = "Subagent";
 inline constexpr std::string_view kReviewTitle = "Review";
+inline constexpr std::string_view kSleepTitle = "Sleep";
 
 [[nodiscard]] constexpr std::string_view
 agent_tool_title(std::string_view tool_name) noexcept {
@@ -62,6 +68,7 @@ agent_tool_title(std::string_view tool_name) noexcept {
     if (tool_name == kReadToolResult) return kReadToolResultTitle;
     if (tool_name == kTask) return kTaskTitle;
     if (tool_name == kReview) return kReviewTitle;
+    if (tool_name == kSleep) return kSleepTitle;
     return {};
 }
 

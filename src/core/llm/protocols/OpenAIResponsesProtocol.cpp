@@ -1,4 +1,5 @@
 #include "OpenAIResponsesProtocol.hpp"
+#include "ResponseItemIds.hpp"
 #include "OpenAIUsage.hpp"
 #include "ReasoningEffortRejection.hpp"
 #include "SseUtils.hpp"
@@ -82,20 +83,73 @@ void append_member_before_object_end(std::string& object_json, std::string_view 
         && request_uses_code_mode(request);
 }
 
-// codex-rs core/src/tools/handlers/request_user_input_spec.rs: a script model
-// asks the user through Codex's top-level `request_user_input`, which its
-// instructions name. Filo runs that call as AskUserQuestion, so the name is
-// Codex's only on the wire.
+// The names a script model was trained to call some of Filo's tools by
+// (codex-rs core/src/tools/handlers): AskUserQuestion is Codex's top-level
+// `request_user_input` (request_user_input_spec.rs); the current time and the
+// wait live in Codex's `clock` namespace (current_time.rs, sleep.rs). The
+// names are Codex's only on the wire.
+struct CodexToolName {
+    std::string_view filo;
+    /// Empty: the default namespace.
+    std::string_view ns;
+    std::string_view wire;
+};
 constexpr std::string_view kRequestUserInput = "request_user_input";
+constexpr std::string_view kClockNamespace = "clock";
+constexpr std::array kCodexToolNames{
+    CodexToolName{core::tools::names::kAskUserQuestion, {}, kRequestUserInput},
+    CodexToolName{core::tools::names::kGetCurrentTime, kClockNamespace, "curr_time"},
+    CodexToolName{core::tools::names::kSleep, kClockNamespace, "sleep"},
+};
 
-[[nodiscard]] std::string_view wire_tool_name(std::string_view name, bool codex_tool_names) {
-    return codex_tool_names && name == core::tools::names::kAskUserQuestion ? kRequestUserInput
-                                                                            : name;
+/// The description of a namespace the wire declares (codex-rs ToolSpec::Namespace).
+[[nodiscard]] std::string_view codex_namespace_description(std::string_view ns) noexcept {
+    return ns == kClockNamespace ? "Tools for reading and waiting on time." : std::string_view{};
 }
 
-[[nodiscard]] std::string filo_tool_name(std::string_view wire_name) {
-    return std::string(wire_name == kRequestUserInput ? core::tools::names::kAskUserQuestion
-                                                      : wire_name);
+[[nodiscard]] const CodexToolName* codex_tool_by_filo_name(std::string_view name) noexcept {
+    const auto found = std::ranges::find(kCodexToolNames, name, &CodexToolName::filo);
+    return found == kCodexToolNames.end() ? nullptr : &*found;
+}
+
+/// The entry for a call the model made as @p wire in namespace @p ns. A call
+/// may name its namespace as a prefix (`clock.sleep`) instead.
+[[nodiscard]] const CodexToolName* codex_tool_by_wire_name(std::string_view ns,
+                                                         std::string_view wire) noexcept {
+    if (ns.empty() || ns == "functions") {
+        if (const auto dot = wire.find('.'); dot != std::string_view::npos) {
+            ns = wire.substr(0, dot);
+            wire.remove_prefix(dot + 1);
+        }
+    }
+    if (ns == "functions") ns = {};
+    for (const auto& entry : kCodexToolNames) {
+        if (entry.ns == ns && entry.wire == wire) return &entry;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] std::string_view wire_tool_name(std::string_view name, bool codex_tool_names) {
+    const auto* entry = codex_tool_names ? codex_tool_by_filo_name(name) : nullptr;
+    return entry ? entry->wire : name;
+}
+
+/// The namespace a call to @p name is declared and replayed in: its Codex
+/// namespace, else `functions` when the conversation declares its tools in
+/// one, else none.
+[[nodiscard]] std::string_view wire_tool_namespace(std::string_view name,
+                                                   bool namespaced,
+                                                   bool codex_tool_names) {
+    if (const auto* entry = codex_tool_names ? codex_tool_by_filo_name(name) : nullptr;
+        entry && !entry->ns.empty()) {
+        return entry->ns;
+    }
+    return namespaced ? "functions" : std::string_view{};
+}
+
+[[nodiscard]] std::string filo_tool_name(std::string_view ns, std::string_view wire_name) {
+    const auto* entry = codex_tool_by_wire_name(ns, wire_name);
+    return std::string(entry ? entry->filo : wire_name);
 }
 
 // The harness code_mode_only models were trained on (codex-rs
@@ -140,6 +194,7 @@ void append_tool_script(std::string& payload, const std::vector<Tool>& tools) {
     // request_user_input with Codex's schema.
     for (const auto& tool : tools) {
         if (!core::tools::is_direct_only_tool(tool.function.name)) continue;
+        if (!wire_tool_namespace(tool.function.name, false, true).empty()) continue;
         payload += ',';
         if (tool.function.name != core::tools::names::kAskUserQuestion) {
             append_function_tool(payload, tool.function, std::nullopt);
@@ -185,14 +240,14 @@ void append_function_tool(
     payload += "}";
 }
 
-/// The request's tools: hosted tools first, then either each tool as a
-/// function, or, for a script model, `exec` (which declares them) and `wait`.
-void append_tool_array(
+/// The tools of the default namespace, comma-separated: hosted tools first,
+/// then either each tool as a function, or, for a script model, `exec` (which
+/// declares them) and `wait`.
+void append_default_namespace_tools(
     std::string& payload,
     const ChatRequest& request,
-    std::span<const std::string_view> hosted_tool_types = {},
-    std::optional<core::tools::schema::StrictDialect> strict_dialect = std::nullopt) {
-    payload += '[';
+    std::span<const std::string_view> hosted_tool_types,
+    std::optional<core::tools::schema::StrictDialect> strict_dialect) {
     bool first = true;
     const auto separate = [&] {
         if (!first) payload += ',';
@@ -213,6 +268,47 @@ void append_tool_array(
             append_function_tool(payload, tool.function, strict_dialect);
         }
     }
+}
+
+/// For a script model, each namespace of its own the offered tools live in
+/// (`clock`), as `,{"type":"namespace",...}` elements beside the default
+/// tools, with the names the model was trained on.
+void append_codex_namespaces(std::string& payload, const ChatRequest& request) {
+    if (!uses_tool_script(request)) return;
+    std::vector<std::string_view> namespaces;
+    for (const auto& tool : request.tools) {
+        const auto ns = wire_tool_namespace(tool.function.name, false, true);
+        if (!ns.empty() && std::ranges::find(namespaces, ns) == namespaces.end()) namespaces.push_back(ns);
+    }
+    for (const auto ns : namespaces) {
+        payload += R"(,{"type":"namespace","name":")";
+        payload += ns;
+        payload += R"(","description":")";
+        payload += core::utils::escape_json_string(codex_namespace_description(ns));
+        payload += R"(","tools":[)";
+        bool first = true;
+        for (const auto& tool : request.tools) {
+            if (wire_tool_namespace(tool.function.name, false, true) != ns) continue;
+            if (!first) payload += ',';
+            first = false;
+            auto definition = tool.function;
+            definition.name = std::string(wire_tool_name(definition.name, true));
+            append_function_tool(payload, definition, std::nullopt);
+        }
+        payload += "]}";
+    }
+}
+
+/// The request's tools: the default namespace's, then the namespaces of
+/// their own a script model's tools live in.
+void append_tool_array(
+    std::string& payload,
+    const ChatRequest& request,
+    std::span<const std::string_view> hosted_tool_types = {},
+    std::optional<core::tools::schema::StrictDialect> strict_dialect = std::nullopt) {
+    payload += '[';
+    append_default_namespace_tools(payload, request, hosted_tool_types, strict_dialect);
+    append_codex_namespaces(payload, request);
     payload += "]";
 }
 
@@ -260,7 +356,9 @@ void append_tool_schema(
 
     std::string_view name;
     if (item["name"].get(name) == simdjson::SUCCESS) {
-        call.function.name = custom ? normalize_custom_tool_name(name) : filo_tool_name(name);
+        std::string_view ns;
+        std::ignore = item["namespace"].get(ns);
+        call.function.name = custom ? normalize_custom_tool_name(name) : filo_tool_name(ns, name);
     }
 
     std::string_view payload;
@@ -391,7 +489,11 @@ void append_function_call_item(std::string& payload,
     payload += core::utils::escape_json_string(call_id);
     payload += R"(","name":")";
     payload += core::utils::escape_json_string(wire_tool_name(call.function.name, codex_tool_names));
-    if (namespaced) payload += R"(","namespace":"functions)";
+    if (const auto ns = wire_tool_namespace(call.function.name, namespaced, codex_tool_names);
+        !ns.empty()) {
+        payload += R"(","namespace":")";
+        payload += ns;
+    }
     payload += R"(","arguments":")";
     payload += core::utils::escape_json_string(arguments);
     payload += R"("})";
@@ -664,10 +766,12 @@ void append_function_call_output_item(std::string& payload,
 
 [[nodiscard]] std::string lite_tools_item(const ChatRequest& request) {
     if (request.tools.empty()) return {};
-    std::string item = R"({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":)";
-    append_tool_array(item, request, {},
+    std::string item = R"({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[)";
+    append_default_namespace_tools(item, request, {},
         configured_strict_tool_dialect(ToolSchemaWire::OpenAI, request.model));
-    item += "}]}";
+    item += "]}";
+    append_codex_namespaces(item, request);
+    item += "]}";
     return item;
 }
 
@@ -767,6 +871,9 @@ void collapse_adjacent_effort_updates(std::vector<std::string>& items) {
     // conversation followed by a `compaction_trigger` control item.
     if (request.native_compaction) items.emplace_back(R"({"type":"compaction_trigger"})");
     collapse_adjacent_effort_updates(items);
+    // codex-rs gives every item it sends an id (client.rs, thread-context-ids).
+    const std::string scope = conversation_of(request);
+    assign_missing_item_ids(items, scope.empty() ? "filo" : scope);
     return items;
 }
 
@@ -815,6 +922,8 @@ void append_input_items(std::string& payload, const std::vector<std::string>& in
 /// response_items_equal_ignoring_internal_metadata).
 [[nodiscard]] bool same_input_item(std::string_view left, std::string_view right) {
     if (left == right) return true;
+    // The copy sent carries the id Filo gave it; the endpoint's echo does not.
+    if (without_assigned_id(left) == without_assigned_id(right)) return true;
 
     simdjson::dom::parser left_parser;
     simdjson::dom::parser right_parser;
@@ -860,12 +969,11 @@ void append_input_items(std::string& payload, const std::vector<std::string>& in
         std::string serialized;
         std::string_view ns;
         std::string_view wire_name;
-        // The model's own output keeps the name it used.
+        std::ignore = item["namespace"].get(ns);
+        // The model's own output keeps the name and namespace it used.
         const bool codex_tool_names = item["name"].get(wire_name) == simdjson::SUCCESS
-            && wire_name == kRequestUserInput;
-        append_tool_call_item(serialized, call, 0,
-            item["namespace"].get(ns) == simdjson::SUCCESS && ns == "functions",
-            codex_tool_names);
+            && codex_tool_by_wire_name(ns, wire_name) != nullptr;
+        append_tool_call_item(serialized, call, 0, ns == "functions", codex_tool_names);
         return serialized;
     }
 
@@ -1975,8 +2083,8 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         || options.reasoning_effort_override.has_value()
         || options.tools_in_input
         || reasoning.supports_effort()) {
-        // Public OpenAI/Grok/DashScope send effort only. Codex defaults to
-        // `summary: auto` unless its catalog specifies otherwise.
+        // Endpoints send effort only, unless the serialization options ask
+        // for a reasoning summary.
         const std::string& effort = resolved.effort;
         if (!effort.empty() || options.include_reasoning_summary || options.tools_in_input) {
             payload += R"(,"reasoning":{)";
@@ -2043,6 +2151,11 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         } else {
             payload += R"(,"include":[])";
         }
+    }
+    if (options.include_reasoning_summary && !options.reasoning_summary_delivery.empty()) {
+        payload += R"(,"stream_options":{"reasoning_summary_delivery":")";
+        payload += options.reasoning_summary_delivery;
+        payload += R"("})";
     }
 
     // Codex sends the catalog's default_verbosity for every model that
@@ -2280,13 +2393,13 @@ std::string CodexResponsesProtocol::codex_request_body(
     std::optional<std::string_view> previous_response_id_override) const {
     SerializationOptions options;
     const auto* reasoning = request.catalog_reasoning ? &*request.catalog_reasoning : nullptr;
+    // codex-rs 0.174 (tui app_server_session.rs reasoning_summary_from_config):
+    // the terminal client asks OpenAI models for an `auto` summary unless the
+    // user chose another, whatever the catalog's default_reasoning_summary,
+    // and with a summary sends stream_options.reasoning_summary_delivery
+    // `sequential_cutoff` (client.rs, ConcurrentReasoningSummaries, stable).
     options.include_reasoning_summary = !reasoning || reasoning->summary_supported.value_or(true);
-    if (reasoning && reasoning->default_summary) {
-        const auto& summary = *reasoning->default_summary;
-        if (summary == "none") options.include_reasoning_summary = false;
-        else if (summary == "auto" || summary == "concise" || summary == "detailed")
-            options.reasoning_summary = summary;
-    }
+    options.reasoning_summary_delivery = "sequential_cutoff";
     options.include_catalog_verbosity = true;
     options.include_sampling_controls = false;
     options.tools_in_input = responses_lite(request);

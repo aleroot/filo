@@ -181,9 +181,12 @@ protected:
         bool include_store = true;
         bool include_prompt_cache_key = true;
         bool include_response_include = true;
-        // Codex defaults to a summary, subject to its model catalog.
+        // Codex asks for a summary whenever its catalog says the model takes one.
         bool include_reasoning_summary = false;
         std::string reasoning_summary = "auto";
+        // `stream_options.reasoning_summary_delivery`, sent with a summary
+        // when set.
+        std::string_view reasoning_summary_delivery;
         // Codex sends its catalog's `default_verbosity` as `text.verbosity`.
         bool include_catalog_verbosity = false;
         bool include_sampling_controls = true;

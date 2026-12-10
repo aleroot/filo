@@ -26,16 +26,17 @@ public:
     /// The template's "Working with the user" section: a message sent during
     /// active work steers the task.
     [[nodiscard]] bool describes_mid_turn_messages() const noexcept override { return true; }
-    /// codex-rs spec_plan.rs add_core_utility_tools: the async user tools the
-    /// catalog lists for the model.
-    [[nodiscard]] std::vector<std::string> user_messaging_tools() const override {
-        return user_messaging_tools_;
+    /// codex-rs spec_plan.rs: the async user tools and the `clock` tools the
+    /// catalog lists for the model. The current time is a standard tool, so
+    /// `clock` adds only the wait.
+    [[nodiscard]] std::vector<std::string> harness_tools() const override {
+        return harness_tools_;
     }
     [[nodiscard]] bool same_as(const PromptFraming& other) const noexcept override;
 
 private:
     CodexPrompt prompt_;
-    std::vector<std::string> user_messaging_tools_;
+    std::vector<std::string> harness_tools_;
 };
 
 } // namespace core::context
