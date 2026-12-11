@@ -1763,4 +1763,11 @@ TEST_CASE("Dropping a quiet turn's handle stops it", "[review][engine][timeout][
     REQUIRE(response.pending);
     response.pending.reset();
     CHECK(provider->cancelled());
+
+    // The stopped turn is still unwinding on its detached thread. Under ctest
+    // this test is its own process, and returning now let exit() race that
+    // thread (SEGFAULT after "All tests passed" on CI). The next run() waits
+    // for the previous turn to leave send_message before it starts.
+    const auto next = runner.run(TurnRunner::Request{.prompt = "review this"});
+    CHECK(next.error != "the reviewer's previous turn never returned");
 }
