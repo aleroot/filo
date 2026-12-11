@@ -290,6 +290,9 @@ struct ParseResult {
     /// What the model is asked when that turn goes on (see
     /// StreamChunk::open_turn_guidance); empty: the request is sent again.
     std::string open_turn_guidance = {};
+    /// The protocol's own form of that guidance (see
+    /// StreamChunk::open_turn_guidance_item).
+    std::optional<ContinuationItem> open_turn_guidance_item = {};
     /// The error a caller that cannot continue the turn sees instead, when
     /// the answer is partial (empty when what arrived is a finished answer).
     std::string open_turn_error = {};

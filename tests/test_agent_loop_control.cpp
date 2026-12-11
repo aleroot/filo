@@ -741,8 +741,9 @@ private:
 class OpenTurnProvider final : public core::llm::LLMProvider {
 public:
     explicit OpenTurnProvider(int open_calls,
-                              core::llm::OpenTurn open_turn = core::llm::OpenTurn::Unfinished)
-        : open_calls_(open_calls), open_turn_(open_turn) {}
+                              core::llm::OpenTurn open_turn = core::llm::OpenTurn::Unfinished,
+                              bool native_guidance = false)
+        : open_calls_(open_calls), open_turn_(open_turn), native_guidance_(native_guidance) {}
 
     void stream_response(
         const core::llm::ChatRequest& request,
@@ -758,11 +759,19 @@ public:
             callback(core::llm::StreamChunk::make_content("part " + std::to_string(call) + ". "));
             // A provider names what the model hears first, as the Responses
             // protocol does after a content filter.
+            const bool filtered = open_turn_ == core::llm::OpenTurn::ContentFiltered;
+            std::optional<core::llm::ContinuationItem> native;
+            if (filtered && native_guidance_) {
+                native = core::llm::ContinuationItem{
+                    .provider = "openai",
+                    .kind = std::string(core::llm::kNativeMessageContinuationKind),
+                    .payload = R"({"type":"message","role":"developer","content":[]})",
+                };
+            }
             callback(core::llm::StreamChunk::make_final(
                 "", false, open_turn_,
-                open_turn_ == core::llm::OpenTurn::ContentFiltered
-                    ? "Your previous response was blocked by a content filter."
-                    : ""));
+                filtered ? "Your previous response was blocked by a content filter." : "",
+                std::move(native)));
             return;
         }
 
@@ -782,6 +791,7 @@ public:
 private:
     int open_calls_;
     core::llm::OpenTurn open_turn_;
+    bool native_guidance_;
     mutable std::mutex mutex_;
     std::vector<core::llm::ChatRequest> requests_;
     std::atomic<int> calls_{0};
@@ -2473,8 +2483,11 @@ TEST_CASE("Agent continues a turn the provider left open", "[agent][loop][respon
 
 TEST_CASE("Agent asks for a permitted alternative after a content filter",
           "[agent][loop][responses][continuation]") {
+    // A provider may give its own form of the guidance; one that does not
+    // keeps the plain message.
+    const bool native_guidance = GENERATE(false, true);
     auto provider = std::make_shared<OpenTurnProvider>(
-        /*open_calls=*/1, core::llm::OpenTurn::ContentFiltered);
+        /*open_calls=*/1, core::llm::OpenTurn::ContentFiltered, native_guidance);
     auto& tool_manager = core::tools::ToolManager::get_instance();
     auto agent = std::make_shared<core::agent::Agent>(
         provider,
@@ -2525,9 +2538,16 @@ TEST_CASE("Agent asks for a permitted alternative after a content filter",
     const auto requests = provider->requests_snapshot();
     REQUIRE(requests.size() == 2);
     REQUIRE_FALSE(requests[1].messages.empty());
-    CHECK(requests[1].messages.back().role == "user");
-    CHECK_THAT(requests[1].messages.back().content,
-               Catch::Matchers::ContainsSubstring("blocked by a content filter"));
+    const auto& guidance = requests[1].messages.back();
+    CHECK(guidance.role == "user");
+    CHECK(guidance.synthetic);
+    CHECK_THAT(guidance.content, Catch::Matchers::ContainsSubstring("blocked by a content filter"));
+    if (native_guidance) {
+        REQUIRE(guidance.continuation_items.size() == 1);
+        CHECK(guidance.continuation_items[0].kind == core::llm::kNativeMessageContinuationKind);
+    } else {
+        CHECK(guidance.continuation_items.empty());
+    }
 }
 
 TEST_CASE("Agent ends a turn that stays open with a notice at the continuation limit",

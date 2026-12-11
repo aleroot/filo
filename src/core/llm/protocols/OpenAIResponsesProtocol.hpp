@@ -275,6 +275,9 @@ private:
     /// rejection refers to. A record of the wire, so serializing writes it.
     mutable std::string effort_model_;
     mutable std::string effort_sent_;
+    /// The catalog's content-filter guidance for the request last serialized
+    /// (ChatRequest::catalog_content_filter_guidance); empty: the bundled text.
+    mutable std::string content_filter_guidance_;
     /// What this clone's request carried and what came back, committed with
     /// its response id.
     std::string request_model_;
