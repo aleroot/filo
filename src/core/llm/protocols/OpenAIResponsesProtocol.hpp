@@ -303,6 +303,13 @@ public:
         return cloned;
     }
 
+    /// OpenAI's Responses backends take images and recordings inside a tool
+    /// output (codex-rs FunctionCallOutputContentItem). Responses-compatible
+    /// endpoints of other vendors keep the base's follow-up user message.
+    [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {
+        return ToolResultMediaPlacement::native;
+    }
+
 protected:
     /// https://developers.openai.com/api/docs/guides/persistent-reasoning
     [[nodiscard]] PersistentReasoningWire persistent_reasoning_wire() const noexcept override {

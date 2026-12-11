@@ -4,6 +4,8 @@
 
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
 #include "core/llm/protocols/ReasoningEffortRejection.hpp"
+#include "core/llm/protocols/GrokProtocol.hpp"
+#include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/tools/AsyncUserMessages.hpp"
 #include "core/tools/SleepTool.hpp"
 #include "core/llm/CodexUsageClient.hpp"
@@ -3463,4 +3465,97 @@ TEST_CASE("Historical recordings degrade to text for a model without audio input
     CHECK_FALSE(message_has_audio_input(req.messages[0]));
     CHECK(message_has_audio_input(req.messages[2]));  // The turn being asked keeps its recording.
     CHECK(request_has_audio_input(req));
+}
+
+namespace {
+
+using Catch::Matchers::ContainsSubstring;
+
+/// A request whose tool calls returned media: `a` an image, `b` a recording,
+/// `c` (a custom call) an image, `d` text only.
+[[nodiscard]] ChatRequest tool_media_request() {
+    ChatRequest req;
+    req.model = "gpt-6.3-astra";
+    req.messages.push_back(Message{.role = "user", .content = "look"});
+    Message calls{.role = "assistant"};
+    calls.tool_calls = {
+        ToolCall{.id = "a", .function = {.name = "read", .arguments = "{}"}},
+        ToolCall{.id = "b", .function = {.name = "listen", .arguments = "{}"}},
+        ToolCall{.id = "c", .type = "custom", .function = {.name = "apply_patch", .arguments = "x"}},
+        ToolCall{.id = "d", .function = {.name = "read", .arguments = "{}"}},
+    };
+    req.messages.push_back(std::move(calls));
+    Message a{.role = "tool", .content = "image read", .name = "read", .tool_call_id = "a"};
+    a.content_parts.push_back(ContentPart::make_image_url("data:image/png;base64,iVBORw0KGgo="));
+    req.messages.push_back(std::move(a));
+    Message b{.role = "tool", .content = "clip", .name = "listen", .tool_call_id = "b"};
+    b.content_parts.push_back(ContentPart::make_audio_url("data:audio/wav;base64,UklGRg=="));
+    req.messages.push_back(std::move(b));
+    Message c{.role = "tool", .content = "patched", .name = "apply_patch", .tool_call_id = "c"};
+    c.content_parts.push_back(ContentPart::make_image_url("data:image/png;base64,iVBORw0KGgo="));
+    req.messages.push_back(std::move(c));
+    req.messages.push_back(
+        Message{.role = "tool", .content = "plain", .name = "read", .tool_call_id = "d"});
+    return req;
+}
+
+} // namespace
+
+TEST_CASE("OpenAI Responses backends carry tool media inside the tool output",
+          "[openai][responses][serializer][tool-media][audio]") {
+    // codex-rs FunctionCallOutputPayload: text alone is a string, media an
+    // array of content items.
+    OfficialOpenAIResponsesProtocol api(true);
+    CodexResponsesProtocol codex;
+    CHECK(api.tool_result_media() == ToolResultMediaPlacement::native);
+    CHECK(codex.tool_result_media() == ToolResultMediaPlacement::native);
+
+    auto req = tool_media_request();
+    fit_tool_result_media(req, api.tool_result_media());
+    REQUIRE(req.messages.size() == 6); // nothing moved into a user message
+    const auto body = api.serialize(req);
+    CHECK_THAT(body, ContainsSubstring(
+        R"({"type":"function_call_output","call_id":"a","output":[{"type":"input_text","text":"image read"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]})"));
+    CHECK_THAT(body, ContainsSubstring(
+        R"({"type":"function_call_output","call_id":"b","output":[{"type":"input_text","text":"clip"},{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]})"));
+    CHECK_THAT(body, ContainsSubstring(
+        R"({"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_text","text":"patched"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]})"));
+    CHECK_THAT(body, ContainsSubstring(
+        R"({"type":"function_call_output","call_id":"d","output":"plain"})"));
+    CHECK_FALSE(body.contains("returned by tool call"));
+
+    auto codex_req = tool_media_request();
+    fit_tool_result_media(codex_req, codex.tool_result_media());
+    codex.prepare_request(codex_req);
+    // The ChatGPT backend's items also carry an id, ahead of the type.
+    CHECK_THAT(codex.serialize(codex_req), ContainsSubstring(
+        R"("type":"function_call_output","call_id":"b","output":[{"type":"input_text","text":"clip"},{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="}]})"));
+}
+
+TEST_CASE("Tool-output audio counts toward the request's audio limit",
+          "[openai][responses][serializer][tool-media][audio]") {
+    OfficialOpenAIResponsesProtocol api(true);
+    auto req = tool_media_request();
+    // An unsupported recording format is refused in the tool output too.
+    req.messages[3].content_parts[0] = ContentPart::make_audio_url("data:audio/flac;base64,ZkxhQw==");
+    const auto body = api.serialize(req);
+    CHECK_THAT(body, ContainsSubstring(
+        std::string(R"({"type":"function_call_output","call_id":"b","output":[{"type":"input_text","text":"clip"},{"type":"input_text","text":")")
+        + std::string(kUnsupportedAudioFormatPlaceholder) + R"("}]})"));
+}
+
+TEST_CASE("Responses-compatible vendors keep tool media in a follow-up user message",
+          "[openai][responses][tool-media]") {
+    CHECK(OpenAIResponsesProtocol{}.tool_result_media() == ToolResultMediaPlacement::follow_up_user);
+    CHECK(GrokResponsesProtocol{}.tool_result_media() == ToolResultMediaPlacement::follow_up_user);
+    CHECK(DashScopeResponsesProtocol{}.tool_result_media() == ToolResultMediaPlacement::follow_up_user);
+
+    GrokResponsesProtocol grok;
+    auto req = tool_media_request();
+    req.model = "grok-4.6";
+    fit_tool_result_media(req, grok.tool_result_media());
+    const auto body = grok.serialize(req);
+    CHECK_THAT(body, ContainsSubstring(R"({"type":"function_call_output","call_id":"a","output":"image read"})"));
+    CHECK_FALSE(body.contains(R"("output":[)"));
+    CHECK_THAT(body, ContainsSubstring("returned by tool call a (read)"));
 }

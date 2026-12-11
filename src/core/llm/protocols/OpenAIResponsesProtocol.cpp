@@ -391,19 +391,6 @@ void append_custom_tool_call_item(std::string& payload,
     payload += R"("})";
 }
 
-void append_custom_tool_call_output_item(std::string& payload,
-                                         const Message& msg,
-                                         std::size_t fallback_idx) {
-    const std::string call_id = !msg.tool_call_id.empty()
-        ? msg.tool_call_id
-        : "call_" + std::to_string(fallback_idx);
-    payload += R"({"type":"custom_tool_call_output","call_id":")";
-    payload += core::utils::escape_json_string(call_id);
-    payload += R"(","output":")";
-    payload += core::utils::escape_json_string(msg.content);
-    payload += R"("})";
-}
-
 [[nodiscard]] std::string collect_instructions(const ChatRequest& req) {
     if (!req.prompt_plan.empty()) return req.prompt_plan.render();
     std::string instructions;
@@ -454,6 +441,105 @@ using AudioRefusals = std::unordered_map<const ContentPart*, std::string_view>;
 
 inline constexpr std::string_view kAudioCloseTag = "</audio>";
 
+/// Writes Responses content items (input_text / output_text, input_image,
+/// input_audio) into a JSON array the caller opened: the content of a
+/// message, and the output of a tool call that returned media (codex-rs
+/// FunctionCallOutputContentItem). One encoder for both, so a recording or
+/// an image is sent, limited and refused the same way wherever it sits.
+class ContentItemWriter {
+public:
+    ContentItemWriter(std::string& payload,
+                      std::string_view text_type,
+                      std::string_view image_detail,
+                      const AudioRefusals* audio_refusals,
+                      bool frame_local_audio)
+        : payload_(payload),
+          text_type_(text_type),
+          image_detail_(image_detail),
+          audio_refusals_(audio_refusals),
+          frame_local_audio_(frame_local_audio) {}
+
+    void text(std::string_view text) {
+        separate();
+        payload_ += R"({"type":")";
+        payload_ += text_type_;
+        payload_ += R"(","text":")";
+        payload_ += core::utils::escape_json_string(text);
+        payload_ += R"("})";
+    }
+
+    void part(const ContentPart& part) {
+        switch (part.type) {
+            case ContentPartType::Text:
+                if (!part.text.empty()) text(part.text);
+                return;
+            case ContentPartType::Audio:
+                audio(part);
+                return;
+            case ContentPartType::Image:
+            case ContentPartType::Video:
+                break;
+        }
+        const auto encoded = encode_image_part(part);
+        if (!encoded) {
+            text(unavailable_media_attachment_text(part.type, media_reference(part)));
+            return;
+        }
+        separate();
+        payload_ += R"({"type":"input_image","image_url":")";
+        payload_ += core::utils::escape_json_string(encoded->data_url());
+        if (!image_detail_.empty()) {
+            payload_ += R"(","detail":")";
+            payload_ += core::utils::escape_json_string(image_detail_);
+        }
+        payload_ += R"("})";
+    }
+
+private:
+    void separate() {
+        if (!first_) payload_ += ',';
+        first_ = false;
+    }
+
+    // codex-rs user-input/src/resolved_user_input.rs: a local recording a
+    // user attached is framed by tags naming it, an inline one (and a tool's,
+    // FunctionCallOutputContentItem::inline_audio) is sent as it is, and one
+    // that cannot be sent leaves only the text saying why.
+    void audio(const ContentPart& part) {
+        ++audio_number_;
+        if (audio_refusals_) {
+            if (const auto refused = audio_refusals_->find(&part); refused != audio_refusals_->end()) {
+                text(refused->second);
+                return;
+            }
+        }
+        auto encoded = encode_media_part(part);
+        if (encoded && !encoded->base64_data.empty()) {
+            encoded->mime_type = audio_part_mime(part);
+        }
+        if (!encoded || encoded->base64_data.empty() || encoded->mime_type.empty()) {
+            text(unavailable_media_attachment_text(part.type, media_reference(part)));
+            return;
+        }
+        const bool framed = frame_local_audio_ && !part.path.empty();
+        if (framed) text(local_audio_open_tag(audio_number_, part.path));
+        separate();
+        payload_ += R"({"type":"input_audio","audio_url":")";
+        payload_ += core::utils::escape_json_string(
+            make_data_url(encoded->mime_type, encoded->base64_data));
+        payload_ += R"("})";
+        if (framed) text(kAudioCloseTag);
+    }
+
+    std::string& payload_;
+    std::string_view text_type_;
+    std::string_view image_detail_;
+    const AudioRefusals* audio_refusals_;
+    bool frame_local_audio_;
+    bool first_ = true;
+    std::size_t audio_number_ = 0;
+};
+
 void append_message_item(std::string& payload,
                          const Message& msg,
                          std::string_view phase = {},
@@ -468,82 +554,16 @@ void append_message_item(std::string& payload,
         payload += '"';
     }
     payload += R"(,"content":[)";
-
-    bool first_part = true;
-    const auto append_part_sep = [&]() {
-        if (!first_part) payload += ",";
-        first_part = false;
-    };
-
-    const auto append_text_part = [&](std::string_view text) {
-        append_part_sep();
-        payload += R"({"type":")";
-        payload += (msg.role == "assistant") ? "output_text" : "input_text";
-        payload += R"(","text":")";
-        payload += core::utils::escape_json_string(text);
-        payload += R"("})";
-    };
-
-    // codex-rs user-input/src/resolved_user_input.rs: a local recording is
-    // framed by tags naming it, an inline one is sent as it is, and one that
-    // cannot be sent leaves only the text saying why.
-    std::size_t audio_number = 0;
-    const auto append_audio_part = [&](const ContentPart& part) {
-        ++audio_number;
-        if (audio_refusals) {
-            if (const auto refused = audio_refusals->find(&part); refused != audio_refusals->end()) {
-                append_text_part(refused->second);
-                return;
-            }
-        }
-        auto encoded = encode_media_part(part);
-        if (encoded && !encoded->base64_data.empty()) {
-            encoded->mime_type = audio_part_mime(part);
-        }
-        if (!encoded || encoded->base64_data.empty() || encoded->mime_type.empty()) {
-            append_text_part(unavailable_media_attachment_text(part.type, media_reference(part)));
-            return;
-        }
-        const bool local = !part.path.empty();
-        if (local) append_text_part(local_audio_open_tag(audio_number, part.path));
-        append_part_sep();
-        payload += R"({"type":"input_audio","audio_url":")";
-        payload += core::utils::escape_json_string(
-            make_data_url(encoded->mime_type, encoded->base64_data));
-        payload += R"("})";
-        if (local) append_text_part(kAudioCloseTag);
-    };
-
+    ContentItemWriter writer(payload,
+                             msg.role == "assistant" ? "output_text" : "input_text",
+                             image_detail,
+                             audio_refusals,
+                             /*frame_local_audio=*/true);
     if (!msg.content_parts.empty()) {
-        for (const auto& part : msg.content_parts) {
-            if (part.type == ContentPartType::Text) {
-                if (!part.text.empty()) {
-                    append_text_part(part.text);
-                }
-                continue;
-            }
-            if (part.type == ContentPartType::Audio) {
-                append_audio_part(part);
-                continue;
-            }
-
-            if (const auto encoded = encode_image_part(part); encoded.has_value()) {
-                append_part_sep();
-                payload += R"({"type":"input_image","image_url":")";
-                payload += core::utils::escape_json_string(encoded->data_url());
-                if (!image_detail.empty()) {
-                    payload += R"(","detail":")";
-                    payload += core::utils::escape_json_string(image_detail);
-                }
-                payload += R"("})";
-            } else {
-                append_text_part(unavailable_media_attachment_text(part.type, media_reference(part)));
-            }
-        }
+        for (const auto& part : msg.content_parts) writer.part(part);
     } else if (!msg.content.empty()) {
-        append_text_part(msg.content);
+        writer.text(msg.content);
     }
-
     payload += R"(]})";
 }
 
@@ -585,17 +605,35 @@ void append_tool_call_item(std::string& payload,
     append_function_call_item(payload, call, fallback_idx, namespaced, codex_tool_names);
 }
 
-void append_function_call_output_item(std::string& payload,
-                                      const Message& msg,
-                                      std::size_t fallback_idx) {
+/// A tool result as `function_call_output`, or `custom_tool_call_output` for
+/// a custom call (codex-rs FunctionCallOutputPayload). Text alone is a plain
+/// string; a result carrying media is an array of content items: the text,
+/// then the images and recordings the tool returned. Only a wire that keeps
+/// media on the tool message (ToolResultMediaPlacement::native) has any.
+void append_tool_output_item(std::string& payload,
+                             const Message& msg,
+                             std::size_t fallback_idx,
+                             bool custom,
+                             std::string_view image_detail,
+                             const AudioRefusals& audio_refusals) {
     const std::string call_id = !msg.tool_call_id.empty()
         ? msg.tool_call_id
         : "call_" + std::to_string(fallback_idx);
-    payload += R"({"type":"function_call_output","call_id":")";
+    payload += custom ? R"({"type":"custom_tool_call_output","call_id":")"
+                      : R"({"type":"function_call_output","call_id":")";
     payload += core::utils::escape_json_string(call_id);
-    payload += R"(","output":")";
-    payload += core::utils::escape_json_string(msg.content);
-    payload += R"("})";
+    if (!message_has_media_input(msg)) {
+        payload += R"(","output":")";
+        payload += core::utils::escape_json_string(msg.content);
+        payload += R"("})";
+        return;
+    }
+    payload += R"(","output":[)";
+    ContentItemWriter writer(payload, "input_text", image_detail, &audio_refusals,
+                             /*frame_local_audio=*/false);
+    if (!msg.content.empty()) writer.text(msg.content);
+    for (const auto& part : msg.content_parts) writer.part(part);
+    payload += "]}";
 }
 
 /// Output items the server owns and needs back verbatim, in order: the
@@ -717,13 +755,11 @@ constexpr std::string_view kServerItemKind = "server_item";
         }
 
         if (msg.role == "tool") {
-            if (msg.content.empty() && msg.tool_call_id.empty()) continue;
+            if (msg.content.empty() && msg.tool_call_id.empty() && !message_has_media_input(msg)) continue;
             std::string item;
-            if (custom_call_ids.contains(msg.tool_call_id)) {
-                append_custom_tool_call_output_item(item, msg, ++fallback_idx);
-            } else {
-                append_function_call_output_item(item, msg, ++fallback_idx);
-            }
+            append_tool_output_item(item, msg, ++fallback_idx,
+                                    custom_call_ids.contains(msg.tool_call_id),
+                                    image_detail, audio_refusals);
             items.push_back(std::move(item));
             continue;
         }
