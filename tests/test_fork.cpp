@@ -4,6 +4,7 @@
 #include "TestSessionContext.hpp"
 #include "core/agent/PermissionGate.hpp"
 #include "core/agent/ToolCallPlanner.hpp"
+#include "core/changes/MutationScope.hpp"
 #include "core/fork/ConversationFork.hpp"
 #include "core/fork/ForkJson.hpp"
 #include "core/fork/ForkLedger.hpp"
@@ -79,6 +80,7 @@ public:
     std::optional<forks::StartOrder> started;
     std::optional<forks::WaitOrder> waited;
     std::optional<forks::DeliverOrder> delivered;
+    std::optional<forks::LandOrder> landed;
     std::string caller;
     /// The turn whose thread waits, and whether it read as waiting on delegates.
     std::shared_ptr<core::power::WakeHold> turn;
@@ -113,6 +115,19 @@ public:
                                                         const forks::DeliverOrder& order) override {
         delivered = order;
         return forks::Delivered{.parent_id = "p1", .parent_present = true};
+    }
+    std::expected<forks::LandReport, std::string> land(std::string_view,
+                                                      const forks::LandOrder& order) override {
+        landed = order;
+        return forks::LandReport{
+            .how = order.how,
+            .forks = {forks::LandedFork{.fork_id = "a", .title = "a", .branch = "filo/fork-a-a",
+                                        .checkout = "/repo", .landed = true,
+                                        .files = {"src/a.cpp"}},
+                      forks::LandedFork{.fork_id = "b", .title = "b", .branch = "filo/fork-b-b",
+                                        .checkout = "/repo",
+                                        .error = "does not apply cleanly"}},
+        };
     }
 };
 
@@ -644,11 +659,11 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK_THAT(tool.execute(R"({"action":"deliver","outcome":"abandoned","summary":"s"})", context),
                ContainsSubstring("done or blocked"));
     CHECK_THAT(tool.execute(R"({"action":"merge"})", context),
-               ContainsSubstring("start, status, wait or deliver"));
+               ContainsSubstring("start, status, wait, deliver or land"));
     // Only the exact spelling the permission gate asks about starts a fork.
     host->started.reset();
     CHECK_THAT(tool.execute(R"({"action":"start ","title":"t","task":"x"})", context),
-               ContainsSubstring("start, status, wait or deliver"));
+               ContainsSubstring("start, status, wait, deliver or land"));
     CHECK_FALSE(host->started.has_value());
     CHECK_THAT(tool.execute(R"({"action":"start","title":"t","task":"x","model":"m"})", context),
                ContainsSubstring("Unknown argument"));
@@ -669,6 +684,23 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK_THAT(waited, ContainsSubstring(R"("state":"done")"));
     CHECK(waited.find("the delivered summary") == std::string::npos);
 
+    const auto landed = tool.execute(
+        R"({"action":"land","forks":["a","b"],"land_as":"merge"})", context);
+    REQUIRE(host->landed.has_value());
+    CHECK(host->landed->forks == std::vector<std::string>{"a", "b"});
+    CHECK(host->landed->how == forks::Landing::merge);
+    CHECK_THAT(landed, ContainsSubstring(R"("files":["src/a.cpp"])"));
+    CHECK_THAT(landed, ContainsSubstring(R"("error":"does not apply cleanly")"));
+    CHECK_THAT(landed, ContainsSubstring("Landing stopped"));
+    host->landed.reset();
+    std::ignore = tool.execute(R"({"action":"land"})", context);
+    REQUIRE(host->landed.has_value());
+    CHECK(host->landed->how == forks::Landing::changes);
+    CHECK_THAT(tool.execute(R"({"action":"land","land_as":"rebase"})", context),
+               ContainsSubstring("changes or merge"));
+    CHECK_THAT(tool.execute(R"({"action":"land","group":"g","forks":["a"]})", context),
+               ContainsSubstring("not both"));
+
     const auto delivered = tool.execute(
         R"({"action":"deliver","outcome":"blocked","summary":"needs a key","artifacts":"branch x"})",
         context);
@@ -678,18 +710,20 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK_THAT(delivered, ContainsSubstring(R"("delivered":true)"));
 }
 
-TEST_CASE("Only starting a fork asks the user", "[fork][tool][permissions]") {
+TEST_CASE("Starting or landing a fork asks the user", "[fork][tool][permissions]") {
     using core::agent::PermissionProfile;
     using core::agent::needs_permission;
     const auto fork = core::tools::names::kFork;
     for (const auto profile : {PermissionProfile::Interactive, PermissionProfile::Standard,
                                PermissionProfile::Restricted}) {
         CHECK(needs_permission(fork, profile, R"({"action":"start","title":"t","task":"x"})"));
+        CHECK(needs_permission(fork, profile, R"({"action":"land"})"));
         CHECK_FALSE(needs_permission(fork, profile, R"({"action":"status"})"));
         CHECK_FALSE(needs_permission(fork, profile, R"({"action":"wait"})"));
         CHECK_FALSE(needs_permission(fork, profile, R"({"action":"deliver","outcome":"done"})"));
     }
     CHECK_FALSE(needs_permission(fork, PermissionProfile::Autonomous, R"({"action":"start"})"));
+    CHECK_FALSE(needs_permission(fork, PermissionProfile::Autonomous, R"({"action":"land"})"));
 }
 
 TEST_CASE("fork calls run beside the rest of a batch", "[fork][tool]") {
@@ -697,6 +731,13 @@ TEST_CASE("fork calls run beside the rest of a batch", "[fork][tool]") {
         {.primary = fs::temp_directory_path()}, core::context::SessionTransport::cli, "s");
     core::llm::ToolCall call{.id = "c", .function = {.name = "fork", .arguments = R"({"action":"wait"})"}};
     CHECK(core::agent::plan_tool_call(call, context).accesses.empty());
+    // Landing writes into a checkout, so it runs alone.
+    call.function.arguments = R"({"action":"land"})";
+    const auto landing = core::agent::plan_tool_call(call, context).accesses;
+    REQUIRE(landing.size() == 1);
+    CHECK(landing[0].kind == core::agent::ToolAccess::Kind::All);
+    CHECK(core::changes::mutation_scope("fork", R"({"action":"land"})", context, {}).unbounded);
+    CHECK(core::changes::mutation_scope("fork", R"({"action":"wait"})", context, {}).empty());
 }
 
 // ── Worktrees ─────────────────────────────────────────────────────────────────

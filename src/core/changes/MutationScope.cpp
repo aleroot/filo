@@ -73,6 +73,13 @@ MutationScope inert(std::string_view, const Context&) {
     return {};
 }
 
+/// Most fork actions only save session files; landing writes the forks' work
+/// into a checkout, wherever it changed.
+MutationScope fork_call(std::string_view args, const Context&) {
+    if (core::utils::json::string_field(args, "action") != "land") return {};
+    return MutationScope{.unbounded = true, .tool = std::string(core::tools::names::kFork)};
+}
+
 struct ScopeRule {
     std::string_view tool;
     ScopeBuilder build;
@@ -92,9 +99,8 @@ constexpr std::array kRules{
     ScopeRule{names::kMemory, inert},
     // The worker scopes and records its own writes.
     ScopeRule{names::kDelegateTask, inert},
-    // A fork writes in its own thread, whose turns record their own changes;
-    // the call itself only saves session files.
-    ScopeRule{names::kFork, inert},
+    // A fork writes in its own thread, whose turns record their own changes.
+    ScopeRule{names::kFork, fork_call},
 };
 
 } // namespace

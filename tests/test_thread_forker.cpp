@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/fork/ConversationFork.hpp"
+#include "core/scm/BranchWorktree.hpp"
 #include "core/scm/MainCheckout.hpp"
 #include "core/workspace/SessionWorkspace.hpp"
 #include "tui/ThreadForker.hpp"
@@ -632,4 +633,219 @@ TEST_CASE("A fork from a base leaves the checkout another root builds against al
     shared.isolation = forks::Isolation::shared;
     CHECK_THAT(world.forker->start("parent01", shared).error(),
                ContainsSubstring("Leave out 'isolation'"));
+}
+
+namespace {
+
+/// A World whose parent works in a git checkout (backend) with one commit and
+/// an uncommitted edit, which every worktree fork starts with.
+struct RepoWorld : World {
+    fs::path repo = root / "backend";
+
+    RepoWorld() {
+        REQUIRE(git(repo, "init -q") == 0);
+        write(repo / "a.txt", "one\ntwo\nthree\n");
+        REQUIRE(git(repo, "add -A") == 0);
+        REQUIRE(git(repo, "commit -qm init") == 0);
+        write(repo / "a.txt", "one\ntwo\nthree, edited by the user\n");
+        parent();
+    }
+
+    static int git(const fs::path& where, std::string_view args) {
+        return sh(std::format("git -C '{}' -c user.email=t@t -c user.name=t "
+                              "-c commit.gpgsign=false {}",
+                              where.string(), args));
+    }
+    static void write(const fs::path& file, std::string_view text) {
+        std::ofstream(file, std::ios::binary) << text;
+    }
+    static std::string read(const fs::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    }
+
+    /// Starts a fork in its own worktree and ends its first turn, as a fork
+    /// that delivered would.
+    fs::path fork(const std::string& title) {
+        const auto started = forker->start("parent01", order(title));
+        REQUIRE(started.has_value());
+        REQUIRE(started->isolation == forks::Isolation::worktree);
+        static_cast<void>(threads.find(started->fork_id)->finish_turn(true));
+        return started->working_dir;
+    }
+    bool branch_exists(std::string_view branch) const {
+        return git(repo, std::format("rev-parse --verify -q refs/heads/{}", branch)) == 0;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A fork's work lands as uncommitted changes and its worktree goes",
+          "[fork][forker][worktree][land]") {
+    RepoWorld world;
+    const auto worktree = world.fork("Add notes");
+    const auto branch = world.threads.find("parent01")->metadata().forks.children.at(0).branch;
+    // The fork found the user's edit already there: it is not the fork's work.
+    CHECK(RepoWorld::read(worktree / "a.txt") == "one\ntwo\nthree, edited by the user\n");
+    RepoWorld::write(worktree / "committed.txt", "committed by the fork\n");
+    REQUIRE(RepoWorld::git(worktree, "add committed.txt") == 0);
+    REQUIRE(RepoWorld::git(worktree, "commit -qm fork") == 0);
+    RepoWorld::write(worktree / "a.txt", "one, by the fork\ntwo\nthree, edited by the user\n");
+    RepoWorld::write(worktree / "untracked.txt", "left uncommitted\n");
+    REQUIRE(world.forker->deliver("fork0001", done("notes added")));
+    // The starting point is kept from git's garbage collection until it lands.
+    const auto start_ref = core::scm::start_tree_ref(branch);
+    CHECK(RepoWorld::git(world.repo, "rev-parse -q --verify " + start_ref) == 0);
+
+    const auto landed = world.forker->land("parent01", forks::LandOrder{});
+    REQUIRE(landed.has_value());
+    REQUIRE(landed->forks.size() == 1);
+    const auto& entry = landed->forks[0];
+    CHECK(entry.landed);
+    CHECK(entry.error.empty());
+    CHECK(entry.checkout == canonical_path(world.repo).string());
+    CHECK(entry.files == std::vector<std::string>{"a.txt", "committed.txt", "untracked.txt"});
+
+    // Everything is in the checkout, uncommitted, with the user's edit kept once.
+    CHECK(RepoWorld::read(world.repo / "a.txt")
+          == "one, by the fork\ntwo\nthree, edited by the user\n");
+    CHECK(RepoWorld::read(world.repo / "committed.txt") == "committed by the fork\n");
+    CHECK(RepoWorld::read(world.repo / "untracked.txt") == "left uncommitted\n");
+    CHECK(RepoWorld::git(world.repo, "diff --quiet HEAD -- a.txt") != 0);
+    CHECK(RepoWorld::git(world.repo, "rev-list --count HEAD | grep -qx 1") == 0);
+
+    CHECK_FALSE(fs::exists(worktree));
+    CHECK_FALSE(world.branch_exists(branch));
+    CHECK(RepoWorld::git(world.repo, "rev-parse -q --verify " + start_ref) != 0);
+    CHECK(world.threads.find("parent01")->metadata().forks.children.at(0).landed);
+    CHECK_THAT(world.lines["fork0001"].back(), ContainsSubstring("Landed in"));
+    CHECK_THAT(world.forker->land("parent01", forks::LandOrder{.forks = {"fork0001"}}).error(),
+               ContainsSubstring("already landed"));
+}
+
+TEST_CASE("Landing refuses what would not apply cleanly and changes nothing",
+          "[fork][forker][worktree][land]") {
+    RepoWorld world;
+    const auto worktree = world.fork("Rewrite");
+    // Only a fork that delivered lands from its parent.
+    CHECK_THAT(world.forker->land("parent01", forks::LandOrder{.forks = {"fork0001"}}).error(),
+               ContainsSubstring("has not delivered"));
+    RepoWorld::write(worktree / "a.txt", "one\ntwo\nthree, rewritten by the fork\n");
+    // Meanwhile the user rewrites the same line.
+    RepoWorld::write(world.repo / "a.txt", "one\ntwo\nthree, rewritten by the user\n");
+    REQUIRE(world.forker->deliver("fork0001", done("rewritten")));
+
+    // A fork whose turn runs does not land.
+    REQUIRE(world.threads.find("fork0001")->begin_turn());
+    CHECK_THAT(world.forker->land("parent01", forks::LandOrder{}).error(),
+               ContainsSubstring("working right now"));
+    static_cast<void>(world.threads.find("fork0001")->finish_turn(true));
+
+    const auto landed = world.forker->land("parent01", forks::LandOrder{});
+    REQUIRE(landed.has_value());
+    REQUIRE(landed->forks.size() == 1);
+    CHECK_FALSE(landed->forks[0].landed);
+    CHECK_THAT(landed->forks[0].error, ContainsSubstring("do not apply cleanly"));
+    CHECK(RepoWorld::read(world.repo / "a.txt") == "one\ntwo\nthree, rewritten by the user\n");
+    CHECK(fs::exists(worktree));
+    CHECK_FALSE(world.threads.find("parent01")->metadata().forks.children.at(0).landed);
+}
+
+TEST_CASE("A fork's committed work lands by a merge", "[fork][forker][worktree][land]") {
+    RepoWorld world;
+    REQUIRE(RepoWorld::git(world.repo, "checkout -q -- a.txt") == 0);  // a clean checkout
+    const auto worktree = world.fork("Feature");
+    RepoWorld::write(worktree / "feature.txt", "feature\n");
+    REQUIRE(world.forker->deliver("fork0001", done("feature")));
+
+    // Uncommitted work would stay behind in a merge.
+    const auto refused = world.forker->land(
+        "parent01", forks::LandOrder{.how = forks::Landing::merge});
+    REQUIRE(refused.has_value());
+    CHECK_THAT(refused->forks.at(0).error, ContainsSubstring("uncommitted changes"));
+    CHECK(fs::exists(worktree));
+
+    REQUIRE(RepoWorld::git(worktree, "add -A") == 0);
+    REQUIRE(RepoWorld::git(worktree, "commit -qm feature") == 0);
+    const auto merged = world.forker->land(
+        "parent01", forks::LandOrder{.how = forks::Landing::merge});
+    REQUIRE(merged.has_value());
+    REQUIRE(merged->forks.at(0).landed);
+    CHECK_FALSE(merged->forks[0].merge_commit.empty());
+    CHECK(merged->forks[0].files == std::vector<std::string>{"feature.txt"});
+    CHECK(RepoWorld::read(world.repo / "feature.txt") == "feature\n");
+    CHECK(RepoWorld::git(world.repo, "diff --quiet HEAD") == 0);
+    CHECK_FALSE(fs::exists(worktree));
+}
+
+TEST_CASE("A fork lands its own work when its user asks", "[fork][forker][worktree][land]") {
+    RepoWorld world;
+    const auto worktree = world.fork("Port it");
+    RepoWorld::write(worktree / "ported.txt", "ported\n");
+    // The fork's own turn runs while it lands itself, but not the parent's.
+    REQUIRE(world.threads.find("fork0001")->begin_turn());
+    REQUIRE(world.threads.find("parent01")->begin_turn());
+    CHECK_THAT(world.forker->land("fork0001", forks::LandOrder{}).error(),
+               ContainsSubstring("working in its checkout"));
+    static_cast<void>(world.threads.find("parent01")->finish_turn(true));
+    CHECK_THAT(world.forker->land("fork0001", forks::LandOrder{.group = "g"}).error(),
+               ContainsSubstring("only its own work"));
+
+    const auto landed = world.forker->land("fork0001", forks::LandOrder{});
+    REQUIRE(landed.has_value());
+    REQUIRE(landed->forks.at(0).landed);
+    CHECK(landed->own_work);
+    CHECK(RepoWorld::read(world.repo / "ported.txt") == "ported\n");
+    CHECK_FALSE(fs::exists(worktree));
+    CHECK(world.threads.find("parent01")->metadata().forks.children.at(0).landed);
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+    CHECK_THAT(told[0].content, ContainsSubstring("landed its own work"));
+}
+
+TEST_CASE("A fork lands in the checkout it forked from, even a linked worktree",
+          "[fork][forker][worktree][land]") {
+    RepoWorld world;
+    const auto checkout = world.root / "linked";
+    REQUIRE(RepoWorld::git(world.repo, std::format("worktree add -q -b side '{}'",
+                                                   checkout.string())) == 0);
+    world.add_thread("parent02", {.primary = checkout});
+    const auto started = world.forker->start("parent02", order("Side work"));
+    REQUIRE(started.has_value());
+    REQUIRE(started->isolation == forks::Isolation::worktree);
+    static_cast<void>(world.threads.find(started->fork_id)->finish_turn(true));
+    RepoWorld::write(fs::path(started->working_dir) / "side.txt", "side\n");
+    REQUIRE(world.forker->deliver(started->fork_id, done("side")));
+
+    const auto landed = world.forker->land("parent02", forks::LandOrder{});
+    REQUIRE(landed.has_value());
+    REQUIRE(landed->forks.at(0).landed);
+    CHECK(landed->forks[0].checkout == canonical_path(checkout).string());
+    CHECK(RepoWorld::read(checkout / "side.txt") == "side\n");
+    CHECK_FALSE(fs::exists(world.repo / "side.txt"));
+}
+
+TEST_CASE("Landing leaves alone a checkout found where the fork's worktree was",
+          "[fork][forker][worktree][land]") {
+    RepoWorld world;
+    const auto worktree = world.fork("Gone");
+    REQUIRE(world.forker->deliver("fork0001", done("gone")));
+    const auto branch = world.threads.find("parent01")->metadata().forks.children.at(0).branch;
+    REQUIRE(RepoWorld::git(world.repo, std::format("worktree remove --force '{}'",
+                                                   worktree.string())) == 0);
+    // Another repository now sits there, on a branch of the same name.
+    fs::create_directories(worktree);
+    REQUIRE(RepoWorld::git(worktree, "init -q") == 0);
+    RepoWorld::write(worktree / "precious.txt", "unrelated\n");
+    REQUIRE(RepoWorld::git(worktree, "add -A") == 0);
+    REQUIRE(RepoWorld::git(worktree, "commit -qm unrelated") == 0);
+    REQUIRE(RepoWorld::git(worktree, std::format("checkout -q -b '{}'", branch)) == 0);
+
+    for (const auto how : {forks::Landing::changes, forks::Landing::merge}) {
+        const auto landed = world.forker->land("parent01", forks::LandOrder{.how = how});
+        REQUIRE(landed.has_value());
+        CHECK_FALSE(landed->forks.at(0).landed);
+        CHECK_THAT(landed->forks[0].error, ContainsSubstring("gone or no longer on"));
+    }
+    CHECK(RepoWorld::read(worktree / "precious.txt") == "unrelated\n");
 }

@@ -70,7 +70,13 @@ PlannedToolCall plan_tool_call(const core::llm::ToolCall& call,
     const std::string_view args = call.function.arguments;
     ToolAccessSet accesses;
 
-    if (name == kGetCurrentTime || name == kWriteTodos || name == kReadToolResult
+    // Landing a fork writes into a checkout wherever the fork worked; its other
+    // actions touch only Filo's own state.
+    const bool lands_fork =
+        name == kFork && core::utils::json::string_field(args, "action") == "land";
+    if (lands_fork) {
+        accesses = all_tool_access();
+    } else if (name == kGetCurrentTime || name == kWriteTodos || name == kReadToolResult
         || name == kConversation || name == kRequestUserInputAsync
         || name == kSendMessageToUserAsync || name == kSleep || name == kFork) {
         accesses = no_tool_access();

@@ -73,6 +73,8 @@ public:
         const std::function<bool()>& cancelled) override;
     [[nodiscard]] std::expected<core::fork::Delivered, std::string> deliver(
         std::string_view caller, const core::fork::DeliverOrder& order) override;
+    [[nodiscard]] std::expected<core::fork::LandReport, std::string> land(
+        std::string_view caller, const core::fork::LandOrder& order) override;
 
     /// Tells @p parent what its forks delivered that it has not heard yet.
     /// Called when one of its forks delivers, when a turn of it ends, and

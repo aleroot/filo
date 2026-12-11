@@ -42,7 +42,10 @@ void write_child(core::utils::JsonWriter& w, const Child& child) {
         .comma().kv_str("branch", child.branch)
         .comma().kv_str("created_at", child.created_at)
         .comma().kv_bool("announced", child.announced)
-        .comma().kv_num("announced_revision", child.announced_revision);
+        .comma().kv_num("announced_revision", child.announced_revision)
+        .comma().kv_str("start_tree", child.start_tree)
+        .comma().kv_str("checkout", child.checkout)
+        .comma().kv_bool("landed", child.landed);
 }
 
 void write_group(core::utils::JsonWriter& w, const Group& group) {
@@ -146,6 +149,9 @@ Lineage parse_lineage_json(simdjson::dom::object object) {
                 .created_at = text(child_object, "created_at"),
                 .announced = flag(child_object, "announced"),
                 .announced_revision = count(child_object, "announced_revision"),
+                .start_tree = text(child_object, "start_tree"),
+                .checkout = text(child_object, "checkout"),
+                .landed = flag(child_object, "landed"),
             };
             if (!child.session_id.empty()) lineage.children.push_back(std::move(child));
         }

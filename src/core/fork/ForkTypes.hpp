@@ -46,6 +46,14 @@ enum class Outcome {
     abandoned,
 };
 
+/// How a fork's work joins the checkout its worktree stands in for.
+enum class Landing {
+    /// As uncommitted changes, for the user to review.
+    changes,
+    /// By merging the fork's branch.
+    merge,
+};
+
 /// What a fork hands back to the thread that started it.
 struct Delivery {
     Outcome outcome = Outcome::done;
@@ -88,6 +96,17 @@ struct Child {
     /// `revision` of the last one it heard.
     bool announced = false;
     std::uint64_t announced_revision = 0;
+    /// The tree the worktree's files made when the fork started, so landing
+    /// takes the fork's work alone; empty in the shared checkout and for
+    /// forks started before it was recorded.
+    std::string start_tree = {};
+    /// The checkout the worktree stands in for, where landing brings the
+    /// fork's work; empty in the shared checkout and for forks started before
+    /// it was recorded (their repository's main checkout).
+    std::string checkout = {};
+    /// The parent landed the fork's work in its checkout, and its worktree
+    /// and branch are gone.
+    bool landed = false;
 };
 
 /// Forks the parent joins together: it hears from them once all delivered.
@@ -135,6 +154,20 @@ struct Lineage {
         case Outcome::abandoned: return "abandoned";
     }
     return "done";
+}
+
+[[nodiscard]] constexpr std::string_view to_string(Landing value) noexcept {
+    switch (value) {
+        case Landing::changes: return "changes";
+        case Landing::merge:   return "merge";
+    }
+    return "changes";
+}
+
+[[nodiscard]] constexpr std::optional<Landing> parse_landing(std::string_view text) noexcept {
+    if (text == "changes") return Landing::changes;
+    if (text == "merge") return Landing::merge;
+    return std::nullopt;
 }
 
 [[nodiscard]] constexpr std::optional<Inheritance> parse_inheritance(std::string_view text) noexcept {

@@ -110,6 +110,40 @@ struct Delivered {
     bool parent_present = false;
 };
 
+/// `fork land`: a group, some forks, or (both empty) every fork with work to
+/// land.
+struct LandOrder {
+    std::string group = {};
+    std::vector<std::string> forks = {};
+    Landing how = Landing::changes;
+};
+
+/// One fork's work, landed or refused.
+struct LandedFork {
+    std::string fork_id;
+    std::string title;
+    std::string branch;
+    /// Where the work went.
+    std::string checkout;
+    bool landed = false;
+    /// Why it did not land; empty when it did.
+    std::string error = {};
+    /// The files it changed in the checkout, relative to it.
+    std::vector<std::string> files = {};
+    std::string merge_commit = {};
+    /// What of the worktree and branch could not be removed after landing.
+    std::string leftover = {};
+};
+
+struct LandReport {
+    Landing how = Landing::changes;
+    /// A fork landed its own work, and its worktree is gone from under it.
+    bool own_work = false;
+    /// In the order they landed; landing stops at the first refusal, which
+    /// is the last entry.
+    std::vector<LandedFork> forks;
+};
+
 class ForkHost {
 public:
     virtual ~ForkHost() = default;
@@ -132,6 +166,11 @@ public:
     /// Records the delivery of fork @p caller and tells its parent.
     [[nodiscard]] virtual std::expected<Delivered, std::string> deliver(
         std::string_view caller, const DeliverOrder& order) = 0;
+
+    /// Brings the work of forks @p caller started in worktrees into the
+    /// checkout each stands in for, then removes the worktree and branch.
+    [[nodiscard]] virtual std::expected<LandReport, std::string> land(
+        std::string_view caller, const LandOrder& order) = 0;
 };
 
 } // namespace core::fork

@@ -103,6 +103,11 @@ std::string assignment_text(const Assignment& a) {
             "under {} in the conversation above now live under {}: the parent's checkout is "
             "not yours to change.\n",
             a.worktree_root, a.branch, start, a.replaced_checkout, a.worktree_root);
+        out += "The thread that forked you brings your work into its checkout once you "
+               "deliver (`fork land`), as uncommitted changes or by merging your branch, and "
+               "removes this worktree then. Do not merge, copy or remove it yourself: when "
+               "your user wants your work in their checkout, call `fork` with action "
+               "\"land\".\n";
     } else {
         out += "You share this checkout with the thread that forked you; change only what "
                "your assignment needs.\n";

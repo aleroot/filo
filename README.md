@@ -174,6 +174,13 @@ closed, the next time it is opened. Starting a fork asks for approval unless YOL
 four forks of one thread work at once, and a fork cannot fork again. `/fork` still copies the
 conversation by hand.
 
+The work of a fork in a worktree comes back with the `fork` tool's `land` action, which also asks
+for approval unless YOLO is on. By default what the fork changed, committed or not, becomes
+uncommitted changes in your checkout for you to review; `land_as: merge` merges its branch instead.
+Each fork lands all or nothing: one whose changes do not apply cleanly leaves your checkout as it
+was. Once landed, the fork's worktree and branch are removed. A fork can land its own work when you
+ask it to in its tab.
+
 <details>
 <summary><b>Execution profiles: subagents on another provider or model</b></summary>
 

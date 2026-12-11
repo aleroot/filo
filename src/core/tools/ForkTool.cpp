@@ -81,6 +81,7 @@ void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view, Delivery
         .comma().kv_str("working_dir", child.working_dir)
         .comma().kv_str("state", state_of(view));
     if (!child.branch.empty()) w.comma().kv_str("branch", child.branch);
+    if (child.landed) w.comma().kv_bool("landed", true);
     if (const auto& delivery = view.member.delivery; delivery && texts == DeliveryTexts::inline_) {
         w.comma().kv_str("summary", delivery->summary);
         if (!delivery->artifacts.empty()) w.comma().kv_str("artifacts", delivery->artifacts);
@@ -190,6 +191,74 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
     return std::move(w).take();
 }
 
+[[nodiscard]] std::string land_note(const fork::LandReport& report) {
+    const bool refused = std::ranges::any_of(
+        report.forks, [](const fork::LandedFork& landed) { return !landed.landed; });
+    const bool leftover = std::ranges::any_of(
+        report.forks, [](const fork::LandedFork& landed) { return !landed.leftover.empty(); });
+    std::string note;
+    if (refused) {
+        note = "Landing stopped at the fork with an error: nothing of that fork was applied, and "
+               "the forks after it were not tried. Every fork listed as landed is in its "
+               "checkout. Tell the user what stopped it; resolve it, or land the rest the other "
+               "way.";
+    } else if (report.own_work) {
+        note = "Your work is in the checkout, and your worktree is removed, so your file tools "
+               "and shell no longer have a directory here. Tell the user what landed and where, "
+               "and end your turn.";
+    } else if (report.how == fork::Landing::merge) {
+        note = "The forks' branches are merged into the checkout. Files they changed may differ "
+               "from what you read earlier; read them again before relying on them.";
+    } else {
+        note = "The forks' work is now uncommitted in the checkout, for the user to review. "
+               "Files they changed may differ from what you read earlier; read them again "
+               "before relying on them.";
+    }
+    note += leftover
+        ? " Some worktrees or branches could not be removed (see `leftover`): tell the user."
+        : " The landed forks' worktrees and branches are removed.";
+    return note;
+}
+
+[[nodiscard]] std::string render_landed(const fork::LandReport& report) {
+    constexpr std::size_t kListedFiles = 40;
+    core::utils::JsonWriter w(1024);
+    {
+        auto _ = w.object();
+        w.kv_str("action", "land").comma().kv_str("land_as", fork::to_string(report.how));
+        w.comma().key("forks");
+        {
+            auto _forks = w.array();
+            for (std::size_t i = 0; i < report.forks.size(); ++i) {
+                if (i > 0) w.comma();
+                const auto& landed = report.forks[i];
+                auto _fork = w.object();
+                w.kv_str("fork_id", landed.fork_id)
+                    .comma().kv_str("title", landed.title)
+                    .comma().kv_str("branch", landed.branch)
+                    .comma().kv_str("checkout", landed.checkout)
+                    .comma().kv_bool("landed", landed.landed);
+                if (!landed.landed) {
+                    w.comma().kv_str("error", landed.error);
+                    continue;
+                }
+                if (!landed.merge_commit.empty()) {
+                    w.comma().kv_str("merge_commit", landed.merge_commit);
+                }
+                if (!landed.leftover.empty()) w.comma().kv_str("leftover", landed.leftover);
+                w.comma().kv_num("files_changed", landed.files.size()).comma().key("files");
+                auto _files = w.array();
+                for (std::size_t f = 0; f < std::min(landed.files.size(), kListedFiles); ++f) {
+                    if (f > 0) w.comma();
+                    w.str(landed.files[f]);
+                }
+            }
+        }
+        w.comma().kv_str("note", land_note(report));
+    }
+    return std::move(w).take();
+}
+
 [[nodiscard]] std::string render_delivered(const fork::Delivered& delivered) {
     core::utils::JsonWriter w(512);
     {
@@ -257,24 +326,34 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
     return order;
 }
 
+/// The `forks` argument: fork ids, empty when absent.
+[[nodiscard]] std::expected<std::vector<std::string>, std::string> fork_ids(
+    simdjson::dom::object args) {
+    std::vector<std::string> ids;
+    if (auto field = args["forks"]; field.error() == simdjson::SUCCESS && !field.is_null()) {
+        simdjson::dom::array listed;
+        if (field.get(listed) != simdjson::SUCCESS) {
+            return std::unexpected("'forks' must be an array of fork ids.");
+        }
+        for (simdjson::dom::element id : listed) {
+            std::string_view value;
+            if (id.get(value) != simdjson::SUCCESS || value.empty()) {
+                return std::unexpected("'forks' must be an array of fork ids.");
+            }
+            ids.emplace_back(value);
+        }
+    }
+    return ids;
+}
+
 [[nodiscard]] std::expected<fork::WaitOrder, std::string> parse_wait(simdjson::dom::object args) {
     fork::WaitOrder order;
     auto group = text_argument(args, "group");
     if (!group) return std::unexpected(group.error());
     order.group = std::move(*group);
-    if (auto field = args["forks"]; field.error() == simdjson::SUCCESS && !field.is_null()) {
-        simdjson::dom::array ids;
-        if (field.get(ids) != simdjson::SUCCESS) {
-            return std::unexpected("'forks' must be an array of fork ids.");
-        }
-        for (simdjson::dom::element id : ids) {
-            std::string_view value;
-            if (id.get(value) != simdjson::SUCCESS || value.empty()) {
-                return std::unexpected("'forks' must be an array of fork ids.");
-            }
-            order.forks.emplace_back(value);
-        }
-    }
+    auto ids = fork_ids(args);
+    if (!ids) return std::unexpected(ids.error());
+    order.forks = std::move(*ids);
     if (!order.group.empty() && !order.forks.empty()) {
         return std::unexpected("Wait for a 'group' or for 'forks', not both.");
     }
@@ -286,6 +365,27 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
                 "'timeout_seconds' must be a whole number from 1 to {}.", kMaxWaitSeconds));
         }
         order.timeout = std::chrono::seconds(seconds);
+    }
+    return order;
+}
+
+[[nodiscard]] std::expected<fork::LandOrder, std::string> parse_land(simdjson::dom::object args) {
+    fork::LandOrder order;
+    auto group = text_argument(args, "group");
+    if (!group) return std::unexpected(group.error());
+    order.group = std::move(*group);
+    auto ids = fork_ids(args);
+    if (!ids) return std::unexpected(ids.error());
+    order.forks = std::move(*ids);
+    if (!order.group.empty() && !order.forks.empty()) {
+        return std::unexpected("Land a 'group' or 'forks', not both.");
+    }
+    auto how = text_argument(args, "land_as");
+    if (!how) return std::unexpected(how.error());
+    if (!how->empty()) {
+        const auto parsed = fork::parse_landing(*how);
+        if (!parsed) return std::unexpected("'land_as' must be changes or merge.");
+        order.how = *parsed;
     }
     return order;
 }
@@ -349,11 +449,21 @@ ToolDefinition ForkTool::get_definition() const {
             "- deliver (inside a fork only): hand your assignment back with `outcome` (done "
             "or blocked), `summary`, `artifacts` (branch, commits, pull request) and "
             "`verification`.\n"
+            "- land: brings the work of forks that ran in a worktree (a `group`, the listed "
+            "`forks`, or every delivered one) into the checkout each stands in for, then "
+            "removes the fork's worktree and branch. `land_as` changes (the default: what the "
+            "fork changed, committed or not, becomes uncommitted changes for the user to "
+            "review) or merge (merges the fork's branch; its work must be committed). All or "
+            "nothing per fork: a fork whose work does not apply cleanly lands nothing and "
+            "stops the landing. Land once a fork delivered and its work is wanted, rather "
+            "than merging or removing a fork's worktree with git yourself. Inside a fork, "
+            "`land` alone lands your own work, when your user asks for it in their "
+            "checkout.\n"
             "At most 4 forks work at once, and a fork cannot fork.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait: the group to wait for."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait: fork ids to wait for."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
-        // No hint: only `start` asks the user (needs_permission), and the
-        // fork's own tools ask for themselves in its thread.
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, land: the group to wait for or land."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, land: fork ids to wait for or land."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
+        // No hint: only `start` and `land` ask the user (needs_permission),
+        // and the fork's own tools ask for themselves in its thread.
         .annotations = {},
         .agent_only = true,
         .primary_argument = "title",
@@ -388,16 +498,17 @@ std::string ForkTool::run(const std::string& json_args,
             doc, names::kFork,
             {"action", "title", "task", "context", "cwd", "isolation", "base", "group", "then",
              "open", "forks", "timeout_seconds", "outcome", "summary", "artifacts",
-             "verification"})) {
+             "verification", "land_as"})) {
         return *invalid;
     }
     simdjson::dom::object args;
     static_cast<void>(doc.get(args));
     // Read exactly as sent: the permission gate asks the user about
-    // `"action":"start"` alone, so no other spelling may start a fork.
+    // `"action":"start"` and `"action":"land"` alone, so no other spelling
+    // may start or land a fork.
     std::string_view action;
     if (args["action"].get(action) != simdjson::SUCCESS) {
-        return error_json("'action' must be start, status, wait or deliver.");
+        return error_json("'action' must be start, status, wait, deliver or land.");
     }
 
     std::shared_ptr<core::fork::ForkHost> host;
@@ -433,7 +544,13 @@ std::string ForkTool::run(const std::string& json_args,
         auto delivered = host->deliver(session_id, *order);
         return delivered ? render_delivered(*delivered) : error_json(delivered.error());
     }
-    return error_json("'action' must be start, status, wait or deliver.");
+    if (action == "land") {
+        auto order = parse_land(args);
+        if (!order) return error_json(order.error());
+        auto landed = host->land(session_id, *order);
+        return landed ? render_landed(*landed) : error_json(landed.error());
+    }
+    return error_json("'action' must be start, status, wait, deliver or land.");
 }
 
 } // namespace core::tools
