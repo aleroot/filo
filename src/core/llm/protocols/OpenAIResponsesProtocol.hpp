@@ -2,6 +2,7 @@
 
 #include "ApiProtocol.hpp"
 #include "../ConversationDigest.hpp"
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -169,7 +170,26 @@ protected:
     struct ResolvedReasoning {
         ReasoningCapabilities capabilities;
         std::string effort;
+        /// The request runs the model's persistent mode (kPersistentEffort)
+        /// the way persistent_reasoning_wire() says; `effort` is what that
+        /// wire sends as reasoning.effort.
+        bool persistent = false;
     };
+
+    /// How this endpoint runs the `persistent` selection.
+    enum class PersistentReasoningWire {
+        /// Not offered here: the model's default effort runs instead.
+        Unsupported,
+        /// The public API: reasoning.experimental.persistent.deadline with the
+        /// hosted `clock` tool, and no effort.
+        ExperimentalDeadline,
+        /// The ChatGPT backend: effort `disabled` and the catalog's developer
+        /// guidance in the conversation (codex-rs ReasoningEffort::Persistent).
+        DisabledEffort,
+    };
+    [[nodiscard]] virtual PersistentReasoningWire persistent_reasoning_wire() const noexcept {
+        return PersistentReasoningWire::Unsupported;
+    }
 
     /// Resolve the reasoning controls for a request. `effort_override` is the
     /// provider's own forced value, which the catalog never narrows.
@@ -284,6 +304,10 @@ public:
     }
 
 protected:
+    /// https://developers.openai.com/api/docs/guides/persistent-reasoning
+    [[nodiscard]] PersistentReasoningWire persistent_reasoning_wire() const noexcept override {
+        return PersistentReasoningWire::ExperimentalDeadline;
+    }
     /// Only the classes a retry cannot fix are terminal; a rate limit states
     /// when to come back, in a header or in the message.
     [[nodiscard]] FailureVerdict classify_failure(
@@ -430,9 +454,30 @@ protected:
     /// offer for this model is dropped, `default` opts out of the catalog's
     /// default tier, and `flex` is always accepted.
     [[nodiscard]] std::string request_service_tier(const ChatRequest& request) const override;
+    /// codex-rs ModelInfo::resolve_reasoning_effort: `persistent` is sent as
+    /// effort `disabled`, with the catalog's developer guidance.
+    [[nodiscard]] PersistentReasoningWire persistent_reasoning_wire() const noexcept override {
+        return PersistentReasoningWire::DisabledEffort;
+    }
 
 private:
     class RateLimitState;
+
+    /// When a persistent turn's budget started, and when it last renewed
+    /// (codex-rs time_reminder.rs PersistentRenewal).
+    struct PersistentTurnClock {
+        std::chrono::system_clock::time_point started;
+        std::chrono::system_clock::time_point anchor;
+        bool renewed = false;
+    };
+    struct PersistentTurns {
+        std::mutex mutex;
+        std::unordered_map<std::string, PersistentTurnClock> by_turn;
+    };
+    /// The developer messages a persistent request records in the
+    /// conversation, or the ones that retire them.
+    [[nodiscard]] std::vector<ContinuationItem> persistent_control_items(
+        const ChatRequest& request, bool persistent) const;
 
     struct TransportState {
         struct LastWebSocketRequest {
@@ -496,6 +541,7 @@ private:
     std::shared_ptr<codex::IUsageSource> usage_;
     std::shared_ptr<TransportState> transport_state_ = std::make_shared<TransportState>();
     std::shared_ptr<RateLimitState> rate_limit_state_;
+    std::shared_ptr<PersistentTurns> persistent_turns_ = std::make_shared<PersistentTurns>();
     mutable std::vector<std::string> active_response_items_;
     mutable std::string active_continuation_;
 };

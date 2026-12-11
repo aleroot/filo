@@ -35,6 +35,7 @@ using core::context::MentionTarget;
     case MentionTarget::Directory:  return token(PromptTokenKind::Attachment, "directory");
     case MentionTarget::Image:      return token(PromptTokenKind::Attachment, "image");
     case MentionTarget::Video:      return token(PromptTokenKind::Attachment, "video");
+    case MentionTarget::Audio:      return token(PromptTokenKind::Attachment, "audio");
     case MentionTarget::Ignored:    return token(PromptTokenKind::Unavailable, "ignored");
     case MentionTarget::OutOfScope: return token(PromptTokenKind::Unavailable, "outside the workspace");
     case MentionTarget::Missing:    return token(PromptTokenKind::Unavailable, "not found");

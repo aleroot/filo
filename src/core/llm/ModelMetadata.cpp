@@ -78,6 +78,9 @@ ModelInfo merge_model_metadata(ModelInfo baseline, ModelInfo discovered) {
         if (discovered.reasoning.ultra.has_value()) {
             baseline.reasoning.ultra = discovered.reasoning.ultra;
         }
+        if (discovered.reasoning.persistent.has_value()) {
+            baseline.reasoning.persistent = discovered.reasoning.persistent;
+        }
     }
 
     // Wire constraints are curated per model: provider catalogs do not

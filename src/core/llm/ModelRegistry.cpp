@@ -3,6 +3,7 @@
 #include "ModelMetadata.hpp"
 #include "Models.hpp"
 #include "ClaudeModelTraits.hpp"
+#include "ReasoningEffortResolution.hpp"
 
 #include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
@@ -163,8 +164,10 @@ constexpr LegacyModelEntry kLegacyRegistry[] = {
     // OpenAI GPT Models
     // -----------------------------------------------------------------------
     // Codex rust-v0.170.0 serves GPT-6.2-Sol and the GPT-6.1 generation at
-    // 500k, and GPT-6.2-Astra at 272k. The prefix table is first-substring-wins,
-    // so Astra precedes its generation, and "gpt-6.2" / "gpt-6.1" precede "gpt-6".
+    // 500k, and GPT-6.2-Astra at 272k; rust-v0.177.2 serves GPT-6.3-Astra at
+    // 272k. The prefix table is first-substring-wins, so Astra precedes its
+    // generation, and "gpt-6.2" / "gpt-6.1" precede "gpt-6".
+    { "gpt-6.3-astra",     272000 },
     { "gpt-6.2-astra",     272000 },
     { "gpt-6.2",           500000 },
     { "gpt-6.1",           500000 },
@@ -674,9 +677,30 @@ constexpr int32_t kGpt62LongContextThreshold = 272'000;
     return info;
 }
 
-// OpenAI models (updated July 2026)
+// GPT-6.3 Astra as the Codex CLI bundles it (codex-rs models-manager/
+// models.json, rust-v0.177.2): the GPT-6.2 card with the same window,
+// ceiling, prices and cutoff, plus audio input and the `persistent` effort
+// ("Keep working on long-running tasks"), which is not a reasoning level:
+// the wire resolves it per endpoint (OpenAIResponsesProtocol).
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+[[nodiscard]] ModelInfo make_gpt63_astra_model() {
+    ModelInfo info = make_gpt62_model(
+        "gpt-6.3-astra",
+        {"gpt-6.3"},
+        "GPT-6.3-Astra",
+        272'000,
+        gpt62_text_pricing(8.0, 40.0, 0.40, 10.0),
+        "2026-05-18");
+    info.capabilities |= static_cast<uint32_t>(ModelCapability::AudioInput);
+    info.reasoning.effort = info.reasoning.effort | ReasoningCapability::PersistentEffort;
+    info.reasoning.supported_efforts.emplace_back(kPersistentEffort);
+    return info;
+}
+
+// OpenAI models (updated December 2026)
 std::vector<ModelInfo> build_openai_catalog() {
     return {
+        make_gpt63_astra_model(),
         make_gpt62_model(
             "gpt-6.2-sol",
             {"gpt-6.2"},
@@ -2384,6 +2408,9 @@ int ModelRegistry::load_from_json(std::string_view json_data) {
             }
             simdjson::dom::array efforts;
             if (reasoning["supported_efforts"].get(efforts) == simdjson::SUCCESS) {
+                // The listed ladder replaces the card's: an overlay of the
+                // same card must not repeat it.
+                info.reasoning.supported_efforts.clear();
                 for (const auto value : efforts) {
                     std::string_view effort;
                     if (value.get(effort) == simdjson::SUCCESS) {

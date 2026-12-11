@@ -109,6 +109,46 @@ namespace {
     return ultra;
 }
 
+// codex-rs ModelMessages::persistent_instructions / ::persistent_turn_budget
+// for a model that offers `persistent`. Missing instructions keep the
+// protocol's bundled text; an empty string turns them off. A budget missing
+// any of its required fields is no budget (codex-rs fails to deserialize it).
+[[nodiscard]] std::optional<PersistentEffortProfile> codex_persistent_profile(
+    const catalog::JsonObjectView& model,
+    const ModelReasoningProfile& reasoning) {
+    if (!reasoning.effort.supports(ReasoningCapability::PersistentEffort)) {
+        return std::nullopt;
+    }
+    PersistentEffortProfile persistent;
+    std::string_view instructions;
+    if (model.raw().at_pointer("/model_messages/persistent_instructions").get(instructions)
+        == simdjson::SUCCESS) {
+        persistent.instructions = std::string(instructions);
+    }
+    simdjson::dom::object budget;
+    if (model.raw().at_pointer("/model_messages/persistent_turn_budget").get(budget)
+        == simdjson::SUCCESS) {
+        std::string_view text;
+        std::string_view deadline;
+        std::int64_t seconds = 0;
+        if (budget["instructions"].get(text) == simdjson::SUCCESS
+            && budget["deadline_template"].get(deadline) == simdjson::SUCCESS
+            && budget["budget_seconds"].get(seconds) == simdjson::SUCCESS && seconds > 0) {
+            std::int64_t refresh = 0;
+            if (budget["refresh_interval_seconds"].get(refresh) != simdjson::SUCCESS || refresh < 0) {
+                refresh = 0;
+            }
+            persistent.turn_budget = PersistentEffortProfile::TurnBudget{
+                .instructions = std::string(text),
+                .deadline_template = std::string(deadline),
+                .budget_seconds = seconds,
+                .refresh_interval_seconds = refresh,
+            };
+        }
+    }
+    return persistent;
+}
+
 [[nodiscard]] ModelInfo decode_codex_model(
     const catalog::JsonObjectView& model,
     std::string_view provider_name,
@@ -167,6 +207,7 @@ namespace {
             info.auto_compact_token_limit = limit;
         }
         info.reasoning.ultra = codex_ultra_profile(model, info.reasoning);
+        info.reasoning.persistent = codex_persistent_profile(model, info.reasoning);
         // codex-rs ModelInfo::service_tiers / default_service_tier: the
         // optional tiers (`priority` = Fast) this model accepts.
         simdjson::dom::array tiers;

@@ -434,8 +434,9 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
         return LoginProfileMapping{
             .provider_name = "openai",
             .auth_type = "oauth_openai_pkce",
-            // Codex's bundled catalog lists gpt-6.2-sol first (priority 1).
-            .default_model = "gpt-6.2-sol",
+            // Codex's bundled catalog lists gpt-6.3-astra first (priority 1,
+            // rust-v0.177.2).
+            .default_model = "gpt-6.3-astra",
         };
     }
     if (normalized == "grok" || normalized == "xai" || normalized == "x.ai") {
@@ -451,7 +452,7 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
         return LoginProfileMapping{
             .provider_name = "openai",
             .auth_type = "oauth_openai_pkce",
-            .default_model = "gpt-6.2-sol",
+            .default_model = "gpt-6.3-astra",
         };
     }
     if (normalized == "google" || normalized == "gemini") {

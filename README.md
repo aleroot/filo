@@ -611,7 +611,7 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Message Timestamps | `ui_timestamps` | `show`, `hide` |
 | Activity Spinner | `ui_spinner` | `show`, `hide` |
 | Reasoning | `ui_reasoning` | `show`, `hide` |
-| Effort · All Providers | `reasoning_effort` | `auto` (default: each model's own default), `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| Effort · All Providers | `reasoning_effort` | `auto` (default: each model's own default), `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` |
 | Effort · Footer Badge | `ui_effort` | `always` (default: the footer's model badge names the effort on every turn), `changed` (only after `/effort` changed it) |
 | Effort · one provider | `providers.<name>.reasoning_effort` | the levels above, or `inherit` to follow All Providers over a level set in `config.json` |
 | Theme | `ui_theme` | `auto` (asks the terminal for its background at startup), `dark`, `light` |
@@ -679,7 +679,7 @@ open at once.
 | `/logout` | Sign out of a provider OAuth session |
 | `/compression` · `/compress` | Tool output compression (`off`, `light`, `full`, `ultra`) |
 | `/steering` · `/agents` | Inspect steering files, switch mode, load or unload individual files |
-| `/effort` | Model effort for this conversation (`auto`, `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`); `status` shows what decides it, `defaults` opens its settings |
+| `/effort` | Model effort for this conversation (`auto`, `off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`); `status` shows what decides it, `defaults` opens its settings |
 | `/yolo` | Toggle auto-approval for sensitive tools |
 | `/mcp` | List or manage external MCP tool servers |
 | `/profile` | List, switch, or clear named profiles |

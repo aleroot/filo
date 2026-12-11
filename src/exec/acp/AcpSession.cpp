@@ -42,8 +42,8 @@
 namespace exec::acp {
 namespace {
 
-constexpr std::array<std::string_view, 8> kEffortValues{
-    "auto", "off", "low", "medium", "high", "xhigh", "max", "ultra",
+constexpr std::array<std::string_view, 9> kEffortValues{
+    "auto", "off", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
 };
 
 [[nodiscard]] std::string effort_option(std::string_view stored) {
@@ -366,7 +366,7 @@ std::vector<CommandSpec> AgentSession::commands() {
         {"help", "Show the commands this editor session accepts"},
         {"mode", "Set the agent mode (auto, build, debug, plan, execute)"},
         {"model", "Set the model, as a model id or provider/model"},
-        {"effort", "Set reasoning effort (auto, off, low, medium, high, xhigh, max, ultra)"},
+        {"effort", "Set reasoning effort (auto, off, low, medium, high, xhigh, max, ultra, persistent)"},
         {"advisor", "Set the provider-side advisor model (or off)"},
         {"compact", "Summarise the conversation so far"},
     };

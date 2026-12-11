@@ -13,7 +13,14 @@ std::size_t generic_estimate(
     const core::llm::LLMProvider* provider,
     std::string_view model) noexcept {
     std::size_t total_chars = 0;
+    // A recording costs tokens by its length, not by any text it carries.
+    std::size_t audio_tokens = 0;
     for (const auto& msg : history) {
+        for (const auto& part : msg.content_parts) {
+            if (part.type == core::llm::ContentPartType::Audio) {
+                audio_tokens += core::llm::estimated_audio_tokens(part);
+            }
+        }
         total_chars += msg.content.size();
         total_chars += msg.reasoning_content.size();
         for (const auto& item : msg.continuation_items) {
@@ -27,7 +34,7 @@ std::size_t generic_estimate(
             total_chars += tc.function.name.size() + tc.function.arguments.size();
         }
     }
-    return total_chars / 4 + 1;
+    return total_chars / 4 + 1 + audio_tokens;
 }
 } // namespace
 

@@ -381,6 +381,7 @@ TEST_CASE("SessionStore round-trips media content parts, including pinned images
             core::llm::ContentPart::make_video("/tmp/flow.mp4", "video/mp4"),
             core::llm::ContentPart::make_video_url("ms://file_kimi_video_123",
                                                    "file_kimi_video_123"),
+            core::llm::ContentPart::make_audio("/tmp/call.wav", "audio/wav"),
         },
     });
 
@@ -388,7 +389,7 @@ TEST_CASE("SessionStore round-trips media content parts, including pinned images
     const auto loaded = store.load_by_id("video1234");
     REQUIRE(loaded.has_value());
     REQUIRE(loaded->messages.size() == 1);
-    REQUIRE(loaded->messages[0].content_parts.size() == 4);
+    REQUIRE(loaded->messages[0].content_parts.size() == 5);
     CHECK(loaded->messages[0].content_parts[0].type == core::llm::ContentPartType::Image);
     CHECK(loaded->messages[0].content_parts[0].path
           == "/tmp/screenshot.png");
@@ -402,6 +403,9 @@ TEST_CASE("SessionStore round-trips media content parts, including pinned images
     CHECK(loaded->messages[0].content_parts[3].path.empty());
     CHECK(loaded->messages[0].content_parts[3].url == "ms://file_kimi_video_123");
     CHECK(loaded->messages[0].content_parts[3].media_id == "file_kimi_video_123");
+    CHECK(loaded->messages[0].content_parts[4].type == core::llm::ContentPartType::Audio);
+    CHECK(loaded->messages[0].content_parts[4].path == "/tmp/call.wav");
+    CHECK(loaded->messages[0].content_parts[4].mime_type == "audio/wav");
 }
 
 TEST_CASE("SessionStore round-trips session todos", "[session][json]") {

@@ -151,6 +151,8 @@ std::string selectable_effort_levels() {
         levels += ", ";
         levels += level;
     }
+    levels += ", ";
+    levels += kPersistentEffort;
     return levels;
 }
 
@@ -172,6 +174,7 @@ std::optional<std::string> parse_effort_selection(std::string_view requested) {
     }
     if (is_reasoning_off_effort(normalized)) return std::string("none");
     if (std::ranges::find(kEffortLevels, normalized) != kEffortLevels.end()) return normalized;
+    if (normalized == kPersistentEffort) return normalized;
     return std::nullopt;
 }
 
@@ -229,6 +232,13 @@ ReasoningEffortResolution resolve_reasoning_effort(
         if (capabilities.supports(ReasoningCapability::Required)
             && capabilities.supports_effort()) {
             return {"low", Kind::RequiredMinimum};
+        }
+        return {"provider default", Kind::UnsupportedProviderDefault};
+    }
+
+    if (configured == kPersistentEffort) {
+        if (capabilities.supports(ReasoningCapability::PersistentEffort)) {
+            return {std::string(kPersistentEffort), Kind::Exact};
         }
         return {"provider default", Kind::UnsupportedProviderDefault};
     }

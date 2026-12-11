@@ -316,3 +316,29 @@ TEST_CASE("classify_mention decides what a mention attaches, as expand_prompt do
 
     fs::remove_all(root);
 }
+
+TEST_CASE("Context mentions attach audio files without inlining binary content", "[context][audio]") {
+    const fs::path sandbox = make_temp_dir("filo_context_audio");
+    for (const auto& [name, mime] : {std::pair{"call.wav", "audio/wav"}, std::pair{"memo.mp3", "audio/mpeg"},
+                                     std::pair{"note.m4a", "audio/mp4"}, std::pair{"clip.ogg", "audio/ogg"}}) {
+        const fs::path audio = sandbox / "audio" / name;
+        write_text(audio, "audio-bytes");
+        const auto expanded = core::context::expand_prompt(
+            std::string(R"(Listen to @"audio/)") + name + R"(".)", sandbox);
+        INFO(name);
+        CHECK_THAT(expanded.display_text,
+                   Catch::Matchers::ContainsSubstring(std::string("[Attached audio: audio/") + name + "]."));
+        REQUIRE(expanded.content_parts.size() == 3);
+        CHECK(expanded.content_parts[1].type == core::llm::ContentPartType::Audio);
+        CHECK(expanded.content_parts[1].path == audio.string());
+        CHECK(expanded.content_parts[1].mime_type == mime);
+        CHECK(expanded.content_parts[2].text == ".");
+    }
+    // A .webm is still a video.
+    write_text(sandbox / "screen.webm", "webm-bytes");
+    const auto webm = core::context::expand_prompt(R"(See @"screen.webm")", sandbox);
+    REQUIRE(webm.content_parts.size() == 2);
+    CHECK(webm.content_parts[1].type == core::llm::ContentPartType::Video);
+
+    fs::remove_all(sandbox);
+}

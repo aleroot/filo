@@ -562,6 +562,31 @@ bool parse_openai_message(simdjson::dom::object message_obj,
                         append_message_marker(
                             message,
                             "[Video input omitted: only local file://, absolute-path, data:, ms://, or http(s) video URLs are supported]");
+                        continue;
+                    }
+
+                    // Chat Completions audio: {"type":"input_audio",
+                    // "input_audio":{"data":"<base64>","format":"wav"|"mp3"}}.
+                    if (part_type == "input_audio") {
+                        simdjson::dom::object audio_obj;
+                        std::string_view data;
+                        std::string_view format;
+                        if (part_obj["input_audio"].get(audio_obj) != simdjson::SUCCESS
+                            || audio_obj["data"].get(data) != simdjson::SUCCESS || data.empty()
+                            || audio_obj["format"].get(format) != simdjson::SUCCESS) {
+                            append_message_marker(message, "[Audio input omitted]");
+                            continue;
+                        }
+                        const auto mime = core::llm::canonical_audio_mime("audio/" + std::string(format));
+                        if (mime.empty()) {
+                            append_message_marker(
+                                message,
+                                "[Audio input omitted: only wav, mp3, m4a, webm, or ogg audio is supported]");
+                            continue;
+                        }
+                        message.content_parts.push_back(core::llm::ContentPart::make_audio_url(
+                            core::llm::make_data_url(mime, data)));
+                        continue;
                     }
                 }
             }

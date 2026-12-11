@@ -64,6 +64,7 @@ namespace core::budget {
     if (model.find("claude-opus-4-8")  != std::string_view::npos) return   200'000;
     if (model.find("claude-sonnet-4-6") != std::string_view::npos) return 1'000'000;
     if (model.find("claude")           != std::string_view::npos) return   200'000;
+    if (model.find("gpt-6.3-astra") != std::string_view::npos) return   272'000;
     if (model.find("gpt-6.2-astra") != std::string_view::npos) return   272'000;
     if (model.find("gpt-6.2")          != std::string_view::npos) return   500'000;
     if (model.find("gpt-6.1")          != std::string_view::npos) return   500'000;
@@ -165,6 +166,8 @@ inline constexpr RateRow kFallbackRates[] = {
     {"opus",             RateMatch::Contains, { 5.00, 25.00}},
     {"sonnet",           RateMatch::Contains, { 3.00, 15.00}},
     {"haiku",            RateMatch::Contains, { 1.00,  5.00}},
+    {"gpt-6.3-astra",    RateMatch::Contains, { 8.00, 40.00}},
+    {"gpt-6.3",          RateMatch::Exact,    { 8.00, 40.00}},
     {"gpt-6.2-astra",    RateMatch::Contains, { 8.00, 40.00}},
     {"gpt-6.2-sol",      RateMatch::Contains, { 2.00, 10.00}},
     {"gpt-6.2",          RateMatch::Exact,    { 2.00, 10.00}},

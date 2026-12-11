@@ -2,6 +2,8 @@
 #include "ResponseItemIds.hpp"
 #include "OpenAIUsage.hpp"
 #include "ReasoningEffortRejection.hpp"
+#include "CodexPersistentMode.hpp"
+#include "../ReasoningEffortResolution.hpp"
 #include "SseUtils.hpp"
 #include "OpenAIProtocol.hpp"
 #include "../CodexUsageClient.hpp"
@@ -415,10 +417,48 @@ void append_custom_tool_call_output_item(std::string& payload,
     return instructions;
 }
 
+/// Audio parts a request cannot carry, with what the model reads instead.
+using AudioRefusals = std::unordered_map<const ContentPart*, std::string_view>;
+
+/// The Responses API limits (codex-rs utils/audio, the audio understanding
+/// guide): one recording is at most 50 MB in a format it decodes, and one
+/// request carries at most 64 MiB of decoded audio, earlier turns included.
+/// The newest recordings keep the room: they are the ones being asked about.
+[[nodiscard]] AudioRefusals refuse_audio_over_limits(const std::vector<Message>& messages) {
+    AudioRefusals refusals;
+    std::uintmax_t total = 0;
+    for (const auto& message : std::views::reverse(messages)) {
+        for (const auto& part : std::views::reverse(message.content_parts)) {
+            if (part.type != ContentPartType::Audio) continue;
+            const auto bytes = audio_part_decoded_bytes(part);
+            // Nothing to send: the serializer says the file is unavailable.
+            if (!bytes) continue;
+            if (audio_part_mime(part).empty()) {
+                refusals.emplace(&part, kUnsupportedAudioFormatPlaceholder);
+            } else if (*bytes > kMaxLocalAudioBytes) {
+                refusals.emplace(&part, kAudioTooLargePlaceholder);
+            } else if (total + *bytes > kMaxRequestAudioBytes) {
+                refusals.emplace(&part, kAudioRequestLimitPlaceholder);
+            } else {
+                total += *bytes;
+            }
+        }
+    }
+    return refusals;
+}
+
+/// codex-rs protocol/src/models.rs local_audio_open_tag_text_with_path.
+[[nodiscard]] std::string local_audio_open_tag(std::size_t number, std::string_view path) {
+    return std::format("<audio name=[Audio #{}] path=\"{}\">", number, path);
+}
+
+inline constexpr std::string_view kAudioCloseTag = "</audio>";
+
 void append_message_item(std::string& payload,
                          const Message& msg,
                          std::string_view phase = {},
-                         std::string_view image_detail = {}) {
+                         std::string_view image_detail = {},
+                         const AudioRefusals* audio_refusals = nullptr) {
     payload += R"({"type":"message","role":")";
     payload += core::utils::escape_json_string(msg.role);
     payload += '"';
@@ -444,12 +484,46 @@ void append_message_item(std::string& payload,
         payload += R"("})";
     };
 
+    // codex-rs user-input/src/resolved_user_input.rs: a local recording is
+    // framed by tags naming it, an inline one is sent as it is, and one that
+    // cannot be sent leaves only the text saying why.
+    std::size_t audio_number = 0;
+    const auto append_audio_part = [&](const ContentPart& part) {
+        ++audio_number;
+        if (audio_refusals) {
+            if (const auto refused = audio_refusals->find(&part); refused != audio_refusals->end()) {
+                append_text_part(refused->second);
+                return;
+            }
+        }
+        auto encoded = encode_media_part(part);
+        if (encoded && !encoded->base64_data.empty()) {
+            encoded->mime_type = audio_part_mime(part);
+        }
+        if (!encoded || encoded->base64_data.empty() || encoded->mime_type.empty()) {
+            append_text_part(unavailable_media_attachment_text(part.type, media_reference(part)));
+            return;
+        }
+        const bool local = !part.path.empty();
+        if (local) append_text_part(local_audio_open_tag(audio_number, part.path));
+        append_part_sep();
+        payload += R"({"type":"input_audio","audio_url":")";
+        payload += core::utils::escape_json_string(
+            make_data_url(encoded->mime_type, encoded->base64_data));
+        payload += R"("})";
+        if (local) append_text_part(kAudioCloseTag);
+    };
+
     if (!msg.content_parts.empty()) {
         for (const auto& part : msg.content_parts) {
             if (part.type == ContentPartType::Text) {
                 if (!part.text.empty()) {
                     append_text_part(part.text);
                 }
+                continue;
+            }
+            if (part.type == ContentPartType::Audio) {
+                append_audio_part(part);
                 continue;
             }
 
@@ -527,6 +601,25 @@ void append_function_call_output_item(std::string& payload,
 // Native output snapshots preserve message boundaries, phases, and interleaved
 // reasoning. Only replay them when they still describe the current history:
 // tool normalization or a history edit must not resurrect stale output.
+/// Output items the server owns and needs back verbatim, in order: the
+/// public API's persistent-reasoning timing items (reasoning_deadline,
+/// current_time_reminder) and its hosted clock's call and output.
+/// https://developers.openai.com/api/docs/guides/persistent-reasoning
+constexpr std::string_view kServerItemKind = "server_item";
+
+/// Whether the model offers the `persistent` selection: the endpoint's
+/// catalog says so, else the curated card.
+[[nodiscard]] bool offers_persistent(const ModelReasoningProfile* catalog, std::string_view model) {
+    if (catalog) return catalog->effort.supports(ReasoningCapability::PersistentEffort);
+    const auto card = ModelRegistry::instance().lookup(model);
+    return card && card->reasoning.effort.supports(ReasoningCapability::PersistentEffort);
+}
+
+[[nodiscard]] bool is_server_timing_item(std::string_view type) noexcept {
+    return type == "reasoning_deadline" || type == "current_time_reminder"
+        || type == "clock_call" || type == "clock_call_output";
+}
+
 [[nodiscard]] std::optional<std::vector<std::string>> native_response_items(
     const Message& message, bool namespaced, bool codex_tool_names) {
     std::vector<std::string> items;
@@ -535,6 +628,10 @@ void append_function_call_output_item(std::string& payload,
     bool has_snapshot = false;
     for (const auto& continuation : message.continuation_items) {
         if (continuation.provider != "openai") continue;
+        if (continuation.kind == kServerItemKind) {
+            items.push_back(continuation.payload);
+            continue;
+        }
         if (continuation.kind != "assistant_content" && continuation.kind != "reasoning") continue;
         simdjson::dom::parser parser;
         simdjson::padded_string padded(continuation.payload);
@@ -578,13 +675,18 @@ void append_function_call_output_item(std::string& payload,
     bool codex_tool_names = false) {
     std::vector<std::string> items;
     std::size_t fallback_idx = 0;
+    const AudioRefusals audio_refusals = refuse_audio_over_limits(messages);
 
     // A durable effort change is a provider control item: it is replayed
     // only by a wire that accepts one, and only where the change happened.
     const auto is_replayable_control =
         [](const ContinuationItem& continuation, bool effort_updates) {
             if (continuation.provider != "openai") return false;
-            if (continuation.kind == kCheckpointContinuationKind) return true;
+            if (continuation.kind == kCheckpointContinuationKind
+                || continuation.kind == kPersistentModeContinuationKind
+                || continuation.kind == kPersistentBudgetContinuationKind) {
+                return true;
+            }
             return effort_updates
                 && continuation.kind == kReasoningEffortContinuationKind;
         };
@@ -628,7 +730,7 @@ void append_function_call_output_item(std::string& payload,
 
         if (!msg.content.empty() || !msg.content_parts.empty()) {
             std::string item;
-            append_message_item(item, msg, {}, image_detail);
+            append_message_item(item, msg, {}, image_detail, &audio_refusals);
             items.push_back(std::move(item));
         }
 
@@ -1976,6 +2078,22 @@ OpenAIResponsesProtocol::resolve_request_reasoning(
         ? catalog->effort
         : reasoning_capabilities(request.model);
     std::string_view requested_effort = request.effort;
+    if (!effort_override && requested_effort == kPersistentEffort) {
+        // Persistent mode is not a reasoning level: the endpoint's wire for
+        // it, or the model's default where it is not offered.
+        const bool offered = offers_persistent(catalog, request.model);
+        const auto wire = persistent_reasoning_wire();
+        if (offered && wire != PersistentReasoningWire::Unsupported) {
+            return {
+                .capabilities = capabilities,
+                .effort = wire == PersistentReasoningWire::DisabledEffort
+                    ? accepted_effort(request.model, "disabled")
+                    : std::string{},
+                .persistent = true,
+            };
+        }
+        requested_effort = {};
+    }
     if (requested_effort.empty() && catalog && catalog->catalog_default_effort) {
         requested_effort = *catalog->catalog_default_effort;
     }
@@ -2079,17 +2197,28 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
     effort_model_ = req.model;
     effort_sent_.clear();
     const auto& reasoning = resolved.capabilities;
+    // https://developers.openai.com/api/docs/guides/persistent-reasoning: a
+    // 24-hour deadline (the only one offered), the hosted clock, no effort.
+    const bool persistent_deadline = resolved.persistent
+        && persistent_reasoning_wire() == PersistentReasoningWire::ExperimentalDeadline;
     if (options.include_reasoning_summary
         || options.reasoning_effort_override.has_value()
         || options.tools_in_input
+        || persistent_deadline
         || reasoning.supports_effort()) {
         // Endpoints send effort only, unless the serialization options ask
         // for a reasoning summary.
         const std::string& effort = resolved.effort;
-        if (!effort.empty() || options.include_reasoning_summary || options.tools_in_input) {
+        if (!effort.empty() || options.include_reasoning_summary || options.tools_in_input
+            || persistent_deadline) {
             payload += R"(,"reasoning":{)";
             bool first = true;
+            if (persistent_deadline) {
+                payload += R"("experimental":{"persistent":{"deadline":"24h"}})";
+                first = false;
+            }
             if (!effort.empty()) {
+                if (!first) payload += ',';
                 payload += R"("effort":")";
                 payload += core::utils::escape_json_string(effort);
                 payload += '"';
@@ -2113,7 +2242,12 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
 
     append_input_items(payload, input_items, leading_item);
 
-    const bool has_tools = !req.tools.empty() || !options.hosted_tool_types.empty();
+    std::vector<std::string_view> hosted_tools(options.hosted_tool_types.begin(),
+                                               options.hosted_tool_types.end());
+    if (persistent_deadline && std::ranges::find(hosted_tools, "clock") == hosted_tools.end()) {
+        hosted_tools.emplace_back("clock");
+    }
+    const bool has_tools = !req.tools.empty() || !hosted_tools.empty();
     if (has_tools || !options.tool_choice_requires_tools) {
         payload += R"(,"tool_choice":"auto","parallel_tool_calls":)";
         payload += has_tools && !options.tools_in_input ? "true" : "false";
@@ -2123,7 +2257,7 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
         append_tool_schema(
             payload,
             req,
-            options.hosted_tool_types,
+            hosted_tools,
             configured_strict_tool_dialect(ToolSchemaWire::OpenAI, req.model));
     }
 
@@ -2303,8 +2437,11 @@ CodexResponsesProtocol::model_catalog(std::string_view provider_name) const {
 
 namespace {
 
-[[nodiscard]] bool gpt62_family(std::string_view model) noexcept {
-    return core::utils::ascii::istarts_with(model, "gpt-6.2");
+/// The models whose bundled codex-rs row (rust-v0.177.2) carries the
+/// deployment below: GPT-6.2 Sol and Astra, and GPT-6.3 Astra.
+[[nodiscard]] bool bundled_lite_family(std::string_view model) noexcept {
+    return core::utils::ascii::istarts_with(model, "gpt-6.2")
+        || core::utils::ascii::istarts_with(model, "gpt-6.3");
 }
 
 /// A live catalog row has spoken about how this model is served. One published
@@ -2322,12 +2459,13 @@ namespace {
     return false;
 }
 
-/// codex-rs models.json at rust-v0.170.0 is the seed the CLI serves until a
-/// rich `/models` response replaces it. GPT-6.2's row is Responses Lite,
+/// codex-rs models.json (rust-v0.170.0 for GPT-6.2, rust-v0.177.2 for
+/// GPT-6.3) is the seed the CLI serves until a rich `/models` response
+/// replaces it. Each of these rows is Responses Lite,
 /// verbosity `low`, reasoning summary `none`, durable effort updates, and an
 /// optional `priority` tier that is not the default.
-void apply_bundled_gpt62_deployment(ChatRequest& request) {
-    if (!gpt62_family(request.model) || codex_deployment_published(request)) return;
+void apply_bundled_lite_deployment(ChatRequest& request) {
+    if (!bundled_lite_family(request.model) || codex_deployment_published(request)) return;
 
     request.catalog_wire_protocol = "responses_lite";
     request.catalog_verbosity = "low";
@@ -2350,7 +2488,7 @@ void apply_bundled_gpt62_deployment(ChatRequest& request) {
 } // namespace
 
 void CodexResponsesProtocol::prepare_request(ChatRequest& request) {
-    apply_bundled_gpt62_deployment(request);
+    apply_bundled_lite_deployment(request);
     OpenAIResponsesProtocol::prepare_request(request);
 }
 
@@ -2358,22 +2496,102 @@ std::vector<ContinuationItem> CodexResponsesProtocol::conversation_control_items
     const ChatRequest& request) const {
     // codex-rs ModelInfo::supports_reasoning_effort_updates gates the whole
     // feature: a model that does not accept the item keeps its effort on the
-    // request parameter alone. GPT-6.2's bundled seed accepts it when the
-    // live catalog has not said otherwise.
+    // request parameter alone. The GPT-6.2/6.3 bundled seed accepts it when
+    // the live catalog has not said otherwise.
     ChatRequest effective = request;
-    apply_bundled_gpt62_deployment(effective);
-    if (!effective.catalog_supports_reasoning_effort_updates) return {};
+    apply_bundled_lite_deployment(effective);
     const auto resolved = resolve_request_reasoning(effective);
-    if (resolved.effort.empty()) return {};
+    std::vector<ContinuationItem> items;
+    if (effective.catalog_supports_reasoning_effort_updates && !resolved.effort.empty()) {
+        std::string payload = R"({"type":"configuration_update","reasoning":{"effort":")";
+        payload += core::utils::escape_json_string(resolved.effort);
+        payload += R"("}})";
+        items.push_back(ContinuationItem{
+            .provider = "openai",
+            .kind = std::string(kReasoningEffortContinuationKind),
+            .payload = std::move(payload),
+        });
+    }
+    auto persistent = persistent_control_items(effective, resolved.persistent);
+    std::ranges::move(persistent, std::back_inserter(items));
+    return items;
+}
 
-    std::string payload = R"({"type":"configuration_update","reasoning":{"effort":")";
-    payload += core::utils::escape_json_string(resolved.effort);
-    payload += R"("}})";
-    return {ContinuationItem{
-        .provider = "openai",
-        .kind = std::string(kReasoningEffortContinuationKind),
-        .payload = std::move(payload),
-    }};
+std::vector<ContinuationItem> CodexResponsesProtocol::persistent_control_items(
+    const ChatRequest& request, bool persistent) const {
+    namespace pm = codex_persistent;
+    const auto control = [](std::string_view kind, std::string payload, bool retraction) {
+        return ContinuationItem{
+            .provider = "openai",
+            .kind = std::string(kind),
+            .payload = std::move(payload),
+            .retraction = retraction,
+        };
+    };
+    // A delegated worker sees the root's budget through the conversation it
+    // forked from, never one of its own (codex-rs root_capabilities_restricted).
+    const bool root = request.subagent_label.empty() && request.parent_thread_id.empty();
+    if (!persistent) {
+        // Only this model replays its persistent items, so only a model that
+        // offers the mode can have one to retire.
+        const auto* catalog = request.catalog_reasoning ? &*request.catalog_reasoning : nullptr;
+        if (!offers_persistent(catalog, request.model)) return {};
+        std::vector<ContinuationItem> items{
+            control(kPersistentModeContinuationKind, pm::mode_removal_item(), true)};
+        if (root) {
+            items.push_back(
+                control(kPersistentBudgetContinuationKind, pm::turn_budget_removal_item(), true));
+        }
+        return items;
+    }
+
+    // The live catalog's description, else the bundled row's.
+    const auto& catalog = request.catalog_reasoning && request.catalog_reasoning->persistent
+        ? *request.catalog_reasoning->persistent
+        : pm::bundled_profile();
+    const auto& instructions = catalog.instructions ? *catalog.instructions
+                                                    : *pm::bundled_profile().instructions;
+    std::vector<ContinuationItem> items;
+    if (auto item = pm::mode_item(instructions); !item.empty()) {
+        items.push_back(control(kPersistentModeContinuationKind, std::move(item), false));
+    } else {
+        items.push_back(control(kPersistentModeContinuationKind, pm::mode_removal_item(), true));
+    }
+    if (!root || !catalog.turn_budget || request.transport_turn_id.empty()) return items;
+
+    // codex-rs time_reminder.rs: the deadline counts from the turn's start
+    // and moves to the first request at least refresh_interval later.
+    const auto& budget = *catalog.turn_budget;
+    const auto now = std::chrono::system_clock::now();
+    PersistentTurnClock clock;
+    {
+        std::scoped_lock lock(persistent_turns_->mutex);
+        auto& turns = persistent_turns_->by_turn;
+        auto [entry, fresh] = turns.try_emplace(request.transport_turn_id,
+                                                PersistentTurnClock{.started = now, .anchor = now});
+        if (fresh && turns.size() > 32) {
+            // Only the live turn matters; drop the oldest of the rest.
+            auto oldest = turns.end();
+            for (auto it = turns.begin(); it != turns.end(); ++it) {
+                if (it != entry && (oldest == turns.end() || it->second.started < oldest->second.started)) {
+                    oldest = it;
+                }
+            }
+            if (oldest != turns.end()) turns.erase(oldest);
+        }
+        const auto refresh = std::chrono::seconds(budget.refresh_interval_seconds);
+        if (refresh.count() > 0 && now - entry->second.anchor >= refresh) {
+            entry->second.anchor = now;
+            entry->second.renewed = true;
+        }
+        clock = entry->second;
+    }
+    const auto deadline = clock.anchor + std::chrono::seconds(budget.budget_seconds);
+    items.push_back(control(kPersistentBudgetContinuationKind,
+                            clock.renewed ? pm::turn_budget_renewal_item(budget, deadline)
+                                          : pm::turn_budget_item(budget, deadline),
+                            false));
+    return items;
 }
 
 std::optional<std::string> CodexResponsesProtocol::interrupt_request(
@@ -2555,7 +2773,7 @@ std::string codex_service_tier(std::string_view model,
         request.catalog_service_tiers = card->service_tiers;
         request.catalog_default_service_tier = card->default_service_tier;
     }
-    apply_bundled_gpt62_deployment(request);
+    apply_bundled_lite_deployment(request);
     return choose_codex_tier(request, std::string(configured_tier));
 }
 
@@ -2967,6 +3185,7 @@ std::unique_ptr<ApiProtocolBase> CodexResponsesProtocol::clone() const {
     share_continuity_state_with(*cloned);
     cloned->transport_state_ = transport_state_;
     cloned->rate_limit_state_ = rate_limit_state_;
+    cloned->persistent_turns_ = persistent_turns_;
     return cloned;
 }
 
@@ -3227,6 +3446,14 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
                 chunk.tools.push_back(std::move(call));
                 result.chunks.push_back(std::move(chunk));
             }
+        } else if (is_server_timing_item(item_type)) {
+            StreamChunk chunk;
+            chunk.continuation_items.push_back(ContinuationItem{
+                .provider = "openai",
+                .kind = std::string(kServerItemKind),
+                .payload = simdjson::to_string(item),
+            });
+            result.chunks.push_back(std::move(chunk));
         } else if (item_type == "reasoning" && event_type == "response.output_item.done") {
             StreamChunk chunk;
             chunk.continuation_items.push_back(ContinuationItem{

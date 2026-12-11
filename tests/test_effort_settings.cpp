@@ -468,7 +468,7 @@ TEST_CASE("The effort of a turn is the session's, the provider's, everyone's, th
 
 TEST_CASE("Effort levels and their labels come from one list", "[tui][effort]") {
     CHECK(core::llm::selectable_effort_levels()
-          == "auto, off, low, medium, high, xhigh, max, ultra");
+          == "auto, off, low, medium, high, xhigh, max, ultra, persistent");
     CHECK(core::llm::parse_effort_selection(" X-High ") == "xhigh");
     CHECK(tui::effort_level_label("xhigh") == "XHigh");
     CHECK(tui::effort_level_label("medium") == "Medium");

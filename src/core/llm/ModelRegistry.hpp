@@ -46,6 +46,7 @@ enum class ModelCapability : uint32_t {
     CodeExecution       = 1 << 16,  ///< Provider-hosted code execution
     Batch               = 1 << 17,  ///< Provider batch inference API
     ContextManagement   = 1 << 18,  ///< Provider-native context management
+    AudioInput          = 1 << 19,  ///< Audio understanding (multimodal)
 };
 
 using ModelCapabilities = uint32_t;
@@ -70,7 +71,7 @@ struct ModelCapabilityName {
     std::string_view name;
 };
 
-inline constexpr std::array<ModelCapabilityName, 19> kModelCapabilityNames{{
+inline constexpr std::array<ModelCapabilityName, 20> kModelCapabilityNames{{
     {ModelCapability::TextInput, "text_input"},
     {ModelCapability::TextOutput, "text_output"},
     {ModelCapability::Vision, "vision"},
@@ -90,13 +91,15 @@ inline constexpr std::array<ModelCapabilityName, 19> kModelCapabilityNames{{
     {ModelCapability::CodeExecution, "code_execution"},
     {ModelCapability::Batch, "batch"},
     {ModelCapability::ContextManagement, "context_management"},
+    {ModelCapability::AudioInput, "audio_input"},
 }};
 
-inline constexpr std::array<ModelCapabilityName, 4> kModelCapabilityAliases{{
+inline constexpr std::array<ModelCapabilityName, 5> kModelCapabilityAliases{{
     {ModelCapability::TextInput, "text"},
     {ModelCapability::FunctionCalling, "tools"},
     {ModelCapability::JsonMode, "json"},
     {ModelCapability::VideoInput, "video"},
+    {ModelCapability::AudioInput, "audio"},
 }};
 
 [[nodiscard]] constexpr std::string_view to_string(ModelCapability cap) noexcept {

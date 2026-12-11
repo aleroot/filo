@@ -48,7 +48,9 @@ std::vector<UiMessage> build_resumed_ui_messages(
                         user_text += core::llm::describe_media_attachment(
                             part.type,
                             core::llm::media_reference(part).empty()
-                                ? (part.type == core::llm::ContentPartType::Video ? "<video>" : "<image>")
+                                ? (part.type == core::llm::ContentPartType::Video   ? "<video>"
+                                   : part.type == core::llm::ContentPartType::Audio ? "<audio>"
+                                                                                    : "<image>")
                                 : std::string(core::llm::media_reference(part)));
                     }
                 }

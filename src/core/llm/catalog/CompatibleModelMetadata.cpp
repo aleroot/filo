@@ -1,6 +1,7 @@
 #include "CompatibleModelMetadata.hpp"
 
 #include "ModelCatalogTraits.hpp"
+#include "../ReasoningEffortResolution.hpp"
 
 namespace core::llm::catalog {
 namespace {
@@ -70,6 +71,11 @@ ModelCapabilities compatible_advertised_capabilities(
         any_capability(model, {"video_input", "video"})
             || model.boolean("supports_video_in")
             || model.string_array_contains("input_modalities", "video"));
+    add(
+        ModelCapability::AudioInput,
+        any_capability(model, {"audio_input", "audio"})
+            || model.boolean("supports_audio_in")
+            || model.string_array_contains("input_modalities", "audio"));
     add(
         ModelCapability::Reasoning,
         any_capability(model, {"reasoning", "thinking"})
@@ -160,6 +166,10 @@ ModelReasoningProfile compatible_reasoning_profile(
     }
     if (model.object_array_contains("supported_reasoning_levels", "effort", "minimal")) {
         profile.effort = profile.effort | ReasoningCapability::MinimalEffort;
+    }
+    if (model.object_array_contains(
+            "supported_reasoning_levels", "effort", kPersistentEffort)) {
+        profile.effort = profile.effort | ReasoningCapability::PersistentEffort;
     }
     if (model.object_array_contains("supported_reasoning_levels", "effort", "none")) {
         profile.effort = profile.effort | ReasoningCapability::Disable;

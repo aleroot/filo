@@ -211,3 +211,27 @@ TEST_CASE("A branched session keeps its media when the original is deleted",
     REQUIRE(store.save(*loaded));
     CHECK(loaded->messages.at(0).content_parts.at(0).snapshot == kept.snapshot);
 }
+
+TEST_CASE("An @-mentioned recording is pinned and sent as audio",
+          "[media][audio][context]") {
+    Fixture fixture;
+    const auto clip = fixture.root / "calls" / "standup.m4a";
+    fixture.write(clip, "m4a-bytes");
+    const auto prompt = R"(Summarize @"calls/standup.m4a")";
+
+    const MediaSnapshots snapshots(fixture.root / "media" / "session");
+    const auto pinned = core::context::expand_prompt(prompt, fixture.root, {.media_snapshots = &snapshots});
+    REQUIRE(pinned.content_parts.size() == 2);
+    const auto& part = pinned.content_parts[1];
+    CHECK(part.type == core::llm::ContentPartType::Audio);
+    CHECK(part.path == clip.string());
+    CHECK(part.mime_type == "audio/mp4");
+    CHECK(fs::path(part.snapshot).parent_path() == snapshots.directory());
+
+    // What is sent is what was attached, however the file changes later.
+    fixture.write(clip, "re-recorded");
+    const auto encoded = core::llm::encode_media_part(part);
+    REQUIRE(encoded);
+    CHECK(encoded->base64_data == core::utils::Base64::encode("m4a-bytes"));
+    CHECK(encoded->mime_type == "audio/mp4");
+}

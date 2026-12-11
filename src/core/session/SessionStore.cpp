@@ -676,6 +676,8 @@ void append_goal_graph_json(std::string& out,
                     part.type = core::llm::ContentPartType::Image;
                 } else if (sv == "video") {
                     part.type = core::llm::ContentPartType::Video;
+                } else if (sv == "audio") {
+                    part.type = core::llm::ContentPartType::Audio;
                 }
             }
             if (part_el["text"].get(sv) == simdjson::SUCCESS) {

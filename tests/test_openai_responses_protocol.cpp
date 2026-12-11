@@ -10,6 +10,7 @@
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/HttpLLMProvider.hpp"
 #include "core/llm/ModelRegistry.hpp"
+#include "core/llm/ModelCatalogProvider.hpp"
 #include "core/llm/OpenAIEndpointUtils.hpp"
 #include "core/llm/PlanCreditPricing.hpp"
 #include "core/llm/Models.hpp"
@@ -802,11 +803,11 @@ TEST_CASE("CodexResponsesProtocol - builds Responses websocket request",
     REQUIRE(headers.at("session_id") == "thread-123");
     REQUIRE(headers.at("session-id") == "thread-123");
     REQUIRE(headers.at("thread-id") == "thread-123");
-    REQUIRE(headers.at("version") == "0.175.0");
+    REQUIRE(headers.at("version") == "0.177.2");
     // codex-rs get_codex_user_agent: the originator and version, then the
     // platform the client runs on.
     const auto& agent = headers.at("User-Agent");
-    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.175.0 ("));
+    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.177.2 ("));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
                             core::utils::client_platform().architecture));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
@@ -3251,4 +3252,215 @@ TEST_CASE("Plan credits follow the tier a Codex request is sent at",
         .provider_name = "openai-credits-test",
         .base_url = std::string(core::llm::openai_endpoint::kPublicApiBaseUrl)};
     CHECK_FALSE(core::llm::plan_credit_rates(api_key, "", "gpt-6.2-sol").has_value());
+}
+
+namespace {
+
+/// A RIFF/WAVE file of @p seconds of 8 kHz mono 8-bit silence.
+[[nodiscard]] std::string make_wav_bytes(std::uint32_t seconds) {
+    const std::uint32_t rate = 8000;
+    const std::uint32_t data_size = rate * seconds;
+    std::string bytes;
+    const auto u32 = [&](std::uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<char>(value >> shift));
+    };
+    const auto u16 = [&](std::uint16_t value) {
+        bytes.push_back(static_cast<char>(value));
+        bytes.push_back(static_cast<char>(value >> 8));
+    };
+    bytes += "RIFF";
+    u32(36 + data_size);
+    bytes += "WAVEfmt ";
+    u32(16);
+    u16(1);      // PCM
+    u16(1);      // mono
+    u32(rate);   // sample rate
+    u32(rate);   // byte rate
+    u16(1);      // block align
+    u16(8);      // bits per sample
+    bytes += "data";
+    u32(data_size);
+    bytes.append(data_size, '\x80');
+    return bytes;
+}
+
+struct AudioDir {
+    std::filesystem::path root;
+    AudioDir() {
+        root = std::filesystem::temp_directory_path()
+            / std::format("filo-audio-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(root);
+    }
+    ~AudioDir() { std::error_code ec; std::filesystem::remove_all(root, ec); }
+    [[nodiscard]] std::filesystem::path write(std::string_view name, std::string_view bytes) const {
+        const auto path = root / name;
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << bytes;
+        return path;
+    }
+    /// A file of @p size bytes that takes no disk space.
+    [[nodiscard]] std::filesystem::path sparse(std::string_view name, std::uintmax_t size) const {
+        const auto path = write(name, "");
+        std::filesystem::resize_file(path, size);
+        return path;
+    }
+};
+
+[[nodiscard]] ChatRequest audio_request(std::vector<ContentPart> parts) {
+    ChatRequest req;
+    req.model = "gpt-6.3-astra";
+    req.messages.push_back(Message{.role = "user", .content_parts = std::move(parts)});
+    return req;
+}
+
+} // namespace
+
+TEST_CASE("OpenAIResponsesProtocol - a local recording is framed as codex-rs frames it",
+          "[openai][responses][serializer][audio]") {
+    AudioDir dir;
+    const auto clip = dir.write("call.wav", "RIFF-clip");
+    const auto memo = dir.write("memo.mp3", "ID3-memo");
+
+    const auto req = audio_request({
+        ContentPart::make_text("What is said?"),
+        ContentPart::make_audio(clip.string(), "audio/wav"),
+        ContentPart::make_audio(memo.string()),
+    });
+    const std::string expected = std::format(
+        R"({{"type":"input_text","text":"What is said?"}},)"
+        R"({{"type":"input_text","text":"<audio name=[Audio #1] path=\"{}\">"}},)"
+        R"({{"type":"input_audio","audio_url":"data:audio/wav;base64,{}"}},)"
+        R"({{"type":"input_text","text":"</audio>"}},)"
+        R"({{"type":"input_text","text":"<audio name=[Audio #2] path=\"{}\">"}},)"
+        R"({{"type":"input_audio","audio_url":"data:audio/mpeg;base64,{}"}},)"
+        R"({{"type":"input_text","text":"</audio>"}})",
+        clip.string(), core::utils::Base64::encode("RIFF-clip"),
+        memo.string(), core::utils::Base64::encode("ID3-memo"));
+
+    OpenAIResponsesProtocol protocol;
+    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(expected));
+    CodexResponsesProtocol codex;
+    CHECK_THAT(codex.serialize(req), Catch::Matchers::ContainsSubstring(expected));
+}
+
+TEST_CASE("OpenAIResponsesProtocol - an inline recording is sent without tags",
+          "[openai][responses][serializer][audio]") {
+    const auto req = audio_request({
+        ContentPart::make_audio_url("data:audio/x-wav;base64,UklGRg=="),
+    });
+    const std::string payload = OpenAIResponsesProtocol{}.serialize(req);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+                            R"({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="})"));
+    CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("<audio"));
+}
+
+TEST_CASE("OpenAIResponsesProtocol - recordings the API would refuse become notes",
+          "[openai][responses][serializer][audio]") {
+    AudioDir dir;
+
+    SECTION("a missing file") {
+        const auto payload = OpenAIResponsesProtocol{}.serialize(
+            audio_request({ContentPart::make_audio((dir.root / "gone.wav").string())}));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("[Attached audio unavailable: "));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("input_audio"));
+    }
+    SECTION("a format the API does not decode") {
+        const auto flac = dir.write("song.flac", "fLaC");
+        const auto payload = OpenAIResponsesProtocol{}.serialize(
+            audio_request({ContentPart::make_audio(flac.string(), "audio/flac")}));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(std::string(kUnsupportedAudioFormatPlaceholder)));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("input_audio"));
+    }
+    SECTION("a recording over 50 MB") {
+        const auto big = dir.sparse("long.wav", kMaxLocalAudioBytes + 1);
+        const auto payload = OpenAIResponsesProtocol{}.serialize(
+            audio_request({ContentPart::make_audio(big.string())}));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(std::string(kAudioTooLargePlaceholder)));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("input_audio"));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("<audio"));
+    }
+    SECTION("recordings over the 64 MiB a request carries: the newest keep the room") {
+        const std::uintmax_t size = 33ULL * 1024 * 1024;
+        const auto old_clip = dir.sparse("old.wav", size);
+        const auto new_clip = dir.sparse("new.wav", size);
+        ChatRequest req = audio_request({ContentPart::make_audio(old_clip.string())});
+        req.messages.push_back(Message{.role = "assistant", .content = "Heard it."});
+        req.messages.push_back(Message{
+            .role = "user", .content_parts = {ContentPart::make_audio(new_clip.string())}});
+
+        const auto payload = OpenAIResponsesProtocol{}.serialize(req);
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(std::string(kAudioRequestLimitPlaceholder)));
+        CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("old.wav"));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("new.wav"));
+        const auto refused = payload.find(kAudioRequestLimitPlaceholder);
+        const auto sent = payload.find(R"("type":"input_audio")");
+        REQUIRE(sent != std::string::npos);
+        CHECK(refused < sent);
+    }
+}
+
+TEST_CASE("Chat Completions sends a recording as a note, never as an audio_url part",
+          "[openai][serializer][audio]") {
+    AudioDir dir;
+    const auto clip = dir.write("call.wav", "RIFF-clip");
+    auto req = audio_request({ContentPart::make_text("Listen"), ContentPart::make_audio(clip.string())});
+    req.model = "gpt-4o";
+    const auto payload = Serializer::serialize(req);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("[Attached audio unavailable: " + clip.string()));
+    CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("audio_url"));
+}
+
+TEST_CASE("Audio parts cost tokens by their length", "[audio][context]") {
+    AudioDir dir;
+    const auto wav = dir.write("short.wav", make_wav_bytes(3));
+    std::ifstream input(wav, std::ios::binary);
+    const auto seconds = wav_duration_seconds(input);
+    REQUIRE(seconds.has_value());
+    CHECK(*seconds == Catch::Approx(3.0));
+
+    CHECK(estimated_audio_tokens(ContentPart::make_audio(wav.string())) == 30);
+    // An inline WAV is read from its header too.
+    const auto inline_wav = ContentPart::make_audio_url(
+        make_data_url("audio/wav", core::utils::Base64::encode(make_wav_bytes(2))));
+    CHECK(estimated_audio_tokens(inline_wav) == 20);
+    // A length Filo cannot read reserves the 20 minutes one recording may last.
+    const auto mp3 = dir.write("memo.mp3", "ID3-memo");
+    CHECK(estimated_audio_tokens(ContentPart::make_audio(mp3.string())) == 12'000);
+    CHECK(estimated_audio_tokens(ContentPart::make_audio((dir.root / "gone.wav").string()))
+          == 12'000);
+}
+
+TEST_CASE("Audio input is a capability catalogs advertise", "[audio][llm][model-catalog]") {
+    CHECK(model_capability_from_string("audio_input") == ModelCapability::AudioInput);
+    CHECK(model_capability_from_string("audio") == ModelCapability::AudioInput);
+
+    CodexModelCatalogProvider provider;
+    const auto result = provider.parse_models_response(R"JSON({"models":[
+        {"slug":"gpt-6.3-astra","visibility":"list","input_modalities":["text","image","audio"]},
+        {"slug":"gpt-6.2-sol","visibility":"list","input_modalities":["text","image"]}
+    ]})JSON");
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 2);
+    CHECK(result.models[0].supports(ModelCapability::AudioInput));
+    CHECK_FALSE(result.models[1].supports(ModelCapability::AudioInput));
+}
+
+TEST_CASE("Historical recordings degrade to text for a model without audio input",
+          "[audio][multimodal]") {
+    ChatRequest req = audio_request({
+        ContentPart::make_text("Listen to "),
+        ContentPart::make_audio("/tmp/old.wav", "audio/wav"),
+    });
+    req.messages.push_back(Message{.role = "assistant", .content = "Done."});
+    req.messages.push_back(Message{
+        .role = "user", .content_parts = {ContentPart::make_audio("/tmp/new.wav", "audio/wav")}});
+
+    auto keep = req;
+    degrade_historical_media_inputs(keep, {.images = true, .videos = true, .audio = false});
+    CHECK(message_has_audio_input(keep.messages[0]));
+
+    degrade_historical_media_inputs(req, {.images = false, .videos = false, .audio = true});
+    CHECK(req.messages[0].content == "Listen to [Attached audio: /tmp/old.wav]");
+    CHECK_FALSE(message_has_audio_input(req.messages[0]));
+    CHECK(message_has_audio_input(req.messages[2]));  // The turn being asked keeps its recording.
+    CHECK(request_has_audio_input(req));
 }

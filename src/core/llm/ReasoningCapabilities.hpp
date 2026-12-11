@@ -7,7 +7,7 @@
 
 namespace core::llm {
 
-enum class ReasoningCapability : std::uint16_t {
+enum class ReasoningCapability : std::uint32_t {
     Effort = 1U << 0,
     MaxEffort = 1U << 1,
     XHighEffort = 1U << 2,
@@ -24,11 +24,14 @@ enum class ReasoningCapability : std::uint16_t {
     MapsXHighToHigh = 1U << 13,
     ToggleOnly = 1U << 14,
     MapsHighToXHigh = 1U << 15,
+    /// The model offers `persistent`: long-running work against a time
+    /// budget instead of a reasoning level (codex-rs ReasoningEffort::Persistent).
+    PersistentEffort = 1U << 16,
 };
 
 class ReasoningCapabilities {
 public:
-    using Storage = std::uint16_t;
+    using Storage = std::uint32_t;
 
     constexpr ReasoningCapabilities() noexcept = default;
     constexpr explicit ReasoningCapabilities(ReasoningCapability capability) noexcept
@@ -101,6 +104,31 @@ struct UltraEffortProfile {
 };
 
 /**
+ * What a provider's catalog says the `persistent` selection needs (codex-rs
+ * ModelMessages::persistent_instructions and ::persistent_turn_budget).
+ * Like `ultra`, a description only: the protocol that serves the model
+ * decides how to apply it.
+ */
+struct PersistentEffortProfile {
+    /// Standing developer guidance while the selection is active. nullopt:
+    /// the catalog said nothing and the protocol's bundled text applies;
+    /// empty: the catalog turned the guidance off.
+    std::optional<std::string> instructions;
+    /// The time budget each root turn runs against.
+    struct TurnBudget {
+        /// Body of the `<developer_instructions>` block a turn opens with.
+        std::string instructions;
+        /// Text after it; `{{ deadline }}` expands to a UTC timestamp.
+        std::string deadline_template;
+        std::int64_t budget_seconds = 0;
+        /// Renew the deadline on the first request at least this long after
+        /// the turn started or last renewed; 0 keeps it fixed.
+        std::int64_t refresh_interval_seconds = 0;
+    };
+    std::optional<TurnBudget> turn_budget;
+};
+
+/**
  * Provider-advertised reasoning controls for a model.
  *
  * Keeping this separate from the broad Reasoning capability lets protocols
@@ -117,6 +145,8 @@ struct ModelReasoningProfile {
     std::optional<std::string> default_summary;
     /// Set only when the catalog offers `ultra` and describes it.
     std::optional<UltraEffortProfile> ultra;
+    /// Set only when the catalog offers `persistent` and describes it.
+    std::optional<PersistentEffortProfile> persistent;
 };
 
 } // namespace core::llm

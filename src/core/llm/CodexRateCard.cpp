@@ -13,10 +13,11 @@ struct RateRow {
     double fast_included = 0.0;
 };
 
-// learn.chatgpt.com/docs/pricing, read 2026-12-02: "Token rates" (credits
+// learn.chatgpt.com/docs/pricing, read 2026-12-02 (GPT-6.3 Astra 2026-12-11): "Token rates" (credits
 // per 1M input / cached input / output tokens, Standard speed) and "Speed
 // multipliers" (Fast, included usage column).
 constexpr std::array kRateCard{
+    RateRow{"gpt-6.3-astra", {200.0, 10.0, 1000.0}, 2.0},
     RateRow{"gpt-6.2-astra", {200.0, 10.0, 1000.0}, 2.0},
     RateRow{"gpt-6.2-sol", {50.0, 2.5, 250.0}, 2.0},
     RateRow{"gpt-6.1-sol", {50.0, 2.5, 250.0}, 2.5},

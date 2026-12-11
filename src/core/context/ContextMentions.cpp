@@ -259,6 +259,14 @@ bool is_video_file(const std::filesystem::path& resolved) {
     return core::llm::is_video_mime(core::utils::mime::guess_type(resolved, false));
 }
 
+bool is_audio_file(const std::filesystem::path& resolved) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(resolved, ec)) {
+        return false;
+    }
+    return !core::llm::audio_mime_for_path(resolved).empty();
+}
+
 void append_text_part(std::vector<core::llm::ContentPart>& parts, std::string_view text) {
     if (text.empty()) return;
 
@@ -355,6 +363,7 @@ MentionTarget classify_mention(const MentionToken& mention,
     if (visibility != nullptr && !visibility->is_visible(resolved)) return MentionTarget::Ignored;
     if (is_image_file(resolved)) return MentionTarget::Image;
     if (is_video_file(resolved)) return MentionTarget::Video;
+    if (is_audio_file(resolved)) return MentionTarget::Audio;
     if (!std::filesystem::path(mention.raw_path).is_absolute()
         && !is_under_mention_root(base_dir, resolved)) {
         return MentionTarget::OutOfScope;
@@ -614,6 +623,19 @@ ExpandedPrompt expand_prompt(std::string_view input,
                 core::utils::mime::guess_type(resolved, false));
             if (options.media_snapshots != nullptr) options.media_snapshots->pin(video);
             output.content_parts.push_back(std::move(video));
+            append_text_part(output.content_parts, trailing_suffix);
+            i = cursor;
+            continue;
+        }
+
+        if (target == MentionTarget::Audio) {
+            output.display_text += core::llm::describe_audio_attachment(raw_path);
+            output.display_text += trailing_suffix;
+            auto audio = core::llm::ContentPart::make_audio(
+                resolved.string(),
+                std::string(core::llm::audio_mime_for_path(resolved)));
+            if (options.media_snapshots != nullptr) options.media_snapshots->pin(audio);
+            output.content_parts.push_back(std::move(audio));
             append_text_part(output.content_parts, trailing_suffix);
             i = cursor;
             continue;

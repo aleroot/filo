@@ -41,8 +41,13 @@ struct ReasoningEffortResolution {
 inline constexpr std::array<std::string_view, 6> kEffortLevels{
     "low", "medium", "high", "xhigh", "max", "ultra"};
 
+/// A selection that is not a reasoning level: the model works on one request
+/// for as long as its time budget allows (GPT-6.3 Astra persistent mode).
+/// Only a model that offers it honours it; the others run their default.
+inline constexpr std::string_view kPersistentEffort = "persistent";
+
 /// Every effort a user can select, as help text lists them:
-/// "auto, off, low, medium, high, xhigh, max, ultra".
+/// "auto, off, low, medium, high, xhigh, max, ultra, persistent".
 [[nodiscard]] std::string selectable_effort_levels();
 
 /// An effort token as the selection parser compares it: lowercase, without

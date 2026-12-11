@@ -310,3 +310,13 @@ TEST_CASE("Context estimates do not count native replay snapshots twice", "[cont
     history[0].continuation_items.push_back({.provider = "anthropic", .kind = "assistant_content", .payload = std::string(1000, 'x')});
     CHECK(core::context::ContextWindowTracker::estimate_tokens(history) == estimate);
 }
+
+TEST_CASE("A recording of unknown length reserves the context one recording may take",
+          "[context][audio]") {
+    std::vector<core::llm::Message> history{core::llm::Message{
+        .role = "user",
+        .content = "abcd",
+        .content_parts = {core::llm::ContentPart::make_audio("/nonexistent/call.mp3", "audio/mpeg")},
+    }};
+    CHECK(core::context::ContextWindowTracker::estimate_tokens(history) == 2 + 12'000);
+}

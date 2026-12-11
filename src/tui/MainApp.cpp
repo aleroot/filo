@@ -4929,7 +4929,7 @@ RunResult run(RunOptions opts) {
 
         const std::string_view trimmed = trim_ascii(requested);
         if (trimmed.empty()) {
-            return "Usage: /effort auto|off|low|medium|high|xhigh|max|ultra";
+            return "Usage: /effort auto|off|low|medium|high|xhigh|max|ultra|persistent";
         }
 
         const auto parsed = core::llm::parse_effort_selection(trimmed);
@@ -4967,6 +4967,10 @@ RunResult run(RunOptions opts) {
         }
         if (normalized == "ultra") {
             return "Set effort to ultra. Unsupported models will use max or high.";
+        }
+        if (normalized == core::llm::kPersistentEffort) {
+            return "Set effort to persistent. The model keeps working against a time budget; "
+                   "models without persistent mode use their default.";
         }
         return std::format("Set effort to {}.", normalized);
     };
@@ -6364,6 +6368,7 @@ RunResult run(RunOptions opts) {
                 {.value = "xhigh", .label = "XHigh", .description = "Use extra-high reasoning effort when supported."},
                 {.value = "max", .label = "Max", .description = "Request maximum effort; unsupported models fall back to high."},
                 {.value = "ultra", .label = "Ultra", .description = "Request maximum reasoning with automatic delegation when supported."},
+                {.value = "persistent", .label = "Persistent", .description = "Keep working on one request against a time budget (GPT-6.3 Astra); other models use their default."},
             };
             menu.on_select = switch_effort;
         } else if (command_name == "/compression" || command_name == "/compress") {

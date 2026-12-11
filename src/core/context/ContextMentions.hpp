@@ -35,7 +35,7 @@ struct MentionExpansionOptions {
     /// Aggregate digest budget per prompt, across distinct conversations.
     std::size_t max_total_session_bytes = 64 * 1024;
     std::size_t max_session_references = 16;
-    /// Where attached videos are pinned, so later turns resend what was
+    /// Where attached videos and recordings are pinned, so later turns resend what was
     /// attached; when null they are read from their file at each request.
     /// Images are always pinned inline.
     const core::llm::MediaSnapshots* media_snapshots = nullptr;
@@ -85,6 +85,7 @@ enum class MentionTarget : std::uint8_t {
     Directory,
     Image,
     Video,
+    Audio,
     Ignored,     ///< excluded by .agentignore: the model is told so
     OutOfScope,  ///< a relative path that climbs out of the workspace
     Missing,     ///< asked for explicitly (quoted) but not on disk
@@ -97,6 +98,7 @@ enum class MentionTarget : std::uint8_t {
     case MentionTarget::Directory:
     case MentionTarget::Image:
     case MentionTarget::Video:
+    case MentionTarget::Audio:
         return true;
     default:
         return false;

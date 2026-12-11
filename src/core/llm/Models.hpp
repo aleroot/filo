@@ -11,6 +11,8 @@
 #include <iomanip>
 #include <iterator>
 #include <charconv>
+#include <cmath>
+#include <istream>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -34,6 +36,12 @@ namespace core::llm {
 
 inline constexpr std::uintmax_t kMaxLocalVideoBytes = 100ULL * 1024ULL * 1024ULL;
 inline constexpr std::uintmax_t kMaxInlineVideoBytes = 20ULL * 1024ULL * 1024ULL;
+/// codex-rs MAX_PROMPT_AUDIO_INPUT_BYTES: the largest recording one audio
+/// part may carry.
+inline constexpr std::uintmax_t kMaxLocalAudioBytes = 50ULL * 1024ULL * 1024ULL;
+/// Responses API: decoded audio one request may carry across every
+/// recording, earlier turns included.
+inline constexpr std::uintmax_t kMaxRequestAudioBytes = 64ULL * 1024ULL * 1024ULL;
 
 // ---------------------------------------------------------------------------
 // TokenUsage — populated by each provider after every LLM call.
@@ -83,6 +91,7 @@ enum class ContentPartType {
     Text,
     Image,
     Video,
+    Audio,
 };
 
 /// `data:<mime>;base64,<payload>`: the one spelling of inline media.
@@ -149,6 +158,16 @@ struct ContentPart {
         };
     }
 
+    /// A recording; its bytes are pinned by a snapshot copy, as a video's.
+    [[nodiscard]] static ContentPart make_audio(std::string value,
+                                                std::string mime = {}) {
+        return ContentPart{
+            .type = ContentPartType::Audio,
+            .path = std::move(value),
+            .mime_type = std::move(mime),
+        };
+    }
+
     [[nodiscard]] static ContentPart make_image_url(std::string value,
                                                     std::string id = {},
                                                     std::string level = "auto") {
@@ -168,6 +187,15 @@ struct ContentPart {
             .media_id = std::move(id),
         };
     }
+
+    [[nodiscard]] static ContentPart make_audio_url(std::string value,
+                                                    std::string id = {}) {
+        return ContentPart{
+            .type = ContentPartType::Audio,
+            .url = std::move(value),
+            .media_id = std::move(id),
+        };
+    }
 };
 
 [[nodiscard]] inline std::string_view media_kind(ContentPartType type) noexcept {
@@ -176,6 +204,8 @@ struct ContentPart {
             return "image";
         case ContentPartType::Video:
             return "video";
+        case ContentPartType::Audio:
+            return "audio";
         case ContentPartType::Text:
             break;
     }
@@ -183,11 +213,48 @@ struct ContentPart {
 }
 
 [[nodiscard]] inline bool is_media_part(ContentPartType type) noexcept {
-    return type == ContentPartType::Image || type == ContentPartType::Video;
+    return type == ContentPartType::Image || type == ContentPartType::Video
+        || type == ContentPartType::Audio;
 }
 
 [[nodiscard]] inline bool is_video_mime(std::string_view mime_type) noexcept {
     return mime_type.starts_with("video/");
+}
+
+/// The media type the Responses API names for an audio MIME spelling
+/// (codex-rs canonical_audio_mime), or empty for a format it does not take.
+[[nodiscard]] inline std::string_view canonical_audio_mime(std::string_view mime) noexcept {
+    std::string lower(mime);
+    std::ranges::transform(lower, lower.begin(), [](unsigned char ch) {
+        return core::utils::ascii::to_lower(static_cast<char>(ch));
+    });
+    if (lower == "audio/wav" || lower == "audio/x-wav" || lower == "audio/wave"
+        || lower == "audio/vnd.wave") {
+        return "audio/wav";
+    }
+    if (lower == "audio/mpeg" || lower == "audio/mp3") return "audio/mpeg";
+    if (lower == "audio/mp4" || lower == "audio/m4a" || lower == "audio/x-m4a") return "audio/mp4";
+    if (lower == "audio/webm") return "audio/webm";
+    if (lower == "audio/ogg") return "audio/ogg";
+    return {};
+}
+
+[[nodiscard]] inline bool is_audio_mime(std::string_view mime_type) noexcept {
+    return !canonical_audio_mime(mime_type).empty();
+}
+
+/// The audio media type a file name says, or empty when it names no
+/// recording Filo attaches. `.webm` stays a video.
+[[nodiscard]] inline std::string_view audio_mime_for_path(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](unsigned char ch) {
+        return core::utils::ascii::to_lower(static_cast<char>(ch));
+    });
+    if (ext == ".wav") return "audio/wav";
+    if (ext == ".mp3") return "audio/mpeg";
+    if (ext == ".m4a") return "audio/mp4";
+    if (ext == ".ogg") return "audio/ogg";
+    return {};
 }
 
 [[nodiscard]] inline bool is_data_url_for_media(ContentPartType type,
@@ -197,6 +264,9 @@ struct ContentPart {
     }
     if (type == ContentPartType::Video) {
         return url.starts_with("data:video/");
+    }
+    if (type == ContentPartType::Audio) {
+        return url.starts_with("data:audio/");
     }
     return false;
 }
@@ -230,10 +300,17 @@ struct ContentPart {
     return "[Attached video: " + std::string(path) + "]";
 }
 
+[[nodiscard]] inline std::string describe_audio_attachment(std::string_view path) {
+    return "[Attached audio: " + std::string(path) + "]";
+}
+
 [[nodiscard]] inline std::string describe_media_attachment(ContentPartType type,
                                                            std::string_view path) {
     if (type == ContentPartType::Video) {
         return describe_video_attachment(path);
+    }
+    if (type == ContentPartType::Audio) {
+        return describe_audio_attachment(path);
     }
     return describe_image_attachment(path);
 }
@@ -246,10 +323,17 @@ struct ContentPart {
     return "[Attached video unavailable: " + std::string(path) + "]";
 }
 
+[[nodiscard]] inline std::string unavailable_audio_attachment_text(std::string_view path) {
+    return "[Attached audio unavailable: " + std::string(path) + "]";
+}
+
 [[nodiscard]] inline std::string unavailable_media_attachment_text(ContentPartType type,
                                                                    std::string_view path) {
     if (type == ContentPartType::Video) {
         return unavailable_video_attachment_text(path);
+    }
+    if (type == ContentPartType::Audio) {
+        return unavailable_audio_attachment_text(path);
     }
     return unavailable_image_attachment_text(path);
 }
@@ -307,7 +391,8 @@ struct InlineDataUrl {
     }
     const auto mime = header.substr(0, semi);
     if ((type == ContentPartType::Image && !mime.starts_with("image/"))
-        || (type == ContentPartType::Video && !is_video_mime(mime))) {
+        || (type == ContentPartType::Video && !is_video_mime(mime))
+        || (type == ContentPartType::Audio && !mime.starts_with("audio/"))) {
         return std::nullopt;
     }
     bool base64_param = false;
@@ -415,6 +500,10 @@ struct InlineDataUrl {
         && static_cast<std::uintmax_t>(size) > max_inline_video_bytes) {
         return std::nullopt;
     }
+    if (part.type == ContentPartType::Audio
+        && static_cast<std::uintmax_t>(size) > kMaxLocalAudioBytes) {
+        return std::nullopt;
+    }
     input.seekg(0, std::ios::beg);
 
     std::string bytes(static_cast<std::size_t>(size), '\0');
@@ -426,13 +515,19 @@ struct InlineDataUrl {
     // The type comes from the name the part was given: a snapshot is named
     // by its contents only.
     std::string mime_type = part.mime_type.empty()
-        ? core::utils::mime::guess_type(part.path, false)
+        ? (part.type == ContentPartType::Audio
+               ? std::string(audio_mime_for_path(part.path))
+               : core::utils::mime::guess_type(part.path, false))
         : part.mime_type;
     if (part.type == ContentPartType::Image && !mime_type.starts_with("image/")) {
         return std::nullopt;
     }
     if (part.type == ContentPartType::Video && !is_video_mime(mime_type)) {
         return std::nullopt;
+    }
+    if (part.type == ContentPartType::Audio) {
+        if (!is_audio_mime(mime_type)) return std::nullopt;
+        mime_type = std::string(canonical_audio_mime(mime_type));
     }
 
     const bool recovered_from_bad_data_url = is_data_url_for_media(part.type, part.url);
@@ -445,6 +540,123 @@ struct InlineDataUrl {
         .base64_data = core::utils::Base64::encode(bytes),
         .detail = part.detail.empty() ? "auto" : part.detail,
     };
+}
+
+/// codex-rs utils/audio placeholders: what the model reads in place of a
+/// recording the Responses API would refuse.
+inline constexpr std::string_view kAudioTooLargePlaceholder =
+    "audio content omitted because it exceeded the supported size limit; use a smaller audio file";
+inline constexpr std::string_view kAudioRequestLimitPlaceholder =
+    "audio content omitted because the recordings in this conversation exceed the 64 MiB "
+    "audio limit of one request; start a new conversation with fewer or shorter clips";
+inline constexpr std::string_view kUnsupportedAudioFormatPlaceholder =
+    "audio content omitted because its format is not supported; use wav, mp3, m4a, or ogg";
+
+/// The media type an audio part is sent as: its own, the one its data URL
+/// names, or the one its file name says. Empty when none is a recording
+/// format the Responses API accepts.
+[[nodiscard]] inline std::string audio_part_mime(const ContentPart& part) {
+    std::string_view mime = part.mime_type;
+    if (mime.empty() && part.url.starts_with("data:")) {
+        const std::string_view url = part.url;
+        const auto end = url.find_first_of(";,");
+        if (end != std::string_view::npos) mime = url.substr(5, end - 5);
+    }
+    if (mime.empty()) mime = audio_mime_for_path(part.path);
+    return std::string(canonical_audio_mime(mime));
+}
+
+/// Decoded bytes an audio part carries: its data URL's payload, else its
+/// local file. nullopt when neither holds any.
+[[nodiscard]] inline std::optional<std::uintmax_t> audio_part_decoded_bytes(
+    const ContentPart& part) noexcept {
+    if (part.url.starts_with("data:")) {
+        const auto comma = part.url.find(',');
+        if (comma == std::string::npos || comma + 1 >= part.url.size()) return std::nullopt;
+        const std::string_view payload = std::string_view(part.url).substr(comma + 1);
+        const auto padding = payload.size() - payload.find_last_not_of('=') - 1;
+        const std::size_t decoded = payload.size() / 4 * 3;
+        const std::size_t pad = std::min<std::size_t>(padding, 2);
+        if (decoded <= pad) return std::nullopt;
+        return decoded - pad;
+    }
+    if (part.media_file().empty()) return std::nullopt;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(part.media_file(), ec);
+    if (ec || size == 0) return std::nullopt;
+    return size;
+}
+
+/// Seconds of sound a RIFF/WAVE file holds, read from its `fmt ` byte rate
+/// and its `data` chunk size. nullopt for anything else.
+[[nodiscard]] inline std::optional<double> wav_duration_seconds(std::istream& input) {
+    const auto u32 = [](const unsigned char* p) {
+        return static_cast<std::uint32_t>(p[0]) | static_cast<std::uint32_t>(p[1]) << 8
+            | static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[3]) << 24;
+    };
+    unsigned char riff[12];
+    if (!input.read(reinterpret_cast<char*>(riff), sizeof(riff))
+        || std::string_view(reinterpret_cast<const char*>(riff), 4) != "RIFF"
+        || std::string_view(reinterpret_cast<const char*>(riff) + 8, 4) != "WAVE") {
+        return std::nullopt;
+    }
+    std::uint32_t byte_rate = 0;
+    for (int chunks = 0; chunks < 64; ++chunks) {
+        unsigned char header[8];
+        if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) return std::nullopt;
+        const std::string_view id(reinterpret_cast<const char*>(header), 4);
+        const std::uint32_t size = u32(header + 4);
+        if (id == "fmt ") {
+            unsigned char fmt[16];
+            if (size < sizeof(fmt) || !input.read(reinterpret_cast<char*>(fmt), sizeof(fmt))) {
+                return std::nullopt;
+            }
+            byte_rate = u32(fmt + 8);
+            input.seekg(static_cast<std::streamoff>(size - sizeof(fmt) + (size & 1)), std::ios::cur);
+        } else if (id == "data") {
+            if (byte_rate == 0) return std::nullopt;
+            return static_cast<double>(size) / byte_rate;
+        } else {
+            input.seekg(static_cast<std::streamoff>(size + (size & 1)), std::ios::cur);
+        }
+        if (!input) return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// Responses API audio understanding: about 600 context tokens a minute.
+inline constexpr std::size_t kAudioTokensPerSecond = 10;
+/// A recording whose length is unknown reserves the 20 minutes one
+/// recording may last (codex-rs MAX_AUDIO_SECONDS).
+inline constexpr std::size_t kMaxAudioSeconds = 20 * 60;
+
+/// Context tokens an audio part takes: its WAV duration when the header
+/// says it, else the full allowance of one recording.
+[[nodiscard]] inline std::size_t estimated_audio_tokens(const ContentPart& part) noexcept {
+    constexpr std::size_t kReserved = kMaxAudioSeconds * kAudioTokensPerSecond;
+    try {
+        std::optional<double> seconds;
+        if (part.url.starts_with("data:")) {
+            const auto comma = part.url.find(',');
+            if (comma != std::string::npos) {
+                // The header lies in the first bytes; 4 KiB of base64 holds it.
+                std::string head = part.url.substr(comma + 1, 4096);
+                head.resize(head.size() / 4 * 4);
+                if (auto bytes = core::utils::Base64::decode(head)) {
+                    std::istringstream stream(std::move(*bytes));
+                    seconds = wav_duration_seconds(stream);
+                }
+            }
+        } else if (!part.media_file().empty()) {
+            std::ifstream input(part.media_file(), std::ios::binary);
+            if (input) seconds = wav_duration_seconds(input);
+        }
+        if (!seconds || *seconds <= 0) return kReserved;
+        return std::min(kReserved,
+                        static_cast<std::size_t>(std::ceil(*seconds)) * kAudioTokensPerSecond);
+    } catch (...) {
+        return kReserved;
+    }
 }
 
 [[nodiscard]] inline std::optional<EncodedImagePart> encode_image_part(
@@ -473,6 +685,15 @@ struct InlineDataUrl {
     return false;
 }
 
+[[nodiscard]] inline bool message_has_audio_input(const std::vector<ContentPart>& parts) noexcept {
+    for (const auto& part : parts) {
+        if (part.type == ContentPartType::Audio) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] inline bool message_has_media_input(const std::vector<ContentPart>& parts) noexcept {
     for (const auto& part : parts) {
         if (is_media_part(part.type)) {
@@ -494,7 +715,9 @@ struct InlineDataUrl {
         text += describe_media_attachment(
             part.type,
             media_reference(part).empty()
-                ? std::string_view{part.type == ContentPartType::Video ? "<video>" : "<image>"}
+                ? std::string_view{part.type == ContentPartType::Video   ? "<video>"
+                                   : part.type == ContentPartType::Audio ? "<audio>"
+                                                                         : "<image>"}
                 : media_reference(part));
     }
     return text;
@@ -527,12 +750,22 @@ inline constexpr std::string_view kCheckpointContinuationKind = "checkpoint";
 inline constexpr std::string_view kReasoningEffortContinuationKind =
     "reasoning_effort";
 
+/// ContinuationItem kinds of the standing guidance a provider gives a model
+/// that works against a time budget (Filo's `persistent` effort): the mode's
+/// instructions, and the budget of the current turn. Like an effort change,
+/// they ride on the message where they took effect.
+inline constexpr std::string_view kPersistentModeContinuationKind = "persistent_mode";
+inline constexpr std::string_view kPersistentBudgetContinuationKind = "persistent_turn_budget";
+
 struct ContinuationItem {
     std::string provider = {}; ///< Wire-protocol owner (for example "openai" or "anthropic").
     std::string kind = {};     ///< Kind of the provider item (for example "checkpoint"); informational and forward-compatible.
     std::string payload = {};  ///< Complete provider JSON item, replayed without interpretation.
     std::string origin_model = {}; ///< Canonical producer model; empty in legacy sessions.
     std::string origin_service = {}; ///< Configured provider and endpoint; never a credential.
+    /// Retires the latest item of the same kind: recorded only when one
+    /// precedes it. Never stored; a recorded item is matched by payload.
+    bool retraction = false;
 
     /// Whether a request for @p model on @p service carries this item.
     /// Items recorded before provenance existed go where @p legacy allows.
@@ -822,6 +1055,10 @@ struct ChatRequest {
     return message_has_video_input(msg.content_parts);
 }
 
+[[nodiscard]] inline bool message_has_audio_input(const Message& msg) noexcept {
+    return message_has_audio_input(msg.content_parts);
+}
+
 [[nodiscard]] inline bool message_has_media_input(const Message& msg) noexcept {
     return message_has_media_input(msg.content_parts);
 }
@@ -838,6 +1075,15 @@ struct ChatRequest {
 [[nodiscard]] inline bool request_has_video_input(const ChatRequest& req) noexcept {
     for (const auto& msg : req.messages) {
         if (message_has_video_input(msg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool request_has_audio_input(const ChatRequest& req) noexcept {
+    for (const auto& msg : req.messages) {
+        if (message_has_audio_input(msg)) {
             return true;
         }
     }
@@ -929,6 +1175,7 @@ inline void degrade_message_to_text_only(Message& msg) {
 struct MediaDegradationOptions {
     bool images = true;
     bool videos = true;
+    bool audio = true;
 };
 
 [[nodiscard]] inline bool message_has_degradable_media_input(
@@ -936,7 +1183,8 @@ struct MediaDegradationOptions {
     const MediaDegradationOptions options) noexcept {
     for (const auto& part : msg.content_parts) {
         if ((options.images && part.type == ContentPartType::Image)
-            || (options.videos && part.type == ContentPartType::Video)) {
+            || (options.videos && part.type == ContentPartType::Video)
+            || (options.audio && part.type == ContentPartType::Audio)) {
             return true;
         }
     }
@@ -960,11 +1208,11 @@ inline void degrade_historical_media_inputs(
 }
 
 inline void degrade_historical_image_inputs(ChatRequest& req) {
-    degrade_historical_media_inputs(req, {.images = true, .videos = false});
+    degrade_historical_media_inputs(req, {.images = true, .videos = false, .audio = false});
 }
 
 inline void degrade_historical_video_inputs(ChatRequest& req) {
-    degrade_historical_media_inputs(req, {.images = false, .videos = true});
+    degrade_historical_media_inputs(req, {.images = false, .videos = true, .audio = false});
 }
 
 /// Where a wire format can carry media a tool returned (an image `read`
@@ -1395,7 +1643,12 @@ struct Serializer {
                         continue;
                     }
 
-                    if (const auto encoded = encode_media_part(part); encoded.has_value()) {
+                    // Chat Completions has no `audio_url` part: a recording
+                    // is sent as the note that it could not be.
+                    if (const auto encoded = part.type == ContentPartType::Audio
+                            ? std::nullopt
+                            : encode_media_part(part);
+                        encoded.has_value()) {
                         std::string serialized_part;
                         const std::string_view kind = media_kind(encoded->type);
                         serialized_part += R"({"type":")";

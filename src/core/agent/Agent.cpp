@@ -3322,6 +3322,8 @@ bool Agent::record_conversation_control_items(
             for (const auto& item : items) {
                 const auto* recorded = latest_control_item(history, item);
                 if (recorded && recorded->payload == item.payload) continue;
+                // Nothing to retire.
+                if (item.retraction && !recorded) continue;
                 pending.push_back(item);
             }
             if (pending.empty()) return;

@@ -352,6 +352,45 @@ private:
     std::vector<core::llm::ChatRequest> requests_;
 };
 
+// A provider whose standing guidance holds while the effort is `persistent`
+// and is retired when it ends, the way the ChatGPT backend's persistent
+// mode is.
+class StandingGuidanceProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+        }
+        callback(core::llm::StreamChunk::make_content("ok"));
+        callback(core::llm::StreamChunk::make_final());
+    }
+
+    [[nodiscard]] std::vector<core::llm::ContinuationItem>
+    conversation_control_items(const core::llm::ChatRequest& request) const override {
+        const bool active = request.effort == "persistent";
+        return {core::llm::ContinuationItem{
+            .provider = "openai",
+            .kind = std::string(core::llm::kPersistentModeContinuationKind),
+            .payload = active ? R"({"guidance":"on"})" : R"({"guidance":"retired"})",
+            .origin_model = "gpt-6.3-astra",
+            .origin_service = "openai-codex|https://chatgpt.com/backend-api/codex",
+            .retraction = !active,
+        }};
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+};
+
 [[nodiscard]] std::size_t control_items_in(const core::llm::ChatRequest& request) {
     std::size_t count = 0;
     for (const auto& message : request.messages) {
@@ -4375,6 +4414,43 @@ TEST_CASE("Agent records the provider's conversation control items once per chan
     REQUIRE(efforts.size() == 2);
     CHECK(efforts[0].contains(R"("effort":"high")"));
     CHECK(efforts[1].contains(R"("effort":"low")"));
+}
+
+TEST_CASE("Agent records a retraction only after the item it retires",
+          "[agent][effort][continuity][persistent]") {
+    auto provider = std::make_shared<StandingGuidanceProvider>();
+    core::tools::ToolManager tools;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+    const auto guidance = [&] {
+        std::vector<std::string> payloads;
+        for (const auto& message : agent->get_history()) {
+            for (const auto& item : message.continuation_items) {
+                if (item.kind == core::llm::kPersistentModeContinuationKind) {
+                    payloads.push_back(item.payload);
+                }
+            }
+        }
+        return payloads;
+    };
+
+    // Nothing was ever in effect, so nothing is retired.
+    agent->set_effort_level("low");
+    send_and_wait(agent, "first question");
+    CHECK(guidance().empty());
+
+    agent->set_effort_level("persistent");
+    send_and_wait(agent, "second question");
+    send_and_wait(agent, "third question");
+    CHECK(guidance() == std::vector<std::string>{R"({"guidance":"on"})"});
+
+    // Leaving the mode retires it once.
+    agent->set_effort_level("low");
+    send_and_wait(agent, "fourth question");
+    send_and_wait(agent, "fifth question");
+    CHECK(guidance()
+          == std::vector<std::string>{R"({"guidance":"on"})", R"({"guidance":"retired"})"});
+    REQUIRE(provider->requests_snapshot().size() == 5);
 }
 
 TEST_CASE("A delegated worker records into the tracker it inherited and publishes nothing",

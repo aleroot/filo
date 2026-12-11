@@ -575,7 +575,8 @@ void HttpLLMProvider::project_live_catalog(
         || profile->catalog_default_effort.has_value()
         || profile->summary_supported.has_value()
         || profile->default_summary.has_value()
-        || profile->ultra.has_value()) {
+        || profile->ultra.has_value()
+        || profile->persistent.has_value()) {
         request.catalog_reasoning = profile;
     }
 }
@@ -592,6 +593,11 @@ std::vector<ContinuationItem> HttpLLMProvider::conversation_control_items(
     effective.model = model;
     effective.effort = request.effort;
     effective.response_format = request.response_format;
+    // Which turn of which conversation: a per-turn control (a time budget)
+    // belongs to the root conversation's turn.
+    effective.transport_turn_id = request.transport_turn_id;
+    effective.subagent_label = request.subagent_label;
+    effective.parent_thread_id = request.parent_thread_id;
     project_live_catalog(effective, model);
     apply_configured_effort(effective);
 
@@ -670,6 +676,12 @@ std::vector<std::string> HttpLLMProvider::validate_request(const ChatRequest& re
         && request_has_video_input(request)
         && !info->supports(ModelCapability::VideoInput)) {
         errors.push_back("model does not support video input");
+    }
+
+    if (can_reliably_deny_capabilities
+        && request_has_audio_input(request)
+        && !info->supports(ModelCapability::AudioInput)) {
+        errors.push_back("model does not support audio input");
     }
 
     const bool can_upload_video = protocol_ && protocol_->supports_video_upload();
@@ -885,6 +897,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                 {
                     .images = !metadata_info->supports(ModelCapability::Vision),
                     .videos = !metadata_info->supports(ModelCapability::VideoInput),
+                    .audio = !metadata_info->supports(ModelCapability::AudioInput),
                 });
         }
 

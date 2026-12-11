@@ -149,11 +149,11 @@ std::string OllamaProtocol::serialize(const ChatRequest& req) const {
             }
         }
         for (const auto& part : msg.content_parts) {
-            if (part.type != ContentPartType::Video) continue;
+            if (part.type != ContentPartType::Video && part.type != ContentPartType::Audio) continue;
             if (!content.empty() && !content.ends_with('\n')) {
                 content.push_back('\n');
             }
-            content += unavailable_video_attachment_text(media_reference(part));
+            content += unavailable_media_attachment_text(part.type, media_reference(part));
         }
 
         if (!content.empty()) {
