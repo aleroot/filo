@@ -10,6 +10,7 @@
 #include "core/session/SessionReport.hpp"
 #include "core/session/SessionStats.hpp"
 #include "core/session/SessionStore.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/StringUtils.hpp"
 #include "core/cli/TrustFlagResolver.hpp"
 #include "core/cli/ConfigTransfer.hpp"
@@ -74,6 +75,22 @@ int main(int argc, char** argv) {
     if (core::landrun::is_landrun_helper_invocation(argc, argv)) {
         return core::landrun::run_landrun_helper(argc - 2, argv + 2);
     }
+    // Detached agent threads (tool loops, review turns, python runs, MCP
+    // tasks) can still be ending when a host returns. Declared first, this
+    // is destroyed after every other local of main and before the statics
+    // those threads use, so it gives them a bounded moment to finish. One
+    // stuck in a call nothing can cut short only costs the wait.
+    struct DetachedWorkBarrier {
+        DetachedWorkBarrier() = default;
+        DetachedWorkBarrier(const DetachedWorkBarrier&) = delete;
+        DetachedWorkBarrier& operator=(const DetachedWorkBarrier&) = delete;
+        ~DetachedWorkBarrier() {
+            auto& tracker = core::utils::DetachedWorkTracker::instance();
+            if (tracker.wait_for_idle(std::chrono::seconds(3))) return;
+            core::logging::warn("Exiting with {} detached work thread(s) still running",
+                                tracker.active());
+        }
+    } const detached_work_barrier;
     ::signal(SIGPIPE, SIG_IGN);
     CLI::App app{"Filo - AI Coding Assistant"};
     app.set_version_flag(
