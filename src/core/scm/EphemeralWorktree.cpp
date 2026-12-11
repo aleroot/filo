@@ -1,14 +1,10 @@
 #include "EphemeralWorktree.hpp"
+#include "WorktreeSupport.hpp"
 #include "../landrun/LandrunSettings.hpp"
-#include "../utils/ShellCommand.hpp"
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstdint>
-#include <fstream>
-#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -18,65 +14,9 @@ namespace core::scm {
 
 namespace {
 
-struct CommandResult {
-  std::string output = {};
-  int exit_code = -1;
-  bool truncated = false;
-};
-
-CommandResult run(const std::string &command,
-                  std::size_t max_output =
-                      std::numeric_limits<std::size_t>::max()) {
-  CommandResult result;
-  const std::string full = command + " 2>&1";
-  // Every command names its repository with `git -C`, so the shell starts in
-  // the temporary directory rather than the process working directory.
-  const auto outcome = core::utils::process::run_shell_command(
-      full, {}, [&](std::string_view chunk) {
-        const std::size_t remaining =
-            max_output - std::min(max_output, result.output.size());
-        const std::size_t kept = std::min(chunk.size(), remaining);
-        result.output.append(chunk.data(), kept);
-        result.truncated = result.truncated || kept != chunk.size();
-      });
-  result.exit_code = outcome.exit_code;
-  return result;
-}
-
-std::string quote(std::string_view value) {
-  std::string out;
-  out.reserve(value.size() + 2);
-  out.push_back('\'');
-  for (const char ch : value) {
-    if (ch == '\'')
-      out += "'\\''";
-    else
-      out.push_back(ch);
-  }
-  out.push_back('\'');
-  return out;
-}
-
-std::string git(const std::filesystem::path &root, std::string_view args) {
-  return "git -C " + quote(root.string()) + " " + std::string(args);
-}
-
-// Worktree directory names are derived from a model-supplied label, so they
-// are reduced to a conservative alphabet before ever reaching a path.
-std::string sanitize(std::string_view label) {
-  std::string out;
-  for (const unsigned char ch : label) {
-    if (std::isalnum(ch))
-      out.push_back(static_cast<char>(std::tolower(ch)));
-    else if (!out.empty() && out.back() != '-')
-      out.push_back('-');
-    if (out.size() >= 24)
-      break;
-  }
-  while (!out.empty() && out.back() == '-')
-    out.pop_back();
-  return out.empty() ? std::string("worker") : out;
-}
+using worktree::git;
+using worktree::quote;
+using worktree::run;
 
 std::string unique_suffix() {
   static std::atomic_uint64_t counter{0};
@@ -84,36 +24,6 @@ std::string unique_suffix() {
   return std::to_string(static_cast<std::uint64_t>(now)) + "-" +
          std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) + "-" +
          std::to_string(static_cast<std::uint64_t>(::getpid()));
-}
-
-// Copy `.filo/` into the isolated copy. Bounded: the directory is meant to hold
-// small configuration, and a runaway cache must not be duplicated per candidate.
-void copy_project_config(const std::filesystem::path &repository_root,
-                         const std::filesystem::path &worktree_root) {
-  constexpr std::uintmax_t kMaxBytes = 8ULL * 1024 * 1024;
-  std::error_code ec;
-  const auto source = repository_root / ".filo";
-  if (!std::filesystem::is_directory(source, ec))
-    return;
-
-  std::uintmax_t total = 0;
-  for (std::filesystem::recursive_directory_iterator it(
-           source, std::filesystem::directory_options::skip_permission_denied,
-           ec), end;
-       it != end && !ec; it.increment(ec)) {
-    if (it->is_regular_file(ec))
-      total += it->file_size(ec);
-    if (total > kMaxBytes)
-      return;
-  }
-  if (ec)
-    return;
-  std::filesystem::copy(
-      source, worktree_root / ".filo",
-      std::filesystem::copy_options::recursive |
-          std::filesystem::copy_options::overwrite_existing |
-          std::filesystem::copy_options::skip_symlinks,
-      ec);
 }
 
 // Commits are made with an explicit identity so the worktree works even when
@@ -164,7 +74,7 @@ EphemeralWorktree::create(const std::filesystem::path &repository_root,
   if (ec)
     return std::nullopt;
   const auto root =
-      base / ("filo-boost-" + sanitize(label) + "-" + unique_suffix());
+      base / ("filo-boost-" + worktree::sanitize(label) + "-" + unique_suffix());
   if (std::filesystem::exists(root, ec))
     return std::nullopt;
 
@@ -176,28 +86,12 @@ EphemeralWorktree::create(const std::filesystem::path &repository_root,
   }
   EphemeralWorktree worktree(repository_root, root);
 
-  // Filo's own project configuration is conventionally gitignored, so a plain
-  // worktree checkout would not contain it. Without it the copy discovers no
-  // verification recipes and a candidate could never be proven — copy it in.
-  // It stays ignored, so it never appears in the candidate diff.
-  copy_project_config(repository_root, root);
-
-  // Seed the parent's uncommitted tracked changes so the candidate starts from
-  // the user's real state. Untracked files are deliberately left out: they are
-  // frequently large build output, and a candidate that needs one can create
-  // it. A seeding failure is not fatal — it only means a HEAD-clean start.
-  const auto dirty = run(git(repository_root,
-      "--no-pager diff --no-ext-diff --no-textconv --no-color --binary HEAD --"));
-  if (dirty.exit_code == 0 && !dirty.output.empty() && !dirty.truncated) {
-    const auto patch_file = root / ".filo-boost-seed.patch";
-    {
-      std::ofstream out(patch_file, std::ios::binary);
-      out << dirty.output;
-    }
-    static_cast<void>(run(git(root, "apply --whitespace=nowarn " +
-                                        quote(patch_file.string()))));
-    std::filesystem::remove(patch_file, ec);
-  }
+  // Filo's own configuration (gitignored, so not checked out) lets the copy
+  // find its verification recipes; it stays ignored, so it never appears in
+  // the candidate diff. The candidate starts from the user's real state: the
+  // uncommitted tracked changes are seeded, then committed as the baseline.
+  worktree::apply_uncommitted_changes(repository_root, root);
+  worktree::copy_project_config(repository_root, root);
 
   // Snapshot the seeded state as a commit so patch() is exactly the worker's
   // own change, including any file it adds.

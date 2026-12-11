@@ -184,6 +184,11 @@ public:
     [[nodiscard]] static std::filesystem::path media_dir(
         const std::filesystem::path& sessions_dir);
 
+    /// Where forks' worktrees live: `worktrees/` beside @p sessions_dir. A
+    /// worktree holds work on a branch, so it is never pruned with sessions.
+    [[nodiscard]] static std::filesystem::path worktrees_dir(
+        const std::filesystem::path& sessions_dir);
+
     /// The media snapshot directory of session @p session_id, or an empty
     /// path when that ID never names one.
     [[nodiscard]] static std::filesystem::path media_dir(

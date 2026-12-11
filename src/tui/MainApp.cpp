@@ -21,6 +21,8 @@
 #include "core/changes/WorkspaceMutationGate.hpp"
 #include "SessionPicker.hpp"
 #include "CtrlCPolicy.hpp"
+#include "ThreadForker.hpp"
+#include "core/fork/ForkWorkspace.hpp"
 #include "ThreadRuntime.hpp"
 #include "SelectionClipboardCopier.hpp"
 #include "SelectionDragTracker.hpp"
@@ -110,6 +112,7 @@
 #include "core/power/WakeHold.hpp"
 #include "core/tools/AskUserQuestionTool.hpp"
 #include "core/tools/OpenDocumentTool.hpp"
+#include "core/tools/ForkTool.hpp"
 #include "core/tools/ActivateSkillTool.hpp"
 #include "core/tools/SkillRegistry.hpp"
 #ifdef FILO_ENABLE_PYTHON
@@ -868,9 +871,11 @@ RunResult run(RunOptions opts) {
     auto& tool_manager = core::tools::ToolManager::get_instance();
     std::shared_ptr<core::tools::AskUserQuestionTool> ask_user_tool;
     std::shared_ptr<core::tools::OpenDocumentTool> open_document_tool;
+    std::shared_ptr<core::tools::ForkTool> fork_tool;
     auto tool_options = core::tools::agent_builtin_tool_options();
     tool_options.ask_user_question_tool_out = &ask_user_tool;
     tool_options.open_document_tool_out = &open_document_tool;
+    tool_options.fork_tool_out = &fork_tool;
     tool_options.memory_store = memory_system->semantic();
     // Skills are workspace-scoped, not cwd-scoped: pass every granted root so
     // the activate_skill schema and Python skill discovery see the whole
@@ -1944,11 +1949,13 @@ RunResult run(RunOptions opts) {
 
     // A resumed conversation's provider cache aged while no process held it;
     // seed its last activity so the first prompt can tell whether it is cold.
-    const auto restore_prompt_cache_activity =
+    // A fork keeps the cache key it shares with the thread that forked it.
+    const auto restore_prompt_cache =
         [](core::agent::Agent& resumed, const core::session::SessionData& data) {
             if (const auto last_active = core::session::parse_iso8601_utc(data.last_active_at)) {
                 resumed.restore_prompt_cache_activity(*last_active, data.provider, data.model);
             }
+            if (data.forks.origin) resumed.set_prompt_cache_key(data.forks.origin->cache_key);
         };
 
     if (startup_data.has_value()) {
@@ -1967,7 +1974,7 @@ RunResult run(RunOptions opts) {
         agent->set_session_id(data.session_id);
         agent->load_history(data.messages, data.context_summary, data.mode);
         agent->restore_session_memory(data.memory);
-        restore_prompt_cache_activity(*agent, data);
+        restore_prompt_cache(*agent, data);
         data.messages = agent->get_history();
         agent->set_session_goal(goal_manager.active_goal());
 
@@ -2105,6 +2112,7 @@ RunResult run(RunOptions opts) {
             .permission_rules = {},
             .goal = startup_data.has_value() ? startup_data->goal : std::nullopt,
             .goal_graph = startup_data.has_value() ? startup_data->goal_graph : std::nullopt,
+            .forks = startup_data.has_value() ? startup_data->forks : core::fork::Lineage{},
         },
         agent,
         selected_messages,
@@ -2149,8 +2157,8 @@ RunResult run(RunOptions opts) {
         }
     });
 
-    auto allocate_project_thread_name = [&]() {
-        const auto base_name = project_base_name_for(agent->workspace_snapshot().primary());
+    // @p base_name, or the first "base_name N" no live thread uses.
+    auto allocate_thread_name = [&](const std::string& base_name) {
         std::unordered_set<std::string> used_names;
         for (const auto& runtime : thread_runtimes.snapshot()) {
             if (const auto name = runtime->metadata().thread_name; !name.empty()) {
@@ -2166,6 +2174,9 @@ RunResult run(RunOptions opts) {
                 return candidate;
             }
         }
+    };
+    auto allocate_project_thread_name = [&]() {
+        return allocate_thread_name(project_base_name_for(agent->workspace_snapshot().primary()));
     };
 
     auto sync_runtime_metadata = [&]() {
@@ -2814,18 +2825,30 @@ RunResult run(RunOptions opts) {
 
     std::function<void(const ThreadRuntime::Ptr&)> configure_runtime_agent;
     std::function<void(const ThreadRuntime::Ptr&)> configure_runtime_efficiency;
+    // The host of the `fork` tool; built once every thread operation it uses exists.
+    std::shared_ptr<ThreadForker> thread_forker;
     using SaveResult = std::optional<std::string>;
     std::function<std::future<SaveResult>(ThreadRuntime::Ptr)> save_runtime_snapshot;
 
-    auto make_thread_agent = [&](const core::session::SessionData& data)
+    // An agent for a thread of its own. It works in @p workspace when given
+    // (a fork's directory), else in the visible thread's workspace. What
+    // @p data does not say (fallback provider, model, effort, steering,
+    // journal) comes from @p parent when given, so a fork, which is opened off
+    // the UI thread, never reads the visible thread's state; without one it
+    // comes from the visible thread, which only the UI thread may read.
+    auto make_thread_agent = [&](const core::session::SessionData& data,
+                                 const std::optional<core::workspace::WorkspaceSnapshot>& workspace
+                                     = std::nullopt,
+                                 const std::shared_ptr<core::agent::Agent>& parent = nullptr)
         -> std::expected<std::shared_ptr<core::agent::Agent>, std::string> {
+        const auto& source = parent ? parent : agent;
         std::shared_ptr<core::llm::LLMProvider> base_provider;
         try {
             if (!data.provider.empty()
                 && core::llm::contains_provider(registered_providers, data.provider)) {
                 base_provider = provider_manager.get_provider(data.provider);
             } else {
-                base_provider = current_runtime->agent()->get_provider();
+                base_provider = source->get_provider();
             }
         } catch (const std::exception& error) {
             return std::unexpected(error.what());
@@ -2833,6 +2856,9 @@ RunResult run(RunOptions opts) {
         if (!base_provider) {
             return std::unexpected("No provider is available for the thread.");
         }
+        const std::string provider_name = !data.provider.empty() ? data.provider
+            : parent ? parent->get_active_provider_name()
+                     : active_provider_name;
 
         auto isolated_provider = base_provider->fork_for_parallel_request();
         if (!isolated_provider) {
@@ -2840,14 +2866,14 @@ RunResult run(RunOptions opts) {
                 "Provider '{}' cannot create an isolated concurrent request. "
                 "The current thread is still running; wait for it to finish or "
                 "select a provider with parallel-request support.",
-                data.provider.empty() ? active_provider_name : data.provider));
+                provider_name));
         }
 
         auto context = core::context::make_session_context(
-            agent->workspace_snapshot().without_attachments().snapshot(),
+            workspace ? *workspace : source->workspace_snapshot().without_attachments().snapshot(),
             core::context::SessionTransport::cli,
             data.session_id);
-        context.steering_policy = agent ? agent->session_context_snapshot().steering_policy : opts.steering_policy;
+        context.steering_policy = source ? source->session_context_snapshot().steering_policy : opts.steering_policy;
         auto created = std::make_shared<core::agent::Agent>(
             std::move(isolated_provider),
             tool_manager,
@@ -2858,15 +2884,16 @@ RunResult run(RunOptions opts) {
             &core::budget::BudgetTracker::get_instance(),
             memory_system,
             workspace_leases);
-        created->set_execution_journal(agent->execution_journal());
-        created->set_active_provider_name(
-            data.provider.empty() ? active_provider_name : data.provider);
+        created->set_execution_journal(source->execution_journal());
+        created->set_active_provider_name(provider_name);
         created->apply_auto_compact_setting(config);
-        created->set_effort_level(session_effort_value);
-        created->set_active_model(data.model.empty() ? active_model_name : data.model);
+        created->set_effort_level(parent ? parent->get_effort_level() : session_effort_value);
+        created->set_active_model(!data.model.empty() ? data.model
+            : parent ? parent->get_active_model_name()
+                     : active_model_name);
         created->load_history(data.messages, data.context_summary, data.mode);
         created->restore_session_memory(data.memory);
-        restore_prompt_cache_activity(*created, data);
+        restore_prompt_cache(*created, data);
         created->restore_todos(data.todos);
         return created;
     };
@@ -2904,6 +2931,7 @@ RunResult run(RunOptions opts) {
         data.messages = runtime->agent()->get_history();
         data.goal = metadata.goal;
         data.goal_graph = metadata.goal_graph;
+        data.forks = metadata.forks;
         data.todos = runtime->agent()->get_todos();
         data.memory = runtime->agent()->session_memory();
         return data;
@@ -2928,6 +2956,85 @@ RunResult run(RunOptions opts) {
         reset_composer_chrome();
     };
 
+    // Opens a saved conversation as a live thread without showing it; a
+    // thread already open is returned as it is. @p workspace, when given, is
+    // where the thread works (a fork's directory). A fork is named after its
+    // assignment; any other thread after its project.
+    auto open_thread = [&](const core::session::SessionData& data,
+                           const std::optional<core::workspace::WorkspaceSnapshot>& workspace,
+                           const std::shared_ptr<core::agent::Agent>& parent)
+        -> std::expected<ThreadRuntime::Ptr, std::string> {
+        auto lease = session_leases.reserve(data);
+        if (!lease) return std::unexpected(lease.error());
+        if (auto open = thread_runtimes.find(data.session_id)) {
+            lease->commit();
+            return open;
+        }
+        auto next_agent = make_thread_agent(
+            data,
+            // A fork reopened later works where it started, not in the
+            // visible thread's checkout.
+            workspace || !data.forks.origin
+                ? workspace
+                : core::fork::reopened_workspace(
+                      agent->workspace_snapshot().without_attachments().snapshot(),
+                      *data.forks.origin, data.working_dir),
+            parent);
+        if (!next_agent) {
+            return std::unexpected(next_agent.error());
+        }
+        auto replay_data = data;
+        replay_data.messages = (*next_agent)->get_history();
+        auto next_messages = std::make_shared<std::vector<UiMessage>>(
+            build_resumed_ui_messages(replay_data));
+        if (auto notice = core::session::SessionStore::working_dir_mismatch_notice(
+                data.working_dir, (*next_agent)->workspace_snapshot().primary().string());
+            notice.has_value()) {
+            append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
+        }
+        if (auto notice = core::session::SessionStore::memory_store_mismatch_notice(
+                data.memory, (*next_agent)->session_memory().store);
+            notice.has_value()) {
+            append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
+        }
+        const bool named_fork = data.forks.origin.has_value() && !data.name.empty();
+        lease->commit();
+        auto opened = std::make_shared<ThreadRuntime>(
+            ThreadRuntimeMetadata{
+                .session_id = data.session_id,
+                .thread_name = named_fork ? allocate_thread_name(data.name)
+                                          : allocate_project_thread_name(),
+                .auto_thread_name = !named_fork,
+                .session_name = data.name,
+                .created_at = data.created_at,
+                .file_path = session_store->compute_path(data).string(),
+                .provider = data.provider,
+                .model = data.model,
+                .model_selection = ModelSelectionSnapshot{
+                    .mode = ModelSelectionMode::Manual,
+                    .manual_provider_name = data.provider,
+                    .manual_model_name = data.model,
+                    .router_policy = {},
+                },
+                .recent_model_selections = {},
+                .yolo_enabled = startup_yolo_enabled,
+                .permission_rules = {},
+                .goal = data.goal,
+                .goal_graph = data.goal_graph,
+                .forks = data.forks,
+            },
+            *next_agent,
+            std::move(next_messages),
+            session_leases.retain(data.session_id));
+        if (!thread_runtimes.insert(opened)) {
+            return std::unexpected("Could not register the thread runtime.");
+        }
+        if (configure_runtime_agent) {
+            configure_runtime_agent(opened);
+        }
+        return opened;
+    };
+
     auto resume_session = [&](const core::session::SessionData& data)
         -> std::optional<std::string> {
         if (data.session_id == session_id) {
@@ -2939,64 +3046,9 @@ RunResult run(RunOptions opts) {
             save_runtime_snapshot(current_runtime);
         }
 
-        auto next_lease = session_leases.reserve(data);
-        if (!next_lease) return next_lease.error();
-
-        auto target_runtime = thread_runtimes.find(data.session_id);
-        if (!target_runtime) {
-            auto next_agent = make_thread_agent(data);
-            if (!next_agent) {
-                return next_agent.error();
-            }
-            auto replay_data = data;
-            replay_data.messages = (*next_agent)->get_history();
-            auto next_messages = std::make_shared<std::vector<UiMessage>>(
-                build_resumed_ui_messages(replay_data));
-            if (auto notice = core::session::SessionStore::working_dir_mismatch_notice(
-                    data.working_dir, agent->workspace_snapshot().primary().string());
-                notice.has_value()) {
-                append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
-            }
-            if (auto notice = core::session::SessionStore::memory_store_mismatch_notice(
-                    data.memory, (*next_agent)->session_memory().store);
-                notice.has_value()) {
-                append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
-            }
-            next_lease->commit();
-            target_runtime = std::make_shared<ThreadRuntime>(
-                ThreadRuntimeMetadata{
-                    .session_id = data.session_id,
-                    .thread_name = allocate_project_thread_name(),
-                    .auto_thread_name = true,
-                    .session_name = data.name,
-                    .created_at = data.created_at,
-                    .file_path = session_store->compute_path(data).string(),
-                    .provider = data.provider,
-                    .model = data.model,
-                    .model_selection = ModelSelectionSnapshot{
-                        .mode = ModelSelectionMode::Manual,
-                        .manual_provider_name = data.provider,
-                        .manual_model_name = data.model,
-                        .router_policy = {},
-                    },
-                    .recent_model_selections = {},
-                    .yolo_enabled = startup_yolo_enabled,
-                    .permission_rules = {},
-                    .goal = data.goal,
-                    .goal_graph = data.goal_graph,
-                },
-                *next_agent,
-                std::move(next_messages),
-                session_leases.retain(data.session_id));
-            if (!thread_runtimes.insert(target_runtime)) {
-                return std::string("Could not register the resumed thread runtime.");
-            }
-            if (configure_runtime_agent) {
-                configure_runtime_agent(target_runtime);
-            }
-        } else {
-            next_lease->commit();
-        }
+        auto opened = open_thread(data, std::nullopt, nullptr);
+        if (!opened) return opened.error();
+        const auto target_runtime = *opened;
 
         const auto metadata = target_runtime->metadata();
         const auto outgoing_runtime = current_runtime;
@@ -3050,6 +3102,8 @@ RunResult run(RunOptions opts) {
         reset_history_view();
         animation_cv.notify_one();
         wake_ui();
+        // A parent opened again hears what its forks delivered meanwhile.
+        if (thread_forker) thread_forker->reconcile(target_runtime);
         return std::nullopt;
     };
 
@@ -3377,6 +3431,8 @@ RunResult run(RunOptions opts) {
         branch.last_active_at = new_created_at;
         branch.context_summary = std::move(branch_context);
         branch.messages = branch_messages;
+        // The forks follow the conversation; the saved original keeps none.
+        branch.forks = current_runtime->metadata().forks;
         branch.handoff_summary = core::session::build_handoff_summary(branch);
 
         auto branch_lease = session_leases.reserve(branch);
@@ -3425,6 +3481,7 @@ RunResult run(RunOptions opts) {
         if (!thread_runtimes.rekey(old_session_id, new_session_id)) {
             return std::unexpected("Failed to rekey the branch runtime.");
         }
+        if (thread_forker) thread_forker->rekeyed(old_session_id, new_session_id);
         session_leases.release(old_session_id);
         wake_ui();
         return SessionBranchIds{old_session_id, new_session_id};
@@ -3448,6 +3505,9 @@ RunResult run(RunOptions opts) {
 
         branch->session_id = core::session::SessionStore::generate_id();
         branch->name.clear();  // the fork starts unnamed; the original keeps its name
+        // A copy is neither the original's fork nor the parent of its forks:
+        // those report to the original.
+        branch->forks = {};
         branch->created_at = core::session::SessionStore::now_iso8601();
         branch->last_active_at = branch->created_at;
         branch->handoff_summary = core::session::build_handoff_summary(*branch);
@@ -3494,7 +3554,7 @@ RunResult run(RunOptions opts) {
         [runtime, runtime_agent, session_store, session_stats_registry, direct_shell_state,
          &thread_runtimes, &ui_mutex, &session_id, &session_name, &session_created_at,
          &session_file_path, &active_provider_name, &active_model_name,
-         &wake_ui, &goal_manager, &prompt_history,
+         &wake_ui, &goal_manager, &prompt_history, &thread_forker,
          &session_leases](const core::session::SessionEfficiencyDecision& decision) {
             // Rotation rewrites session identity and selected presentation
             // state. Defer it while this runtime is hidden; the next visible
@@ -3633,6 +3693,8 @@ RunResult run(RunOptions opts) {
                     "Could not rekey rotated thread runtime {} to {}.",
                     old_session_id,
                     new_session_id);
+            } else if (thread_forker) {
+                thread_forker->rekeyed(old_session_id, new_session_id);
             }
             session_leases.release(old_session_id);
             wake_ui();
@@ -6910,6 +6972,7 @@ RunResult run(RunOptions opts) {
                 data.messages          = std::move(snap_messages);
                 data.goal              = metadata.goal;
                 data.goal_graph        = metadata.goal_graph;
+                data.forks             = metadata.forks;
                 data.todos             = std::move(snap_todos);
                 data.memory            = snap_memory;
                 data.stats.prompt_tokens     = total.prompt_tokens;
@@ -8716,6 +8779,7 @@ RunResult run(RunOptions opts) {
                      &submit_agent_turn,
                      &settle_unstarted_turn,
                      &prompt_cache_watch,
+                     &thread_forker,
                      &ui_mutex,
                      &animation_cv,
                      &wake_ui,
@@ -8829,6 +8893,7 @@ RunResult run(RunOptions opts) {
                 [runtime, live_timeline, agent, user_message_id, turn_changes,
                  &submit_agent_turn,
                  &prompt_cache_watch,
+                 &thread_forker,
                  &ui_mutex,
                  &animation_cv,
                  &wake_ui,
@@ -8879,6 +8944,8 @@ RunResult run(RunOptions opts) {
                                           std::move(next_turn->text),
                                           std::move(next_turn->callbacks));
                     }
+                    // News from forks that waited for this turn to end.
+                    if (thread_forker) thread_forker->reconcile(runtime);
                 },
                 std::move(effective_callbacks));
           }).detach();
@@ -8893,6 +8960,84 @@ RunResult run(RunOptions opts) {
                     error.what())));
         }
     };
+
+    // ── fork ──────────────────────────────────────────────────────────────────
+    // The model forks its conversation into threads of this TUI. ThreadForker
+    // holds the rules; these are the thread operations it runs them with.
+    thread_forker = std::make_shared<ThreadForker>(thread_runtimes, ThreadForker::Port{
+        .snapshot = [&](const ThreadRuntime::Ptr& runtime) { return live_session_data(runtime); },
+        .workspace =
+            [](const ThreadRuntime::Ptr& runtime) { return runtime->agent()->workspace_snapshot(); },
+        .load = [&](std::string_view id) { return session_store->load_by_id(id); },
+        .open =
+            [&](const core::session::SessionData& data,
+                const core::workspace::WorkspaceSnapshot& workspace,
+                const ThreadRuntime::Ptr& parent) -> std::expected<ThreadRuntime::Ptr, std::string> {
+            std::string error;
+            if (!session_store->save(data, &error)) {
+                return std::unexpected(error.empty() ? std::string("the session could not be saved")
+                                                     : error);
+            }
+            auto opened = open_thread(data, workspace, parent->agent());
+            if (!opened) {
+                // No thread holds the fork, so its session would only point
+                // at a worktree the forker is about to remove.
+                static_cast<void>(session_store->remove(data.session_id));
+                return opened;
+            }
+            // A fork answers to the user as its parent does: same model
+            // selection, effort and standing approvals (YOLO included).
+            const auto from = parent->metadata();
+            (*opened)->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
+                metadata.model_selection = from.model_selection;
+                metadata.recent_model_selections = from.recent_model_selections;
+                metadata.yolo_enabled = from.yolo_enabled;
+                metadata.permission_rules = from.permission_rules;
+            });
+            wake_ui();
+            return opened;
+        },
+        .submit =
+            [&](const ThreadRuntime::Ptr& runtime, std::string prompt) {
+                PendingAgentTurn pending{.text = std::move(prompt)};
+                if (runtime->begin_or_queue(pending)) {
+                    submit_agent_turn(runtime, std::move(pending.text), std::move(pending.callbacks));
+                }
+                wake_ui();
+            },
+        .tell =
+            [](const ThreadRuntime::Ptr& runtime, core::llm::Message message) {
+                const auto runtime_agent = runtime->agent();
+                return runtime_agent->turn_in_progress()
+                    ? runtime_agent->steer(std::move(message))
+                    : runtime_agent->append_history_message(std::move(message));
+            },
+        .save =
+            [&](const ThreadRuntime::Ptr& runtime) {
+                if (save_runtime_snapshot) static_cast<void>(save_runtime_snapshot(runtime));
+            },
+        .notify =
+            [&](const ThreadRuntime::Ptr& runtime, std::string line) {
+                append_runtime_history(runtime, line);
+            },
+        .show =
+            [&](const ThreadRuntime::Ptr& runtime) {
+                static_cast<void>(post_ui_task([&, runtime] {
+                    if (const auto data = live_session_data(runtime)) {
+                        static_cast<void>(resume_session(*data));
+                    }
+                }));
+            },
+        .worktrees_dir = core::session::SessionStore::worktrees_dir(session_store->sessions_dir()),
+        .now = [] { return core::session::SessionStore::now_iso8601(); },
+        .new_id = [] { return core::session::SessionStore::generate_id(); },
+    });
+    fork_tool->set_host(thread_forker);
+    // The conversation Filo opened with hears what its forks delivered while
+    // it was closed, once the screen runs.
+    static_cast<void>(post_ui_task([&, opened_with = current_runtime] {
+        thread_forker->reconcile(opened_with);
+    }));
 
     auto submit_skill_turn = [&](const std::string& text,
                                  const std::string& model_hint,
@@ -12946,6 +13091,8 @@ RunResult run(RunOptions opts) {
     core::agent::PermissionGate::get_instance().set_notify_fn({});
     ask_user_tool->setQuestionCallback({});
     open_document_tool->set_opener({});
+    fork_tool->set_host({});
+    thread_forker->close();
     for (const auto& runtime : thread_runtimes.snapshot()) {
         runtime->agent()->set_permission_fn({});
         runtime->agent()->set_loop_break_fn({});

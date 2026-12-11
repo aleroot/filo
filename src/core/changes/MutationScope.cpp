@@ -92,6 +92,9 @@ constexpr std::array kRules{
     ScopeRule{names::kMemory, inert},
     // The worker scopes and records its own writes.
     ScopeRule{names::kDelegateTask, inert},
+    // A fork writes in its own thread, whose turns record their own changes;
+    // the call itself only saves session files.
+    ScopeRule{names::kFork, inert},
 };
 
 } // namespace

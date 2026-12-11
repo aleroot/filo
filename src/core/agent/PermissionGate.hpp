@@ -150,6 +150,11 @@ enum class PermissionProfile {
     const bool is_file_mod = core::tools::names::is_file_modification_tool(tool_name);
 
     const bool is_task = (tool_name == core::tools::names::kTask);
+    // Starting a fork opens a thread that works on its own, as a task does;
+    // the fork's other actions only read or report.
+    const bool spawns_agent = is_task
+        || (tool_name == core::tools::names::kFork
+            && core::utils::json::string_field(tool_args, "action") == "start");
     const bool is_shell = core::tools::names::is_terminal_tool(tool_name);
     const bool is_verification =
         core::tools::names::is_verification_tool(tool_name);
@@ -161,7 +166,7 @@ enum class PermissionProfile {
         if (tool_name == core::tools::names::kDeleteFile
             && core::utils::json::bool_field(tool_args, "recursive")) return true;
         if (is_file_mod) return false;
-        if (is_task)    return true;
+        if (spawns_agent) return true;
         if (is_web_access) return true;
         if (is_python) return true;
         if (is_verification)
@@ -175,13 +180,13 @@ enum class PermissionProfile {
 
     // 4. Restricted: Ask for everything.
     if (profile == PermissionProfile::Restricted) {
-      return is_file_mod || is_shell || is_verification || is_task ||
+      return is_file_mod || is_shell || is_verification || spawns_agent ||
              is_web_access || is_python;
     }
 
     // 5. Interactive: Ask for all side-effects, except shell commands the
     //    command policy allows.
-    if (is_file_mod || is_verification || is_task || is_web_access || is_python)
+    if (is_file_mod || is_verification || spawns_agent || is_web_access || is_python)
       return true;
     if (is_shell) {
         return !core::permissions::shell_call_is_allowed(tool_args);

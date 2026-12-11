@@ -1,0 +1,121 @@
+#pragma once
+
+// ThreadForker — the TUI's ForkHost: forks a thread's conversation into a new
+// thread, records it on the parent, and tells the parent what its forks
+// delivered.
+//
+// Everything it needs from the application goes through Port, so this class
+// holds the forking rules and nothing of MainApp: MainApp wires the port, and
+// tests drive the class with a fake one.
+
+#include "ThreadRuntime.hpp"
+#include "core/fork/ForkHost.hpp"
+#include "core/fork/ForkLedger.hpp"
+#include "core/session/SessionData.hpp"
+#include "core/workspace/SessionWorkspace.hpp"
+
+#include <condition_variable>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace tui {
+
+class ThreadForker final : public core::fork::ForkHost {
+public:
+    /// What forking needs from the application that runs the threads.
+    struct Port {
+        /// A thread's conversation as it would be saved now.
+        std::function<std::optional<core::session::SessionData>(const ThreadRuntime::Ptr&)> snapshot;
+        /// The workspace a thread works in.
+        std::function<core::workspace::SessionWorkspace(const ThreadRuntime::Ptr&)> workspace;
+        /// A saved conversation that is not open as a thread; nullopt when
+        /// none has that id.
+        std::function<std::optional<core::session::SessionData>(std::string_view session_id)> load;
+        /// Opens @p data as a thread the user is not looking at, working in
+        /// @p workspace, with @p parent's model, effort and approvals.
+        std::function<std::expected<ThreadRuntime::Ptr, std::string>(
+            const core::session::SessionData& data,
+            const core::workspace::WorkspaceSnapshot& workspace,
+            const ThreadRuntime::Ptr& parent)> open;
+        /// Starts a turn of @p thread with @p prompt, after the one it runs.
+        std::function<void(const ThreadRuntime::Ptr&, std::string prompt)> submit;
+        /// Hands @p message to @p thread's conversation without starting a
+        /// turn; false when it cannot take one now (a turn runs that does not
+        /// accept messages mid-way).
+        std::function<bool(const ThreadRuntime::Ptr&, core::llm::Message message)> tell;
+        std::function<void(const ThreadRuntime::Ptr&)> save;
+        /// Adds a line to @p thread's transcript.
+        std::function<void(const ThreadRuntime::Ptr&, std::string line)> notify;
+        /// Brings @p thread on screen.
+        std::function<void(const ThreadRuntime::Ptr&)> show;
+        /// Where forks' worktrees are created.
+        std::filesystem::path worktrees_dir;
+        std::function<std::string()> now;
+        std::function<std::string()> new_id;
+    };
+
+    ThreadForker(ThreadRuntimeRegistry& threads, Port port);
+
+    [[nodiscard]] std::expected<core::fork::Started, std::string> start(
+        std::string_view caller, const core::fork::StartOrder& order) override;
+    [[nodiscard]] std::expected<core::fork::StatusReport, std::string> status(
+        std::string_view caller, std::string_view group) override;
+    [[nodiscard]] std::expected<core::fork::WaitResult, std::string> wait(
+        std::string_view caller, const core::fork::WaitOrder& order,
+        const std::function<bool()>& cancelled) override;
+    [[nodiscard]] std::expected<core::fork::Delivered, std::string> deliver(
+        std::string_view caller, const core::fork::DeliverOrder& order) override;
+
+    /// Tells @p parent what its forks delivered that it has not heard yet.
+    /// Called when one of its forks delivers, when a turn of it ends, and
+    /// when it is opened; anything it cannot take now waits for the next.
+    void reconcile(const ThreadRuntime::Ptr& parent);
+
+    /// A thread continues under @p new_id (rotation, rewind): the parent
+    /// that forked it, when open, follows it there.
+    void rekeyed(std::string_view old_id, std::string_view new_id);
+
+    /// Refuses further work and wakes every wait, before the threads stop.
+    void close();
+
+private:
+    /// What a fork is known to have done.
+    struct Facts {
+        std::optional<core::fork::Delivery> delivery;
+        std::vector<std::string> changed_files;
+    };
+
+    [[nodiscard]] std::optional<core::fork::Delivery> delivery_of(std::string_view session_id);
+    [[nodiscard]] std::vector<std::string> changed_files_of(std::string_view session_id);
+    [[nodiscard]] const Facts& saved_facts(std::string_view session_id);
+    [[nodiscard]] core::fork::DeliveryLookup lookup();
+    [[nodiscard]] std::vector<core::fork::ForkView> views(
+        const std::vector<core::fork::Member>& members) const;
+    [[nodiscard]] ThreadRuntime::Ptr parent_of(const ThreadRuntime::Ptr& fork,
+                                               const core::fork::Origin& origin) const;
+    void reconcile_locked(const ThreadRuntime::Ptr& parent);
+    void settle(const ThreadRuntime::Ptr& parent, const core::fork::Announcement& announcement);
+
+    ThreadRuntimeRegistry& threads_;
+    Port port_;
+    std::mutex mutex_;
+    std::condition_variable delivered_;
+    /// Facts of forks that are not open, read from their saved sessions.
+    /// A closed fork cannot deliver in this process, so they stay true until
+    /// it is opened again, which drops them.
+    std::unordered_map<std::string, Facts> saved_;
+    /// Parents inside `wait`: their forks' news goes to the wait, not to
+    /// their conversation as well.
+    std::unordered_set<std::string> waiting_;
+    bool closed_ = false;
+};
+
+} // namespace tui

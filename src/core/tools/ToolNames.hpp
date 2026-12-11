@@ -37,6 +37,8 @@ inline constexpr std::string_view kReview = "review";
 inline constexpr std::string_view kExec = "exec";
 // Shows a file in the interactive host's document pane (OpenDocumentTool).
 inline constexpr std::string_view kOpenDocument = "open_document";
+// Forks the conversation into a thread of its own (ForkTool).
+inline constexpr std::string_view kFork = "fork";
 // Advertised beside exec by the wire that scripts its tools: resumes a script
 // that yielded.
 inline constexpr std::string_view kWait = "wait";

@@ -1,0 +1,420 @@
+#include "ForkTool.hpp"
+
+#include "ToolArgumentUtils.hpp"
+#include "ToolNames.hpp"
+#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonWriter.hpp"
+#include "../utils/StringUtils.hpp"
+
+#include <simdjson.h>
+
+#include <cstdint>
+#include <expected>
+#include <format>
+#include <string_view>
+#include <utility>
+
+namespace core::tools {
+
+namespace {
+
+namespace fork = core::fork;
+
+constexpr std::size_t kMaxTitleLength = 80;
+constexpr std::size_t kMaxGroupLength = 64;
+constexpr std::int64_t kMaxWaitSeconds = 3600;
+
+[[nodiscard]] std::string error_json(std::string_view message) {
+    return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(message));
+}
+
+/// A string argument, trimmed; empty when absent. A present value of another
+/// type is an error, so a model that sends `"group": 3` hears about it.
+[[nodiscard]] std::expected<std::string, std::string> text_argument(
+    simdjson::dom::object args, std::string_view key) {
+    auto field = args[key];
+    if (field.error() != simdjson::SUCCESS || field.is_null()) return std::string{};
+    std::string_view value;
+    if (field.get(value) != simdjson::SUCCESS) {
+        return std::unexpected(std::format("'{}' must be a string.", key));
+    }
+    return core::utils::str::trim_ascii_copy(value);
+}
+
+[[nodiscard]] std::expected<std::string, std::string> required_text(
+    simdjson::dom::object args, std::string_view key, std::string_view action) {
+    auto value = text_argument(args, key);
+    if (value && value->empty()) {
+        return std::unexpected(std::format("'{}' requires '{}'.", action, key));
+    }
+    return value;
+}
+
+[[nodiscard]] std::expected<bool, std::string> flag_argument(simdjson::dom::object args,
+                                                             std::string_view key) {
+    auto field = args[key];
+    if (field.error() != simdjson::SUCCESS || field.is_null()) return false;
+    bool value = false;
+    if (field.get(value) != simdjson::SUCCESS) {
+        return std::unexpected(std::format("'{}' must be true or false.", key));
+    }
+    return value;
+}
+
+[[nodiscard]] std::string_view state_of(const fork::ForkView& view) noexcept {
+    if (view.member.delivery) return fork::to_string(view.member.delivery->outcome);
+    return view.running ? "running" : "working";
+}
+
+void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view) {
+    const auto& child = view.member.child;
+    auto _ = w.object();
+    w.kv_str("fork_id", child.session_id)
+        .comma().kv_str("title", child.title)
+        .comma().kv_str("thread", view.thread)
+        .comma().kv_str("group", child.group)
+        .comma().kv_str("working_dir", child.working_dir)
+        .comma().kv_str("state", state_of(view));
+    if (!child.branch.empty()) w.comma().kv_str("branch", child.branch);
+    if (const auto& delivery = view.member.delivery) {
+        w.comma().kv_str("summary", delivery->summary);
+        if (!delivery->artifacts.empty()) w.comma().kv_str("artifacts", delivery->artifacts);
+        if (!delivery->verification.empty()) {
+            w.comma().kv_str("verification", delivery->verification);
+        }
+        if (!delivery->delivered_at.empty()) {
+            w.comma().kv_str("delivered_at", delivery->delivered_at);
+        }
+    }
+}
+
+void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& forks) {
+    w.key("forks");
+    auto _ = w.array();
+    for (std::size_t i = 0; i < forks.size(); ++i) {
+        if (i > 0) w.comma();
+        write_fork(w, forks[i]);
+    }
+}
+
+[[nodiscard]] std::string render_started(const fork::Started& started) {
+    core::utils::JsonWriter w(1024);
+    {
+        auto _ = w.object();
+        w.kv_str("action", "start")
+            .comma().kv_str("fork_id", started.fork_id)
+            .comma().kv_str("thread", started.thread)
+            .comma().kv_str("working_dir", started.working_dir)
+            .comma().kv_str("group", started.group)
+            .comma().kv_str("isolation", fork::to_string(started.isolation))
+            .comma().kv_str("isolation_reason", started.isolation_reason);
+        if (!started.branch.empty()) w.comma().kv_str("branch", started.branch);
+        if (!started.base.empty()) w.comma().kv_str("base", started.base);
+        w.comma().kv_num("inherited_messages", started.inherited_messages)
+            .comma().kv_str("prompt_cache", started.cache_shared ? "shared" : "new")
+            .comma().kv_str("prompt_cache_note", started.cache_note)
+            .comma().kv_bool("writes_confined", started.writes_confined)
+            .comma().kv_str("scope_note", started.scope_note)
+            .comma().kv_bool("opened", started.opened)
+            .comma().kv_str("note",
+                "The fork works in the background. It reports back here when it delivers, "
+                "so there is no need to wait for it unless you cannot continue without it.");
+    }
+    return std::move(w).take();
+}
+
+[[nodiscard]] std::string render_status(const fork::StatusReport& report) {
+    core::utils::JsonWriter w(1024);
+    {
+        auto _ = w.object();
+        w.kv_str("action", "status");
+        if (report.origin) {
+            w.comma().key("origin");
+            auto _origin = w.object();
+            w.kv_str("parent_id", report.origin->parent_id)
+                .comma().kv_str("title", report.origin->title)
+                .comma().kv_str("group", report.origin->group)
+                .comma().kv_str("delivered", report.origin->delivery
+                    ? fork::to_string(report.origin->delivery->outcome)
+                    : std::string_view("not yet"));
+        }
+        w.comma();
+        write_forks(w, report.forks);
+        w.comma().key("groups");
+        auto _groups = w.array();
+        for (std::size_t i = 0; i < report.groups.size(); ++i) {
+            if (i > 0) w.comma();
+            const auto& group = report.groups[i];
+            auto _group = w.object();
+            w.kv_str("name", group.name)
+                .comma().kv_str("then", group.then)
+                .comma().kv_bool("joined", group.joined);
+        }
+    }
+    return std::move(w).take();
+}
+
+[[nodiscard]] std::string render_wait(const fork::WaitResult& result) {
+    core::utils::JsonWriter w(1024 + result.report.size());
+    {
+        auto _ = w.object();
+        w.kv_str("action", "wait")
+            .comma().kv_bool("complete", result.complete);
+        if (result.cancelled) w.comma().kv_bool("cancelled", true);
+        w.comma();
+        write_forks(w, result.forks);
+        if (result.complete) {
+            w.comma().kv_str("report", result.report);
+        } else if (!result.cancelled) {
+            w.comma().kv_str("note",
+                "Not every fork has delivered yet. Continue with other work: a fork that "
+                "delivers later reaches this conversation anyway.");
+        }
+    }
+    return std::move(w).take();
+}
+
+[[nodiscard]] std::string render_delivered(const fork::Delivered& delivered) {
+    core::utils::JsonWriter w(512);
+    {
+        auto _ = w.object();
+        w.kv_str("action", "deliver")
+            .comma().kv_bool("delivered", true)
+            .comma().kv_str("parent_id", delivered.parent_id)
+            .comma().kv_str("group", delivered.group)
+            .comma().kv_bool("parent_present", delivered.parent_present)
+            .comma().kv_str("note", delivered.parent_present
+                ? "The parent thread has your delivery. If the user asks for more, deliver "
+                  "again when the work changes."
+                : "The parent thread is not open; it receives your delivery when it is "
+                  "opened again.");
+    }
+    return std::move(w).take();
+}
+
+[[nodiscard]] std::expected<fork::StartOrder, std::string> parse_start(simdjson::dom::object args) {
+    fork::StartOrder order;
+    auto title = required_text(args, "title", "start");
+    if (!title) return std::unexpected(title.error());
+    if (title->size() > kMaxTitleLength) {
+        return std::unexpected(std::format("'title' is a label: keep it under {} characters.",
+                                           kMaxTitleLength));
+    }
+    order.title = std::move(*title);
+    auto task = required_text(args, "task", "start");
+    if (!task) return std::unexpected(task.error());
+    order.task = std::move(*task);
+
+    auto context = text_argument(args, "context");
+    if (!context) return std::unexpected(context.error());
+    if (!context->empty()) {
+        const auto inheritance = fork::parse_inheritance(*context);
+        if (!inheritance) return std::unexpected("'context' must be full, answers or none.");
+        order.inheritance = *inheritance;
+    }
+    auto isolation = text_argument(args, "isolation");
+    if (!isolation) return std::unexpected(isolation.error());
+    if (!isolation->empty()) {
+        const auto parsed = fork::parse_isolation(*isolation);
+        if (!parsed) return std::unexpected("'isolation' must be auto, shared or worktree.");
+        order.isolation = *parsed;
+    }
+    auto base = text_argument(args, "base");
+    if (!base) return std::unexpected(base.error());
+    order.base = std::move(*base);
+    auto cwd = text_argument(args, "cwd");
+    if (!cwd) return std::unexpected(cwd.error());
+    order.working_dir = std::move(*cwd);
+    auto group = text_argument(args, "group");
+    if (!group) return std::unexpected(group.error());
+    if (group->size() > kMaxGroupLength) {
+        return std::unexpected(std::format("'group' is a name: keep it under {} characters.",
+                                           kMaxGroupLength));
+    }
+    order.group = std::move(*group);
+    auto then = text_argument(args, "then");
+    if (!then) return std::unexpected(then.error());
+    order.then = std::move(*then);
+    auto open = flag_argument(args, "open");
+    if (!open) return std::unexpected(open.error());
+    order.open = *open;
+    return order;
+}
+
+[[nodiscard]] std::expected<fork::WaitOrder, std::string> parse_wait(simdjson::dom::object args) {
+    fork::WaitOrder order;
+    auto group = text_argument(args, "group");
+    if (!group) return std::unexpected(group.error());
+    order.group = std::move(*group);
+    if (auto field = args["forks"]; field.error() == simdjson::SUCCESS && !field.is_null()) {
+        simdjson::dom::array ids;
+        if (field.get(ids) != simdjson::SUCCESS) {
+            return std::unexpected("'forks' must be an array of fork ids.");
+        }
+        for (simdjson::dom::element id : ids) {
+            std::string_view value;
+            if (id.get(value) != simdjson::SUCCESS || value.empty()) {
+                return std::unexpected("'forks' must be an array of fork ids.");
+            }
+            order.forks.emplace_back(value);
+        }
+    }
+    if (!order.group.empty() && !order.forks.empty()) {
+        return std::unexpected("Wait for a 'group' or for 'forks', not both.");
+    }
+    if (auto field = args["timeout_seconds"];
+        field.error() == simdjson::SUCCESS && !field.is_null()) {
+        std::int64_t seconds = 0;
+        if (field.get(seconds) != simdjson::SUCCESS || seconds < 1 || seconds > kMaxWaitSeconds) {
+            return std::unexpected(std::format(
+                "'timeout_seconds' must be a whole number from 1 to {}.", kMaxWaitSeconds));
+        }
+        order.timeout = std::chrono::seconds(seconds);
+    }
+    return order;
+}
+
+[[nodiscard]] std::expected<fork::DeliverOrder, std::string> parse_deliver(
+    simdjson::dom::object args) {
+    fork::DeliverOrder order;
+    auto outcome = required_text(args, "outcome", "deliver");
+    if (!outcome) return std::unexpected(outcome.error());
+    const auto parsed = fork::parse_outcome(*outcome);
+    if (!parsed || *parsed == fork::Outcome::abandoned) {
+        return std::unexpected("'outcome' must be done or blocked.");
+    }
+    order.outcome = *parsed;
+    auto summary = required_text(args, "summary", "deliver");
+    if (!summary) return std::unexpected(summary.error());
+    order.summary = std::move(*summary);
+    auto artifacts = text_argument(args, "artifacts");
+    if (!artifacts) return std::unexpected(artifacts.error());
+    order.artifacts = std::move(*artifacts);
+    auto verification = text_argument(args, "verification");
+    if (!verification) return std::unexpected(verification.error());
+    order.verification = std::move(*verification);
+    return order;
+}
+
+} // namespace
+
+ToolDefinition ForkTool::get_definition() const {
+    return {
+        .name = std::string(names::kFork),
+        .title = "Fork",
+        .description =
+            "Fork this conversation into a new thread that works on its own and reports back. "
+            "A fork starts as a copy of this conversation, runs in a thread the user can open "
+            "and steer, and keeps going while you continue. Use it for work that can go on in "
+            "parallel and deserves its own thread: another repository of the workspace, an "
+            "independent part of the change, or something the user wants done on the side. "
+            "For a quick lookup or a bounded subtask whose answer you need now, use task.\n"
+            "Actions:\n"
+            "- start: `title` (a short label) and `task` (what the fork must achieve and when "
+            "it is done). Optional: `context` (full, the default: the whole conversation; "
+            "answers: requests and answers only; none: the task alone), `cwd` (a directory of "
+            "the workspace, e.g. another repository), `isolation` (auto, the default: its own "
+            "git worktree when another thread already writes in that repository; shared; "
+            "worktree), `base` (a branch, tag or commit such as upstream/main: the fork gets "
+            "its own worktree on a new branch from it, without this checkout's uncommitted "
+            "changes. Use it for work that becomes a pull request, or in a repository another "
+            "workspace root builds against, whose checkout must stay as it is; fetch first "
+            "when the remote branch must be current), `group` (forks of one group report "
+            "together once all delivered), "
+            "`then` (what you do when the group joins: this conversation then continues with "
+            "it on its own, but only if every fork finished), `open` (show the fork to the "
+            "user now).\n"
+            "- status: the forks you started and what they delivered.\n"
+            "- wait: blocks until a `group`, the listed `forks`, or every working fork has "
+            "delivered, for up to `timeout_seconds` (600 by default), and returns their "
+            "report. Wait only when you cannot continue without the result: a fork that "
+            "delivers later reaches this conversation anyway.\n"
+            "- deliver (inside a fork only): hand your assignment back with `outcome` (done "
+            "or blocked), `summary`, `artifacts` (branch, commits, pull request) and "
+            "`verification`.\n"
+            "At most 4 forks work at once, and a fork cannot fork.",
+        .input_schema =
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait: the group to wait for."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait: fork ids to wait for."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
+        // No hint: only `start` asks the user (needs_permission), and the
+        // fork's own tools ask for themselves in its thread.
+        .annotations = {},
+        .agent_only = true,
+        .primary_argument = "title",
+    };
+}
+
+void ForkTool::set_host(std::shared_ptr<core::fork::ForkHost> host) {
+    std::lock_guard lock(mutex_);
+    host_ = std::move(host);
+}
+
+std::string ForkTool::execute(const std::string& json_args,
+                              const core::context::SessionContext& context) {
+    return run(json_args, context.session_id, {});
+}
+
+std::string ForkTool::execute(const std::string& json_args,
+                              const ToolInvocationContext& invocation) {
+    return run(json_args, invocation.session_context.session_id,
+               invocation.cancellation_requested);
+}
+
+std::string ForkTool::run(const std::string& json_args,
+                          std::string_view session_id,
+                          const std::function<bool()>& cancelled) {
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    if (parser.parse(json_args).get(doc) != simdjson::SUCCESS) {
+        return error_json("Invalid JSON arguments for fork.");
+    }
+    if (auto invalid = detail::validate_object_arguments(
+            doc, names::kFork,
+            {"action", "title", "task", "context", "cwd", "isolation", "base", "group", "then",
+             "open", "forks", "timeout_seconds", "outcome", "summary", "artifacts",
+             "verification"})) {
+        return *invalid;
+    }
+    simdjson::dom::object args;
+    static_cast<void>(doc.get(args));
+    // Read exactly as sent: the permission gate asks the user about
+    // `"action":"start"` alone, so no other spelling may start a fork.
+    std::string_view action;
+    if (args["action"].get(action) != simdjson::SUCCESS) {
+        return error_json("'action' must be start, status, wait or deliver.");
+    }
+
+    std::shared_ptr<core::fork::ForkHost> host;
+    {
+        std::lock_guard lock(mutex_);
+        host = host_;
+    }
+    if (!host) return error_json("Forking needs Filo's interactive threads, which this session does not have.");
+
+    if (action == "start") {
+        auto order = parse_start(args);
+        if (!order) return error_json(order.error());
+        auto started = host->start(session_id, *order);
+        return started ? render_started(*started) : error_json(started.error());
+    }
+    if (action == "status") {
+        auto group = text_argument(args, "group");
+        if (!group) return error_json(group.error());
+        auto report = host->status(session_id, *group);
+        return report ? render_status(*report) : error_json(report.error());
+    }
+    if (action == "wait") {
+        auto order = parse_wait(args);
+        if (!order) return error_json(order.error());
+        auto result = host->wait(session_id, *order, cancelled);
+        return result ? render_wait(*result) : error_json(result.error());
+    }
+    if (action == "deliver") {
+        auto order = parse_deliver(args);
+        if (!order) return error_json(order.error());
+        auto delivered = host->deliver(session_id, *order);
+        return delivered ? render_delivered(*delivered) : error_json(delivered.error());
+    }
+    return error_json("'action' must be start, status, wait or deliver.");
+}
+
+} // namespace core::tools

@@ -3491,6 +3491,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 ? step->session.session_id
                 : conversation_scope_;
             request.continuation_scope = request.conversation_scope;
+            request.prompt_cache_key = prompt_cache_key_;
             request.continue_open_turns = true;
             request.prompt_cache_scope =
                 holds_user_conversation_ && step->session.delegation_depth == 0
@@ -5329,7 +5330,7 @@ std::vector<core::llm::Message> Agent::get_history() const {
     return result;
 }
 
-void Agent::append_history_message(core::llm::Message message) {
+bool Agent::append_history_message(core::llm::Message message) {
     sanitize_tool_arguments(message);
     if (message.role == "assistant") {
         const auto discarded = core::llm::discard_non_replayable_tool_calls(
@@ -5344,7 +5345,7 @@ void Agent::append_history_message(core::llm::Message message) {
     if (turn_in_progress_.load(std::memory_order_acquire)) {
         core::logging::warn(
             "Ignored out-of-band history append while an agent turn was active.");
-        return;
+        return false;
     }
     ensure_system_prompt();
     if (message.role.empty()) {
@@ -5354,6 +5355,7 @@ void Agent::append_history_message(core::llm::Message message) {
     history_.push_back(std::move(message));
     mark_stable_prompt_prefix_dirty();
     refresh_context_window_snapshot_unlocked();
+    return true;
 }
 
 void Agent::load_history(std::vector<core::llm::Message> messages,

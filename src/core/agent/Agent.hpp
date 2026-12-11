@@ -434,7 +434,9 @@ public:
     [[nodiscard]] std::vector<core::llm::Message> get_history() const;
 
     /// Append a message to conversation history without starting a model turn.
-    void append_history_message(core::llm::Message message);
+    /// False, with nothing appended, while a turn is active: the turn owns
+    /// the history until it ends.
+    bool append_history_message(core::llm::Message message);
 
     /// How load_history records the replacement in the execution journal.
     enum class HistoryLoad {
@@ -603,6 +605,15 @@ public:
     [[nodiscard]] std::string conversation_scope() const {
         std::lock_guard lock(history_mutex_);
         return conversation_scope_;
+    }
+
+    /// The prompt-cache key this conversation's requests carry. Empty, the
+    /// default, lets the provider key the cache by conversation; a fork whose
+    /// prompt starts like its parent's sets the parent's key, so a provider
+    /// that routes by key finds the prefix they share.
+    void set_prompt_cache_key(std::string key) {
+        std::lock_guard lock(history_mutex_);
+        prompt_cache_key_ = std::move(key);
     }
 
     /// The thread that spawned this conversation, empty for the conversation
@@ -1125,6 +1136,8 @@ private:
     /// The conversation this agent runs as, empty for the conversation the
     /// user talks to. A delegated worker owns its own conversation.
     std::string conversation_scope_;
+    /// See set_prompt_cache_key.
+    std::string prompt_cache_key_;
     /// The thread that spawned this conversation, empty for the conversation
     /// the user started.
     std::string parent_thread_id_;

@@ -168,11 +168,6 @@ public:
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         const RunContext& context);
 
-    /// User messages and final assistant answers only (codex-rs
-    /// keep_forked_rollout_item).
-    [[nodiscard]] static std::vector<core::llm::Message> fork_parent_history(
-        const std::vector<core::llm::Message>& history);
-
     void clear_sessions();
     void reload_profiles(const core::config::AppConfig& app_config);
 

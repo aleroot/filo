@@ -1,0 +1,536 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include "core/fork/ConversationFork.hpp"
+#include "core/workspace/SessionWorkspace.hpp"
+#include "tui/ThreadForker.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <unistd.h>
+
+using Catch::Matchers::ContainsSubstring;
+namespace forks = core::fork;
+namespace fs = std::filesystem;
+using core::workspace::SessionWorkspace;
+using tui::ThreadForker;
+using tui::ThreadRuntime;
+
+namespace {
+
+[[nodiscard]] fs::path canonical_path(const fs::path& path) { return SessionWorkspace::normalize_path(path); }
+
+/// Threads and sessions as a test sees them: every port call lands here.
+struct World {
+    fs::path root = fs::temp_directory_path()
+        / std::format("filo_forker_{}_{}", ::getpid(),
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+    tui::ThreadRuntimeRegistry threads;
+    std::mutex mutex;
+    std::map<std::string, core::workspace::WorkspaceSnapshot> workspaces;
+    std::map<std::string, std::vector<core::llm::Message>> histories;
+    std::map<std::string, core::session::SessionData> saved;
+    /// The session each fork's thread opened with.
+    std::map<std::string, core::session::SessionData> opened;
+    std::map<std::string, std::vector<std::string>> prompts;
+    std::map<std::string, std::vector<core::llm::Message>> told;
+    std::map<std::string, std::vector<std::string>> lines;
+    std::vector<std::string> shown;
+    bool accepts_mid_turn = false;
+    bool open_fails = false;
+    int ids = 0;
+    int clock = 0;
+    std::unique_ptr<ThreadForker> forker;
+
+    World() {
+        fs::create_directories(root / "backend");
+        fs::create_directories(root / "frontend");
+        forker = std::make_unique<ThreadForker>(threads, port());
+    }
+    ~World() {
+        forker->close();
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    ThreadRuntime::Ptr add_thread(const std::string& id, core::workspace::WorkspaceSnapshot workspace,
+                                  forks::Lineage forks = {}) {
+        auto runtime = std::make_shared<ThreadRuntime>(
+            tui::ThreadRuntimeMetadata{.session_id = id, .thread_name = id, .forks = std::move(forks)},
+            nullptr, std::make_shared<ThreadRuntime::Messages>(), nullptr);
+        {
+            std::lock_guard lock(mutex);
+            workspaces[id] = std::move(workspace);
+            histories[id] = {core::llm::Message{.role = "user", .content = "Plan the invites feature."}};
+        }
+        REQUIRE(threads.insert(runtime));
+        return runtime;
+    }
+
+    ThreadRuntime::Ptr parent() {
+        return add_thread("parent01", {.primary = root / "backend", .additional = {root / "frontend"}});
+    }
+
+    ThreadForker::Port port() {
+        return ThreadForker::Port{
+            .snapshot = [this](const ThreadRuntime::Ptr& runtime) -> std::optional<core::session::SessionData> {
+                std::lock_guard lock(mutex);
+                const auto metadata = runtime->metadata();
+                core::session::SessionData data;
+                data.session_id = metadata.session_id;
+                data.working_dir = workspaces[metadata.session_id].primary.string();
+                data.messages = histories[metadata.session_id];
+                data.forks = metadata.forks;
+                return data;
+            },
+            .workspace = [this](const ThreadRuntime::Ptr& runtime) {
+                std::lock_guard lock(mutex);
+                return SessionWorkspace(workspaces[runtime->session_id()]);
+            },
+            .load = [this](std::string_view id) -> std::optional<core::session::SessionData> {
+                std::lock_guard lock(mutex);
+                const auto it = saved.find(std::string(id));
+                if (it == saved.end()) return std::nullopt;
+                return it->second;
+            },
+            .open = [this](const core::session::SessionData& data,
+                           const core::workspace::WorkspaceSnapshot& workspace,
+                           const ThreadRuntime::Ptr&) -> std::expected<ThreadRuntime::Ptr, std::string> {
+                if (open_fails) return std::unexpected("no provider");
+                auto runtime = std::make_shared<ThreadRuntime>(
+                    tui::ThreadRuntimeMetadata{.session_id = data.session_id,
+                                               .thread_name = data.name,
+                                               .forks = data.forks},
+                    nullptr, std::make_shared<ThreadRuntime::Messages>(), nullptr);
+                {
+                    std::lock_guard lock(mutex);
+                    workspaces[data.session_id] = workspace;
+                    histories[data.session_id] = data.messages;
+                    opened[data.session_id] = data;
+                }
+                if (!threads.insert(runtime)) return std::unexpected("duplicate");
+                return runtime;
+            },
+            .submit = [this](const ThreadRuntime::Ptr& runtime, std::string prompt) {
+                std::lock_guard lock(mutex);
+                prompts[runtime->session_id()].push_back(std::move(prompt));
+            },
+            .tell = [this](const ThreadRuntime::Ptr& runtime, core::llm::Message message) {
+                std::lock_guard lock(mutex);
+                if (runtime->turn_active() && !accepts_mid_turn) return false;
+                told[runtime->session_id()].push_back(std::move(message));
+                return true;
+            },
+            .save = [](const ThreadRuntime::Ptr&) {},
+            .notify = [this](const ThreadRuntime::Ptr& runtime, std::string line) {
+                std::lock_guard lock(mutex);
+                lines[runtime->session_id()].push_back(std::move(line));
+            },
+            .show = [this](const ThreadRuntime::Ptr& runtime) {
+                std::lock_guard lock(mutex);
+                shown.push_back(runtime->session_id());
+            },
+            .worktrees_dir = root / "worktrees",
+            .now = [this] { return std::format("t{}", ++clock); },
+            .new_id = [this] { return std::format("fork{:04}", ++ids); },
+        };
+    }
+
+    std::vector<std::string> prompts_of(const std::string& id) {
+        std::lock_guard lock(mutex);
+        return prompts[id];
+    }
+    std::vector<core::llm::Message> told_to(const std::string& id) {
+        std::lock_guard lock(mutex);
+        return told[id];
+    }
+};
+
+forks::StartOrder order(std::string title, std::string cwd = {}, std::string group = {},
+                       std::string then = {}) {
+    return forks::StartOrder{.title = std::move(title), .task = "Do the work.",
+                            .working_dir = std::move(cwd), .group = std::move(group),
+                            .then = std::move(then)};
+}
+
+forks::DeliverOrder done(std::string summary) {
+    return forks::DeliverOrder{.outcome = forks::Outcome::done, .summary = std::move(summary)};
+}
+
+int sh(const std::string& command) { return std::system((command + " >/dev/null 2>&1").c_str()); }
+
+} // namespace
+
+TEST_CASE("A fork opens as its own thread, inherits the conversation and starts on its assignment",
+          "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+
+    const auto started = world.forker->start("parent01", order("frontend: invites", "../frontend"));
+    REQUIRE(started.has_value());
+    CHECK(started->fork_id == "fork0001");
+    CHECK(started->thread == "frontend: invites");
+    CHECK(started->working_dir == canonical_path(world.root / "frontend").string());
+    CHECK(started->isolation == forks::Isolation::shared);
+    CHECK(started->inherited_messages == 1);
+    // Another directory means another system prompt: nothing to share.
+    CHECK_FALSE(started->cache_shared);
+    CHECK_THAT(started->cache_note, ContainsSubstring("another directory"));
+
+    const auto fork_thread = world.threads.find("fork0001");
+    REQUIRE(fork_thread);
+    const auto origin = fork_thread->metadata().forks.origin;
+    REQUIRE(origin.has_value());
+    CHECK(origin->parent_id == "parent01");
+    CHECK(origin->cache_key.empty());
+    {
+        std::lock_guard lock(world.mutex);
+        const auto& workspace = world.workspaces["fork0001"];
+        CHECK(workspace.primary == canonical_path(world.root / "frontend"));
+        CHECK(std::ranges::contains(workspace.additional, canonical_path(world.root / "backend")));
+    }
+    const auto prompts = world.prompts_of("fork0001");
+    REQUIRE(prompts.size() == 1);
+    CHECK_THAT(prompts[0], ContainsSubstring("[Fork assignment]"));
+    CHECK_THAT(prompts[0], ContainsSubstring("## frontend: invites\nDo the work."));
+
+    const auto children = parent->metadata().forks.children;
+    REQUIRE(children.size() == 1);
+    CHECK(children[0].session_id == "fork0001");
+    CHECK(children[0].group == "fork0001");  // reports on its own
+
+    // In the parent's own directory the whole conversation is the same prompt.
+    const auto same = world.forker->start("parent01", order("refactor"));
+    REQUIRE(same.has_value());
+    CHECK(same->cache_shared);
+    CHECK(world.threads.find(same->fork_id)->metadata().forks.origin->cache_key == "parent01");
+    CHECK(world.shown.empty());
+}
+
+TEST_CASE("A fork refuses directories outside the workspace and does not fork again",
+          "[fork][forker]") {
+    World world;
+    world.parent();
+    CHECK_THAT(world.forker->start("parent01", order("x", "/")).error(),
+               ContainsSubstring("outside the workspace"));
+    CHECK_THAT(world.forker->start("parent01", order("x", "missing")).error(),
+               ContainsSubstring("not an existing directory"));
+    CHECK_THAT(world.forker->start("nobody01", order("x")).error(),
+               ContainsSubstring("open as a thread"));
+
+    const auto started = world.forker->start("parent01", order("child"));
+    REQUIRE(started.has_value());
+    CHECK_THAT(world.forker->start(started->fork_id, order("grandchild")).error(),
+               ContainsSubstring("cannot start forks"));
+    CHECK_THAT(world.forker->deliver("parent01", done("x")).error(),
+               ContainsSubstring("Only a fork delivers"));
+}
+
+TEST_CASE("Forks of a group join their parent once, with its follow-up", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("backend", {}, "invites", "Run the e2e.")));
+    REQUIRE(world.forker->start("parent01", order("frontend", "../frontend", "invites")));
+
+    const auto first = world.forker->deliver("fork0001", done("API added"));
+    REQUIRE(first.has_value());
+    CHECK(first->parent_present);
+    CHECK(world.prompts_of("parent01").empty());  // frontend is still working
+    CHECK_THAT(world.lines["fork0001"].back(), ContainsSubstring("Delivered to \"parent01\" (done)"));
+
+    REQUIRE(world.forker->deliver("fork0002", done("Dialog added")));
+    const auto prompts = world.prompts_of("parent01");
+    REQUIRE(prompts.size() == 1);
+    CHECK_THAT(prompts[0], ContainsSubstring("Every fork of group \"invites\" has delivered."));
+    CHECK_THAT(prompts[0], ContainsSubstring("API added"));
+    CHECK_THAT(prompts[0], ContainsSubstring("The follow-up you set for this join:\nRun the e2e."));
+    CHECK_THAT(world.lines["parent01"].back(), ContainsSubstring("Starting the follow-up"));
+    CHECK(parent->metadata().forks.groups.at(0).joined);
+
+    // Nothing more to hear: reconciling again changes nothing.
+    world.forker->reconcile(parent);
+    CHECK(world.prompts_of("parent01").size() == 1);
+    CHECK(world.told_to("parent01").empty());
+}
+
+TEST_CASE("A follow-up starts only once the parent is idle", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("only", {}, "g", "Merge it.")));
+    REQUIRE(parent->begin_turn());
+    REQUIRE(world.forker->deliver("fork0001", done("ready")));
+    CHECK(world.prompts_of("parent01").empty());
+    CHECK_FALSE(parent->metadata().forks.groups.at(0).joined);
+
+    static_cast<void>(parent->finish_turn(true));
+    world.forker->reconcile(parent);
+    REQUIRE(world.prompts_of("parent01").size() == 1);
+    CHECK_THAT(world.prompts_of("parent01")[0], ContainsSubstring("Merge it."));
+}
+
+TEST_CASE("News that finds the parent busy waits for its turn to end", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("side job")));
+    REQUIRE(parent->begin_turn());
+
+    REQUIRE(world.forker->deliver("fork0001", done("done on the side")));
+    CHECK(world.told_to("parent01").empty());
+    CHECK(parent->metadata().forks.children.at(0).announced == false);
+
+    static_cast<void>(parent->finish_turn(true));
+    world.forker->reconcile(parent);
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+    CHECK(told[0].synthetic);
+    CHECK_THAT(told[0].content, ContainsSubstring("A fork you started has delivered."));
+    CHECK(world.prompts_of("parent01").empty());  // no follow-up was asked for
+    CHECK(parent->metadata().forks.children.at(0).announced);
+
+    // A second delivery is news of its own.
+    REQUIRE(world.forker->deliver("fork0001", forks::DeliverOrder{
+        .outcome = forks::Outcome::blocked, .summary = "the user asked for more"}));
+    REQUIRE(world.told_to("parent01").size() == 2);
+    CHECK_THAT(world.told_to("parent01")[1].content, ContainsSubstring("delivered again"));
+}
+
+TEST_CASE("A parent can wait for its group and handle the join itself", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("a", {}, "g", "Integrate.")));
+    REQUIRE(world.forker->start("parent01", order("b", "../frontend", "g")));
+    REQUIRE(parent->begin_turn());  // a wait runs inside the parent's turn
+
+    auto waiting = std::async(std::launch::async, [&] {
+        return world.forker->wait("parent01", forks::WaitOrder{.group = "g",
+                                                              .timeout = std::chrono::seconds(20)},
+                                  [] { return false; });
+    });
+    REQUIRE(world.forker->deliver("fork0001", done("a done")));
+    REQUIRE(world.forker->deliver("fork0002", done("b done")));
+    const auto result = waiting.get();
+    REQUIRE(result.has_value());
+    CHECK(result->complete);
+    CHECK(result->forks.size() == 2);
+    CHECK_THAT(result->report, ContainsSubstring("a done"));
+    CHECK_THAT(result->report, ContainsSubstring("The follow-up you set for this join:\nIntegrate."));
+
+    // The wait heard the join: the conversation does not hear it twice, and
+    // the follow-up does not start again once the turn ends.
+    CHECK(parent->metadata().forks.groups.at(0).joined);
+    static_cast<void>(parent->finish_turn(true));
+    world.forker->reconcile(parent);
+    CHECK(world.prompts_of("parent01").empty());
+    CHECK(world.told_to("parent01").empty());
+}
+
+TEST_CASE("What a wait hears does not also reach the conversation mid-turn", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    world.accepts_mid_turn = true;
+    REQUIRE(world.forker->start("parent01", order("quiet", {}, "q")));
+    REQUIRE(parent->begin_turn());
+
+    std::promise<void> entered;
+    auto waiting = std::async(std::launch::async, [&] {
+        return world.forker->wait("parent01", forks::WaitOrder{.group = "q",
+                                                               .timeout = std::chrono::seconds(20)},
+                                  [&entered, first = true]() mutable {
+                                      if (std::exchange(first, false)) entered.set_value();
+                                      return false;
+                                  });
+    });
+    entered.get_future().wait();  // the wait has registered and polled once
+    REQUIRE(world.forker->deliver("fork0001", done("heard once")));
+    const auto result = waiting.get();
+    REQUIRE(result.has_value());
+    CHECK(result->complete);
+    CHECK_THAT(result->report, ContainsSubstring("heard once"));
+    CHECK(world.told_to("parent01").empty());
+}
+
+TEST_CASE("A wait ends on its timeout or when the turn stops", "[fork][forker]") {
+    World world;
+    world.parent();
+    REQUIRE(world.forker->start("parent01", order("slow")));
+
+    const auto timed_out = world.forker->wait(
+        "parent01", forks::WaitOrder{.timeout = std::chrono::seconds(1)}, [] { return false; });
+    REQUIRE(timed_out.has_value());
+    CHECK_FALSE(timed_out->complete);
+    CHECK_FALSE(timed_out->cancelled);
+    REQUIRE(timed_out->forks.size() == 1);
+    CHECK_FALSE(timed_out->forks[0].member.delivery.has_value());
+
+    const auto stopped = world.forker->wait("parent01", forks::WaitOrder{}, [] { return true; });
+    REQUIRE(stopped.has_value());
+    CHECK(stopped->cancelled);
+
+    CHECK_THAT(world.forker->wait("parent01", forks::WaitOrder{.forks = {"stranger"}}, {}).error(),
+               ContainsSubstring("not a fork of this conversation"));
+}
+
+TEST_CASE("A parent that was closed hears from its forks when it opens again", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("mlx: PR", {}, "pr")));
+    REQUIRE(world.forker->start("parent01", order("gone", {}, "pr")));
+    const auto lineage = parent->metadata().forks;
+    REQUIRE(world.threads.erase("parent01"));
+
+    const auto delivered = world.forker->deliver("fork0001", done("PR opened"));
+    REQUIRE(delivered.has_value());
+    CHECK_FALSE(delivered->parent_present);
+    CHECK_THAT(world.lines["fork0001"].back(), ContainsSubstring("when it is opened again"));
+
+    // The second fork's conversation was deleted meanwhile: it is abandoned,
+    // and the group joins without it.
+    REQUIRE(world.threads.erase("fork0002"));
+    REQUIRE(world.threads.erase("fork0001"));
+    {
+        std::lock_guard lock(world.mutex);
+        core::session::SessionData saved;
+        saved.session_id = "fork0001";
+        saved.forks.origin = forks::Origin{.parent_id = "parent01", .title = "mlx: PR", .group = "pr",
+                                          .delivery = forks::Delivery{.summary = "PR opened", .revision = 1}};
+        world.saved["fork0001"] = saved;
+    }
+    const auto reopened = world.add_thread(
+        "parent01", {.primary = world.root / "backend"}, lineage);
+    world.forker->reconcile(reopened);
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+    CHECK_THAT(told[0].content, ContainsSubstring("PR opened"));
+    CHECK_THAT(told[0].content, ContainsSubstring("no longer exists"));
+}
+
+TEST_CASE("A parent follows a fork that continues under a new id", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("rotating")));
+    const auto rotated = world.threads.find("fork0001");
+    rotated->mutate_metadata([](tui::ThreadRuntimeMetadata& metadata) {
+        metadata.session_id = "fork9999";
+    });
+    REQUIRE(world.threads.rekey("fork0001", "fork9999"));
+    world.forker->rekeyed("fork0001", "fork9999");
+    CHECK(parent->metadata().forks.children.at(0).session_id == "fork9999");
+    REQUIRE(world.forker->deliver("fork9999", done("still reported")));
+    CHECK_THAT(world.told_to("parent01").at(0).content, ContainsSubstring("still reported"));
+}
+
+TEST_CASE("A fork in a repository the parent writes gets its own worktree", "[fork][forker][worktree]") {
+    World world;
+    const auto repo = world.root / "backend";
+    REQUIRE(sh(std::format("git -C '{}' init -q", repo.string())) == 0);
+    { std::ofstream(repo / "a.txt") << "one\n"; }
+    REQUIRE(sh(std::format("git -C '{}' add -A && git -C '{}' -c user.email=t@t -c user.name=t "
+                           "-c commit.gpgsign=false commit -qm init",
+                           repo.string(), repo.string())) == 0);
+    world.parent();
+
+    const auto started = world.forker->start("parent01", order("Isolated work"));
+    REQUIRE(started.has_value());
+    CHECK(started->isolation == forks::Isolation::worktree);
+    CHECK(started->branch == "filo/fork-isolated-work-fork0001");
+    CHECK(started->writes_confined);
+    const auto worktree = canonical_path(world.root / "worktrees" / "backend-fork0001");
+    CHECK(started->working_dir == worktree.string());
+    CHECK(fs::exists(worktree / "a.txt"));
+    {
+        std::lock_guard lock(world.mutex);
+        const auto& workspace = world.workspaces["fork0001"];
+        CHECK(workspace.primary == worktree);
+        CHECK_FALSE(std::ranges::contains(workspace.additional, canonical_path(repo)));
+    }
+    CHECK_THAT(world.prompts_of("fork0001").at(0), ContainsSubstring("own git worktree"));
+    CHECK(world.threads.find("parent01")->metadata().forks.children.at(0).branch == started->branch);
+    {
+        std::lock_guard lock(world.mutex);
+        // A reopened fork rebuilds its scope from this.
+        CHECK(world.opened["fork0001"].forks.origin->replaced_checkout
+              == canonical_path(repo).string());
+    }
+
+    // A thread that cannot open leaves no worktree behind.
+    world.open_fails = true;
+    CHECK_THAT(world.forker->start("parent01", order("Broken")).error(),
+               ContainsSubstring("could not open"));
+    CHECK_FALSE(fs::exists(world.root / "worktrees" / "backend-fork0002"));
+    CHECK(sh(std::format("git -C '{}' rev-parse --verify -q filo/fork-broken-fork0002",
+                         repo.string())) != 0);
+}
+
+TEST_CASE("A fork from a base leaves the checkout another root builds against alone",
+          "[fork][forker][worktree]") {
+    // Lampo (backend) builds against the local mlx-swift-lm checkout
+    // (frontend); the library change must go on a clean branch for its PR.
+    World world;
+    const auto library = world.root / "frontend";
+    const auto git = [&](std::string_view args) {
+        return sh(std::format("git -C '{}' -c user.email=t@t -c user.name=t "
+                              "-c commit.gpgsign=false {}",
+                              library.string(), args));
+    };
+    REQUIRE(git("init -q") == 0);
+    { std::ofstream(library / "Load.swift") << "upstream\n"; }
+    REQUIRE(git("add -A") == 0);
+    REQUIRE(git("commit -qm upstream") == 0);
+    REQUIRE(git("branch upstream-main") == 0);
+    fs::create_directories(library / "Local");
+    { std::ofstream(library / "Local" / "Feature.swift") << "local\n"; }
+    { std::ofstream(library / "Load.swift") << "local commit\n"; }
+    REQUIRE(git("add -A") == 0);
+    REQUIRE(git("commit -qm local") == 0);
+    { std::ofstream(library / "Load.swift") << "uncommitted\n"; }
+    const auto parent = world.parent();
+
+    auto pr = order("Requantize", library.string());
+    pr.base = "upstream-main";
+    const auto started = world.forker->start("parent01", pr);
+    REQUIRE(started.has_value());
+    // Nobody else writes the library, so without a base the fork would share it.
+    CHECK(started->isolation == forks::Isolation::worktree);
+    CHECK(started->base == "upstream-main");
+    CHECK_THAT(started->isolation_reason, ContainsSubstring("from upstream-main"));
+    const auto worktree = canonical_path(world.root / "worktrees" / "frontend-fork0001");
+    CHECK(started->working_dir == worktree.string());
+    const auto first_line = [](const fs::path& file) {
+        std::ifstream in(file);
+        std::string line;
+        std::getline(in, line);
+        return line;
+    };
+    CHECK(first_line(worktree / "Load.swift") == "upstream");
+    CHECK_FALSE(fs::exists(worktree / "Local"));
+    CHECK(first_line(library / "Load.swift") == "uncommitted");
+    CHECK_THAT(world.prompts_of("fork0001").at(0),
+               ContainsSubstring("It started from `upstream-main` alone"));
+
+    // A directory the base does not have cannot hold the fork, and nothing is left behind.
+    auto missing = order("Missing", (library / "Local").string());
+    missing.base = "upstream-main";
+    CHECK_THAT(world.forker->start("parent01", missing).error(),
+               ContainsSubstring("is not on the fork's new branch"));
+    CHECK_FALSE(fs::exists(world.root / "worktrees" / "frontend-fork0002"));
+    CHECK(git("rev-parse --verify -q filo/fork-missing-fork0002") != 0);
+    CHECK(parent->metadata().forks.children.size() == 1);
+
+    auto shared = order("Shared", library.string());
+    shared.base = "upstream-main";
+    shared.isolation = forks::Isolation::shared;
+    CHECK_THAT(world.forker->start("parent01", shared).error(),
+               ContainsSubstring("Leave out 'isolation'"));
+}

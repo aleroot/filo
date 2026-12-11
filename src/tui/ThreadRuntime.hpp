@@ -91,6 +91,8 @@ struct ThreadRuntimeMetadata {
     std::unordered_set<std::string> permission_rules = {};
     std::optional<core::session::SessionGoal> goal = std::nullopt;
     std::optional<core::session::SessionGoalGraph> goal_graph = std::nullopt;
+    /// Where this conversation was forked from, and the forks it started.
+    core::fork::Lineage forks = {};
 };
 
 // Owns every mutable resource whose lifetime must follow a conversation rather

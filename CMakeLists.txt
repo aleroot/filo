@@ -282,6 +282,7 @@ set(FILO_CORE_SOURCES
     src/tui/KeyInput.cpp
     src/tui/SessionPicker.cpp
     src/tui/ThreadRuntime.cpp
+    src/tui/ThreadForker.cpp
     src/tui/ThreadModalHost.cpp
     src/tui/PromptCacheDialogs.cpp
     src/tui/PromptCacheWatch.cpp
@@ -455,6 +456,13 @@ set(FILO_CORE_SOURCES
     src/core/agent/AutoGraphOrchestrator.cpp
     src/core/agent/BoostPipeline.cpp
     src/core/scm/EphemeralWorktree.cpp
+    src/core/scm/BranchWorktree.cpp
+    src/core/scm/WorktreeSupport.cpp
+    src/core/fork/ConversationFork.cpp
+    src/core/fork/ForkJson.cpp
+    src/core/fork/ForkLedger.cpp
+    src/core/fork/ForkMessages.cpp
+    src/core/fork/ForkWorkspace.cpp
     src/core/agent/AutoModePolicy.cpp
     src/core/agent/AutoQualityLedger.cpp
     src/core/agent/AutoTurnCoordinator.cpp
@@ -610,6 +618,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/MoveFileTool.cpp
     src/core/tools/CreateDirectoryTool.cpp
     src/core/tools/OpenDocumentTool.cpp
+    src/core/tools/ForkTool.cpp
     src/core/tools/SearchReplaceTool.cpp
     src/core/tools/AskUserQuestionTool.cpp
     src/core/tools/ActivateSkillTool.cpp
@@ -1047,6 +1056,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_agents_visualizer_panel.cpp
     tests/test_document_reader.cpp
     tests/test_open_document_tool.cpp
+    tests/test_fork.cpp
+    tests/test_thread_forker.cpp
     tests/test_agent_permissions.cpp
     tests/test_command_policy.cpp
     tests/test_subagent_orchestrator.cpp

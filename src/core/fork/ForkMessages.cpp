@@ -1,0 +1,187 @@
+#include "ForkMessages.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <format>
+#include <iterator>
+
+namespace core::fork {
+
+namespace {
+
+/// Files named in a report before the rest are counted.
+constexpr std::size_t kListedFiles = 12;
+
+[[nodiscard]] std::string_view inheritance_line(Inheritance inheritance) noexcept {
+    switch (inheritance) {
+        case Inheritance::full:
+            return "The conversation above is the parent's, up to the moment it forked you: "
+                   "background you share with it.";
+        case Inheritance::answers:
+            return "The conversation above holds the parent's requests and answers, without "
+                   "its tool calls: background you share with it.";
+        case Inheritance::none:
+            return "You start without the parent's conversation.";
+    }
+    return {};
+}
+
+[[nodiscard]] bool reports_alone(const Announcement& announcement) noexcept {
+    return announcement.members.size() == 1
+        && announcement.group == announcement.members.front().child.session_id;
+}
+
+[[nodiscard]] std::string outcome_word(const Member& member) {
+    return member.delivery ? std::string(to_string(member.delivery->outcome))
+                           : std::string("working");
+}
+
+void append_files(std::string& out, const std::vector<std::string>& files) {
+    if (files.empty()) {
+        out += "   Files changed: none recorded by its turns.\n";
+        return;
+    }
+    out += "   Files changed: ";
+    const auto listed = std::min(files.size(), kListedFiles);
+    for (std::size_t i = 0; i < listed; ++i) {
+        if (i > 0) out += ", ";
+        out += files[i];
+    }
+    if (files.size() > listed) out += std::format(" and {} more", files.size() - listed);
+    out += '\n';
+}
+
+void append_member(std::string& out, std::size_t index, const Member& member,
+                   const ChangedFiles& changed_files) {
+    const auto& child = member.child;
+    std::format_to(std::back_inserter(out), "{}. \"{}\": {} (thread {}", index, child.title,
+                   outcome_word(member), child.session_id);
+    if (!child.branch.empty()) std::format_to(std::back_inserter(out), ", branch {}", child.branch);
+    if (!child.working_dir.empty()) {
+        std::format_to(std::back_inserter(out), ", in {}", child.working_dir);
+    }
+    out += ")\n";
+    if (!member.delivery) return;
+    const auto& delivery = *member.delivery;
+    if (delivery.outcome == Outcome::abandoned) {
+        out += "   Its conversation no longer exists, so it will not deliver.\n";
+        return;
+    }
+    if (!delivery.summary.empty()) std::format_to(std::back_inserter(out), "   {}\n", delivery.summary);
+    if (!delivery.artifacts.empty()) {
+        std::format_to(std::back_inserter(out), "   Artifacts: {}\n", delivery.artifacts);
+    }
+    if (!delivery.verification.empty()) {
+        std::format_to(std::back_inserter(out), "   Verification: {}\n", delivery.verification);
+    }
+    append_files(out, changed_files ? changed_files(child.session_id) : std::vector<std::string>{});
+}
+
+} // namespace
+
+std::string assignment_text(const Assignment& a) {
+    std::string out = "[Fork assignment]\n";
+    std::format_to(std::back_inserter(out), "You are a fork of the thread \"{}\" ({}). {}\n",
+                   a.parent_label, a.parent_id, inheritance_line(a.inheritance));
+    out += "This message is your assignment.\n\n";
+    std::format_to(std::back_inserter(out), "## {}\n{}\n\n", a.title, a.task);
+    std::format_to(std::back_inserter(out), "Working directory: {}\n", a.working_dir);
+    if (!a.branch.empty()) {
+        const auto start = a.base.empty()
+            ? std::format("{} with that checkout's uncommitted tracked changes applied and left "
+                          "uncommitted", a.replaced_checkout)
+            : std::format("`{}` alone: neither the uncommitted changes of {} nor its commits "
+                          "that `{}` lacks are in it, so code the conversation above changed "
+                          "there may be missing. The branch has no upstream yet",
+                          a.base, a.replaced_checkout, a.base);
+        std::format_to(std::back_inserter(out),
+            "You work in your own git worktree, {}, on branch `{}`. It started from {}. Paths "
+            "under {} in the conversation above now live under {}: the parent's checkout is "
+            "not yours to change.\n",
+            a.worktree_root, a.branch, start, a.replaced_checkout, a.worktree_root);
+    } else {
+        out += "You share this checkout with the thread that forked you; change only what "
+               "your assignment needs.\n";
+    }
+    out += "\nWhen the assignment is done, or you cannot finish it, call `fork` with action "
+           "\"deliver\": outcome \"done\" or \"blocked\", a summary of what you did and found, "
+           "the artifacts the parent needs (branch, commits, pull request), and how you "
+           "verified the work.";
+    if (!a.group.empty()) {
+        std::format_to(std::back_inserter(out),
+            " The parent hears from the forks of group \"{}\" together, once all of them "
+            "delivered.",
+            a.group);
+    }
+    out += " The user can also talk to you in this thread; deliver again when the work "
+           "changes after that.\n";
+    return out;
+}
+
+std::string report_text(const Announcement& announcement, const ChangedFiles& changed_files) {
+    std::string out = "[Fork report]\n";
+    if (announcement.kind == Announcement::Kind::update) {
+        std::format_to(std::back_inserter(out),
+            "A fork delivered again after you heard from it{}.\n",
+            reports_alone(announcement)
+                ? std::string{}
+                : std::format(" with group \"{}\"", announcement.group));
+    } else if (reports_alone(announcement)) {
+        out += "A fork you started has delivered.\n";
+    } else if (announcement.group.empty()) {
+        out += "Every fork you waited for has delivered.\n";
+    } else {
+        std::format_to(std::back_inserter(out),
+            "Every fork of group \"{}\" has delivered.\n", announcement.group);
+    }
+    out += "This report comes from the forks, not from the user.\n\n";
+    for (std::size_t i = 0; i < announcement.members.size(); ++i) {
+        append_member(out, i + 1, announcement.members[i], changed_files);
+    }
+    out += "\nFiles a fork changed may differ from what you read earlier in this "
+           "conversation; read them again before relying on them.\n";
+
+    if (announcement.then.empty()) return out;
+    if (announcement.all_done()) {
+        std::format_to(std::back_inserter(out),
+            "\nThe follow-up you set for this join:\n{}\n", announcement.then);
+        return out;
+    }
+    std::string unfinished;
+    for (const auto& member : announcement.members) {
+        if (member.delivery && member.delivery->outcome == Outcome::done) continue;
+        if (!unfinished.empty()) unfinished += ", ";
+        std::format_to(std::back_inserter(unfinished), "\"{}\" ({})", member.child.title,
+                       outcome_word(member));
+    }
+    std::format_to(std::back_inserter(out),
+        "\nThe follow-up you set for this join did not start, because {} did not finish. "
+        "Tell the user and decide together how to continue.\n",
+        unfinished);
+    return out;
+}
+
+std::string report_notice(const Announcement& announcement) {
+    std::string out = "\xe2\x91\x82  ";  // ⑂
+    if (announcement.kind == Announcement::Kind::update) {
+        out += "Fork delivered again: ";
+    } else if (reports_alone(announcement)) {
+        out += "Fork delivered: ";
+    } else {
+        std::format_to(std::back_inserter(out), "Forks of \"{}\" joined: ", announcement.group);
+    }
+    for (std::size_t i = 0; i < announcement.members.size(); ++i) {
+        if (i > 0) out += ", ";
+        const auto& member = announcement.members[i];
+        std::format_to(std::back_inserter(out), "{} ({})", member.child.title, outcome_word(member));
+    }
+    if (starts_follow_up(announcement)) out += ". Starting the follow-up.";
+    return out;
+}
+
+bool starts_follow_up(const Announcement& announcement) noexcept {
+    return announcement.kind == Announcement::Kind::join && !announcement.then.empty()
+        && announcement.all_done();
+}
+
+} // namespace core::fork

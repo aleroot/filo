@@ -6,6 +6,7 @@
 #include "ActiveSessionLease.hpp"
 #include "ThreadCatalog.hpp"
 #include "core/changes/FileChangeJson.hpp"
+#include "core/fork/ForkJson.hpp"
 #include "core/utils/Gzip.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include "core/utils/JsonUtils.hpp"
@@ -241,6 +242,10 @@ std::filesystem::path SessionStore::tool_results_dir(const std::filesystem::path
 
 std::filesystem::path SessionStore::media_dir(const std::filesystem::path& sessions_dir) {
     return sessions_dir.parent_path() / "media";
+}
+
+std::filesystem::path SessionStore::worktrees_dir(const std::filesystem::path& sessions_dir) {
+    return sessions_dir.parent_path() / "worktrees";
 }
 
 std::filesystem::path SessionStore::media_dir(const std::filesystem::path& sessions_dir,
@@ -810,6 +815,10 @@ std::string encode_session(const SessionData& data, std::string_view extra = {},
         core::utils::append_escaped(out, data.memory->store);
         out += "\"}";
     }
+    if (!data.forks.empty()) {
+        out += ",\"forks\":";
+        core::fork::append_lineage_json(out, data.forks);
+    }
     if (!extra.empty()) {
         out += ',';
         out += extra;
@@ -975,6 +984,11 @@ std::optional<SessionData> SessionStore::from_json(std::string_view json, std::s
             std::string_view store;
             if (memory_obj["store"].get(store) == simdjson::SUCCESS) memory.store = std::string(store);
             data.memory = std::move(memory);
+        }
+
+        simdjson::dom::object forks_obj;
+        if (doc["forks"].get(forks_obj) == simdjson::SUCCESS) {
+            data.forks = core::fork::parse_lineage_json(forks_obj);
         }
 
         simdjson::dom::object stats_obj;

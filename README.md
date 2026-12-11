@@ -155,6 +155,25 @@ frontier through subagents, while the parent stays the single writer. It records
 branch, revision, and dirty paths, then audits the final state so branch/HEAD transitions or lost
 pre-existing changes cannot pass silently.
 
+### Forks: threads the model starts
+
+In the TUI the model can fork its own conversation with the `fork` tool. A fork is a new thread
+that starts as a copy of the conversation (all of it, only requests and answers, or nothing), works
+on its own assignment while the parent continues, and shows up as a tab you can open and steer.
+It can work in another root of the workspace, such as a second repository, and gets its own git
+worktree and branch when another thread already writes in that repository. A fork given a `base`
+(for example `upstream/main`) always gets its own worktree, on a new branch from that commit without
+the checkout's uncommitted changes and with no upstream set: work meant for a pull request, which
+leaves alone a checkout another root builds against.
+
+When a fork is done it delivers a report: the outcome, a summary, artifacts such as a branch or pull
+request, and how it checked the work. Forks started with the same `group` report together once all
+of them delivered; a `then` set for the group makes the parent continue with that follow-up on its
+own, but only when every fork finished. The parent also hears from forks that deliver while it is
+closed, the next time it is opened. Starting a fork asks for approval unless YOLO is on; at most
+four forks of one thread work at once, and a fork cannot fork again. `/fork` still copies the
+conversation by hand.
+
 <details>
 <summary><b>Execution profiles: subagents on another provider or model</b></summary>
 

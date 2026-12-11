@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/fork/ForkTypes.hpp"
 #include "core/llm/Models.hpp"
 #include "core/memory/MemoryPolicy.hpp"
 #include <optional>
@@ -128,6 +129,8 @@ struct SessionData {
     std::vector<SessionTodoItem> todos;
     /// Absent in sessions saved before it was recorded.
     std::optional<SessionMemory> memory;
+    /// Where this conversation was forked from, and the forks it started.
+    core::fork::Lineage forks;
 
     struct Stats {
         int32_t prompt_tokens      = 0;

@@ -123,6 +123,11 @@ void register_builtin_tools(ToolManager& tool_manager,
         *options.open_document_tool_out = open_document_tool;
         tool_manager.register_tool(with_path_visibility(std::move(open_document_tool)));
     }
+    if (options.fork_tool_out != nullptr) {
+        auto fork_tool = std::make_shared<ForkTool>();
+        *options.fork_tool_out = fork_tool;
+        tool_manager.register_tool(std::move(fork_tool));
+    }
 
     // Skill discovery is workspace-scoped: every root granted with -w may
     // contribute instruction and prompt skills, while executable Python skills

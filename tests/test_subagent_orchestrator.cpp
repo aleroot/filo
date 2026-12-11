@@ -5,6 +5,7 @@
 #include "core/agent/DelegatedAgentRunner.hpp"
 #include "core/tools/TaskTool.hpp"
 #include "core/config/ConfigManager.hpp"
+#include "core/fork/ConversationFork.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
 #include "core/llm/ProviderManager.hpp"
@@ -1072,7 +1073,7 @@ TEST_CASE("Subagent fork keeps the parent's requests and answers, not its tool t
         Message{.role = "user", .content = "Now handle nested arrays too."},
     };
 
-    const auto forked = core::agent::SubagentOrchestrator::fork_parent_history(history);
+    const auto forked = core::fork::inherit(history, core::fork::Inheritance::answers);
     REQUIRE(forked.size() == 3);
     CHECK(forked[0].role == "user");
     CHECK(forked[0].content == "Fix the parser bug.");

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AskUserQuestionTool.hpp"
+#include "ForkTool.hpp"
 #include "OpenDocumentTool.hpp"
 #include "../memory/MemoryStore.hpp"
 
@@ -34,6 +35,9 @@ struct BuiltinToolRegistrationOptions {
     /// install its pane. Only an interactive host with a document pane sets
     /// it; the tool is agent_only, so it never reaches MCP clients either way.
     std::shared_ptr<OpenDocumentTool>* open_document_tool_out = nullptr;
+    /// Registers fork and hands it back here, so the host can install the
+    /// threads it forks into. Only a host that runs threads sets it.
+    std::shared_ptr<ForkTool>* fork_tool_out = nullptr;
     /// Semantic store from the execution-root MemorySystem. When unset the
     /// tool uses the process's store (same file, separate owner). An off
     /// store (--memory=off) registers no memory tool.

@@ -7,6 +7,7 @@
 #include "DelegationBudget.hpp"
 #include "../config/BuiltinSubagents.hpp"
 #include "../config/ConfigManager.hpp"
+#include "../fork/ConversationFork.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
 #include "../logging/Logger.hpp"
@@ -406,7 +407,7 @@ std::string SubagentOrchestrator::execute_task(
             };
         } else if (fork_parent && !plan->isolated) {
             auto forked = context.parent_history
-                ? fork_parent_history(*context.parent_history)
+                ? core::fork::inherit(*context.parent_history, core::fork::Inheritance::answers)
                 : std::vector<core::llm::Message>{};
             if (!forked.empty() || !context.parent_context_summary.empty()) {
                 forked_context = true;
@@ -937,25 +938,6 @@ std::string SubagentOrchestrator::build_task_description(
     return description;
 }
 
-std::vector<core::llm::Message> SubagentOrchestrator::fork_parent_history(
-    const std::vector<core::llm::Message>& history) {
-    std::vector<core::llm::Message> forked;
-    forked.reserve(history.size());
-    for (const auto& message : history) {
-        if (message.role == "user") {
-            core::llm::Message copy{.role = "user", .content = message.content};
-            copy.content_parts = message.content_parts;
-            copy.input_text = message.input_text;
-            copy.synthetic = message.synthetic;
-            forked.push_back(std::move(copy));
-        } else if (message.role == "assistant" && message.tool_calls.empty()
-                   && !core::utils::str::trim_ascii_copy(message.content).empty()) {
-            forked.push_back(core::llm::Message{.role = "assistant", .content = message.content});
-        }
-    }
-    return forked;
-}
-
 std::string SubagentOrchestrator::create_task_id() {
     // Called under sessions_mutex_. IDs must not alias an old conversation
     // after reload/recreation of an orchestrator.
@@ -1042,7 +1024,9 @@ std::vector<core::llm::Tool> SubagentOrchestrator::build_tools_for_profile(
             || (!profile.allow_task_tool && tool.function.name == kTaskToolName)
             // The pane belongs to the conversation the user reads; a worker
             // reports to its parent, which decides what to show.
-            || tool.function.name == core::tools::names::kOpenDocument;
+            || tool.function.name == core::tools::names::kOpenDocument
+            // A fork is a thread the user can open; a worker has none to fork.
+            || tool.function.name == core::tools::names::kFork;
     });
 
     const std::string mode = normalize_mode(parent_mode);
