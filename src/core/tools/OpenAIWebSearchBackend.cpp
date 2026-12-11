@@ -2,6 +2,10 @@
 
 #include "WebBackendSupport.hpp"
 #include "../auth/ICredentialSource.hpp"
+#include "../llm/CatalogToolMode.hpp"
+#include "../llm/ModelCatalogDiscovery.hpp"
+#include "../llm/ModelMetadata.hpp"
+#include "../llm/ModelRegistry.hpp"
 #include "../llm/ProviderClientIdentity.hpp"
 #include "../llm/protocols/OpenAIResponsesProtocol.hpp"
 #include "../llm/protocols/SseUtils.hpp"
@@ -13,6 +17,7 @@
 #include <tuple>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -224,10 +229,26 @@ void write_domain_filters(core::utils::JsonWriter& writer,
     return std::move(writer).take();
 }
 
+/// codex-rs core/src/tools/hosted_spec.rs: a `text_and_image` model asks its
+/// hosted web_search for image results too.
+constexpr std::array<std::string_view, 2> kTextAndImageContentTypes{"text", "image"};
+
+/// The endpoint's live catalog card for @p model over the curated one, as
+/// the endpoint's own requests resolve it.
+[[nodiscard]] core::llm::WebSearchToolType endpoint_web_search_tool_type(
+    const core::llm::ProviderMetadata& endpoint, std::string_view model) {
+    const auto snapshot = core::llm::ModelCatalogAvailability::instance().snapshot(
+        endpoint.service_id.empty() ? endpoint.provider_name : endpoint.service_id);
+    const auto card = core::llm::resolve_model_metadata(
+        model, snapshot.models, core::llm::ModelRegistry::instance().lookup(model)).model;
+    return card ? card->web_search_tool_type : core::llm::WebSearchToolType::Unspecified;
+}
+
 [[nodiscard]] std::string search_payload(const SearchRequest& request,
                                          std::string_view model,
                                          bool codex,
-                                         std::string_view session_id) {
+                                         std::string_view session_id,
+                                         core::llm::WebSearchToolType tool_type) {
     if (codex && responses_lite_model(model)) {
         return codex_search_payload(request, model, session_id);
     }
@@ -266,6 +287,11 @@ void write_domain_filters(core::utils::JsonWriter& writer,
                               request.include_page_content ? "high" : "medium").comma()
                       .kv_bool("external_web_access", true);
                 write_domain_filters(writer, request);
+                if (tool_type == core::llm::WebSearchToolType::TextAndImage) {
+                    writer.comma();
+                    detail::write_string_array(writer, "search_content_types",
+                                               kTextAndImageContentTypes);
+                }
             }
         }
         writer.comma().key("include");
@@ -490,7 +516,8 @@ public:
                                     : responses_url(metadata->base_url)},
                 headers,
                 cpr::Body{search_payload(
-                    request, model, codex, request_id_for(context))},
+                    request, model, codex, request_id_for(context),
+                    endpoint_web_search_tool_type(*metadata, model))},
                 cpr::Timeout{codex ? 300000 : kSearchTimeoutMs},
                 cpr::WriteCallback{[&](std::string_view bytes, intptr_t) {
                     constexpr std::size_t max_bytes = 16 * 1024 * 1024;
@@ -532,8 +559,9 @@ std::string openai_web_search_request_json(
     const SearchRequest& request,
     std::string_view model,
     bool codex,
-    std::string_view session_id) {
-    return search_payload(request, model, codex, session_id);
+    std::string_view session_id,
+    core::llm::WebSearchToolType tool_type) {
+    return search_payload(request, model, codex, session_id, tool_type);
 }
 
 std::expected<SearchResponse, std::string> parse_openai_web_search_response(

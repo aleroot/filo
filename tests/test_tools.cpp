@@ -3790,6 +3790,27 @@ TEST_CASE("get_workspace_config reports attached files apart from directories",
         std::format(R"("attached_files":["{}"])", escaped(shot))));
 }
 
+TEST_CASE("OpenAI hosted web search asks a text_and_image model for image results",
+          "[tools][web][openai]") {
+    using core::llm::WebSearchToolType;
+    core::tools::web::SearchRequest request;
+    request.query = "Filo logo";
+    // codex-rs hosted_spec.rs: search_content_types ["text","image"].
+    CHECK(core::tools::web::openai_web_search_request_json(
+              request, "gpt-5.6-sol", false, {}, WebSearchToolType::TextAndImage)
+          == R"({"model":"gpt-5.6-sol","stream":false,"store":false,"input":"Perform a web search for this query and return concise findings with source URLs. Limit the answer to at most 5 cited sources.\n\nQuery: Filo logo","tool_choice":"required","tools":[{"type":"web_search","search_context_size":"medium","external_web_access":true,"search_content_types":["text","image"]}],"include":["web_search_call.action.sources"]})");
+    // `text` and an unknown type leave the field out.
+    for (const auto type : {WebSearchToolType::Text, WebSearchToolType::Unspecified}) {
+        CHECK(core::tools::web::openai_web_search_request_json(
+                  request, "gpt-5.6-sol", false, {}, type)
+              == R"({"model":"gpt-5.6-sol","stream":false,"store":false,"input":"Perform a web search for this query and return concise findings with source URLs. Limit the answer to at most 5 cited sources.\n\nQuery: Filo logo","tool_choice":"required","tools":[{"type":"web_search","search_context_size":"medium","external_web_access":true}],"include":["web_search_call.action.sources"]})");
+    }
+    // The Codex backend's hosted tool (pre-Lite models) carries it too.
+    const auto codex_body = core::tools::web::openai_web_search_request_json(
+        request, "gpt-5.5", true, "s", WebSearchToolType::TextAndImage);
+    CHECK(codex_body.contains(R"("external_web_access":true,"search_content_types":["text","image"]})"));
+}
+
 TEST_CASE("OpenAI subscription web search posts Codex alpha/search instead of hosted web_search",
           "[tools][web][openai][regression]") {
     core::tools::web::SearchRequest request;
@@ -3843,6 +3864,8 @@ TEST_CASE("OpenAI subscription web search posts Codex alpha/search instead of ho
     CHECK_FALSE(bool(public_doc["stream"]));
     CHECK(public_doc["input"].is_string());
     CHECK(std::string_view(public_doc["tools"].at(0)["type"]) == "web_search");
+    // Without a text_and_image model fact, no content types are asked for.
+    CHECK(public_body.find("search_content_types") == std::string::npos);
 
     const auto found = core::tools::web::parse_openai_codex_search_response(
         R"({"output":"Found it.","results":[{"url":"https://example.com/source","title":"Source"}]})",

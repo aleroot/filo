@@ -325,6 +325,9 @@ struct ModelInfo {
     /// ChatGPT backend train the same slug the same way. Unspecified keeps
     /// direct function tools.
     CatalogToolMode tool_mode = CatalogToolMode::Unspecified;
+    /// What this model's hosted `web_search` tool may return (Codex
+    /// `web_search_tool_type`). A model fact like `tool_mode`.
+    WebSearchToolType web_search_tool_type = WebSearchToolType::Unspecified;
     /// Codex `model_messages.instructions_template`, the base instructions the
     /// model was trained against. Provider-scoped like `wire_protocol`: a
     /// refresh must not publish one endpoint's prompt as a fact about every
