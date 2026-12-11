@@ -133,6 +133,26 @@ TEST_CASE("Read-only exec_command processes run beside reads; other commands sta
     CHECK(kind(R"({"process_id":1234,"input":"","yield_time_ms":5000})") == Kind::All);
 }
 
+TEST_CASE("review runs beside reads but waits for a command that may write",
+          "[agent][tools][regression]") {
+    const auto context = test_support::make_session_context(
+        {.primary = "/tmp/filo-planner", .enforce = true});
+    const auto review = core::agent::plan_tool_call(
+        make_call("review-1", "review", R"({"notes":"refactor"})"), context);
+    REQUIRE(review.accesses.size() == 1);
+    CHECK(review.accesses.front().kind == core::agent::ToolAccess::Kind::ReadAll);
+
+    const auto grep = core::agent::plan_tool_call(
+        make_call("grep-1", "grep_search", R"({"pattern":"x","path":"src"})"), context);
+    CHECK_FALSE(core::agent::tool_access_sets_conflict(review.accesses, grep.accesses));
+
+    // A test run in the persistent shell may rewrite what is under review.
+    const auto tests = core::agent::plan_tool_call(
+        make_call("shell-1", "run_terminal_command", R"({"command":"xcodebuild test"})"),
+        context);
+    CHECK(core::agent::tool_access_sets_conflict(review.accesses, tests.accesses));
+}
+
 TEST_CASE("tool scheduler rethrows a task's exception after the task ends", "[agent][tools]") {
     std::vector<core::agent::ScheduledToolTask<int>> tasks;
     tasks.push_back({.accesses = {}, .run = []() -> int { throw std::runtime_error("boom"); }});

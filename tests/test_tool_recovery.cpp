@@ -962,6 +962,53 @@ TEST_CASE("the agent gates and executes the same coerced arguments",
     CHECK(observed_by_gate[0] == executed[0]);
 }
 
+TEST_CASE("a call held back by a conflicting sibling is announced but not running",
+          "[agent][tools][integration][regression]") {
+    // Two calls of a tool the planner does not know conflict, so the second
+    // waits for the first. The transcript showed both spinning while only one
+    // ran (a review queued behind a test run looked busy for five minutes).
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    tool_manager.register_tool(std::make_shared<ArgumentRecordingTool>());
+    ArgumentRecordingTool::reset();
+
+    std::mutex events_mutex;
+    std::vector<std::string> events;
+    const auto record = [&](std::string event) {
+        std::lock_guard lock(events_mutex);
+        events.push_back(std::move(event));
+    };
+    core::agent::Agent::TurnCallbacks callbacks;
+    callbacks.on_tool_start = [&](const core::llm::ToolCall& call) {
+        record("start " + call.id);
+    };
+    callbacks.on_tool_running = [&](const core::llm::ToolCall& call) {
+        record("running " + call.id);
+    };
+    callbacks.on_tool_finish = [&](const core::llm::ToolCall& call, const core::llm::Message&) {
+        record("finish " + call.id);
+    };
+
+    run_turn(
+        std::make_shared<ScriptedToolCallProvider>(std::vector<ScriptedToolCallProvider::Step>{{
+            .tool = std::string(ArgumentRecordingTool::kName),
+            .arguments = R"({"edits":[{"old_string":"a","new_string":"b"}]})",
+            .extra_arguments = {R"({"edits":[{"old_string":"c","new_string":"d"}]})"},
+        }}),
+        std::make_shared<RecordingToolRecoveryMemory>(),
+        std::move(callbacks));
+
+    CHECK(ArgumentRecordingTool::executed().size() == 2);
+    std::lock_guard lock(events_mutex);
+    CHECK(events == std::vector<std::string>{
+        "start recovery-call-0-0",
+        "start recovery-call-0-1",
+        "running recovery-call-0-0",
+        "finish recovery-call-0-0",
+        "running recovery-call-0-1",
+        "finish recovery-call-0-1",
+    });
+}
+
 TEST_CASE("agent recalls a proven lesson inside the failure payload",
           "[agent][recovery][integration]") {
     auto& tool_manager = core::tools::ToolManager::get_instance();

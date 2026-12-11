@@ -8293,7 +8293,21 @@ RunResult run(RunOptions opts) {
                         summarize_tool_arguments(
                             tool_call.function.name,
                             tool_call.function.arguments)));
-                    message.tools.back().status = ToolActivity::Status::Executing;
+                    // Pending until on_tool_running: approval or a conflicting
+                    // sibling can hold it back, and the spinner means it runs.
+                });
+            };
+        callbacks.on_tool_running =
+            [runtime, timeline, &update_live_assistant_message](
+                const core::llm::ToolCall& tool_call) {
+                update_live_assistant_message(runtime, timeline, [&](UiMessage& message) {
+                    if (message.finalized) {
+                        return;
+                    }
+                    if (auto* tool = find_tool_activity(message, tool_call.id);
+                        tool != nullptr && tool->status == ToolActivity::Status::Pending) {
+                        tool->status = ToolActivity::Status::Executing;
+                    }
                 });
             };
         callbacks.on_tool_finish =
@@ -8466,6 +8480,15 @@ RunResult run(RunOptions opts) {
                             break;
                         case core::agent::SubagentEvent::Kind::ToolStarted:
                             if (auto* child_tool = upsert_child_tool()) {
+                                child_tool->status = ToolActivity::Status::Pending;
+                            }
+                            subagent->status = ToolActivity::Status::Executing;
+                            parent_tool->status = ToolActivity::Status::Executing;
+                            break;
+                        case core::agent::SubagentEvent::Kind::ToolRunning:
+                            if (auto* child_tool = upsert_child_tool();
+                                child_tool != nullptr
+                                && child_tool->status == ToolActivity::Status::Pending) {
                                 child_tool->status = ToolActivity::Status::Executing;
                             }
                             subagent->status = ToolActivity::Status::Executing;

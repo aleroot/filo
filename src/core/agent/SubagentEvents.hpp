@@ -9,6 +9,9 @@ struct SubagentEvent {
         Started,
         TextDelta,
         ToolStarted,
+        /// The call announced by ToolStarted began executing: until then it
+        /// awaited approval or a conflicting sibling.
+        ToolRunning,
         ToolFinished,
         Progress,
         Finished,

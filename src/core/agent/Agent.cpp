@@ -2871,6 +2871,7 @@ ScriptToolHost Agent::script_host(const core::llm::ToolCall& call, const ToolCal
         },
         .execute = [this, &scope](const core::llm::ToolCall& nested,
                                   const std::optional<core::tools::ToolDefinition>& definition) {
+            if (scope.turn_callbacks->on_tool_running) scope.turn_callbacks->on_tool_running(nested);
             if (scope.tool_trace) scope.tool_trace(nested.function.name, nested.function.arguments);
             core::llm::Message message{
                 .role = "tool",
@@ -4890,6 +4891,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                      step_request,
                      parent_history_for_task,
                      parent_summary_for_task]() -> core::llm::Message {
+                        if (turn_callbacks.on_tool_running) turn_callbacks.on_tool_running(tc);
                         tool_callback(tc.function.name, tc.function.arguments);
                         // Registered for exactly as long as the call executes,
                         // so interrupt_running_tools() reaches it and nothing

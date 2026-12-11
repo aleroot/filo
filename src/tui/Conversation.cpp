@@ -1941,7 +1941,10 @@ struct AssistantActivityState {
 AssistantActivityState compute_assistant_activity_state(const UiMessage& msg) {
     AssistantActivityState state;
     for (const auto& tool : msg.tools) {
-        if (tool.status == ToolActivity::Status::Executing) {
+        // A pending call (awaiting approval or a running sibling) is tool
+        // work too: the turn is not back to thinking while it waits.
+        if (tool.status == ToolActivity::Status::Executing
+            || tool.status == ToolActivity::Status::Pending) {
             state.has_executing_tools = true;
         } else if (tool.status == ToolActivity::Status::Succeeded ||
                    tool.status == ToolActivity::Status::Partial ||

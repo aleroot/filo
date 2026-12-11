@@ -84,7 +84,12 @@ public:
 
     struct TurnCallbacks {
         std::function<void()> on_step_begin = {};
+        // A call is announced by on_tool_start before approval and scheduling;
+        // on_tool_running follows once it actually executes. A call that
+        // conflicts with a running sibling waits in between, and one that is
+        // denied or skipped never runs.
         std::function<void(const core::llm::ToolCall&)> on_tool_start = {};
+        std::function<void(const core::llm::ToolCall&)> on_tool_running = {};
         std::function<void(const core::llm::ToolCall&, const core::llm::Message&)> on_tool_finish =
             {};
         std::function<void(const SubagentEvent&)> on_subagent_event = {};

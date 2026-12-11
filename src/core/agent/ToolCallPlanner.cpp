@@ -130,6 +130,10 @@ PlannedToolCall plan_tool_call(const core::llm::ToolCall& call,
         accesses = no_tool_access();
     } else if (name == SubagentOrchestrator::kTaskToolName) {
         accesses = delegated_tool_access();
+    } else if (name == kReview) {
+        // Reads the checkout and edits nothing: it runs beside other reads,
+        // and still waits for anything that may write what it reviews.
+        accesses = read_all_tool_access();
     } else if (is_terminal_tool(name) && runs_read_only_command_process(args)) {
         accesses = read_all_tool_access();
     } else {

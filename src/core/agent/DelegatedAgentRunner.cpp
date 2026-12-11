@@ -318,6 +318,17 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
                         .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
                     });
                 },
+                .on_tool_running = [run_state, emit_event](const core::llm::ToolCall& tool_call) {
+                    emit_event(SubagentEvent{
+                        .kind = SubagentEvent::Kind::ToolRunning,
+                        .tool_call_id = tool_call.id,
+                        .tool_name = tool_call.function.name,
+                        .tool_arguments = tool_call.function.arguments,
+                        .steps = run_state->steps.load(std::memory_order_relaxed),
+                        .tool_calls = run_state->tool_calls_total.load(std::memory_order_relaxed),
+                        .failed_tool_calls = run_state->failed_tool_calls.load(std::memory_order_relaxed),
+                    });
+                },
                 .on_tool_finish = [run_state, emit_event](const core::llm::ToolCall& tool_call,
                                               const core::llm::Message& tool_result) {
                     const int total = run_state->tool_calls_total.fetch_add(1, std::memory_order_relaxed) + 1;
