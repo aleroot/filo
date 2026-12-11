@@ -5,6 +5,8 @@
 #include "core/mcp/McpClientSession.hpp"
 #include "core/mcp/McpOAuth.hpp"
 #include "core/mcp/McpSamplingBridge.hpp"
+#include "core/tools/ToolResultMedia.hpp"
+#include "core/utils/JsonValue.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -128,6 +130,96 @@ done
 
     const auto result = session.call_tool("echo", R"({"message":"hello_stdio"})");
     REQUIRE_THAT(result, ContainsSubstring(R"("result":"hello_stdio")"));
+}
+
+TEST_CASE("An MCP tool's image and audio reach the result message as media",
+          "[mcp][client][stdio][audio][media]") {
+    const TempScript script(
+        "filo_mcp_stdio_media",
+        R"SH(#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"snap","description":"snap","inputSchema":{"type":"object"}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"took it"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"},{"type":"audio","data":"UklGRg==","mimeType":"audio/wav"}],"isError":false}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+)SH");
+
+    core::mcp::StdioMcpSession session(make_stdio_server_config(script.path()));
+    REQUIRE(session.initialize().size() == 1);
+    auto result = session.call_tool("snap", "{}");
+    CHECK_THAT(result, ContainsSubstring(R"("result":"took it")"));
+    // An exec script reads the blocks as MCP content.
+    CHECK_THAT(result, ContainsSubstring(R"({"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"})"));
+
+    const auto parts = core::tools::take_result_media(result, "snap");
+    REQUIRE(parts.size() == 2);
+    CHECK(parts[0].type == core::llm::ContentPartType::Image);
+    CHECK(parts[0].url == "data:image/png;base64,iVBORw0KGgo=");
+    CHECK(parts[0].path == "image 1 returned by snap");
+    CHECK(parts[1].type == core::llm::ContentPartType::Audio);
+    CHECK(parts[1].url == "data:audio/wav;base64,UklGRg==");
+    CHECK(parts[1].mime_type == "audio/wav");
+    // The history keeps the text, not the bytes.
+    CHECK(result == R"({"result":"took it"})");
+}
+
+TEST_CASE("A text-only MCP result carries no media", "[mcp][media]") {
+    std::string result = R"({"result":"plain"})";
+    CHECK(core::tools::take_result_media(result, "echo").empty());
+    CHECK(result == R"({"result":"plain"})");
+
+    // A built-in result whose `content` is text is left alone.
+    result = R"({"content":"a file body"})";
+    CHECK(core::tools::take_result_media(result, "web_fetch").empty());
+    CHECK(result == R"({"content":"a file body"})");
+
+    // So is an image object that only names its picture.
+    result = R"({"content":[{"type":"image","url":"https://example.com/a.png","caption":"diagram"}]})";
+    const auto before = result;
+    CHECK(core::tools::take_result_media(result, "search").empty());
+    CHECK(core::utils::JsonValue::parse(result) == core::utils::JsonValue::parse(before));
+}
+
+TEST_CASE("A media block that is not what it claims leaves a note", "[mcp][media]") {
+    std::string result =
+        R"({"result":"x","content":[{"type":"image","data":"aGk=","mimeType":"text/plain"}]})";
+    CHECK(core::tools::take_result_media(result, "snap").empty());
+    CHECK(result
+          == R"({"result":"x","content":[{"type":"text","text":"<image content omitted because its media type is not an image>"}]})");
+}
+
+TEST_CASE("Tool media a model cannot take is replaced by a note", "[mcp][media][audio]") {
+    using core::llm::ContentPart;
+    using core::llm::Message;
+    core::llm::ChatRequest req;
+    Message tool{.role = "tool", .content = R"({"result":"took it"})", .tool_call_id = "call_1"};
+    tool.content_parts = {ContentPart::make_image_url("data:image/png;base64,iVBORw0KGgo="),
+                          ContentPart::make_audio_url("data:audio/wav;base64,UklGRg==")};
+    req.messages = {Message{.role = "user", .content = "snap it"},
+                    Message{.role = "assistant"}, tool};
+
+    // A vision model without audio input keeps the picture only.
+    core::llm::degrade_historical_media_inputs(req, {.images = false, .videos = true, .audio = true});
+    const auto& degraded = req.messages.back();
+    REQUIRE(degraded.content_parts.size() == 1);
+    CHECK(degraded.content_parts[0].type == core::llm::ContentPartType::Image);
+    CHECK(degraded.content
+          == "{\"result\":\"took it\"}\n<audio content omitted because you do not support audio input>");
 }
 
 TEST_CASE("StdioMcpSession handles large single-line responses", "[mcp][client][stdio]") {
