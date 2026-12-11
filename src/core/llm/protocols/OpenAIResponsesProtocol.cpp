@@ -2244,8 +2244,9 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
 
     std::vector<std::string_view> hosted_tools(options.hosted_tool_types.begin(),
                                                options.hosted_tool_types.end());
-    if (persistent_deadline && std::ranges::find(hosted_tools, "clock") == hosted_tools.end()) {
-        hosted_tools.emplace_back("clock");
+    constexpr std::string_view kHostedClock = "clock";
+    if (persistent_deadline && std::ranges::find(hosted_tools, kHostedClock) == hosted_tools.end()) {
+        hosted_tools.emplace_back(kHostedClock);
     }
     const bool has_tools = !req.tools.empty() || !hosted_tools.empty();
     if (has_tools || !options.tool_choice_requires_tools) {
