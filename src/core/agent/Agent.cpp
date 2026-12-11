@@ -31,6 +31,7 @@
 #include "../tools/ToolArgumentUtils.hpp"
 #include "../tools/ToolPolicy.hpp"
 #include "../tools/read/ImageFile.hpp"
+#include "../tools/ToolResultMedia.hpp"
 #include "../tools/read/ReadTypes.hpp"
 #include "../tools/ToolSchema.hpp"
 #include "../utils/DeadlineScheduler.hpp"
@@ -248,6 +249,17 @@ using core::tools::is_tool_error;
         parts.push_back(core::llm::ContentPart::make_pinned_image(
             std::move(image.path), std::move(image.mime_type), image.bytes));
     }
+    return parts;
+}
+
+// The media a tool result attaches to its message: the image a built-in
+// `read` opened, and the pictures and recordings any tool returns inline
+// (an MCP server's image and audio blocks). Which of them a model may see
+// is decided when the request is sent.
+[[nodiscard]] std::vector<core::llm::ContentPart> tool_result_media(
+    std::string_view tool_name, std::string& result) {
+    auto parts = read_image_inputs(tool_name, result);
+    std::ranges::move(core::tools::take_result_media(result, tool_name), std::back_inserter(parts));
     return parts;
 }
 
@@ -4942,7 +4954,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                         }
                         // Taken from the raw result: history compaction may
                         // rewrite the envelope that names the image.
-                        auto image_inputs = read_image_inputs(tc.function.name, result);
+                        auto result_media = tool_result_media(tc.function.name, result);
                         self->journal_tool_event(
                             "tool_result",
                             core::llm::Message{.role = "tool", .content = result, .tool_call_id = tc.id});
@@ -5012,7 +5024,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                             .tool_call_id = tc.id,
                             .tool_calls   = {}
                         };
-                        std::ranges::move(image_inputs, std::back_inserter(message.content_parts));
+                        std::ranges::move(result_media, std::back_inserter(message.content_parts));
                         std::ranges::move(self->take_script_media(tc.id),
                                           std::back_inserter(message.content_parts));
                         self->run_post_tool_hooks(

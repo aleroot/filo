@@ -1178,17 +1178,36 @@ struct MediaDegradationOptions {
     bool audio = true;
 };
 
+[[nodiscard]] inline bool degrades_media_part(const ContentPart& part,
+                                   const MediaDegradationOptions options) noexcept {
+    return (options.images && part.type == ContentPartType::Image)
+        || (options.videos && part.type == ContentPartType::Video)
+        || (options.audio && part.type == ContentPartType::Audio);
+}
+
 [[nodiscard]] inline bool message_has_degradable_media_input(
     const Message& msg,
     const MediaDegradationOptions options) noexcept {
+    return std::ranges::any_of(msg.content_parts,
+                               [&](const ContentPart& part) { return degrades_media_part(part, options); });
+}
+
+/// codex-rs mcp_tool_call.rs sanitize_mcp_tool_result_for_model: what a model
+/// reads in place of media a tool returned that it cannot take.
+[[nodiscard]] inline std::string omitted_tool_media_note(ContentPartType type) {
+    return std::format("<{} content omitted because you do not support {} input>",
+                       media_kind(type), media_kind(type));
+}
+
+/// A tool result keeps the media this model takes and its text; each part
+/// it cannot take leaves a note saying so, after the result's text.
+inline void degrade_tool_result_media(Message& msg, const MediaDegradationOptions options) {
     for (const auto& part : msg.content_parts) {
-        if ((options.images && part.type == ContentPartType::Image)
-            || (options.videos && part.type == ContentPartType::Video)
-            || (options.audio && part.type == ContentPartType::Audio)) {
-            return true;
-        }
+        if (!degrades_media_part(part, options)) continue;
+        if (!msg.content.empty()) msg.content += '\n';
+        msg.content += omitted_tool_media_note(part.type);
     }
-    return false;
+    std::erase_if(msg.content_parts, [&](const ContentPart& part) { return degrades_media_part(part, options); });
 }
 
 inline void degrade_historical_media_inputs(
@@ -1201,7 +1220,10 @@ inline void degrade_historical_media_inputs(
             continue;
         }
 
-        if (message_has_degradable_media_input(*it, options)) {
+        if (!message_has_degradable_media_input(*it, options)) continue;
+        if (it->role == "tool") {
+            degrade_tool_result_media(*it, options);
+        } else {
             degrade_message_to_text_only(*it);
         }
     }

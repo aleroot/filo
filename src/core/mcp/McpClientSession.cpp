@@ -5,6 +5,7 @@
 #include "../net/EgressScope.hpp"
 #include "core/net/NetworkTraffic.hpp"
 #include "core/version/Version.hpp"
+#include "../tools/ToolResultMedia.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/StringUtils.hpp"
 #include <simdjson.h>
@@ -400,6 +401,9 @@ struct ParsedServerCapabilities {
     [[maybe_unused]] const auto err = doc["isError"].get(is_error);
 
     std::string text_out;
+    // Image and audio blocks travel on as they came, for the agent to attach
+    // (core::tools::take_result_media).
+    std::string media;
     simdjson::dom::array content;
     if (doc["content"].get(content) == simdjson::SUCCESS) {
         for (simdjson::dom::element part : content) {
@@ -411,6 +415,9 @@ struct ParsedServerCapabilities {
                     if (!text_out.empty()) text_out += '\n';
                     text_out += t;
                 }
+            } else if (core::tools::is_result_media_block(ptype)) {
+                media += media.empty() ? "" : ",";
+                media += simdjson::minify(part);
             }
         }
     }
@@ -421,12 +428,13 @@ struct ParsedServerCapabilities {
         text_out = simdjson::minify(structured);
     }
 
-    if (is_error) {
-        return std::format(R"({{"error":"{}"}})",
-                           core::utils::escape_json_string(text_out));
+    const std::string_view key = is_error ? "error" : "result";
+    if (!media.empty()) {
+        return std::format(R"({{"{}":"{}","{}":[{}]}})", key,
+                           core::utils::escape_json_string(text_out),
+                           core::tools::kResultMediaField, media);
     }
-    return std::format(R"({{"result":"{}"}})",
-                       core::utils::escape_json_string(text_out));
+    return std::format(R"({{"{}":"{}"}})", key, core::utils::escape_json_string(text_out));
 }
 
 [[nodiscard]] bool write_all_fd(int fd, std::string_view data) {

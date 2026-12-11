@@ -628,6 +628,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/ReadToolResultTool.cpp
     src/core/tools/ReviewTool.cpp
     src/core/tools/ExecTool.cpp
+    src/core/tools/ToolResultMedia.cpp
     src/core/tools/AsyncUserMessages.cpp
     src/core/tools/SleepTool.cpp
     src/core/tools/ConversationTool.cpp
