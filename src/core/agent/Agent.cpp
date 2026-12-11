@@ -815,6 +815,15 @@ bool Agent::tools_running() const {
     return !running_tools_.empty();
 }
 
+bool Agent::waiting_on_delegates() const {
+    std::shared_ptr<core::power::WakeHold> wake;
+    {
+        std::lock_guard lock(turn_wake_mutex_);
+        wake = turn_wake_.lock();
+    }
+    return wake && wake->waiting_on_delegates();
+}
+
 bool Agent::last_turn_failed() const {
     return turn_failed_.load(std::memory_order_acquire);
 }
@@ -2712,7 +2721,9 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
     const core::power::WorkingFor working(
         scope.turn_state ? scope.turn_state->wake : std::weak_ptr<core::power::WakeHold>{});
     std::optional<core::power::Waiting> delegating;
-    if (name == SubagentOrchestrator::kTaskToolName) delegating.emplace();
+    if (name == SubagentOrchestrator::kTaskToolName) {
+        delegating.emplace(core::power::WaitingOn::Delegates);
+    }
     const std::string& arguments = call.function.arguments;
     if (name == names::kExec) return run_tool_script(call, scope);
     if (name == names::kWait && is_script_harness_call(name)) {
@@ -3003,7 +3014,7 @@ bool Agent::check_permission(const std::string& tool_name, const std::string& ar
     // which sets this turn's wake hold aside.
     std::weak_ptr<core::power::WakeHold> wake;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(turn_wake_mutex_);
         wake = turn_wake_;
     }
     const core::power::WorkingFor working(std::move(wake));
@@ -3087,7 +3098,7 @@ void Agent::send_message(core::llm::Message user_message,
     auto turn_state = std::make_shared<TurnState>();
     turn_state->wake = wake;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(turn_wake_mutex_);
         turn_wake_ = wake;
     }
     auto completion = std::make_shared<TurnCompletionState>(std::move(wake));

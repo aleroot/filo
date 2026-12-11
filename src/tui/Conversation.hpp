@@ -344,6 +344,9 @@ struct ConversationRenderOptions {
     // the snapshot values passed to render_history_content().
     const std::atomic<std::size_t>* animation_tick = nullptr;
     std::function<std::string(std::string_view)> activity_elapsed = {};
+    // True while the shown turn only waits for work it handed off: its
+    // running tool cards then show kDelegatedWaitGlyph instead of spinning.
+    std::function<bool()> waiting_on_delegates = {};
 };
 
 // ============================================================================
@@ -575,6 +578,15 @@ ftxui::Color tool_status_color(ToolActivity::Status status);
 std::string_view tool_status_icon(ToolActivity::Status status);
 std::string_view tool_status_label(ToolActivity::Status status);
 std::string_view tool_status_spinner(std::size_t tick);
+/// Still glyph of a running turn, and of its running tool calls, while all it
+/// does is wait for work it handed off (forks, a subagent). It never spins:
+/// the work happens elsewhere, where the spinner is.
+inline constexpr std::string_view kDelegatedWaitGlyph = "◌";
+/// The running signal shared by the tool cards, the footer and the thread
+/// tabs: kDelegatedWaitGlyph while the turn only waits on delegated work,
+/// otherwise the spinner frame, or the static executing glyph when animation
+/// is off, so every live activity in the UI looks and moves the same.
+std::string_view running_signal_glyph(bool delegated, bool animate, std::size_t tick);
 
 // Allow-list helpers
 std::string make_allow_key(std::string_view tool_name, std::string_view tool_args);

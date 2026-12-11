@@ -578,11 +578,18 @@ void insert_token_with_spacing(std::string& text, int& cursor, std::string_view 
 }
 
 /// What a thread's turn signal shows: live work wins, otherwise the outcome
-/// of the given settled turn (None renders nothing).
-[[nodiscard]] TurnActivityState turn_activity_state(bool running,
+/// of the given settled turn (None renders nothing). A running turn that only
+/// waits for the forks or subagent it handed work to says so.
+[[nodiscard]] bool turn_waits_on_delegates(const ThreadRuntime& runtime) {
+    const auto agent = runtime.agent();
+    return runtime.turn_active() && agent && agent->waiting_on_delegates();
+}
+
+[[nodiscard]] TurnActivityState turn_activity_state(const ThreadRuntime& runtime,
                                                     TurnCompletionStatus settled) {
-    if (running) {
-        return TurnActivityState::Active;
+    if (runtime.turn_active()) {
+        return turn_waits_on_delegates(runtime) ? TurnActivityState::Delegated
+                                                : TurnActivityState::Active;
     }
     switch (settled) {
         case TurnCompletionStatus::Succeeded: return TurnActivityState::Completed;
@@ -9771,6 +9778,9 @@ RunResult run(RunOptions opts) {
                         current_runtime->activity_timers().elapsed(message_id);
                     return elapsed.has_value() ? format_elapsed_compact(*elapsed) : std::string{};
                 },
+                .waiting_on_delegates = [&current_runtime]() {
+                    return turn_waits_on_delegates(*current_runtime);
+                },
             };
         }
     );
@@ -12263,7 +12273,7 @@ RunResult run(RunOptions opts) {
                     .label = std::move(label),
                     .active = item.runtime == selected_runtime,
                     .activity = turn_activity_state(
-                        item.runtime->turn_active(),
+                        *item.runtime,
                         item.runtime->unseen_completion()),
                     .waiting = thread_modals.waiting(item.metadata.session_id),
                 });
@@ -12897,7 +12907,7 @@ RunResult run(RunOptions opts) {
             text(std::string(" ") + modes[current_mode_idx].first + " ")
                 | ftxui::bold | bgcolor(modes[current_mode_idx].second) | color(Color::White);
         const Element turn_activity_el = render_turn_activity_indicator(
-            turn_activity_state(response_in_progress,
+            turn_activity_state(*current_runtime,
                                 current_runtime->completion_status()),
             ui_show_spinner.load(std::memory_order_relaxed),
             tick);

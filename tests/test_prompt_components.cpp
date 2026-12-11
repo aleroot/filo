@@ -401,6 +401,7 @@ TEST_CASE("thread tabs spin while working and flag unseen finished work",
         {.label = "broke", .activity = TurnActivityState::Failed},
         {.label = "quiet"},
         {.label = "asks", .activity = TurnActivityState::Active, .waiting = true},
+        {.label = "forks", .activity = TurnActivityState::Delegated},
     };
 
     // Every running tab, the visible one included, spins the tool-row circle
@@ -418,6 +419,10 @@ TEST_CASE("thread tabs spin while working and flag unseen finished work",
     CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring(" quiet "));
     // A pending question outranks the running signal.
     CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("? asks"));
+    // A turn that only waits for its forks holds a still circle.
+    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("◌ forks"));
+    CHECK_THAT(render_tabs(tabs, true, 2),
+               Catch::Matchers::ContainsSubstring("◌ forks"));
 
     // The visible tab never asks for attention: its outcome is on screen.
     const auto visible_done = render_tabs(
@@ -468,6 +473,13 @@ TEST_CASE("turn activity indicator mirrors the tool rows and settles on an outco
     // tool call.
     CHECK(failed.find("✗") != std::string::npos);
     CHECK(failed_unanimated.find("✗") != std::string::npos);
+    // A turn waiting on delegated work holds still on every frame.
+    for (const std::size_t tick : {0u, 1u, 2u, 3u}) {
+        CHECK(render_indicator(TurnActivityState::Delegated, true, tick).find("◌")
+              != std::string::npos);
+    }
+    CHECK(render_indicator(TurnActivityState::Delegated, false, 0).find("◌")
+          != std::string::npos);
 }
 
 // ============================================================================

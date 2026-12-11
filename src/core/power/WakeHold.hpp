@@ -9,6 +9,15 @@
 
 namespace core::power {
 
+/// What a waiting thread waits for (see Waiting).
+enum class WaitingOn {
+    /// A question or permission prompt the user must answer.
+    User,
+    /// Work handed to another turn that keeps the computer awake by itself:
+    /// a subagent, or forks the turn waits to report back.
+    Delegates,
+};
+
 /// Keeps the computer awake for one piece of work (an agent turn) except
 /// while all of it waits for the user. Someone who walked away from an open
 /// question or permission prompt gets the computer's normal idle sleep; the
@@ -35,20 +44,27 @@ public:
     /// True while the computer is being kept awake.
     [[nodiscard]] bool holding() const;
 
+    /// True while every thread working for the hold waits for delegated work
+    /// and none for the user: the turn itself does nothing until the work it
+    /// handed off reports back. False while it streams a model reply.
+    [[nodiscard]] bool waiting_on_delegates() const;
+
 private:
     friend class WorkingFor;
     friend class Waiting;
 
     /// Adds threads that work for the hold and threads that wait.
-    void count(int working, int waiting);
+    void count(int working, int waiting, int waiting_on_user);
     void settle_unlocked();
 
     const std::shared_ptr<SleepInhibitor> inhibitor_;
     const std::string reason_;
     mutable std::mutex mutex_;
-    /// Threads working for this hold, and how many of them wait for the user.
+    /// Threads working for this hold, how many of them wait, and how many of
+    /// those wait for the user rather than for delegated work.
     int working_ = 0;
     int waiting_ = 0;
+    int waiting_on_user_ = 0;
     std::shared_ptr<SleepInhibitionLease> lease_;
 };
 
@@ -71,15 +87,16 @@ public:
 /// is marked for (see WorkingFor): for the user, or for something that keeps
 /// the computer awake on its own while it works (a subagent's turn, another
 /// thread's prompt). A hold stands down once every thread working for it
-/// waits. Nested waits on one thread count once.
+/// waits. Nested waits on one thread count once, as the outermost one says.
 class Waiting {
 public:
-    Waiting();
+    explicit Waiting(WaitingOn on = WaitingOn::User);
     ~Waiting();
     Waiting(const Waiting&) = delete;
     Waiting& operator=(const Waiting&) = delete;
 
 private:
+    int on_user_ = 0;
     std::vector<std::weak_ptr<WakeHold>> holds_;
 };
 

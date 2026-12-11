@@ -343,6 +343,57 @@ TEST_CASE("A wake hold stays while another thread still works for it", "[power][
     CHECK(hold->holding());
 }
 
+TEST_CASE("A wake hold tells waiting on delegated work from waiting on the user",
+          "[power][wake]") {
+    auto state = std::make_shared<InhibitionState>();
+    const auto hold = std::make_shared<core::power::WakeHold>(
+        std::make_shared<TestSleepInhibitor>(state), "turn");
+    CHECK_FALSE(hold->waiting_on_delegates());  // streaming a reply
+
+    const core::power::WorkingFor working(hold);
+    CHECK_FALSE(hold->waiting_on_delegates());  // running a tool
+    {
+        const core::power::Waiting forks(core::power::WaitingOn::Delegates);
+        CHECK(hold->waiting_on_delegates());
+        CHECK_FALSE(hold->holding());  // the forks keep their own hold
+        {
+            // A nested wait counts as the outermost one says.
+            const core::power::Waiting nested;
+            CHECK(hold->waiting_on_delegates());
+        }
+    }
+    CHECK_FALSE(hold->waiting_on_delegates());
+    {
+        const core::power::Waiting user;
+        CHECK_FALSE(hold->waiting_on_delegates());
+        CHECK_FALSE(hold->holding());
+    }
+
+    SECTION("a thread asking the user beside it is not waiting on delegates") {
+        const core::power::Waiting forks(core::power::WaitingOn::Delegates);
+        bool delegated_while_asking = true;
+        std::thread asking([&] {
+            const core::power::WorkingFor gate(hold);
+            const core::power::Waiting user;
+            delegated_while_asking = hold->waiting_on_delegates();
+        });
+        asking.join();
+        CHECK_FALSE(delegated_while_asking);
+        CHECK(hold->waiting_on_delegates());
+    }
+
+    SECTION("a thread still working beside it is not waiting on delegates") {
+        const core::power::Waiting forks(core::power::WaitingOn::Delegates);
+        bool delegated_while_running = true;
+        std::thread command([&] {
+            const core::power::WorkingFor running(hold);
+            delegated_while_running = hold->waiting_on_delegates();
+        });
+        command.join();
+        CHECK_FALSE(delegated_while_running);
+    }
+}
+
 TEST_CASE("Waiting for the user sets aside every turn the request passes through",
           "[power][wake]") {
     auto state = std::make_shared<InhibitionState>();

@@ -9,6 +9,7 @@
 #include "core/fork/ForkLedger.hpp"
 #include "core/fork/ForkMessages.hpp"
 #include "core/fork/ForkWorkspace.hpp"
+#include "core/power/WakeHold.hpp"
 #include "core/scm/BranchWorktree.hpp"
 #include "core/session/SessionStore.hpp"
 #include "core/tools/ForkTool.hpp"
@@ -79,6 +80,9 @@ public:
     std::optional<forks::WaitOrder> waited;
     std::optional<forks::DeliverOrder> delivered;
     std::string caller;
+    /// The turn whose thread waits, and whether it read as waiting on delegates.
+    std::shared_ptr<core::power::WakeHold> turn;
+    bool turn_waited_on_delegates = false;
 
     std::expected<forks::Started, std::string> start(std::string_view who,
                                                     const forks::StartOrder& order) override {
@@ -94,6 +98,7 @@ public:
     std::expected<forks::WaitResult, std::string> wait(std::string_view, const forks::WaitOrder& order,
                                                       const std::function<bool()>&) override {
         waited = order;
+        turn_waited_on_delegates = turn && turn->waiting_on_delegates();
         return forks::WaitResult{.complete = true, .report = "[Fork report]"};
     }
     std::expected<forks::Delivered, std::string> deliver(std::string_view,
@@ -640,7 +645,14 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK_THAT(tool.execute(R"({"action":"start","title":"t","task":"x","model":"m"})", context),
                ContainsSubstring("Unknown argument"));
 
-    const auto waited = tool.execute(R"({"action":"wait","forks":["a","b"],"timeout_seconds":5})", context);
+    host->turn = std::make_shared<core::power::WakeHold>(nullptr, "turn");
+    const auto waited = [&] {
+        const core::power::WorkingFor working(host->turn);
+        return tool.execute(R"({"action":"wait","forks":["a","b"],"timeout_seconds":5})", context);
+    }();
+    // The turn waits for the forks rather than working while they run.
+    CHECK(host->turn_waited_on_delegates);
+    CHECK_FALSE(host->turn->waiting_on_delegates());
     REQUIRE(host->waited.has_value());
     CHECK(host->waited->forks == std::vector<std::string>{"a", "b"});
     CHECK(host->waited->timeout == std::chrono::seconds(5));

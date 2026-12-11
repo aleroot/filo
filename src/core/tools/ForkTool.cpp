@@ -2,6 +2,7 @@
 
 #include "ToolArgumentUtils.hpp"
 #include "ToolNames.hpp"
+#include "../power/WakeHold.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
@@ -414,6 +415,8 @@ std::string ForkTool::run(const std::string& json_args,
     if (action == "wait") {
         auto order = parse_wait(args);
         if (!order) return error_json(order.error());
+        // The forks run turns of their own: this one only waits for them.
+        const core::power::Waiting waiting(core::power::WaitingOn::Delegates);
         auto result = host->wait(session_id, *order, cancelled);
         return result ? render_wait(*result) : error_json(result.error());
     }

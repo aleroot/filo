@@ -92,6 +92,8 @@ struct ConversationSearchHit {
 enum class TurnActivityState {
     Idle,       ///< No turn activity to report: renders nothing.
     Active,     ///< A turn is running: animated quadrant-filling circle.
+    Delegated,  ///< A turn is running but only waits for forks or a
+                ///< subagent it handed work to: a still dotted circle.
     Completed,  ///< The last turn finished successfully.
     Failed,     ///< The last turn was cancelled or errored.
 };
@@ -99,7 +101,8 @@ enum class TurnActivityState {
 struct ThreadTab {
     std::string label;
     bool active = false;
-    /// Active spins the same circle as the tool rows on every tab. Completed
+    /// Active spins the same circle as the tool rows on every tab; Delegated
+    /// holds a still dotted circle while the work runs elsewhere. Completed
     /// and Failed mean a finished turn the user has not looked at yet: a
     /// hidden tab shows a filled dot coloured by the outcome until selected.
     TurnActivityState activity = TurnActivityState::Idle;

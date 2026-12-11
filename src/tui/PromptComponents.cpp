@@ -632,12 +632,13 @@ Element render_picker_panel(std::string_view tag,
         tag_fill);
 }
 
-// The running signal shared by the footer and the thread tabs: the tool rows'
-// quadrant-filling circle, or their static executing glyph when animation is
-// off, so every live activity in the UI looks and moves the same.
-std::string_view running_signal_glyph(bool animate, std::size_t tick) {
-    return animate ? tool_status_spinner(tick)
-                   : tool_status_icon(ToolActivity::Status::Executing);
+[[nodiscard]] bool turn_running(TurnActivityState state) noexcept {
+    return state == TurnActivityState::Active || state == TurnActivityState::Delegated;
+}
+
+// The running signal of a turn (see running_signal_glyph).
+std::string_view turn_signal_glyph(TurnActivityState state, bool animate, std::size_t tick) {
+    return running_signal_glyph(state == TurnActivityState::Delegated, animate, tick);
 }
 
 // Outcome of a settled turn expressed as the tool status that styles it.
@@ -652,7 +653,8 @@ Element single_cell(std::string_view glyph) {
 }
 
 // One thread tab. Its leading marker, by priority: a question or permission
-// the user must answer, live work, then a finished turn nobody has looked at
+// the user must answer, live work (or a still circle while the turn only
+// waits for work it handed off), then a finished turn nobody has looked at
 // yet. The selected tab never asks for attention: its outcome is on screen.
 Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) {
     Color label_color = tab.active ? Color::Black
@@ -665,8 +667,9 @@ Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) 
     if (!tab.active && tab.waiting) {
         label_color = ColorQuestionCyan;
         add_marker(single_cell("?") | color(label_color));
-    } else if (tab.activity == TurnActivityState::Active) {
-        add_marker(single_cell(running_signal_glyph(animate, tick)) | color(label_color));
+    } else if (turn_running(tab.activity)) {
+        add_marker(single_cell(turn_signal_glyph(tab.activity, animate, tick))
+                   | color(label_color));
     } else if (!tab.active && tab.activity != TurnActivityState::Idle) {
         // Finished work wears the tab's own colour; only a failure stands out.
         const Color dot_color = tab.activity == TurnActivityState::Failed
@@ -874,10 +877,11 @@ Element render_turn_activity_indicator(TurnActivityState state,
     }
 
     // While the turn runs, spin the same quadrant-filling circle as the tool
-    // call rows so every activity glyph in the UI moves in lockstep.
+    // call rows so every activity glyph in the UI moves in lockstep; a turn
+    // that only waits for forks or a subagent holds still, as its cards do.
     return hbox({
         text(" "),
-        single_cell(running_signal_glyph(animate, tick))
+        single_cell(turn_signal_glyph(state, animate, tick))
             | color(ColorYellowBright)
             | ftxui::bold,
     });

@@ -208,6 +208,11 @@ public:
     /// True while at least one approved tool call is executing.
     [[nodiscard]] bool tools_running() const;
 
+    /// True while the running turn only waits for work it handed off (a
+    /// subagent, forks it waits for), so a front end can show it waiting
+    /// rather than working. False between turns.
+    [[nodiscard]] bool waiting_on_delegates() const;
+
     /// Check if the current/last turn ended with an error (provider, transport, or configuration failure). Reset when a new turn starts.
     [[nodiscard]] bool last_turn_failed() const;
 
@@ -1127,7 +1132,8 @@ private:
     /// The files this conversation's tool calls used, for compaction.
     RecentFiles recent_files_;
     // The running turn's wake hold, which a permission prompt sets aside.
-    // Guarded by history_mutex_; expired between turns.
+    // Expired between turns. Its own mutex: the UI reads it every frame.
+    mutable std::mutex turn_wake_mutex_;
     std::weak_ptr<core::power::WakeHold> turn_wake_;
     std::function<void(int)> on_loop_break_;
 

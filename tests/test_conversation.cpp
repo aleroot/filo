@@ -854,6 +854,35 @@ TEST_CASE("render_history_panel — repeated system disclosure shows counter and
     REQUIRE_THAT(expanded_output, ContainsSubstring("Previous segment: seg-c"));
 }
 
+TEST_CASE("a running tool card holds still while its turn waits on delegated work",
+          "[tui][conversation][render][fork]") {
+    std::vector<UiMessage> messages;
+    messages.push_back(make_tool_group_message({}));
+    auto tool = make_tool_activity("id", "fork", R"({"action":"wait"})", "wait");
+    tool.status = ToolActivity::Status::Executing;
+    messages.back().tools.push_back(std::move(tool));
+
+    std::atomic<std::size_t> tick{1};
+    bool delegated = true;
+    ConversationRenderOptions options{.show_spinner = true};
+    options.animation_tick = &tick;
+    options.waiting_on_delegates = [&delegated] { return delegated; };
+    auto panel = render_history_panel(messages, 0, options);
+    const auto render = [&panel] {
+        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(120),
+                                            ftxui::Dimension::Fit(panel));
+        ftxui::Render(screen, panel);
+        return strip_ansi(screen.ToString());
+    };
+
+    // The same cached tree follows the turn as it starts and stops waiting.
+    CHECK_THAT(render(), ContainsSubstring(std::string(kDelegatedWaitGlyph)));
+    delegated = false;
+    const auto working = render();
+    CHECK_THAT(working, !ContainsSubstring(std::string(kDelegatedWaitGlyph)));
+    CHECK_THAT(working, ContainsSubstring(std::string(tool_status_spinner(1))));
+}
+
 // ============================================================================
 // Reasoning (chain-of-thought) disclosure
 // ============================================================================

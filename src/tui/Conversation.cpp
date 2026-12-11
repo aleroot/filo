@@ -190,6 +190,12 @@ ftxui::Element live_color_text(std::string glyph, std::function<ftxui::Color()> 
     return std::make_shared<LiveColorText>(std::move(glyph), std::move(color));
 }
 
+// The animation frame to draw now: the live tick when the transcript has one,
+// otherwise the tick it was built with.
+std::size_t live_frame(const std::atomic<std::size_t>* tick, std::size_t fallback_tick) {
+    return tick != nullptr ? tick->load(std::memory_order_relaxed) : fallback_tick;
+}
+
 ftxui::Element pulse_text(std::string prefix,
                           std::size_t fallback_tick,
                           const ConversationRenderOptions& options) {
@@ -197,10 +203,7 @@ ftxui::Element pulse_text(std::string prefix,
     return live_text([
         prefix = std::move(prefix), tick, fallback_tick
     ]() {
-        const auto frame = tick != nullptr
-            ? tick->load(std::memory_order_relaxed)
-            : fallback_tick;
-        return prefix + std::string(thinking_pulse_frame(frame));
+        return prefix + std::string(thinking_pulse_frame(live_frame(tick, fallback_tick)));
     });
 }
 
@@ -208,10 +211,22 @@ ftxui::Element status_spinner_text(std::size_t fallback_tick,
                                    const ConversationRenderOptions& options) {
     const auto* tick = options.animation_tick;
     return live_text([tick, fallback_tick]() {
-        const auto frame = tick != nullptr
-            ? tick->load(std::memory_order_relaxed)
-            : fallback_tick;
-        return std::string(tool_status_spinner(frame));
+        return std::string(tool_status_spinner(live_frame(tick, fallback_tick)));
+    });
+}
+
+// The status glyph of a running tool card. While the shown turn only waits
+// for work it handed off, every running card holds kDelegatedWaitGlyph still
+// instead of spinning; read each frame, as the spinner's tick is.
+ftxui::Element running_tool_icon(std::size_t fallback_tick,
+                                 const ConversationRenderOptions& options) {
+    return live_text([tick = options.animation_tick,
+                      fallback_tick,
+                      animate = options.show_spinner,
+                      delegated = options.waiting_on_delegates]() {
+        return std::string(running_signal_glyph(delegated && delegated(),
+                                                animate,
+                                                live_frame(tick, fallback_tick)));
     });
 }
 
@@ -226,9 +241,7 @@ ftxui::Element render_live_lightbulb_prefix(const ConversationRenderOptions& opt
                                             std::size_t fallback_tick) {
     const auto* tick = options.animation_tick;
     auto glow = live_color_text("💡", [tick, fallback_tick]() -> ftxui::Color {
-        const auto frame = tick != nullptr
-            ? tick->load(std::memory_order_relaxed)
-            : fallback_tick;
+        const auto frame = live_frame(tick, fallback_tick);
         // Triangle wave over the 6-frame dots cycle: phase 0 (no dots) is
         // dimmest, phase 3 (full "...") is brightest, then eases back down.
         constexpr std::size_t kPeriod = 6;
@@ -1482,8 +1495,8 @@ Element render_tool_header(const ToolActivity& tool,
                            bool expandable,
                            bool expanded) {
     const Color status_color = tui::tool_status_color(tool.status);
-    Element icon_el = tool.status == ToolActivity::Status::Executing && options.show_spinner
-        ? status_spinner_text(tick, options)
+    Element icon_el = tool.status == ToolActivity::Status::Executing
+        ? running_tool_icon(tick, options)
         : ftxui::text(std::string(tui::tool_status_icon(tool.status)));
     Element status_el = hbox({ftxui::text(" "), std::move(icon_el), ftxui::text(" ")})
                       | ftxui::color(status_color) | ftxui::bold;
@@ -3851,6 +3864,12 @@ std::string_view tool_status_spinner(std::size_t tick) {
         "○", "◔", "◑", "◕"
     };
     return frames[tick % frames.size()];
+}
+
+std::string_view running_signal_glyph(bool delegated, bool animate, std::size_t tick) {
+    if (delegated) return kDelegatedWaitGlyph;
+    return animate ? tool_status_spinner(tick)
+                   : tool_status_icon(ToolActivity::Status::Executing);
 }
 
 std::string_view tool_status_label(ToolActivity::Status status) {
