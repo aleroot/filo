@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/fork/ConversationFork.hpp"
+#include "core/scm/MainCheckout.hpp"
 #include "core/workspace/SessionWorkspace.hpp"
 #include "tui/ThreadForker.hpp"
 
@@ -308,6 +309,51 @@ TEST_CASE("News that finds the parent busy waits for its turn to end", "[fork][f
     CHECK_THAT(world.told_to("parent01")[1].content, ContainsSubstring("delivered again"));
 }
 
+TEST_CASE("A delivery read through status is not reported again", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("alone")));
+    REQUIRE(world.forker->start("parent01", order("one", {}, "pair")));
+    REQUIRE(world.forker->start("parent01", order("two", "../frontend", "pair")));
+    REQUIRE(parent->begin_turn());  // a turn that takes no message mid-way
+
+    REQUIRE(world.forker->deliver("fork0001", done("alone finished")));
+    REQUIRE(world.forker->deliver("fork0002", done("one finished")));
+    const auto status = world.forker->status("parent01", {});
+    REQUIRE(status.has_value());
+    REQUIRE(status->forks.size() == 3);
+    CHECK(status->forks[0].member.delivery->summary == "alone finished");
+
+    static_cast<void>(parent->finish_turn(true));
+    world.forker->reconcile(parent);
+    CHECK(world.told_to("parent01").empty());
+
+    // The pair joins once its other fork delivers, without repeating what
+    // the status already showed.
+    REQUIRE(world.forker->deliver("fork0003", done("two finished")));
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+    CHECK_THAT(told[0].content, ContainsSubstring("Every fork of group \"pair\" has delivered."));
+    CHECK_THAT(told[0].content, ContainsSubstring("two finished"));
+    CHECK_THAT(told[0].content, ContainsSubstring("You already read this delivery"));
+    CHECK(told[0].content.find("one finished") == std::string::npos);
+}
+
+TEST_CASE("A status leaves a group's follow-up to start on its own", "[fork][forker]") {
+    World busy;
+    const auto waiting_parent = busy.parent();
+    REQUIRE(busy.forker->start("parent01", order("only", {}, "g", "Merge it.")));
+    REQUIRE(waiting_parent->begin_turn());
+    REQUIRE(busy.forker->deliver("fork0001", done("ready")));
+    REQUIRE(busy.forker->status("parent01", {}).has_value());
+    CHECK_FALSE(waiting_parent->metadata().forks.groups.at(0).joined);
+    static_cast<void>(waiting_parent->finish_turn(true));
+    busy.forker->reconcile(waiting_parent);
+    const auto prompts = busy.prompts_of("parent01");
+    REQUIRE(prompts.size() == 1);
+    CHECK_THAT(prompts[0], ContainsSubstring("Merge it."));
+}
+
 TEST_CASE("A parent can wait for its group and handle the join itself", "[fork][forker]") {
     World world;
     const auto parent = world.parent();
@@ -503,6 +549,12 @@ TEST_CASE("A fork in a repository the parent writes gets its own worktree", "[fo
         CHECK_FALSE(std::ranges::contains(workspace.additional, canonical_path(repo)));
     }
     CHECK_THAT(world.prompts_of("fork0001").at(0), ContainsSubstring("own git worktree"));
+    // What Filo remembers and the conversations held there stay the repository's.
+    fs::create_directories(worktree / "src");
+    CHECK(canonical_path(core::scm::in_main_checkout(worktree)) == canonical_path(repo));
+    CHECK(canonical_path(core::scm::in_main_checkout(worktree / "src"))
+          == canonical_path(repo) / "src");
+    CHECK(core::scm::in_main_checkout(repo) == repo);
     CHECK(world.threads.find("parent01")->metadata().forks.children.at(0).branch == started->branch);
     {
         std::lock_guard lock(world.mutex);

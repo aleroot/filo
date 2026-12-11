@@ -3,6 +3,7 @@
 #include "ToolNames.hpp"
 #include "../context/SessionContext.hpp"
 #include "../context/SteeringGuard.hpp"
+#include "../scm/MainCheckout.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
 
@@ -44,6 +45,14 @@ constexpr std::int64_t kMaxListedConversations = 50;
     return static_cast<std::size_t>(std::min(count, maximum));
 }
 
+/// The directory whose conversations are this project's: the primary, or its
+/// place in the main checkout when it is a linked worktree (a fork's), whose
+/// own path held none of the conversations that led to it.
+[[nodiscard]] std::string project_of(const core::context::SessionContext& context) {
+    const auto& primary = context.workspace_view().primary();
+    return primary.empty() ? std::string{} : core::scm::in_main_checkout(primary).string();
+}
+
 [[nodiscard]] std::string search_json(const core::session::SessionSearch& search,
                                       simdjson::dom::object args, std::string_view session_id,
                                       const core::context::SessionContext& context) {
@@ -59,7 +68,7 @@ constexpr std::int64_t kMaxListedConversations = 50;
         || !max_results) {
         return error_json("Use scope project or all, and a positive max_results.");
     }
-    const auto project = context.workspace_view().primary().string();
+    const auto project = project_of(context);
     if (scope == "project" && session_id.empty() && project.empty()) {
         return error_json("This session has no project directory; search with scope all.");
     }
@@ -124,7 +133,7 @@ constexpr std::int64_t kMaxListedConversations = 50;
         || (!since.empty() && !is_iso_date(since)) || (!until.empty() && !is_iso_date(until))) {
         return error_json("since and until are UTC dates written YYYY-MM-DD.");
     }
-    const auto project = context.workspace_view().primary().string();
+    const auto project = project_of(context);
     if (scope == "project" && project.empty()) {
         return error_json("This session has no project directory; list with scope all.");
     }

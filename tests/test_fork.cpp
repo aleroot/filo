@@ -99,7 +99,15 @@ public:
                                                       const std::function<bool()>&) override {
         waited = order;
         turn_waited_on_delegates = turn && turn->waiting_on_delegates();
-        return forks::WaitResult{.complete = true, .report = "[Fork report]"};
+        return forks::WaitResult{
+            .complete = true,
+            .forks = {forks::ForkView{.member = forks::Member{
+                .child = forks::Child{.session_id = "a", .title = "a", .group = "g"},
+                .delivery = forks::Delivery{.outcome = forks::Outcome::done,
+                                            .summary = "the delivered summary"},
+            }}},
+            .report = "[Fork report]",
+        };
     }
     std::expected<forks::Delivered, std::string> deliver(std::string_view,
                                                         const forks::DeliverOrder& order) override {
@@ -657,6 +665,9 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK(host->waited->forks == std::vector<std::string>{"a", "b"});
     CHECK(host->waited->timeout == std::chrono::seconds(5));
     CHECK_THAT(waited, ContainsSubstring(R"("report":"[Fork report]")"));
+    // The report holds each delivery: the fork's entry does not repeat it.
+    CHECK_THAT(waited, ContainsSubstring(R"("state":"done")"));
+    CHECK(waited.find("the delivered summary") == std::string::npos);
 
     const auto delivered = tool.execute(
         R"({"action":"deliver","outcome":"blocked","summary":"needs a key","artifacts":"branch x"})",

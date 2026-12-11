@@ -3,6 +3,7 @@
 #include "MemoryRelevance.hpp"
 #include "../context/SessionContext.hpp"
 #include "../persistence/AmendedFile.hpp"
+#include "../scm/MainCheckout.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/InterprocessFile.hpp"
@@ -406,10 +407,12 @@ MemoryStore::MemoryStore(const MemoryLocation& location)
 namespace {
 
 /// The project a workspace directory belongs to: its Git checkout, else the
-/// directory itself. Subdirectories stay together, but separate worktrees
-/// never merge: a worktree's .git is a file and marks its own boundary.
+/// directory itself. Subdirectories stay together, and a linked worktree (a
+/// fork's, for one) belongs to its repository's main checkout: memories are
+/// about the project, and the worktree is gone once its work merges.
 [[nodiscard]] std::string memory_project_root(const std::filesystem::path& directory) {
-    auto root = core::workspace::SessionWorkspace::normalize_path(directory);
+    auto root = core::workspace::SessionWorkspace::normalize_path(
+        core::scm::in_main_checkout(directory));
     for (auto candidate = root; !candidate.empty(); candidate = candidate.parent_path()) {
         std::error_code ec;
         if (std::filesystem::exists(candidate / ".git", ec)) {

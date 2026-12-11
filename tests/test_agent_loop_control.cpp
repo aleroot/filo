@@ -3478,6 +3478,41 @@ TEST_CASE("A Codex-instructed turn reads a message the user sends while it runs"
     CHECK(messages.back().content == "use Postgres");
 }
 
+TEST_CASE("Any running turn reads a message Filo sends, but only Codex the user's",
+          "[agent][turn][steering]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    agent->set_active_model("claude-opus-5-5");
+    using Sender = core::agent::Agent::SteeringSender;
+    CHECK_FALSE(agent->steer({.role = "user", .content = "no turn runs"}, Sender::Filo));
+
+    std::atomic<bool> user_taken{true};
+    std::atomic<bool> filo_taken{false};
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&,
+                            const auto& callback) {
+        if (index == 0) {
+            user_taken = agent->steer({.role = "user", .content = "use Postgres"});
+            filo_taken = agent->steer({.role = "user", .content = "[Fork report] done",
+                                       .synthetic = true},
+                                      Sender::Filo);
+            callback(core::llm::StreamChunk::make_content("Done."));
+        } else {
+            callback(core::llm::StreamChunk::make_content("Read the report."));
+        }
+        callback(core::llm::StreamChunk::make_final());
+    };
+    send_and_wait(agent, "set up the database");
+
+    CHECK_FALSE(user_taken.load());
+    CHECK(filo_taken.load());
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[1].messages.back().content == "[Fork report] done");
+    CHECK(requests[1].messages.back().synthetic);
+}
+
 TEST_CASE("A reply with no answer and no tool call is asked again", "[agent][turn][empty-stop]") {
     auto provider = std::make_shared<ScriptedProvider>();
     core::tools::ToolManager tool_manager;

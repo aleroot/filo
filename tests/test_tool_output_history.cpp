@@ -273,6 +273,8 @@ TEST_CASE("ToolOutputHistory scales limits from a regression-free token budget",
     CHECK(limits_for_tool("run_terminal_command", 6144).max_chars == 20 * 1024);
     CHECK(limits_for_tool("activate_skill", 1536).max_chars == 2 * 1024 * 1024);
     CHECK(limits_for_tool("read_tool_result", 256).max_chars == 32 * 1024);
+    // A fork wait or status carries whole deliveries, whatever the setting.
+    CHECK(limits_for_tool("fork", 1536).max_chars == 64 * 1024);
     // Code mode follows the model's truncation policy, not Filo's setting.
     CHECK(limits_for_tool("exec", 1536).max_chars == 48'000);
     CHECK(limits_for_tool("wait", 6144).max_chars == 48'000);

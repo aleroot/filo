@@ -9045,7 +9045,8 @@ RunResult run(RunOptions opts) {
             [](const ThreadRuntime::Ptr& runtime, core::llm::Message message) {
                 const auto runtime_agent = runtime->agent();
                 return runtime_agent->turn_in_progress()
-                    ? runtime_agent->steer(std::move(message))
+                    ? runtime_agent->steer(std::move(message),
+                                           core::agent::Agent::SteeringSender::Filo)
                     : runtime_agent->append_history_message(std::move(message));
             },
         .save =

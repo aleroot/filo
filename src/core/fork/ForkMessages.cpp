@@ -67,6 +67,10 @@ void append_member(std::string& out, std::size_t index, const Member& member,
         out += "   Its conversation no longer exists, so it will not deliver.\n";
         return;
     }
+    if (child.announced && child.announced_revision == delivery.revision) {
+        out += "   You already read this delivery, unchanged since.\n";
+        return;
+    }
     if (!delivery.summary.empty()) std::format_to(std::back_inserter(out), "   {}\n", delivery.summary);
     if (!delivery.artifacts.empty()) {
         std::format_to(std::back_inserter(out), "   Artifacts: {}\n", delivery.artifacts);

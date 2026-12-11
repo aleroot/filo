@@ -1570,17 +1570,24 @@ namespace {
 
 } // namespace
 
-bool Agent::steer(core::llm::Message message) {
+bool Agent::steer(core::llm::Message message, SteeringSender sender) {
     std::lock_guard lock(steering_mutex_);
-    if (!accepting_steering_) return false;
+    if (!steering_open_ || (sender == SteeringSender::User && !user_steering_)) return false;
     message.role = "user";
     steering_.push_back(std::move(message));
     return true;
 }
 
-void Agent::begin_steering(bool accept) {
+void Agent::open_steering(bool user_messages) {
     std::lock_guard lock(steering_mutex_);
-    accepting_steering_ = accept;
+    steering_open_ = true;
+    user_steering_ = user_messages;
+}
+
+void Agent::close_steering() {
+    std::lock_guard lock(steering_mutex_);
+    steering_open_ = false;
+    user_steering_ = false;
 }
 
 std::vector<core::llm::Message> Agent::take_steering() {
@@ -1596,7 +1603,8 @@ bool Agent::steering_pending() {
 bool Agent::steering_pending_or_close() {
     std::lock_guard lock(steering_mutex_);
     if (!steering_.empty()) return true;
-    accepting_steering_ = false;
+    steering_open_ = false;
+    user_steering_ = false;
     return false;
 }
 
@@ -3115,7 +3123,7 @@ void Agent::send_message(core::llm::Message user_message,
         const auto turn_changes = publish_turn_changes(turn_state);
         // A message that reached a turn which then stopped or failed stays in
         // the conversation, so the next turn reads it.
-        begin_steering(false);
+        close_steering();
         auto unread_steering = take_steering();
         {
             std::lock_guard lock(history_mutex_);
@@ -3240,7 +3248,7 @@ void Agent::send_message(core::llm::Message user_message,
         turn_state->max_steps = sanitize_max_steps_per_turn(
             turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
     }
-    begin_steering(steerable);
+    open_steering(steerable);
     // Until its first request the turn re-reads the cache the previous turn
     // left, and planning, hooks and an auto graph may take a while. Only the
     // user's own conversation is kept warm: a delegated worker's requests

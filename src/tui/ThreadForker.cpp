@@ -257,6 +257,16 @@ std::expected<fork::StatusReport, std::string> ThreadForker::status(std::string_
     for (const auto& known : metadata.forks.groups) {
         if (group.empty() || known.name == group) report.groups.push_back(known);
     }
+    // The conversation read these deliveries here: no report repeats them.
+    // A group with a follow-up still joins on its own, to start it.
+    std::vector<fork::Member> heard;
+    for (const auto& view : report.forks) {
+        if (view.member.delivery) heard.push_back(view.member);
+    }
+    if (!heard.empty()) {
+        settle_heard(runtime, heard, /*join_follow_ups=*/false);
+        port_.save(runtime);
+    }
     return report;
 }
 
@@ -330,30 +340,7 @@ std::expected<fork::WaitResult, std::string> ThreadForker::wait(
                 heard, [this](std::string_view id) { return changed_files_of(id); });
             // The wait heard these deliveries, and every group it saw whole has
             // joined: none of it reaches the conversation a second time.
-            for (const auto& member : members) {
-                settle(parent, fork::Announcement{
-                    .kind = fork::Announcement::Kind::update,
-                    .group = member.child.group,
-                    .members = {member},
-                });
-            }
-            auto latest = parent->metadata();
-            const auto deliveries = lookup();
-            for (const auto& known : latest.forks.groups) {
-                if (known.joined) continue;
-                const auto group_members =
-                    fork::ForkLedger(latest.forks).members(known.name, deliveries);
-                const bool covered = std::ranges::all_of(group_members, [&](const fork::Member& m) {
-                    return m.delivery && std::ranges::contains(targets, m.child.session_id);
-                });
-                if (covered && !group_members.empty()) {
-                    settle(parent, fork::Announcement{
-                        .kind = fork::Announcement::Kind::join,
-                        .group = known.name,
-                        .members = group_members,
-                    });
-                }
-            }
+            settle_heard(parent, members, /*join_follow_ups=*/true);
             port_.save(parent);
             return fork::WaitResult{
                 .complete = true,
@@ -476,7 +463,7 @@ void ThreadForker::reconcile_locked(const ThreadRuntime::Ptr& parent) {
                    })) {
             port_.notify(parent, transcript_line(fork::report_notice(announcement)));
         } else {
-            break;  // A turn runs that takes no messages; its end brings this back.
+            break;  // The turn is ending; its end brings this back.
         }
         settle(parent, announcement);
         settled = true;
@@ -489,6 +476,39 @@ void ThreadForker::settle(const ThreadRuntime::Ptr& parent,
     parent->mutate_metadata([&](ThreadRuntimeMetadata& live) {
         fork::ForkLedger(live.forks).settle(announcement);
     });
+}
+
+void ThreadForker::settle_heard(const ThreadRuntime::Ptr& parent,
+                                const std::vector<fork::Member>& heard,
+                                bool join_follow_ups) {
+    for (const auto& member : heard) {
+        settle(parent, fork::Announcement{
+            .kind = fork::Announcement::Kind::update,
+            .group = member.child.group,
+            .members = {member},
+        });
+    }
+    auto latest = parent->metadata();
+    const auto deliveries = lookup();
+    for (const auto& known : latest.forks.groups) {
+        if (known.joined || (!join_follow_ups && !known.then.empty())) continue;
+        const auto members = fork::ForkLedger(latest.forks).members(known.name, deliveries);
+        const bool covered = std::ranges::all_of(members, [&](const fork::Member& member) {
+            return member.delivery
+                && std::ranges::any_of(heard, [&](const fork::Member& read) {
+                       return read.child.session_id == member.child.session_id
+                           && read.delivery
+                           && read.delivery->revision == member.delivery->revision;
+                   });
+        });
+        if (covered && !members.empty()) {
+            settle(parent, fork::Announcement{
+                .kind = fork::Announcement::Kind::join,
+                .group = known.name,
+                .members = members,
+            });
+        }
+    }
 }
 
 std::optional<fork::Delivery> ThreadForker::delivery_of(std::string_view session_id) {

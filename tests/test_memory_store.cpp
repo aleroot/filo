@@ -1057,14 +1057,21 @@ TEST_CASE("Memory views isolate project and session reads and mutations", "[memo
     CHECK(restarted_b.list().front().project_root == context_b.workspace_view().primary().string());
 }
 
-TEST_CASE("Memory project identity groups subdirectories and isolates worktrees", "[memory][scope]") {
+TEST_CASE("Memory project identity groups subdirectories and worktrees of one repository",
+          "[memory][scope]") {
     TempDir dir{"filo_memory_project_identity"};
     const auto repo = dir.path / "repo";
     const auto worktree = dir.path / "worktree";
-    std::filesystem::create_directories(repo / ".git");
+    const auto submodule = dir.path / "submodule";
+    std::filesystem::create_directories(repo / ".git" / "worktrees" / "worktree");
+    std::filesystem::create_directories(repo / ".git" / "modules" / "submodule");
     std::filesystem::create_directories(repo / "src");
-    std::filesystem::create_directories(worktree);
+    std::filesystem::create_directories(worktree / "src");
+    std::filesystem::create_directories(submodule);
     std::ofstream{worktree / ".git"} << "gitdir: ../repo/.git/worktrees/worktree\n";
+    std::ofstream{repo / ".git" / "worktrees" / "worktree" / "commondir"} << "../..\n";
+    // A submodule's .git file names a git directory with no commondir.
+    std::ofstream{submodule / ".git"} << "gitdir: ../repo/.git/modules/submodule\n";
     std::filesystem::create_directory_symlink(repo, dir.path / "alias");
     core::memory::MemoryStore store{dir.path / "memory.json"};
     const auto view = [&](const std::filesystem::path& root) {
@@ -1074,7 +1081,22 @@ TEST_CASE("Memory project identity groups subdirectories and isolates worktrees"
     REQUIRE(view(repo).remember("Checkout-specific build command.").ok);
     CHECK(view(repo / "src").list().size() == 1);
     CHECK(view(dir.path / "alias").list().size() == 1);
-    CHECK(view(worktree).list().empty());
+    // A worktree (a fork's) is the same project, and what it saves outlives it.
+    CHECK(view(worktree).list().size() == 1);
+    CHECK(view(worktree / "src").list().size() == 1);
+    REQUIRE(view(worktree).remember("Learned in a fork.").ok);
+    CHECK(view(repo).list().size() == 2);
+    CHECK(view(submodule).list().empty());
+    // A worktree of the submodule belongs to the checkout its config names.
+    const auto sub_worktree = dir.path / "submodule-worktree";
+    const auto sub_git = repo / ".git" / "modules" / "submodule";
+    std::filesystem::create_directories(sub_git / "worktrees" / "w");
+    std::filesystem::create_directories(sub_worktree);
+    std::ofstream{sub_git / "config"} << "[core]\n\tbare = false\n\tworktree = ../../../../submodule\n";
+    std::ofstream{sub_git / "worktrees" / "w" / "commondir"} << "../..\n";
+    std::ofstream{sub_worktree / ".git"} << "gitdir: " << (sub_git / "worktrees" / "w").string() << "\n";
+    REQUIRE(view(submodule).remember("Submodule fact.").ok);
+    CHECK(view(sub_worktree).list().size() == 1);
     CHECK(view({}).list().empty());
     CHECK_FALSE(view({}).remember("No workspace must not mean global.").ok);
     CHECK_FALSE(view(repo).remember("Missing session identity.", "session").ok);

@@ -67,7 +67,11 @@ constexpr std::int64_t kMaxWaitSeconds = 3600;
     return view.running ? "running" : "stopped";
 }
 
-void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view) {
+/// Whether a fork's entry carries its delivery's texts, or leaves them to a
+/// report beside it that already holds them.
+enum class DeliveryTexts { inline_, in_report };
+
+void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view, DeliveryTexts texts) {
     const auto& child = view.member.child;
     auto _ = w.object();
     w.kv_str("fork_id", child.session_id)
@@ -77,7 +81,7 @@ void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view) {
         .comma().kv_str("working_dir", child.working_dir)
         .comma().kv_str("state", state_of(view));
     if (!child.branch.empty()) w.comma().kv_str("branch", child.branch);
-    if (const auto& delivery = view.member.delivery) {
+    if (const auto& delivery = view.member.delivery; delivery && texts == DeliveryTexts::inline_) {
         w.comma().kv_str("summary", delivery->summary);
         if (!delivery->artifacts.empty()) w.comma().kv_str("artifacts", delivery->artifacts);
         if (!delivery->verification.empty()) {
@@ -89,12 +93,13 @@ void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view) {
     }
 }
 
-void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& forks) {
+void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& forks,
+                 DeliveryTexts texts = DeliveryTexts::inline_) {
     w.key("forks");
     auto _ = w.array();
     for (std::size_t i = 0; i < forks.size(); ++i) {
         if (i > 0) w.comma();
-        write_fork(w, forks[i]);
+        write_fork(w, forks[i], texts);
     }
 }
 
@@ -164,7 +169,9 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
         if (result.cancelled) w.comma().kv_bool("cancelled", true);
         if (result.stopped) w.comma().kv_bool("stopped", true);
         w.comma();
-        write_forks(w, result.forks);
+        // A complete wait's report already holds every delivery in full.
+        write_forks(w, result.forks,
+                    result.complete ? DeliveryTexts::in_report : DeliveryTexts::inline_);
         if (result.complete) {
             w.comma().kv_str("report", result.report);
         } else if (result.stopped) {

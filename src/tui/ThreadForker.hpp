@@ -48,8 +48,8 @@ public:
         /// Starts a turn of @p thread with @p prompt, after the one it runs.
         std::function<void(const ThreadRuntime::Ptr&, std::string prompt)> submit;
         /// Hands @p message to @p thread's conversation without starting a
-        /// turn; false when it cannot take one now (a turn runs that does not
-        /// accept messages mid-way).
+        /// turn: a running turn reads it before its next request, whatever its
+        /// model. False when it cannot take one now (the turn is ending).
         std::function<bool(const ThreadRuntime::Ptr&, core::llm::Message message)> tell;
         std::function<void(const ThreadRuntime::Ptr&)> save;
         /// Adds a line to @p thread's transcript.
@@ -103,6 +103,12 @@ private:
                                                const core::fork::Origin& origin) const;
     void reconcile_locked(const ThreadRuntime::Ptr& parent);
     void settle(const ThreadRuntime::Ptr& parent, const core::fork::Announcement& announcement);
+    /// @p parent read @p heard's deliveries in a tool result (wait, status):
+    /// no report repeats them, and each group they cover whole joins, except
+    /// one with a follow-up still to start unless @p join_follow_ups.
+    void settle_heard(const ThreadRuntime::Ptr& parent,
+                      const std::vector<core::fork::Member>& heard,
+                      bool join_follow_ups);
 
     ThreadRuntimeRegistry& threads_;
     Port port_;

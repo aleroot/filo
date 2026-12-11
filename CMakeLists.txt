@@ -458,6 +458,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/BoostPipeline.cpp
     src/core/scm/EphemeralWorktree.cpp
     src/core/scm/BranchWorktree.cpp
+    src/core/scm/MainCheckout.cpp
     src/core/scm/WorktreeSupport.cpp
     src/core/fork/ConversationFork.cpp
     src/core/fork/ForkJson.cpp

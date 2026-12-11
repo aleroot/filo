@@ -82,6 +82,16 @@ public:
 
     enum class StepBudgetEvent { Handoff, Exhausted };
 
+    /// Who sends a message to the running turn (steer()).
+    enum class SteeringSender {
+        /// The user: taken only when the model's prompt describes messages
+        /// that arrive mid-turn (PromptFraming::describes_mid_turn_messages).
+        User,
+        /// Filo, with a message that says itself what it is and where it
+        /// comes from (a fork's report): taken by any running turn.
+        Filo,
+    };
+
     struct TurnCallbacks {
         std::function<void()> on_step_begin = {};
         // A call is announced by on_tool_start before approval and scheduling;
@@ -291,10 +301,11 @@ public:
     /// Hands @p message to the turn that is running; it joins the
     /// conversation before the turn's next model request, and a turn about to
     /// end takes another step to answer it. False, with nothing taken, when no
-    /// turn runs or the model's prompt does not describe messages that arrive
-    /// mid-turn (PromptFraming::describes_mid_turn_messages): the caller then
-    /// waits for the turn, as for any other model.
-    [[nodiscard]] bool steer(core::llm::Message message);
+    /// turn runs, or when @p sender is the user and the model's prompt does
+    /// not describe messages that arrive mid-turn: the caller then waits for
+    /// the turn, as for any other model.
+    [[nodiscard]] bool steer(core::llm::Message message,
+                             SteeringSender sender = SteeringSender::User);
 
     void send_message(const std::string& user_message,
                       std::function<void(const std::string&)> text_callback,
@@ -1186,11 +1197,12 @@ private:
     /// How the stable prompt is written for the current model and mode
     /// (context::prompt_framing_for).
     std::shared_ptr<const core::context::PromptFraming> prompt_framing_;
-    /// Messages the user sent while a turn runs (steer()), and whether the
-    /// running turn takes them. Guarded by steering_mutex_.
+    /// Messages sent while a turn runs (steer()), whether a turn takes any,
+    /// and whether it takes the user's too. Guarded by steering_mutex_.
     std::mutex steering_mutex_;
     std::vector<core::llm::Message> steering_;
-    bool accepting_steering_ = false;
+    bool steering_open_ = false;
+    bool user_steering_ = false;
     /// Images an exec or wait call's script attached, until the call's
     /// result message takes them. Guarded by script_media_mutex_.
     std::mutex script_media_mutex_;
@@ -1198,8 +1210,11 @@ private:
     [[nodiscard]] std::vector<core::llm::ContentPart> take_script_media(const std::string& call_id);
     /// Drops images no result took: the conversation they belonged to is gone.
     void clear_script_media();
-    /// Opens or closes the running turn to steering.
-    void begin_steering(bool accept);
+    /// Opens the running turn to Filo's messages, and to the user's when
+    /// @p user_messages.
+    void open_steering(bool user_messages);
+    /// Closes the turn to every message.
+    void close_steering();
     /// The steering messages not read yet.
     [[nodiscard]] std::vector<core::llm::Message> take_steering();
     /// Whether a steering message waits to be read.

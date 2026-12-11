@@ -1911,6 +1911,14 @@ Limits limits_for_tool(std::string_view tool_name) {
         constexpr std::size_t kPage = 2 * (core::session::kMaxTranscriptPageBytes + 4 * 1024);
         return Limits{.max_chars = kPage, .head_chars = kPage - 1024, .tail_chars = 1024};
     }
+    if (tool_name == core::tools::names::kFork) {
+        // A wait or status carries what forks delivered, and the conversation
+        // hears each delivery only there: cutting it would leave the parent to
+        // dig the rest out of the offloaded file. At most 4 forks work at once,
+        // so this admits four long deliveries.
+        constexpr std::size_t kDeliveries = 64 * 1024;
+        return Limits{.max_chars = kDeliveries, .head_chars = kDeliveries - 4096, .tail_chars = 4096};
+    }
     if (tool_name == core::tools::names::kRunTerminalCommand
         || tool_name == core::tools::names::kGrepSearch
         || tool_name == core::tools::names::kFileSearch
@@ -1938,6 +1946,7 @@ Limits limits_for_tool(std::string_view tool_name, std::size_t token_limit) {
         || tool_name == core::tools::names::kActivateSkill
         || tool_name == core::tools::names::kReadToolResult
         || tool_name == core::tools::names::kConversation
+        || tool_name == core::tools::names::kFork
         // The script tool sets this budget, not Filo's setting.
         || core::tools::is_tool_script_result(tool_name)) {
         return limits;
