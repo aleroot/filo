@@ -1194,6 +1194,14 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                             callback(StreamChunk::make_error("\n[WebSocket stream failed: " + error_message + "]"));
                             return;
                         }
+                        // A server deadline too far off to wait for ends the
+                        // request on either transport, as it does over HTTPS.
+                        if (websocket_retries.exceeds_server_delay_limit(std::chrono::seconds(retry_after))) {
+                            callback(StreamChunk::make_error(std::format(
+                                "\n[WebSocket stream failed: {} (retry after {} s)]",
+                                error_message, retry_after)));
+                            return;
+                        }
                         // A warmup that failed while streaming, or an unsupported
                         // handshake, goes directly to HTTP: no generated model
                         // output has been committed. A failed connection is
@@ -1234,15 +1242,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                 "[WebSocket retries exhausted; continuing over HTTPS]"));
                         }
                         // Handshake errors and warmups can carry server advice
-                        // too. A transport switch must not bypass its deadline,
-                        // and a deadline too far off to wait for ends the
-                        // request, as it would over HTTPS.
-                        if (websocket_retries.exceeds_server_delay_limit(std::chrono::seconds(retry_after))) {
-                            callback(StreamChunk::make_error(std::format(
-                                "\n[WebSocket stream failed: {} (retry after {} s)]",
-                                error_message, retry_after)));
-                            return;
-                        }
+                        // too. A transport switch must not bypass its deadline.
                         if (!transport::wait_for_retry(std::chrono::seconds(retry_after), self->cancel_requested_)) {
                             callback(StreamChunk::make_final());
                             return;
