@@ -63,7 +63,7 @@ constexpr std::int64_t kMaxWaitSeconds = 3600;
 
 [[nodiscard]] std::string_view state_of(const fork::ForkView& view) noexcept {
     if (view.member.delivery) return fork::to_string(view.member.delivery->outcome);
-    return view.running ? "running" : "working";
+    return view.running ? "running" : "stopped";
 }
 
 void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view) {
@@ -161,10 +161,18 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
         w.kv_str("action", "wait")
             .comma().kv_bool("complete", result.complete);
         if (result.cancelled) w.comma().kv_bool("cancelled", true);
+        if (result.stopped) w.comma().kv_bool("stopped", true);
         w.comma();
         write_forks(w, result.forks);
         if (result.complete) {
             w.comma().kv_str("report", result.report);
+        } else if (result.stopped) {
+            w.comma().kv_str("note",
+                "Every fork that has not delivered has stopped: its last turn ended without "
+                "delivering, because its provider failed (a spent quota, for instance), the "
+                "turn was interrupted, or it asked the user something. It does not deliver "
+                "unless it is resumed, so waiting longer is pointless. Tell the user which "
+                "forks stopped; they can open the fork's thread to see why and continue it.");
         } else if (!result.cancelled) {
             w.comma().kv_str("note",
                 "Not every fork has delivered yet. Continue with other work: a fork that "
@@ -326,7 +334,8 @@ ToolDefinition ForkTool::get_definition() const {
             "user now).\n"
             "- status: the forks you started and what they delivered.\n"
             "- wait: blocks until a `group`, the listed `forks`, or every working fork has "
-            "delivered, for up to `timeout_seconds` (600 by default), and returns their "
+            "delivered or every one of them still without a delivery has stopped, for up to "
+            "`timeout_seconds` (600 by default), and returns their "
             "report. Wait only when you cannot continue without the result: a fork that "
             "delivers later reaches this conversation anyway.\n"
             "- deliver (inside a fork only): hand your assignment back with `outcome` (done "

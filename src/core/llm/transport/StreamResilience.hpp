@@ -94,6 +94,11 @@ struct RetryPolicy {
     // grok-build defaults this to false so a mid-generation
     // `response.failed` restarts the request.
     bool retry_only_before_output = true;
+    // The longest server-advised wait (Retry-After and equivalents) worth
+    // sleeping through. A longer one is an exhausted quota or plan window,
+    // not a transient limit: sleeping on it stalled every session for the
+    // whole window, so the request fails at once with the provider's error.
+    std::chrono::milliseconds max_server_delay = std::chrono::seconds(60);
     bool operator==(const RetryPolicy&) const = default;
 };
 
@@ -115,6 +120,12 @@ public:
 
     [[nodiscard]] int retries_completed() const noexcept {
         return retries_completed_;
+    }
+
+    /// Whether @p server_delay is longer than the policy will sleep through.
+    [[nodiscard]] bool exceeds_server_delay_limit(
+        std::chrono::seconds server_delay) const noexcept {
+        return server_delay > policy_.max_server_delay;
     }
 
 private:

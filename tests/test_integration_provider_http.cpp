@@ -2640,7 +2640,8 @@ TEST_CASE("Agent stops a long Claude 429 retry after switching to Grok",
     server.Post("/v1/messages", [&](const httplib::Request&, httplib::Response& response) {
         ++claude_requests;
         response.status = 429;
-        response.set_header("Retry-After", "3600");
+        // The longest wait a retry still sleeps through.
+        response.set_header("Retry-After", "60");
         response.set_content(
             R"({"error":{"type":"rate_limit_error","message":"Too many requests"}})",
             "application/json");
@@ -2701,7 +2702,7 @@ TEST_CASE("Agent stops a long Claude 429 retry after switching to Grok",
     const bool stopped = worker.wait_for(std::chrono::seconds(3))
         == std::future_status::ready;
     // Also release the original provider if this regression ever returns, so
-    // the test reports a failure without waiting an hour for Retry-After.
+    // the test reports a failure without waiting a minute for Retry-After.
     if (!stopped) claude->cancel();
     worker.get();
     REQUIRE(stopped);
@@ -2720,6 +2721,50 @@ TEST_CASE("Agent stops a long Claude 429 retry after switching to Grok",
     CHECK(done_calls == 2);
     CHECK_FALSE(agent->turn_in_progress());
     CHECK_FALSE(agent->last_turn_failed());
+}
+
+TEST_CASE("A Claude 429 whose Retry-After is far off fails at once instead of sleeping",
+          "[integration][http][claude][retry][regression]") {
+    // A subscription window that ran out answered 429 with Retry-After: 520.
+    // Every session slept through it, three times over, with no way out but
+    // Esc.
+    httplib::Server server;
+    std::atomic<int> requests{0};
+    server.Post("/v1/messages", [&](const httplib::Request&, httplib::Response& response) {
+        ++requests;
+        response.status = 429;
+        response.set_header("Retry-After", "520");
+        response.set_content(
+            R"({"error":{"type":"rate_limit_error","message":"Too many requests"}})",
+            "application/json");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) SKIP("Local socket bind/listen is unavailable in this environment.");
+    std::jthread server_thread([&] { server.listen_after_bind(); });
+    ScopedServerStop stop_server(server);
+    wait_until_running(server);
+
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}", port),
+        core::auth::ApiKeyCredentialSource::as_bearer("test-key"),
+        "claude-sonnet-4-6", std::make_unique<ClaudeProtocol>());
+    std::vector<StreamChunk> chunks;
+    auto worker = std::async(std::launch::async, [&] {
+        provider->stream_response(make_claude_request("claude-sonnet-4-6"),
+                                  [&](const StreamChunk& chunk) { chunks.push_back(chunk); });
+    });
+    const bool returned = worker.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    if (!returned) provider->cancel();
+    worker.get();
+    REQUIRE(returned);
+    CHECK(requests == 1);
+    CHECK(std::ranges::none_of(chunks, [](const StreamChunk& c) { return c.reset_attempt; }));
+    REQUIRE_FALSE(chunks.empty());
+    CHECK(chunks.back().is_final);
+    CHECK(chunks.back().is_error);
+    std::string text;
+    for (const auto& chunk : chunks) text += chunk.content;
+    CHECK_THAT(text, Catch::Matchers::ContainsSubstring("Retry-After: 520"));
 }
 
 TEST_CASE("Shared HTTP transport isolates error bodies and trusts a completed stream",

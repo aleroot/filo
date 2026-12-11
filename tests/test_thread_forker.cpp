@@ -126,6 +126,8 @@ struct World {
             .submit = [this](const ThreadRuntime::Ptr& runtime, std::string prompt) {
                 std::lock_guard lock(mutex);
                 prompts[runtime->session_id()].push_back(std::move(prompt));
+                // As Filo does: a prompt starts a turn, or queues behind one.
+                static_cast<void>(runtime->begin_turn());
             },
             .tell = [this](const ThreadRuntime::Ptr& runtime, core::llm::Message message) {
                 std::lock_guard lock(mutex);
@@ -382,6 +384,47 @@ TEST_CASE("A wait ends on its timeout or when the turn stops", "[fork][forker]")
                ContainsSubstring("not a fork of this conversation"));
 }
 
+TEST_CASE("A wait does not outlast forks that stopped without delivering",
+          "[fork][forker][regression]") {
+    // A spent quota ended every fork's turn with an error, and the parent sat
+    // in `fork wait` for its whole 30-minute timeout on forks that could no
+    // longer deliver.
+    World world;
+    world.parent();
+    REQUIRE(world.forker->start("parent01", order("delivers", {}, "g")));
+    REQUIRE(world.forker->start("parent01", order("fails", {}, "g")));
+    REQUIRE(world.forker->deliver("fork0001", done("ok")));
+    const auto failing = world.threads.find("fork0002");
+    REQUIRE(failing->turn_active());
+    static_cast<void>(failing->finish_turn(false));
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = world.forker->wait(
+        "parent01", forks::WaitOrder{.group = "g", .timeout = std::chrono::seconds(60)},
+        [] { return false; });
+    REQUIRE(result.has_value());
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(30));
+    CHECK(result->stopped);
+    CHECK_FALSE(result->complete);
+    CHECK_FALSE(result->cancelled);
+    REQUIRE(result->forks.size() == 2);
+    CHECK_FALSE(result->forks[1].running);
+
+    // A fork that resumes keeps the wait going until it delivers.
+    REQUIRE(failing->begin_turn());
+    auto waiting = std::async(std::launch::async, [&] {
+        return world.forker->wait(
+            "parent01", forks::WaitOrder{.group = "g", .timeout = std::chrono::seconds(60)},
+            [] { return false; });
+    });
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    REQUIRE(world.forker->deliver("fork0002", done("resumed")));
+    const auto joined = waiting.get();
+    REQUIRE(joined.has_value());
+    CHECK(joined->complete);
+    CHECK_FALSE(joined->stopped);
+}
+
 TEST_CASE("A parent that was closed hears from its forks when it opens again", "[fork][forker]") {
     World world;
     const auto parent = world.parent();
@@ -397,6 +440,10 @@ TEST_CASE("A parent that was closed hears from its forks when it opens again", "
 
     // The second fork's conversation was deleted meanwhile: it is abandoned,
     // and the group joins without it.
+    // A thread closes only between turns.
+    for (const auto* id : {"fork0001", "fork0002"}) {
+        static_cast<void>(world.threads.find(id)->finish_turn(true));
+    }
     REQUIRE(world.threads.erase("fork0002"));
     REQUIRE(world.threads.erase("fork0001"));
     {

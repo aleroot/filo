@@ -104,7 +104,8 @@ std::optional<RetrySchedule> RetryController::schedule(
     const bool visible_output = output == StreamOutputState::Visible;
     if (!classified_retryable
         || (policy_.retry_only_before_output && visible_output)
-        || retries_completed_ >= policy_.max_retries) {
+        || retries_completed_ >= policy_.max_retries
+        || exceeds_server_delay_limit(server_delay)) {
         return std::nullopt;
     }
 

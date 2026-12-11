@@ -20,6 +20,10 @@ using core::workspace::SessionWorkspace;
 namespace {
 
 constexpr auto kWaitPoll = std::chrono::milliseconds(250);
+/// How long every fork without a delivery must stay idle before a wait
+/// gives up on them, so a turn that ends and another that starts at once
+/// (a queued prompt, a resubmission) do not end it.
+constexpr auto kStoppedGrace = std::chrono::seconds(2);
 
 [[nodiscard]] std::string label_of(const ThreadRuntime::Ptr& runtime) {
     const auto metadata = runtime->metadata();
@@ -302,6 +306,7 @@ std::expected<fork::WaitResult, std::string> ThreadForker::wait(
     } leave{waiting_, waiter};
 
     const auto deadline = std::chrono::steady_clock::now() + order.timeout;
+    std::optional<std::chrono::steady_clock::time_point> idle_since;
     while (true) {
         auto metadata = parent->metadata();
         auto members = fork::ForkLedger(metadata.forks).members({}, lookup());
@@ -361,6 +366,22 @@ std::expected<fork::WaitResult, std::string> ThreadForker::wait(
         }
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) return fork::WaitResult{.forks = views(members)};
+        // A fork whose turn ended without delivering does not deliver on its
+        // own: its provider failed, its turn was interrupted, or it asked the
+        // user something. Waiting out the timeout for it only stalls this
+        // conversation too.
+        const bool all_stopped = std::ranges::none_of(members, [&](const fork::Member& member) {
+            if (member.delivery) return false;
+            const auto runtime = threads_.find(member.child.session_id);
+            return runtime && runtime->turn_active();
+        });
+        if (!all_stopped) {
+            idle_since.reset();
+        } else if (!idle_since) {
+            idle_since = now;
+        } else if (now - *idle_since >= kStoppedGrace) {
+            return fork::WaitResult{.stopped = true, .forks = views(members)};
+        }
         delivered_.wait_until(lock, std::min(deadline, now + kWaitPoll));
     }
 }

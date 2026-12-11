@@ -85,6 +85,10 @@ struct WaitResult {
     /// Every fork waited for has delivered.
     bool complete = false;
     bool cancelled = false;
+    /// Every fork waited for that has not delivered has stopped: its turn
+    /// ended (an error, an interruption, a question for the user) and it
+    /// will not deliver unless someone resumes it.
+    bool stopped = false;
     std::vector<ForkView> forks;
     /// The report the forks' deliveries make; empty unless complete.
     std::string report;
@@ -119,7 +123,8 @@ public:
     [[nodiscard]] virtual std::expected<StatusReport, std::string> status(
         std::string_view caller, std::string_view group) = 0;
 
-    /// Blocks until the forks deliver, @p order times out, or @p cancelled.
+    /// Blocks until the forks deliver, every fork without a delivery has
+    /// stopped, @p order times out, or @p cancelled.
     [[nodiscard]] virtual std::expected<WaitResult, std::string> wait(
         std::string_view caller, const WaitOrder& order,
         const std::function<bool()>& cancelled) = 0;

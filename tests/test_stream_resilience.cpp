@@ -22,6 +22,20 @@ TEST_CASE("Retry jitter never shortens the server retry deadline", "[http][resil
     }
 }
 
+TEST_CASE("A server delay past the ceiling is not slept through", "[http][resilience][retry]") {
+    RetryController retries(RetryPolicy{.server_delay_padding = 0ms, .jitter_ratio = 0.0});
+    CHECK_FALSE(retries.schedule(true, StreamOutputState::None, 61s));
+    CHECK_FALSE(retries.schedule(true, StreamOutputState::None, 520s));
+    // Refused waits spend no retry.
+    CHECK(retries.retries_completed() == 0);
+    const auto at_ceiling = retries.schedule(true, StreamOutputState::None, 60s);
+    REQUIRE(at_ceiling);
+    CHECK(at_ceiling->delay == 60s);
+
+    RetryController patient(RetryPolicy{.max_server_delay = 600s});
+    CHECK(patient.schedule(true, StreamOutputState::None, 520s));
+}
+
 TEST_CASE("StreamWatchdog distinguishes response-start and inactivity deadlines",
           "[http][resilience][timeout]") {
     const StreamWatchdog::TimePoint started{};
