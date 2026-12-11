@@ -598,9 +598,6 @@ void append_function_call_output_item(std::string& payload,
     payload += R"("})";
 }
 
-// Native output snapshots preserve message boundaries, phases, and interleaved
-// reasoning. Only replay them when they still describe the current history:
-// tool normalization or a history edit must not resurrect stale output.
 /// Output items the server owns and needs back verbatim, in order: the
 /// public API's persistent-reasoning timing items (reasoning_deadline,
 /// current_time_reminder) and its hosted clock's call and output.
@@ -620,6 +617,9 @@ constexpr std::string_view kServerItemKind = "server_item";
         || type == "clock_call" || type == "clock_call_output";
 }
 
+// Native output snapshots preserve message boundaries, phases, and interleaved
+// reasoning. Only replay them when they still describe the current history:
+// tool normalization or a history edit must not resurrect stale output.
 [[nodiscard]] std::optional<std::vector<std::string>> native_response_items(
     const Message& message, bool namespaced, bool codex_tool_names) {
     std::vector<std::string> items;
