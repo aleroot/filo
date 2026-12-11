@@ -21,35 +21,83 @@
 #include <chrono>
 #include <cstddef>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 
 namespace core::utils {
 
 class DetachedWorkTracker {
 public:
-    /// One unit of detached work in flight, for as long as this lives. Declare it
-    /// first in the thread body so it is destroyed last, which makes "idle" mean
-    /// the thread has really finished rather than merely stopped doing work.
-    class Guard {
+    /// One unit of detached work in flight, counted from its construction
+    /// until the last ticket moved from it is destroyed.
+    class Ticket {
     public:
-        explicit Guard(DetachedWorkTracker& tracker) noexcept;
-        ~Guard();
-
-        Guard(const Guard&) = delete;
-        Guard& operator=(const Guard&) = delete;
-        Guard(Guard&&) = delete;
-        Guard& operator=(Guard&&) = delete;
+        explicit Ticket(DetachedWorkTracker& tracker) noexcept : tracker_(&tracker) {
+            tracker_->enter();
+        }
+        Ticket(Ticket&& other) noexcept : tracker_(std::exchange(other.tracker_, nullptr)) {}
+        Ticket& operator=(Ticket&&) = delete;
+        Ticket(const Ticket&) = delete;
+        Ticket& operator=(const Ticket&) = delete;
+        ~Ticket() {
+            if (tracker_) tracker_->leave();
+        }
 
     private:
-        DetachedWorkTracker& tracker_;
+        DetachedWorkTracker* tracker_;
     };
 
-    /// Wait until every guarded thread has exited, or @p timeout elapses.
+    /// Work wrapped by track(). The ticket is declared first so that it is
+    /// destroyed after the work: the work's captures (an agent, a provider,
+    /// a callback) are gone before the count drops. A ticket taken in the
+    /// thread body would drop it while those captures were still alive.
+    template <typename Work>
+    class Tracked {
+    public:
+        Tracked(Ticket ticket, Work work)
+            : ticket_(std::move(ticket)), work_(std::move(work)) {}
+        Tracked(Tracked&&) = default;
+        Tracked& operator=(Tracked&&) = delete;
+
+        decltype(auto) operator()() { return std::invoke(work_); }
+
+    private:
+        Ticket ticket_;
+        Work work_;
+    };
+
+    /**
+     * @brief Counts @p work, on the process-wide tracker, from now until the
+     * callable and everything it captured are destroyed.
+     *
+     * Every detached thread is started with it:
+     * `std::thread(DetachedWorkTracker::track(work)).detach()`. Counting
+     * starts before the thread exists, so there is no moment when it runs
+     * uncounted.
+     */
+    template <typename Work>
+    [[nodiscard]] static auto track(Work&& work) {
+        return Tracked<std::decay_t<Work>>(Ticket(instance()), std::forward<Work>(work));
+    }
+
+    /// Wait until all tracked work has ended, or @p timeout elapses.
     /// @return false when work was still in flight at that point.
     bool wait_for_idle(std::chrono::milliseconds timeout);
 
     /// Units of detached work currently in flight.
     [[nodiscard]] std::size_t active() const noexcept;
+
+    /**
+     * @brief Lets the process end only once no detached work is left.
+     *
+     * Waits up to @p timeout. Work still running then would outlive what it
+     * uses, so the process ends right here with @p exit_code instead: output
+     * and logs are flushed, and no destructor runs, so nothing that work
+     * still touches is ever freed under it. Returns only when the work ended.
+     */
+    static void settle_or_exit_now(std::chrono::milliseconds timeout, int exit_code);
 
     /**
      * @brief The process-wide tracker for detached agent and task threads.

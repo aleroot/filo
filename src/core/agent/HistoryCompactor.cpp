@@ -140,8 +140,6 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
     const auto start_failure_status = callbacks.on_status;
     const auto start_failure_finish = callbacks.on_finished;
     auto task = [request = std::move(request), callbacks = std::move(callbacks)]() mutable {
-        const core::utils::DetachedWorkTracker::Guard detached_guard{
-            core::utils::DetachedWorkTracker::instance()};
         FinishGuard finish_guard(callbacks);
         finish_guard.report = HistoryCompactionReport{
             .reason = request.reason,
@@ -252,7 +250,7 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
     };
 
     try {
-        std::thread(std::move(task)).detach();
+        std::thread(core::utils::DetachedWorkTracker::track(std::move(task))).detach();
     } catch (const std::exception& error) {
         if (start_failure_status) {
             try {

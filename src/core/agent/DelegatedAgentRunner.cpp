@@ -264,7 +264,7 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
 
     emit_event(SubagentEvent{.kind = SubagentEvent::Kind::Started});
 
-    std::thread turn_thread(
+    std::thread turn_thread(core::utils::DetachedWorkTracker::track(
         [agent,
          run_state,
          delegated_prompt,
@@ -283,8 +283,6 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
           // Counted because this thread is detached below whenever a cancellation
           // or a timeout cannot wait for it, so a caller that is about to destroy
           // shared state has a bounded way to let it finish first.
-          const core::utils::DetachedWorkTracker::Guard detached_guard{
-              core::utils::DetachedWorkTracker::instance()};
           try {
             const auto on_text = [run_state, emit_event](const std::string& chunk) {
                 {
@@ -384,7 +382,7 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
           }
           run_state->finish(false);
           run_state->finish(true);
-        });
+        }));
 
     {
         std::unique_lock lock(run_state->done_mutex);

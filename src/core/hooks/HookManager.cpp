@@ -6,6 +6,7 @@
 #include "../logging/Logger.hpp"
 #include "../tools/shell/ShellExecutorFactory.hpp"
 #include "../tools/shell/ShellUtils.hpp"
+#include "../utils/DetachedWorkTracker.hpp"
 #include "../utils/Base64.hpp"
 
 #include <simdjson.h>
@@ -374,13 +375,14 @@ std::size_t dispatch(HookEvent event,
 
         auto reservation = tracker ? tracker->reserve_background_work() : nullptr;
         ++started;
-        std::thread([hook_name = hook.name.empty() ? std::string(to_string(event)) : hook.name,
-                     hook,
-                     event,
-                     payload_json,
-                     session_context,
-                     extra_env,
-                     reservation = std::move(reservation), tracker]() {
+        std::thread(core::utils::DetachedWorkTracker::track(
+            [hook_name = hook.name.empty() ? std::string(to_string(event)) : hook.name,
+             hook,
+             event,
+             payload_json,
+             session_context,
+             extra_env,
+             reservation = std::move(reservation), tracker]() {
             (void)reservation; // Owned until execution and post-observation finish.
             try {
                 const auto result = run_hook_command(
@@ -401,7 +403,7 @@ std::size_t dispatch(HookEvent event,
             } catch (...) {
                 core::logging::warn("[hooks] '{}' failed: unknown exception", hook_name);
             }
-        }).detach();
+        })).detach();
     }
     return started;
 }

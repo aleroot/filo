@@ -746,9 +746,8 @@ PythonExecResult PythonManager::execute(const std::string& code,
     // interrupt, even while the code is stuck in a C call. Detached and
     // counted, like every other detached agent thread.
     auto run = std::make_shared<Run>();
-    std::thread([this, run, code, scope = std::string(scope_key)] {
-        const core::utils::DetachedWorkTracker::Guard detached_guard{
-            core::utils::DetachedWorkTracker::instance()};
+    std::thread(core::utils::DetachedWorkTracker::track(
+        [this, run, code, scope = std::string(scope_key)] {
         PythonExecResult result;
         try {
             result = execute_in_scope(code, scope, run.get());
@@ -763,7 +762,7 @@ PythonExecResult PythonManager::execute(const std::string& code,
             run->done = true;
         }
         run->settled.notify_all();
-    }).detach();
+    })).detach();
 
     constexpr auto kPollInterval = std::chrono::milliseconds(50);
     std::unique_lock lock(run->mutex);
@@ -793,9 +792,7 @@ void PythonManager::interrupt(std::shared_ptr<Run> run) {
     // not release it would block whoever asks for it; so a helper thread asks,
     // never the caller. It re-raises until the code is gone, because Python
     // code may catch one KeyboardInterrupt (a bare `except:`) and carry on.
-    std::thread([this, run = std::move(run)] {
-        const core::utils::DetachedWorkTracker::Guard detached_guard{
-            core::utils::DetachedWorkTracker::instance()};
+    std::thread(core::utils::DetachedWorkTracker::track([this, run = std::move(run)] {
         constexpr auto kRepeatInterval = std::chrono::milliseconds(200);
         while (!run->finished()) {
             if (initialized_.load(std::memory_order_acquire)) {
@@ -808,7 +805,7 @@ void PythonManager::interrupt(std::shared_ptr<Run> run) {
             std::unique_lock lock(run->mutex);
             run->settled.wait_for(lock, kRepeatInterval, [&] { return run->done; });
         }
-    }).detach();
+    })).detach();
 }
 
 PythonExecResult PythonManager::execute_in_scope(const std::string& code,

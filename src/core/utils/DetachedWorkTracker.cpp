@@ -1,15 +1,12 @@
 #include "DetachedWorkTracker.hpp"
 
+#include "../logging/Logger.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+
 namespace core::utils {
-
-DetachedWorkTracker::Guard::Guard(DetachedWorkTracker& tracker) noexcept
-    : tracker_(tracker) {
-    tracker_.enter();
-}
-
-DetachedWorkTracker::Guard::~Guard() {
-    tracker_.leave();
-}
 
 bool DetachedWorkTracker::wait_for_idle(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
@@ -24,6 +21,17 @@ std::size_t DetachedWorkTracker::active() const noexcept {
 DetachedWorkTracker& DetachedWorkTracker::instance() noexcept {
     static DetachedWorkTracker* const tracker = new DetachedWorkTracker();
     return *tracker;
+}
+
+void DetachedWorkTracker::settle_or_exit_now(std::chrono::milliseconds timeout, int exit_code) {
+    auto& tracker = instance();
+    if (tracker.wait_for_idle(timeout)) return;
+    core::logging::warn("Exiting without teardown: {} detached work thread(s) still running",
+                        tracker.active());
+    std::cout.flush();
+    std::cerr.flush();
+    std::fflush(nullptr);
+    std::_Exit(exit_code);
 }
 
 void DetachedWorkTracker::enter() noexcept {

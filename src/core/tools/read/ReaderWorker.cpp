@@ -6,6 +6,7 @@
 #include "../../llm/ProviderFactory.hpp"
 #include "../../budget/BudgetTracker.hpp"
 #include "../../session/SessionStats.hpp"
+#include "../../utils/DetachedWorkTracker.hpp"
 #include "../../utils/JsonWriter.hpp"
 #include "../../utils/StringUtils.hpp"
 #include <simdjson.h>
@@ -114,7 +115,7 @@ std::expected<Answer, std::string> ReaderWorker::answer(
     // the tool call reports a timeout and the orphaned request is abandoned.
     auto stream = std::make_shared<Stream>();
     auto provider = profile.provider;
-    std::thread worker([stream, provider, request] {
+    std::thread worker(core::utils::DetachedWorkTracker::track([stream, provider, request] {
         try {
             provider->stream_response(request, [&](const core::llm::StreamChunk& chunk) {
                 std::lock_guard lock(stream->mutex);
@@ -134,7 +135,7 @@ std::expected<Answer, std::string> ReaderWorker::answer(
         }
         { std::lock_guard lock(stream->mutex); stream->done = true; }
         stream->finished.notify_all();
-    });
+    }));
     const auto deadline = std::chrono::steady_clock::now() + timeout_;
     bool cancelled = false;
     {

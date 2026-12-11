@@ -13,6 +13,7 @@
 #include "../core/llm/providers/RouterProvider.hpp"
 #include "../core/llm/routing/RouterEngine.hpp"
 #include "../core/logging/Logger.hpp"
+#include "../core/utils/DetachedWorkTracker.hpp"
 #include "../core/utils/JsonUtils.hpp"
 #include "../core/utils/JsonWriter.hpp"
 #include "../core/utils/StringUtils.hpp"
@@ -1578,7 +1579,7 @@ void stream_openai_chat_completion_response(const GatewaySelection& selection,
             };
             state->queue.push_data(exec::gateway::openai::role_chunk(context));
 
-            std::thread([state,
+            std::thread(core::utils::DetachedWorkTracker::track([state,
                          provider,
                          request,
                          response_id,
@@ -1680,7 +1681,7 @@ void stream_openai_chat_completion_response(const GatewaySelection& selection,
                 } catch (...) {
                     finish_with_error("Provider execution failed with an unknown error");
                 }
-            }).detach();
+            })).detach();
 
             constexpr auto kWaitTimeout = std::chrono::minutes{10};
             const auto deadline = std::chrono::steady_clock::now() + kWaitTimeout;

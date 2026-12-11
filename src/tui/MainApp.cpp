@@ -35,6 +35,7 @@
 #include "QuestionDialogController.hpp"
 #include "ThreadModalHost.hpp"
 #include "PromptCacheWatch.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/Uuid.hpp"
 #include "RewindActions.hpp"
 #include "RewindPicker.hpp"
@@ -6933,7 +6934,7 @@ RunResult run(RunOptions opts) {
 
         runtime->begin_save();
         try {
-          std::thread([session_store, runtime, metadata,
+          std::thread(core::utils::DetachedWorkTracker::track([session_store, runtime, metadata,
                      working_dir,
                      snap_messages = std::move(snap_messages),
                      snap_mode, snap_context, snap_memory,
@@ -7019,7 +7020,7 @@ RunResult run(RunOptions opts) {
                     message);
                 complete(message);
             }
-          }).detach();
+          })).detach();
         } catch (const std::exception& error) {
             runtime->finish_save();
             const std::string message = std::format(
@@ -8766,7 +8767,7 @@ RunResult run(RunOptions opts) {
 
         runtime->begin_worker();
         try {
-          std::thread([text = std::string(text),
+          std::thread(core::utils::DetachedWorkTracker::track([text = std::string(text),
                      base_dir = runtime->agent()->workspace_snapshot().primary(),
                      session_store,
                      runtime,
@@ -8948,7 +8949,7 @@ RunResult run(RunOptions opts) {
                     if (thread_forker) thread_forker->reconcile(runtime);
                 },
                 std::move(effective_callbacks));
-          }).detach();
+          })).detach();
         } catch (const std::exception& error) {
             runtime->finish_worker();
             settle_unstarted_turn(
@@ -9081,7 +9082,7 @@ RunResult run(RunOptions opts) {
         const std::string working_dir = runtime->agent()->workspace_snapshot().primary().string();
         direct_shell_state->begin_worker();
         try {
-          std::thread([command = std::move(command),
+          std::thread(core::utils::DetachedWorkTracker::track([command = std::move(command),
                      working_dir,
                      direct_shell_session_id = std::move(direct_shell_session_id),
                      message_id = std::move(message_id),
@@ -9126,7 +9127,7 @@ RunResult run(RunOptions opts) {
                 });
                 save_runtime_snapshot(runtime);
             }
-          }).detach();
+          })).detach();
         } catch (const std::exception& error) {
             direct_shell_state->finish_worker();
             direct_shell_animation_count.fetch_sub(1, std::memory_order_acq_rel);
@@ -9466,7 +9467,7 @@ RunResult run(RunOptions opts) {
             },
             .open_review_picker_fn = open_review_picker,
             .dispatch_async_fn = [](std::function<void()> task) {
-                std::thread(std::move(task)).detach();
+                std::thread(core::utils::DetachedWorkTracker::track(std::move(task))).detach();
             },
             .settings_status_fn = settings_status,
             .yolo_mode_enabled_fn = is_yolo_mode_enabled,
@@ -13070,6 +13071,28 @@ RunResult run(RunOptions opts) {
     thread_runtimes.wait_until_all_idle();
     direct_shell_state->wait_until_idle();
     thread_runtimes.wait_until_all_saved();
+
+    // Commands run off the UI thread (/review, /goal, /retry) capture this
+    // frame by reference, and other detached work uses the process's
+    // singletons. None of it may outlive what it uses. Those commands watch
+    // the session agent's stop flag, which only a running turn would have
+    // raised above and which each new agent turn clears, so it is raised
+    // again until the work is gone. Work still running at the limit ends
+    // the process here, before anything it uses is destroyed.
+    {
+        auto& detached = core::utils::DetachedWorkTracker::instance();
+        const auto give_up_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            for (const auto& runtime : thread_runtimes.snapshot()) {
+                if (const auto agent = runtime->agent()) agent->request_stop();
+            }
+            if (detached.wait_for_idle(std::chrono::milliseconds(250))
+                || std::chrono::steady_clock::now() >= give_up_at) {
+                break;
+            }
+        }
+        core::utils::DetachedWorkTracker::settle_or_exit_now(std::chrono::milliseconds(0), 0);
+    }
 
     if (opts.remote_mcp_server_enabled) {
         // Barrier: blocks until no daemon thread is inside the callback, so the

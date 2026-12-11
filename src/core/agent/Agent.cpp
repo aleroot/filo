@@ -1480,15 +1480,14 @@ void Agent::run_memory_maintenance_async(bool force,
     // down either refuses it or waits for the thread and its report.
     auto lease = MaintenanceLease::acquire();
     if (!lease) return;
-    std::thread([request = std::move(*request), lease = std::move(*lease), force,
-                 status_callback = std::move(status_callback)]() mutable {
-        const core::utils::DetachedWorkTracker::Guard detached_guard{
-            core::utils::DetachedWorkTracker::instance()};
+    std::thread(core::utils::DetachedWorkTracker::track(
+        [request = std::move(*request), lease = std::move(*lease), force,
+         status_callback = std::move(status_callback)]() mutable {
         const auto outcome = run_memory_maintenance(std::move(request));
         // A background run reports only what it did; an explicit one also why
         // it did nothing.
         if (status_callback && (outcome.ran || force)) status_callback(outcome.summary());
-    }).detach();
+    })).detach();
 }
 
 void Agent::run_memory_background_review(
@@ -2425,7 +2424,7 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
         done(std::move(result));
     };
     try {
-        std::thread(std::move(task)).detach();
+        std::thread(core::utils::DetachedWorkTracker::track(std::move(task))).detach();
     } catch (const std::exception& e) {
         done({.error = e.what()});
     }
@@ -4505,16 +4504,15 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
 
         // ── Execute tool calls ───────────────────────────────────────────
-        std::thread([self, tool_calls_accum, tool_cost_attribution, text_callback,
-                     tool_callback, done_callback, turn_callbacks, turn_state,
-                     step_session_context,
-                     provider_name_snapshot,
-                     step_request = shared_request]() {
+        std::thread(core::utils::DetachedWorkTracker::track(
+            [self, tool_calls_accum, tool_cost_attribution, text_callback,
+             tool_callback, done_callback, turn_callbacks, turn_state,
+             step_session_context,
+             provider_name_snapshot,
+             step_request = shared_request]() {
             // Counted because this thread is detached: a tool that never returns
             // must not be able to hang the turn that started it. A caller about to
             // destroy shared state can then wait for it within a bound.
-            const core::utils::DetachedWorkTracker::Guard detached_guard{
-                core::utils::DetachedWorkTracker::instance()};
             try {
 
             // 1. Permission checks (sequential — only one prompt at a time)
@@ -5235,7 +5233,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 done_callback();
             }
 
-        }).detach();
+        })).detach();
     };
 
     std::vector<std::string> recalled_memory_entry_ids;

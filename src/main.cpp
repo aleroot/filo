@@ -71,26 +71,10 @@ constexpr auto kNoSteeringToken =
  *
  * @author Alessio Pollero
  */
-int main(int argc, char** argv) {
+static int run_filo(int argc, char** argv) {
     if (core::landrun::is_landrun_helper_invocation(argc, argv)) {
         return core::landrun::run_landrun_helper(argc - 2, argv + 2);
     }
-    // Detached agent threads (tool loops, review turns, python runs, MCP
-    // tasks) can still be ending when a host returns. Declared first, this
-    // is destroyed after every other local of main and before the statics
-    // those threads use, so it gives them a bounded moment to finish. One
-    // stuck in a call nothing can cut short only costs the wait.
-    struct DetachedWorkBarrier {
-        DetachedWorkBarrier() = default;
-        DetachedWorkBarrier(const DetachedWorkBarrier&) = delete;
-        DetachedWorkBarrier& operator=(const DetachedWorkBarrier&) = delete;
-        ~DetachedWorkBarrier() {
-            auto& tracker = core::utils::DetachedWorkTracker::instance();
-            if (tracker.wait_for_idle(std::chrono::seconds(3))) return;
-            core::logging::warn("Exiting with {} detached work thread(s) still running",
-                                tracker.active());
-        }
-    } const detached_work_barrier;
     ::signal(SIGPIPE, SIG_IGN);
     CLI::App app{"Filo - AI Coding Assistant"};
     app.set_version_flag(
@@ -972,4 +956,15 @@ int main(int argc, char** argv) {
     }
 
     return 0;
+}
+
+int main(int argc, char** argv) {
+    const int exit_code = run_filo(argc, argv);
+    // Detached threads (tool loops, review turns, python runs, MCP tasks)
+    // can still be ending once the host has returned. They get a bounded
+    // moment; one still running after it, such as python stuck in a call
+    // nothing can cut short, ends the process without the static teardown
+    // it would otherwise race.
+    core::utils::DetachedWorkTracker::settle_or_exit_now(std::chrono::seconds(3), exit_code);
+    return exit_code;
 }

@@ -442,15 +442,11 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     // model step on the calling thread, so calling it here would leave a
     // transport that never answers out of reach of both the timeout and the
     // user's stop below until the step ended on its own.
-    std::thread turn([captured_agent = agent_,
+    std::thread turn(core::utils::DetachedWorkTracker::track([captured_agent = agent_,
                       captured_prompt = request.prompt,
                       captured_sink = sink,
                       captured_restore = std::move(restore_history),
                       captured_callbacks = std::move(callbacks)]() mutable {
-        // The thread may be detached and outlive the runner, so it is
-        // counted until its very last statement.
-        const core::utils::DetachedWorkTracker::Guard detached_guard{
-            core::utils::DetachedWorkTracker::instance()};
         const auto sink = std::move(captured_sink);
         {
             // A lambda's captures die only after it returns, which is after
@@ -480,7 +476,7 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
             }
         }
         sink->mark_thread_exited();
-    });
+    }));
 
     // Blocks until the agent reports the turn finished, including turns that
     // continue on the agent's own tool thread. A provider that never emits a

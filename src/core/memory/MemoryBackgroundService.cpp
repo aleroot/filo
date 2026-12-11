@@ -1,5 +1,6 @@
 #include "MemoryBackgroundService.hpp"
 
+#include "../utils/DetachedWorkTracker.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
@@ -276,10 +277,11 @@ void MemoryBackgroundService::review_async(
         return;
     }
 
-    std::thread([store, input = std::move(input), on_done = std::move(on_done)]() mutable {
+    std::thread(core::utils::DetachedWorkTracker::track(
+        [store, input = std::move(input), on_done = std::move(on_done)]() mutable {
         auto result = MemoryBackgroundService{store}.review(input);
         if (on_done) on_done(std::move(result));
-    }).detach();
+    })).detach();
 }
 
 MemoryReviewResult MemoryBackgroundService::curate_skill_drafts(

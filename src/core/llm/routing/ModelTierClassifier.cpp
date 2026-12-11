@@ -1,5 +1,6 @@
 #include "ModelTierClassifier.hpp"
 
+#include "../../utils/DetachedWorkTracker.hpp"
 #include "../LLMProvider.hpp"
 
 #include <algorithm>
@@ -106,7 +107,8 @@ std::optional<Tier> classify_tier_with_model(std::shared_ptr<LLMProvider> provid
     auto call = std::make_shared<Call>();
     if (stop.load(std::memory_order_acquire)) return std::nullopt;
 
-    std::thread([provider, request = std::move(request), call] {
+    std::thread(core::utils::DetachedWorkTracker::track(
+        [provider, request = std::move(request), call] {
         bool failed = false;
         std::string answer;
         try {
@@ -122,7 +124,7 @@ std::optional<Tier> classify_tier_with_model(std::shared_ptr<LLMProvider> provid
         call->answer = std::move(answer);
         call->done = true;
         call->finished.notify_all();
-    }).detach();
+    })).detach();
 
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::unique_lock lock(call->mutex);

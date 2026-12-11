@@ -1,6 +1,7 @@
 #include "PromptCacheWatch.hpp"
 
 #include "core/logging/Logger.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/DeadlineScheduler.hpp"
 
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace tui {
 
@@ -34,7 +36,7 @@ constexpr std::chrono::seconds kComposerRetry{5};
 
 bool run_detached(std::function<void()> task) {
     try {
-        std::thread(std::move(task)).detach();
+        std::thread(core::utils::DetachedWorkTracker::track(std::move(task))).detach();
         return true;
     } catch (const std::exception& error) {
         core::logging::warn("Prompt cache watch could not start a worker: {}", error.what());
@@ -138,12 +140,31 @@ struct PromptCacheWatch::Shared final : std::enable_shared_from_this<Shared> {
 
     /// True when a notice dialog was open and is now closed.
     bool withdraw_open_notice(std::string_view session_id) {
-        const auto promise = take_open_notice(session_id);
-        if (!promise) return false;
+        // Taken and counted as a call in flight in one step: shutdown either
+        // still finds the notice and withdraws it, or waits for this call
+        // to have done so. Neither can leave its worker waiting.
+        QuestionDialogPromise promise;
+        {
+            std::lock_guard lock(mutex);
+            if (!alive) return false;
+            auto node = open_notices.extract(std::string(session_id));
+            if (!node) return false;
+            promise = std::move(node.mapped());
+            ++calls_in_flight;
+        }
         bool withdrawn = false;
-        with_dependencies([&](const Dependencies& d) {
-            if (d.withdraw_question) withdrawn = d.withdraw_question(session_id, promise);
-        });
+        try {
+            if (deps.withdraw_question) withdrawn = deps.withdraw_question(session_id, promise);
+        } catch (const std::exception& error) {
+            core::logging::warn("Prompt cache watch callback failed: {}", error.what());
+        } catch (...) {
+            core::logging::warn("Prompt cache watch callback failed");
+        }
+        {
+            std::lock_guard lock(mutex);
+            --calls_in_flight;
+        }
+        idle.notify_all();
         return withdrawn;
     }
 
@@ -386,11 +407,29 @@ struct PromptCacheWatch::Shared final : std::enable_shared_from_this<Shared> {
 
     void shutdown() {
         scheduler.shutdown();
-        std::unique_lock lock(mutex);
-        alive = false;
-        open_notices.clear();
-        auto_renewals.clear();
-        idle.wait(lock, [this] { return calls_in_flight == 0; });
+        // A notice still waiting for its answer keeps a detached worker
+        // waiting with it, for hours if nobody answers. Once nothing new can
+        // be posted and the posts under way have reached the host, each is
+        // taken back, which answers it as dismissed and lets its worker end.
+        std::vector<std::pair<std::string, QuestionDialogPromise>> unanswered;
+        {
+            std::unique_lock lock(mutex);
+            alive = false;
+            for (auto& [session_id, promise] : open_notices) {
+                unanswered.emplace_back(session_id, std::move(promise));
+            }
+            open_notices.clear();
+            auto_renewals.clear();
+            idle.wait(lock, [this] { return calls_in_flight == 0; });
+        }
+        if (!deps.withdraw_question) return;
+        for (const auto& [session_id, promise] : unanswered) {
+            try {
+                static_cast<void>(deps.withdraw_question(session_id, promise));
+            } catch (...) {
+                core::logging::warn("Prompt cache watch could not withdraw a notice at shutdown");
+            }
+        }
     }
 };
 

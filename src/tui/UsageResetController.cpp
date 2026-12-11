@@ -1,5 +1,6 @@
 #include "UsageResetController.hpp"
 
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/Uuid.hpp"
 
 #include <ftxui/component/mouse.hpp>
@@ -255,7 +256,7 @@ void UsageResetController::launch_read(const std::shared_ptr<State>& state) {
             state->view.refreshing = true;
         }
     }
-    std::thread([state, resets = std::move(resets)] {
+    std::thread(core::utils::DetachedWorkTracker::track([state, resets = std::move(resets)] {
         std::vector<UsageResetOffer> offers;
         bool threw = false;
         try {
@@ -286,7 +287,7 @@ void UsageResetController::launch_read(const std::shared_ptr<State>& state) {
             launch_redeem(state);
         }
         state->notify();
-    }).detach();
+    })).detach();
 }
 
 void UsageResetController::launch_redeem(const std::shared_ptr<State>& state) {
@@ -309,8 +310,9 @@ void UsageResetController::launch_redeem(const std::shared_ptr<State>& state) {
         state->publish_retry();
     }
     state->notify();
-    std::thread([state, resets = std::move(resets), account = std::move(account),
-                 claim = std::move(claim)] {
+    std::thread(core::utils::DetachedWorkTracker::track(
+        [state, resets = std::move(resets), account = std::move(account),
+         claim = std::move(claim)] {
         UsageResetOutcome outcome;
         try {
             outcome = resets->redeem(claim.offer, claim.request_id);
@@ -336,7 +338,7 @@ void UsageResetController::launch_redeem(const std::shared_ptr<State>& state) {
         // still have gone through, and the count shows it.
         launch_read(state);
         state->notify();
-    }).detach();
+    })).detach();
 }
 
 } // namespace tui

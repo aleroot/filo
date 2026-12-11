@@ -222,14 +222,11 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
             ++background;
         }
         try {
-            std::thread([self = shared_from_this(), work = std::move(work)] {
-                {
-                    const core::utils::DetachedWorkTracker::Guard guard{
-                        core::utils::DetachedWorkTracker::instance()};
-                    try { work(); } catch (...) {}
-                }
+            std::thread(core::utils::DetachedWorkTracker::track(
+                [self = shared_from_this(), work = std::move(work)] {
+                try { work(); } catch (...) {}
                 self->leave_background();
-            }).detach();
+            })).detach();
             return true;
         } catch (...) {
             leave_background();

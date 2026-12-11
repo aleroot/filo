@@ -304,16 +304,15 @@ void MiniMaxProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& r
         try {
             auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
             auto future = reading->get_future();
-            std::thread([reading, usage = usage_, base = std::string(base_url), headers,
-                         model = quota_model_] {
-                const core::utils::DetachedWorkTracker::Guard detached_guard{
-                    core::utils::DetachedWorkTracker::instance()};
+            std::thread(core::utils::DetachedWorkTracker::track(
+                [reading, usage = usage_, base = std::string(base_url), headers,
+                 model = quota_model_] {
                 try {
                     reading->set_value(usage->read(base, headers, model));
                 } catch (...) {
                     reading->set_exception(std::current_exception());
                 }
-            }).detach();
+            })).detach();
             quota_prefetch_ = std::move(future);
         } catch (...) { /* enrich_rate_limit reads it instead. */ }
     }

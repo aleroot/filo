@@ -139,7 +139,7 @@ McpTaskManager::CreateResult McpTaskManager::create_task_tool_call(
     task_context.session_id = entry->state.task_id;
     TaskRunner runner = build_runner(tool_name, arguments_json, task_context);
     record->request_cancel = std::move(runner.request_cancel);
-    std::thread worker(
+    std::thread worker(core::utils::DetachedWorkTracker::track(
         [entry,
          stop_token = record->stop_source.get_token(),
          execute = std::move(runner.execute)]() mutable {
@@ -148,8 +148,6 @@ McpTaskManager::CreateResult McpTaskManager::create_task_tool_call(
             // — can wait for it within a bound. The worker stays detached, because
             // a non-cooperative tool must never be able to hang its own task's
             // cancellation.
-            const core::utils::DetachedWorkTracker::Guard detached_guard{
-                core::utils::DetachedWorkTracker::instance()};
             // A task is one stateless request: whatever session state its
             // tools (and the workers it delegates to) keyed by the task id is
             // released when it ends, like the per-request scope of tools/call.
@@ -264,7 +262,7 @@ McpTaskManager::CreateResult McpTaskManager::create_task_tool_call(
                 }
             }
             entry->cv.notify_all();
-        });
+        }));
     worker.detach();
 
     {

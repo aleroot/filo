@@ -1011,6 +1011,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_remote_activity.cpp
     tests/test_status_footer_layout.cpp
     tests/test_mcp_tasks.cpp
+    tests/test_detached_work.cpp
     tests/test_mcp_connection_manager.cpp
     tests/test_oauth.cpp
     tests/test_crypto.cpp

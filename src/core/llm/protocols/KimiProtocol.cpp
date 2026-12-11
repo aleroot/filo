@@ -1398,15 +1398,14 @@ void KimiProtocol::prepare_headers(cpr::Header& headers,
     try {
         auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
         auto future = reading->get_future();
-        std::thread([reading, usage = usage_, base = std::string(base_url), headers] {
-            const core::utils::DetachedWorkTracker::Guard detached_guard{
-                core::utils::DetachedWorkTracker::instance()};
+        std::thread(core::utils::DetachedWorkTracker::track(
+            [reading, usage = usage_, base = std::string(base_url), headers] {
             try {
                 reading->set_value(usage->read(base, headers));
             } catch (...) {
                 reading->set_exception(std::current_exception());
             }
-        }).detach();
+        })).detach();
         usage_prefetch_ = std::move(future);
     } catch (...) { /* enrich_rate_limit reads it instead. */ }
 }
