@@ -1866,6 +1866,81 @@ TEST_CASE("OpenAIResponsesProtocol - a filtered response continues the turn",
     }
 }
 
+TEST_CASE("OpenAIResponsesProtocol - content-filter guidance is a developer fragment",
+          "[openai][responses][continuation][content-filter]") {
+    CodexResponsesProtocol protocol;
+    const auto filtered = protocol.parse_event(
+        R"({"type":"response.incomplete","response":{"id":"resp_blocked",)"
+        R"("incomplete_details":{"reason":"content_filter"}}})");
+    // codex-rs ContentFilterGuidance: role developer, the text between
+    // markers on their own lines.
+    REQUIRE(filtered.open_turn_guidance_item.has_value());
+    const auto& native = *filtered.open_turn_guidance_item;
+    CHECK(native.provider == "openai");
+    CHECK(native.kind == kNativeMessageContinuationKind);
+    CHECK(native.payload
+          == R"({"type":"message","role":"developer","content":[{"type":"input_text","text":")"
+             R"(<content_filter_guidance>\n)" + filtered.open_turn_guidance
+             + R"(\n</content_filter_guidance>"}]})");
+
+    // An interrupted turn resumes without one.
+    const auto interrupted = protocol.parse_event(
+        R"({"type":"response.incomplete","response":{"id":"resp_cut",)"
+        R"("incomplete_details":{"reason":"interrupted"}}})");
+    CHECK_FALSE(interrupted.open_turn_guidance_item.has_value());
+
+    // The guidance message is replayed as that item, not as a user turn.
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+    Message guidance{.role = "user", .content = filtered.open_turn_guidance, .synthetic = true};
+    guidance.continuation_items = {native};
+    req.messages = {Message{.role = "user", .content = "Write the story."},
+                    Message{.role = "assistant", .content = "Once"},
+                    guidance};
+    const auto body = protocol.serialize(req);
+    CHECK_THAT(body, Catch::Matchers::ContainsSubstring(R"("role":"developer","content":[{"type":"input_text","text":"<content_filter_guidance>)"));
+    CHECK_FALSE(body.contains(R"("role":"user","content":[{"type":"input_text","text":"Your previous response)"));
+
+    // Another wire reads the portable message.
+    OpenAIResponsesProtocol plain;
+    guidance.continuation_items.clear();
+    req.messages.back() = guidance;
+    const auto plain_body = plain.serialize(req);
+    CHECK_FALSE(plain_body.contains("<content_filter_guidance>"));
+    CHECK_THAT(plain_body, Catch::Matchers::ContainsSubstring(R"("role":"user","content":[{"type":"input_text","text":"Your previous response)"));
+}
+
+TEST_CASE("OpenAIResponsesProtocol - the catalog's content-filter guidance replaces the bundled text",
+          "[openai][responses][continuation][content-filter]") {
+    CodexResponsesProtocol protocol;
+    ChatRequest req;
+    req.model = "gpt-6.2-sol";
+    req.catalog_content_filter_guidance = "Say it cannot be done and suggest something else.";
+    req.messages = {Message{.role = "user", .content = "hi"}};
+    (void)protocol.serialize(req);
+    const auto filtered = protocol.parse_event(
+        R"({"type":"response.incomplete","response":{"id":"resp_blocked",)"
+        R"("incomplete_details":{"reason":"content_filter"}}})");
+    CHECK(filtered.open_turn_guidance == "Say it cannot be done and suggest something else.");
+    REQUIRE(filtered.open_turn_guidance_item.has_value());
+    CHECK_THAT(filtered.open_turn_guidance_item->payload,
+               Catch::Matchers::ContainsSubstring("Say it cannot be done"));
+
+    // codex-rs ResolvedModelMessages::content_filter_guidance: blank or over
+    // 512 bytes keeps the bundled text.
+    CodexModelCatalogProvider catalog;
+    const auto parsed = catalog.parse_models_response(std::format(
+        R"({{"models":[)"
+        R"({{"slug":"a","model_messages":{{"content_filter_guidance":"Custom."}}}},)"
+        R"({{"slug":"b","model_messages":{{"content_filter_guidance":"   "}}}},)"
+        R"({{"slug":"c","model_messages":{{"content_filter_guidance":"{}"}}}}]}})",
+        std::string(513, 'x')));
+    REQUIRE(parsed.models.size() == 3);
+    CHECK(parsed.models[0].content_filter_guidance == "Custom.");
+    CHECK(parsed.models[1].content_filter_guidance.empty());
+    CHECK(parsed.models[2].content_filter_guidance.empty());
+}
+
 TEST_CASE("OpenAIResponsesProtocol - end_turn false keeps the turn open",
           "[openai][responses][regression][continuation]") {
     CodexResponsesProtocol protocol;

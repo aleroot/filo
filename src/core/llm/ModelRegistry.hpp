@@ -335,6 +335,10 @@ struct ModelInfo {
     /// published nothing; the bundled seed stands.
     std::string collaboration_default;
     std::string collaboration_plan;
+    /// Codex `model_messages.content_filter_guidance`: what the model hears
+    /// after a content filter blocked its answer. Provider-scoped like
+    /// `instructions_template`. Empty: the wire's bundled text.
+    std::string content_filter_guidance;
     /// Codex `experimental_supported_tools`: harness tools beyond the
     /// standard set this model was trained to call (for example
     /// `request_user_input_async`). A model fact like `tool_mode`.

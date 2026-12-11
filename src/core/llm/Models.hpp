@@ -757,6 +757,11 @@ inline constexpr std::string_view kReasoningEffortContinuationKind =
 inline constexpr std::string_view kPersistentModeContinuationKind = "persistent_mode";
 inline constexpr std::string_view kPersistentBudgetContinuationKind = "persistent_turn_budget";
 
+/// ContinuationItem kind of a provider's own form of the message it rides
+/// on. The producing model and endpoint send the item in that message's
+/// place; every other one reads the message itself.
+inline constexpr std::string_view kNativeMessageContinuationKind = "native_message";
+
 struct ContinuationItem {
     std::string provider = {}; ///< Wire-protocol owner (for example "openai" or "anthropic").
     std::string kind = {};     ///< Kind of the provider item (for example "checkpoint"); informational and forward-compatible.
@@ -822,6 +827,9 @@ struct StreamChunk {
     // What the provider asks the model when that turn goes on. Empty: the
     // conversation is sent again as it stands, and the model resumes.
     std::string open_turn_guidance = {};
+    // The provider's own form of that guidance (kNativeMessageContinuationKind),
+    // when it does not send it as a user message.
+    std::optional<ContinuationItem> open_turn_guidance_item = {};
     std::vector<ContinuationItem> continuation_items = {}; // Opaque signed/encrypted reasoning state
     std::optional<AuthenticationRecoveryRequest> authentication_recovery = {};
     // A provider-side advisor consultation the provider reported. The core
@@ -846,7 +854,8 @@ struct StreamChunk {
         std::string stop_reason = {},
         bool incomplete_tool_call = false,
         OpenTurn open_turn = OpenTurn::None,
-        std::string open_turn_guidance = {}) {
+        std::string open_turn_guidance = {},
+        std::optional<ContinuationItem> open_turn_guidance_item = {}) {
         return StreamChunk{
             .content = {},
             .reasoning_content = {},
@@ -857,6 +866,7 @@ struct StreamChunk {
             .incomplete_tool_call = incomplete_tool_call,
             .open_turn = open_turn,
             .open_turn_guidance = std::move(open_turn_guidance),
+            .open_turn_guidance_item = std::move(open_turn_guidance_item),
         };
     }
     [[nodiscard]] static StreamChunk make_error(std::string message) {
@@ -1040,6 +1050,9 @@ struct ChatRequest {
     /// Live catalog's `tool_mode`, when the row names one. Unset: the curated
     /// card decides. A row that names `direct` turns the code harness off.
     std::optional<CatalogToolMode> catalog_tool_mode = {};
+    /// The live catalog's replacement for the guidance a model hears after a
+    /// content filter blocked its answer. Unset: the wire's own text.
+    std::optional<std::string> catalog_content_filter_guidance = {};
     /// A provider-side advisor: the provider runs a second model inside this
     /// turn, on its own credential. Only the provider's wire knows how to
     /// declare one, so the request carries the specification and the

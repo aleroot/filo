@@ -4147,7 +4147,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         // @p prompt is empty: then the request is simply sent again), and the
         // turn carries on with a fresh request.
         const auto resume_after_cut = [&](std::string status,
-                                          std::string_view prompt) {
+                                          std::string_view prompt,
+                                          const std::optional<core::llm::ContinuationItem>&
+                                              native_prompt = std::nullopt) {
             if (turn_callbacks.on_status_log) {
                 turn_callbacks.on_status_log(status);
             } else {
@@ -4163,11 +4165,15 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                             history.push_back(asst_msg);
                         }
                         if (prompt.empty()) return;
-                        history.push_back(core::llm::Message{
+                        core::llm::Message ask{
                             .role = "user",
                             .content = std::string(prompt),
                             .synthetic = true,
-                        });
+                        };
+                        // The provider's own form of the prompt, which only
+                        // the model that asked for it reads.
+                        if (native_prompt) ask.continuation_items.push_back(*native_prompt);
+                        history.push_back(std::move(ask));
                     })) {
                 done_callback();
                 return;
@@ -4268,7 +4274,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     std::format("\n[{} {}; {} ({}/{}).]\n",
                                 subject, recovery.what_happened, recovery.next_action,
                                 recoveries, recovery.limit),
-                    chunk.open_turn_guidance);
+                    chunk.open_turn_guidance,
+                    chunk.open_turn_guidance_item);
                 return;
             }
             const std::string notice = std::format(

@@ -241,6 +241,14 @@ namespace {
         copy_pointer("/model_messages/instructions_template", info.instructions_template);
         copy_pointer("/model_messages/collaboration_modes/default", info.collaboration_default);
         copy_pointer("/model_messages/collaboration_modes/plan", info.collaboration_plan);
+        // codex-rs ResolvedModelMessages::content_filter_guidance: blank or
+        // over 512 bytes keeps the bundled guidance.
+        constexpr std::size_t kMaxContentFilterGuidanceBytes = 512;
+        copy_pointer("/model_messages/content_filter_guidance", info.content_filter_guidance);
+        if (core::utils::str::trim_ascii_view(info.content_filter_guidance).empty()
+            || info.content_filter_guidance.size() > kMaxContentFilterGuidanceBytes) {
+            info.content_filter_guidance.clear();
+        }
         simdjson::dom::array experimental;
         if (model.raw()["experimental_supported_tools"].get(experimental) == simdjson::SUCCESS) {
             for (simdjson::dom::element tool : experimental) {

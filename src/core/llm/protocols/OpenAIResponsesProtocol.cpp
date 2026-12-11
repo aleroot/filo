@@ -728,7 +728,17 @@ constexpr std::string_view kServerItemKind = "server_item";
             continue;
         }
 
-        if (!msg.content.empty() || !msg.content_parts.empty()) {
+        // This wire's own form of the message (a harness instruction the
+        // model reads as a developer message) replaces its portable text.
+        const auto native = msg.role == "assistant"
+            ? msg.continuation_items.end()
+            : std::ranges::find_if(msg.continuation_items, [](const ContinuationItem& item) {
+                  return item.provider == "openai" && item.kind == kNativeMessageContinuationKind
+                      && has_valid_continuation_payload(item);
+              });
+        if (native != msg.continuation_items.end()) {
+            items.push_back(native->payload);
+        } else if (!msg.content.empty() || !msg.content_parts.empty()) {
             std::string item;
             append_message_item(item, msg, {}, image_detail, &audio_refusals);
             items.push_back(std::move(item));
@@ -1379,17 +1389,39 @@ void extract_usage_from_completed(simdjson::dom::element doc, ParseResult& resul
     return OpenTurn::None;
 }
 
+/// codex-rs CONTENT_FILTER_GUIDANCE (prompts/src/model_messages.rs).
+constexpr std::string_view kContentFilterGuidance =
+    "Your previous response was blocked by a content filter. Do not treat this as a "
+    "transient failure or try to reproduce or work around the blocked content through "
+    "repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later "
+    "wakes. Briefly explain the limitation and offer a permitted alternative. Continue "
+    "unrelated authorized work.";
+
 /// What the model is told when its turn goes on: codex-rs samples again with
 /// no new input after end_turn=false or an interrupted response, and after a
-/// content-filter block adds its CONTENT_FILTER_GUIDANCE
-/// (prompts/src/model_messages.rs).
-[[nodiscard]] std::string_view open_turn_guidance(OpenTurn open_turn) noexcept {
+/// content-filter block adds its guidance, the catalog's
+/// `model_messages.content_filter_guidance` when it publishes one.
+[[nodiscard]] std::string_view open_turn_guidance(OpenTurn open_turn,
+                                                  std::string_view catalog_guidance) noexcept {
     if (open_turn != OpenTurn::ContentFiltered) return {};
-    return "Your previous response was blocked by a content filter. Do not treat this as a "
-           "transient failure or try to reproduce or work around the blocked content through "
-           "repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later "
-           "wakes. Briefly explain the limitation and offer a permitted alternative. Continue "
-           "unrelated authorized work.";
+    return catalog_guidance.empty() ? kContentFilterGuidance : catalog_guidance;
+}
+
+/// codex-rs context/content_filter_guidance.rs: the guidance is a developer
+/// fragment between `<content_filter_guidance>` markers, never a user turn.
+[[nodiscard]] std::optional<ContinuationItem> open_turn_guidance_item(OpenTurn open_turn,
+                                                                      std::string_view guidance) {
+    if (open_turn != OpenTurn::ContentFiltered || guidance.empty()) return std::nullopt;
+    std::string payload =
+        R"({"type":"message","role":"developer","content":[{"type":"input_text","text":")";
+    payload += core::utils::escape_json_string(
+        std::format("<content_filter_guidance>\n{}\n</content_filter_guidance>", guidance));
+    payload += R"("}]})";
+    return ContinuationItem{
+        .provider = "openai",
+        .kind = std::string(kNativeMessageContinuationKind),
+        .payload = std::move(payload),
+    };
 }
 
 [[nodiscard]] std::string parse_response_id(simdjson::dom::element doc) {
@@ -2195,6 +2227,7 @@ std::string OpenAIResponsesProtocol::serialize_with_input_items(
     const auto resolved = resolve_request_reasoning(req, options.reasoning_effort_override);
     // What a rejection of this body refers to, whichever subclass chose it.
     effort_model_ = req.model;
+    content_filter_guidance_ = req.catalog_content_filter_guidance.value_or("");
     effort_sent_.clear();
     const auto& reasoning = resolved.capabilities;
     // https://developers.openai.com/api/docs/guides/persistent-reasoning: a
@@ -3525,7 +3558,10 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
             // on from what arrived. Only a caller that cannot continue it
             // sees the error.
             result.open_turn = open_turn;
-            result.open_turn_guidance = std::string(open_turn_guidance(open_turn));
+            result.open_turn_guidance =
+                std::string(open_turn_guidance(open_turn, content_filter_guidance_));
+            result.open_turn_guidance_item =
+                open_turn_guidance_item(open_turn, result.open_turn_guidance);
             result.open_turn_error = std::move(error);
             return result;
         }

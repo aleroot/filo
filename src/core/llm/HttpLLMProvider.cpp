@@ -35,6 +35,7 @@ namespace {
         if (continue_open_turns || result.open_turn == OpenTurn::None) return;
         result.open_turn = OpenTurn::None;
         result.open_turn_guidance.clear();
+        result.open_turn_guidance_item.reset();
         if (!result.open_turn_error.empty()) {
             result.chunks.push_back(StreamChunk::make_error(std::move(result.open_turn_error)));
         }
@@ -216,6 +217,9 @@ void apply_live_catalog_metadata(ChatRequest& request,
         live->supports_reasoning_effort_updates;
     if (live->tool_mode != CatalogToolMode::Unspecified) {
         request.catalog_tool_mode = live->tool_mode;
+    }
+    if (!live->content_filter_guidance.empty()) {
+        request.catalog_content_filter_guidance = live->content_filter_guidance;
     }
 }
 
@@ -949,10 +953,16 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
     const std::string continuation_model = prepared.model;
     auto downstream = std::move(callback);
     callback = [downstream = std::move(downstream), service, continuation_model](const StreamChunk& chunk) {
-        if (chunk.continuation_items.empty()) { downstream(chunk); return; }
+        if (chunk.continuation_items.empty() && !chunk.open_turn_guidance_item) {
+            downstream(chunk);
+            return;
+        }
         auto scoped = chunk;
         for (auto& item : scoped.continuation_items) {
             stamp_continuation_origin(item, continuation_model, service);
+        }
+        if (scoped.open_turn_guidance_item) {
+            stamp_continuation_origin(*scoped.open_turn_guidance_item, continuation_model, service);
         }
         downstream(scoped);
     };
@@ -1123,7 +1133,8 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                     if (parsed.done && !terminal_chunk) {
                                         terminal_chunk = StreamChunk::make_final(
                                             parsed.stop_reason, parsed.incomplete_tool_call,
-                                            parsed.open_turn, parsed.open_turn_guidance);
+                                            parsed.open_turn, parsed.open_turn_guidance,
+                                            parsed.open_turn_guidance_item);
                                     }
                                 } else {
                                     for (const auto& chunk : parsed.chunks) {
@@ -1465,7 +1476,8 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                     if (result.done) {
                         done_signalled = true;
                         callback(StreamChunk::make_final(result.stop_reason, result.incomplete_tool_call,
-                                                         result.open_turn, result.open_turn_guidance));
+                                                         result.open_turn, result.open_turn_guidance,
+                                                         result.open_turn_guidance_item));
                     }
                 };
 
