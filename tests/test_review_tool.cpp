@@ -1754,20 +1754,134 @@ TEST_CASE("AgentTurnRunner leaves a quiet turn running, and its late answer arri
 TEST_CASE("Dropping a quiet turn's handle stops it", "[review][engine][timeout][hedge]") {
     auto provider = std::make_shared<LateProvider>();
     auto agent = conversation_agent(provider);
+    {
+        AgentTurnRunner runner(agent, {}, TurnTimeouts{
+            .idle = std::chrono::milliseconds(200),
+            .hard_cap = std::chrono::seconds(30),
+        });
+
+        auto response = runner.run(TurnRunner::Request{.prompt = "review this"});
+        REQUIRE(response.pending);
+        response.pending.reset();
+        CHECK(provider->cancelled());
+    }
+    // The runner waited for the stopped turn to end: no detached thread still
+    // holds the agent. One that did once outlived the test and crashed the
+    // process on exit, after every assertion had passed.
+    CHECK(agent.use_count() == 1);
+}
+
+TEST_CASE("Discarding a runner stops the quiet turn it handed back",
+          "[review][engine][timeout][hedge]") {
+    auto provider = std::make_shared<LateProvider>();
+    auto agent = conversation_agent(provider);
+    std::shared_ptr<PendingTurn> pending;
+    {
+        AgentTurnRunner runner(agent, {}, TurnTimeouts{
+            .idle = std::chrono::milliseconds(200),
+            .hard_cap = std::chrono::seconds(30),
+        });
+        auto response = runner.run(TurnRunner::Request{.prompt = "review this"});
+        pending = std::move(response.pending);
+        REQUIRE(pending);
+        CHECK_FALSE(provider->cancelled());
+    }
+
+    CHECK(provider->cancelled());
+    // Ended by the time the runner was gone, so its outcome needs no wait.
+    const auto outcome = pending->wait_for(std::chrono::milliseconds(0));
+    REQUIRE(outcome.has_value());
+    INFO(outcome->text);
+    CHECK(outcome->interrupted);
+}
+
+namespace {
+
+// Calls a tool, then goes quiet on the next step until the test releases it.
+// The agent runs that step on its own tool thread: the turn is still running
+// long after the thread that called send_message has left it.
+class ToolThenLateProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        if (calls_.fetch_add(1) == 0) {
+            callback(core::llm::StreamChunk::make_tools({{
+                .id = "call_1",
+                .type = "function",
+                .function = {.name = std::string(core::tools::names::kFileSearch),
+                             .arguments = R"({"pattern":"*.no-such-extension"})"},
+            }}));
+            callback(core::llm::StreamChunk::make_final());
+            return;
+        }
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait_for(lock, std::chrono::seconds(30), [this] { return cancelled_ || released_; });
+            if (!released_) {
+                lock.unlock();
+                callback(core::llm::StreamChunk::make_final());
+                return;
+            }
+        }
+        callback(core::llm::StreamChunk::make_content(std::string(kCleanReview)));
+        callback(core::llm::StreamChunk::make_final());
+    }
+
+    void cancel() override {
+        {
+            std::lock_guard lock(mutex_);
+            cancelled_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void release() {
+        {
+            std::lock_guard lock(mutex_);
+            released_ = true;
+        }
+        cv_.notify_all();
+    }
+
+private:
+    std::atomic<int> calls_{0};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool cancelled_ = false;
+    bool released_ = false;
+};
+
+} // namespace
+
+TEST_CASE("A runner starts its next turn only after a quiet tool turn has ended",
+          "[review][engine][timeout][hedge]") {
+    auto provider = std::make_shared<ToolThenLateProvider>();
+    auto agent = conversation_agent(provider);
     AgentTurnRunner runner(agent, {}, TurnTimeouts{
-        .idle = std::chrono::milliseconds(200),
+        .idle = std::chrono::milliseconds(400),
         .hard_cap = std::chrono::seconds(30),
     });
 
-    auto response = runner.run(TurnRunner::Request{.prompt = "review this"});
-    REQUIRE(response.pending);
-    response.pending.reset();
-    CHECK(provider->cancelled());
+    auto first = runner.run(TurnRunner::Request{
+        .prompt = "review this",
+        .json_object = false,
+        .allowed_tools = {std::string(core::tools::names::kFileSearch)},
+    });
+    REQUIRE(first.pending);
+    CHECK(agent->turn_in_progress());
 
-    // The stopped turn is still unwinding on its detached thread. Under ctest
-    // this test is its own process, and returning now let exit() race that
-    // thread (SEGFAULT after "All tests passed" on CI). The next run() waits
-    // for the previous turn to leave send_message before it starts.
-    const auto next = runner.run(TurnRunner::Request{.prompt = "review this"});
-    CHECK(next.error != "the reviewer's previous turn never returned");
+    // The quiet turn answers while the next one is already waiting to start.
+    // Starting it as soon as the first turn's thread had left send_message
+    // collided with the turn still running on the agent's tool thread.
+    std::jthread release([&provider] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        provider->release();
+    });
+    const auto second = runner.run(TurnRunner::Request{.prompt = "review this"});
+
+    CHECK(second.error.empty());
+    CHECK(parse_review_json(second.text).has_value());
+    const auto late = first.pending->wait_for(std::chrono::seconds(5));
+    REQUIRE(late.has_value());
+    CHECK(parse_review_json(late->text).has_value());
 }

@@ -103,6 +103,13 @@ public:
         std::shared_ptr<core::agent::Agent> agent,
         std::function<bool()> cancellation_requested = {},
         TurnTimeouts timeouts = {});
+    /// Stops a turn this runner handed back that is still running and waits
+    /// a bounded time for it to end, so no thread keeps using the agent
+    /// after its runner is gone.
+    ~AgentTurnRunner() override;
+
+    AgentTurnRunner(const AgentTurnRunner&) = delete;
+    AgentTurnRunner& operator=(const AgentTurnRunner&) = delete;
 
     [[nodiscard]] Response run(const Request& request) override;
     [[nodiscard]] std::unique_ptr<TurnRunner>
@@ -123,9 +130,9 @@ private:
     std::function<bool()> cancellation_requested_;
     TurnTimeouts timeouts_;
     std::shared_ptr<Conversation> conversation_ = std::make_shared<Conversation>();
-    /// Set while a turn this runner handed back is still leaving
+    /// Set while a turn this runner handed back has not yet ended and left
     /// send_message on its thread; waits up to the given time for it.
-    std::function<bool(std::chrono::milliseconds)> previous_turn_exited_;
+    std::function<bool(std::chrono::milliseconds)> previous_turn_ended_;
 };
 
 // History-free completion used by unit tests and any caller that already owns

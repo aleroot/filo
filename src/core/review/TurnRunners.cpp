@@ -3,6 +3,8 @@
 #include "Prompt.hpp"
 
 #include "../llm/Models.hpp"
+#include "../logging/Logger.hpp"
+#include "../utils/DetachedWorkTracker.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <atomic>
@@ -111,6 +113,16 @@ struct TurnSink {
     bool wait_for_thread_exit(std::chrono::milliseconds timeout) {
         std::unique_lock lock(mutex);
         return cv.wait_for(lock, timeout, [this] { return thread_exited; });
+    }
+
+    /// The turn reported its end (the agent has released turn_in_progress)
+    /// and the thread that ran send_message has exited, dropping its agent
+    /// reference. A turn that went on to use tools leaves send_message, and
+    /// its thread, long before it ends: that exit alone does not free the
+    /// agent for another turn.
+    bool wait_for_turn_end(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, timeout, [this] { return done && thread_exited; });
     }
 
     void append_status(const std::string& chunk) {
@@ -288,6 +300,20 @@ AgentTurnRunner::AgentTurnRunner(
       cancellation_requested_(std::move(cancellation_requested)),
       timeouts_(timeouts) {}
 
+AgentTurnRunner::~AgentTurnRunner() {
+    if (!previous_turn_ended_ || previous_turn_ended_(std::chrono::milliseconds(0))) return;
+    // A turn this runner handed back is still running, and nobody is left to
+    // collect it. Stopped and given a bounded wait, it releases the agent here
+    // instead of later, from a thread nobody joins, possibly while the
+    // process is already tearing down what the agent uses.
+    agent_->request_stop();
+    static constexpr auto kStoppedTurnGrace = std::chrono::seconds(2);
+    if (!previous_turn_ended_(kStoppedTurnGrace)) {
+        core::logging::warn("A stopped review turn was still running when its runner was "
+                            "discarded; it is left to end on its own");
+    }
+}
+
 std::unique_ptr<TurnRunner> AgentTurnRunner::fork_for_parallel_request() const {
     if (!agent_) {
         return {};
@@ -320,13 +346,13 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         return response;
     }
 
-    if (previous_turn_exited_) {
-        if (!previous_turn_exited_(timeouts_.idle)) {
+    if (previous_turn_ended_) {
+        if (!previous_turn_ended_(timeouts_.idle)) {
             response.timed_out = true;
             response.error = "the reviewer's previous turn never returned";
             return response;
         }
-        previous_turn_exited_ = {};
+        previous_turn_ended_ = {};
     }
 
     std::vector<core::llm::Message> start;
@@ -416,27 +442,42 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     // model step on the calling thread, so calling it here would leave a
     // transport that never answers out of reach of both the timeout and the
     // user's stop below until the step ended on its own.
-    std::thread turn([agent = agent_,
-                      prompt = request.prompt,
-                      sink,
-                      restore_history = std::move(restore_history),
-                      callbacks = std::move(callbacks)]() mutable {
-        try {
-            agent->send_message(
-                prompt,
-                [sink](const std::string& chunk) { sink->append_text(chunk); },
-                [](const std::string&, const std::string&) {},
-                [sink, restore_history]() mutable {
-                    restore_history();
-                    sink->finish();
-                },
-                std::move(callbacks));
-        } catch (const std::exception& error) {
-            // An exception must not leave this thread: it would terminate
-            // the process. It fails this unit instead.
-            sink->fail(error.what(), restore_history);
-        } catch (...) {
-            sink->fail("the review turn failed", restore_history);
+    std::thread turn([captured_agent = agent_,
+                      captured_prompt = request.prompt,
+                      captured_sink = sink,
+                      captured_restore = std::move(restore_history),
+                      captured_callbacks = std::move(callbacks)]() mutable {
+        // The thread may be detached and outlive the runner, so it is
+        // counted until its very last statement.
+        const core::utils::DetachedWorkTracker::Guard detached_guard{
+            core::utils::DetachedWorkTracker::instance()};
+        const auto sink = std::move(captured_sink);
+        {
+            // A lambda's captures die only after it returns, which is after
+            // the exit below is reported. Moved here, the agent reference
+            // and the history copies are released before it: a waiter told
+            // the thread exited may drop the last other reference to the
+            // agent.
+            const auto agent = std::move(captured_agent);
+            const auto prompt = std::move(captured_prompt);
+            auto restore_history = std::move(captured_restore);
+            try {
+                agent->send_message(
+                    prompt,
+                    [sink](const std::string& chunk) { sink->append_text(chunk); },
+                    [](const std::string&, const std::string&) {},
+                    [sink, restore_history]() mutable {
+                        restore_history();
+                        sink->finish();
+                    },
+                    std::move(captured_callbacks));
+            } catch (const std::exception& error) {
+                // An exception must not leave this thread: it would terminate
+                // the process. It fails this unit instead.
+                sink->fail(error.what(), restore_history);
+            } catch (...) {
+                sink->fail("the review turn failed", restore_history);
+            }
         }
         sink->mark_thread_exited();
     });
@@ -481,7 +522,8 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     // Join a finished turn once it has left send_message; a provider may
     // report completion and still be returning from its stream call, so the
     // wait is bounded. Otherwise the thread keeps running on its own (it owns
-    // its agent reference) and the next run() waits for it first.
+    // its agent reference), and the next run() and the destructor wait for
+    // the turn to end first.
     bool turn_done = false;
     {
         std::lock_guard lock(sink->mutex);
@@ -491,10 +533,10 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
         turn.join();
     } else {
         turn.detach();
-        // The next turn on this agent must not start until this one has left
-        // send_message; run() checks before it begins.
-        previous_turn_exited_ = [sink](std::chrono::milliseconds timeout) {
-            return sink->wait_for_thread_exit(timeout);
+        // The next turn on this agent must not start until this one has
+        // ended and left send_message; run() checks before it begins.
+        previous_turn_ended_ = [sink](std::chrono::milliseconds timeout) {
+            return sink->wait_for_turn_end(timeout);
         };
     }
 
