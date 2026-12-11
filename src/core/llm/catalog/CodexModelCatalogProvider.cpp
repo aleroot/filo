@@ -254,6 +254,11 @@ namespace {
     if (model.boolean("support_verbosity")) {
         (void)model.string("default_verbosity", info.default_verbosity);
     }
+    // A model fact (codex-rs ModelInfo::web_search_tool_type), so every
+    // Codex-style catalog carries it, not only the ChatGPT backend's.
+    if (std::string web_search; model.string("web_search_tool_type", web_search)) {
+        info.web_search_tool_type = web_search_tool_type_from_string(web_search);
+    }
     info.tier = catalog::infer_tier(
         info.canonical_id,
         info.supports(ModelCapability::Reasoning));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WebAccess.hpp"
+#include "../llm/CatalogToolMode.hpp"
 #include "../llm/MiniMaxEndpoints.hpp"
 
 #include <functional>
@@ -17,7 +18,8 @@ namespace core::tools::web {
     const SearchRequest& request,
     std::string_view model,
     bool codex,
-    std::string_view session_id = {});
+    std::string_view session_id = {},
+    core::llm::WebSearchToolType tool_type = core::llm::WebSearchToolType::Unspecified);
 // ChatGPT Codex base, with or without a trailing /responses, joined the way
 // codex-rs Provider::url_for_path joins "alpha/search".
 [[nodiscard]] std::string openai_codex_search_url(std::string_view base_url);

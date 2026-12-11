@@ -9,6 +9,8 @@
 #include "core/llm/ModelCatalogDiscovery.hpp"
 #include "core/llm/ModelCatalogProvider.hpp"
 #include "core/llm/ModelMetadata.hpp"
+#include "core/llm/ModelRegistry.hpp"
+#include "core/llm/catalog/CodexModelCatalog.hpp"
 #include "core/llm/ProviderCatalogGrouping.hpp"
 #include "core/llm/protocols/ClaudeProtocol.hpp"
 #include "core/llm/protocols/DashScopeProtocol.hpp"
@@ -569,6 +571,47 @@ TEST_CASE("Codex catalog publishes how each model calls its tools",
     ModelInfo curated{.canonical_id = "script-model", .tool_mode = CatalogToolMode::CodeModeOnly};
     CHECK(merge_model_metadata(curated, result.models[3]).tool_mode == CatalogToolMode::CodeModeOnly);
     CHECK(merge_model_metadata(curated, result.models[2]).tool_mode == CatalogToolMode::Direct);
+}
+
+TEST_CASE("Codex catalog carries web_search_tool_type as a model fact",
+          "[llm][model-catalog][openai][web]") {
+    CodexModelCatalogProvider catalog;
+    const auto result = catalog.parse_models_response(R"JSON({
+      "models": [
+        {"slug": "images", "visibility": "list", "web_search_tool_type": "text_and_image"},
+        {"slug": "text", "visibility": "list", "web_search_tool_type": "text"},
+        {"slug": "silent", "visibility": "list"}
+      ]
+    })JSON");
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 3);
+    CHECK(result.models[0].web_search_tool_type == WebSearchToolType::TextAndImage);
+    CHECK(result.models[1].web_search_tool_type == WebSearchToolType::Text);
+    CHECK(result.models[2].web_search_tool_type == WebSearchToolType::Unspecified);
+
+    // A Codex-style catalog from another endpoint reads it the same way.
+    const auto compatible = catalog::parse_codex_style_model_catalog(
+        R"JSON({"models":[{"slug":"images","web_search_tool_type":"text_and_image"}]})JSON", "proxy");
+    REQUIRE(compatible.ok());
+    REQUIRE(compatible.models.size() == 1);
+    CHECK(compatible.models[0].web_search_tool_type == WebSearchToolType::TextAndImage);
+
+    // Every curated GPT-5.6 and GPT-6 card is text_and_image, as codex-rs
+    // models.json lists them.
+    for (const auto* id : {"gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-sol",
+                           "gpt-6.2-astra"}) {
+        const auto card = ModelRegistry::instance().lookup(id);
+        REQUIRE(card != nullptr);
+        CHECK(card->web_search_tool_type == WebSearchToolType::TextAndImage);
+    }
+
+    // A silent row keeps the curated fact; a row that names one wins.
+    ModelInfo curated{.canonical_id = "images",
+                      .web_search_tool_type = WebSearchToolType::TextAndImage};
+    CHECK(merge_model_metadata(curated, result.models[2]).web_search_tool_type
+          == WebSearchToolType::TextAndImage);
+    CHECK(merge_model_metadata(curated, result.models[1]).web_search_tool_type
+          == WebSearchToolType::Text);
 }
 
 TEST_CASE("xAI catalog loads callable language models, limits, aliases, and pricing",

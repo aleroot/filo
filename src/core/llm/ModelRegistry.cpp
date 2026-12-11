@@ -541,6 +541,7 @@ constexpr ModelWireConstraints kSelectableCacheLifetime{.prompt_cache_ttl_select
         .wire = kSelectableCacheLifetime,
         .tier = ModelTier::Reasoning,
         .tool_mode = CatalogToolMode::CodeModeOnly,
+        .web_search_tool_type = WebSearchToolType::TextAndImage,
         .pricing = pricing,
         .knowledge_cutoff = "2026-02-16",
         .constraints = kStandardConstraints,
@@ -595,6 +596,7 @@ constexpr int32_t kCodexGpt6MaxContextWindow = 872'000;
         .wire = kSelectableCacheLifetime,
         .tier = ModelTier::Reasoning,
         .tool_mode = CatalogToolMode::CodeModeOnly,
+        .web_search_tool_type = WebSearchToolType::TextAndImage,
         .constraints = kStandardConstraints,
     };
 }

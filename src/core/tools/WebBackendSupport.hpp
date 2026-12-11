@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -99,15 +100,18 @@ inline void parse_search_hit_object(SearchResponse& response,
     return core::utils::str::to_lower_ascii_copy(domain);
 }
 
+template <std::ranges::input_range Values>
 inline void write_string_array(core::utils::JsonWriter& writer,
                                std::string_view key,
-                               const std::vector<std::string>& values) {
+                               const Values& values) {
     writer.key(key);
     {
         auto _array = writer.array();
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            if (i != 0) writer.comma();
-            writer.str(values[i]);
+        bool first = true;
+        for (const auto& value : values) {
+            if (!first) writer.comma();
+            first = false;
+            writer.str(value);
         }
     }
 }
