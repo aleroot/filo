@@ -644,6 +644,11 @@ struct RepoWorld : World {
 
     RepoWorld() {
         REQUIRE(git(repo, "init -q") == 0);
+        // Landing by a merge commits from Filo's own git, which needs an
+        // identity where none is configured globally (CI).
+        REQUIRE(git(repo, "config user.email t@t") == 0);
+        REQUIRE(git(repo, "config user.name t") == 0);
+        REQUIRE(git(repo, "config commit.gpgsign false") == 0);
         write(repo / "a.txt", "one\ntwo\nthree\n");
         REQUIRE(git(repo, "add -A") == 0);
         REQUIRE(git(repo, "commit -qm init") == 0);
