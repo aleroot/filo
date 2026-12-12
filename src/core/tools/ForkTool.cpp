@@ -326,10 +326,21 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
     return order;
 }
 
-/// The `forks` argument: fork ids, empty when absent.
-[[nodiscard]] std::expected<std::vector<std::string>, std::string> fork_ids(
-    simdjson::dom::object args) {
-    std::vector<std::string> ids;
+/// Which forks a wait or a landing is about: a `group`, the listed `forks`
+/// (ids), or neither.
+struct Selection {
+    std::string group;
+    std::vector<std::string> forks;
+};
+
+/// The selection in @p args; @p naming says, for the refusal, what the
+/// action does with it ("Wait for", "Land").
+[[nodiscard]] std::expected<Selection, std::string> parse_selection(simdjson::dom::object args,
+                                                                    std::string_view naming) {
+    Selection selection;
+    auto group = text_argument(args, "group");
+    if (!group) return std::unexpected(group.error());
+    selection.group = std::move(*group);
     if (auto field = args["forks"]; field.error() == simdjson::SUCCESS && !field.is_null()) {
         simdjson::dom::array listed;
         if (field.get(listed) != simdjson::SUCCESS) {
@@ -340,23 +351,20 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
             if (id.get(value) != simdjson::SUCCESS || value.empty()) {
                 return std::unexpected("'forks' must be an array of fork ids.");
             }
-            ids.emplace_back(value);
+            selection.forks.emplace_back(value);
         }
     }
-    return ids;
+    if (!selection.group.empty() && !selection.forks.empty()) {
+        return std::unexpected(std::format("{} a 'group' or 'forks', not both.", naming));
+    }
+    return selection;
 }
 
 [[nodiscard]] std::expected<fork::WaitOrder, std::string> parse_wait(simdjson::dom::object args) {
-    fork::WaitOrder order;
-    auto group = text_argument(args, "group");
-    if (!group) return std::unexpected(group.error());
-    order.group = std::move(*group);
-    auto ids = fork_ids(args);
-    if (!ids) return std::unexpected(ids.error());
-    order.forks = std::move(*ids);
-    if (!order.group.empty() && !order.forks.empty()) {
-        return std::unexpected("Wait for a 'group' or for 'forks', not both.");
-    }
+    auto selection = parse_selection(args, "Wait for");
+    if (!selection) return std::unexpected(selection.error());
+    fork::WaitOrder order{.group = std::move(selection->group),
+                          .forks = std::move(selection->forks)};
     if (auto field = args["timeout_seconds"];
         field.error() == simdjson::SUCCESS && !field.is_null()) {
         std::int64_t seconds = 0;
@@ -370,16 +378,10 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
 }
 
 [[nodiscard]] std::expected<fork::LandOrder, std::string> parse_land(simdjson::dom::object args) {
-    fork::LandOrder order;
-    auto group = text_argument(args, "group");
-    if (!group) return std::unexpected(group.error());
-    order.group = std::move(*group);
-    auto ids = fork_ids(args);
-    if (!ids) return std::unexpected(ids.error());
-    order.forks = std::move(*ids);
-    if (!order.group.empty() && !order.forks.empty()) {
-        return std::unexpected("Land a 'group' or 'forks', not both.");
-    }
+    auto selection = parse_selection(args, "Land");
+    if (!selection) return std::unexpected(selection.error());
+    fork::LandOrder order{.group = std::move(selection->group),
+                          .forks = std::move(selection->forks)};
     auto how = text_argument(args, "land_as");
     if (!how) return std::unexpected(how.error());
     if (!how->empty()) {

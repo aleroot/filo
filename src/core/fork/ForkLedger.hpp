@@ -78,6 +78,21 @@ public:
     /// Marks @p announcement as heard.
     void settle(const Announcement& announcement);
 
+    /// The forks `land` takes, checked before anything lands so a refusal
+    /// changes nothing: fork @p self alone when set (a fork landing its own
+    /// work, delivered or not); else @p group's forks not landed yet, the
+    /// listed @p forks, or every delivered fork with work in a worktree. Each
+    /// must work in a worktree, not have landed, and, unless it is @p self,
+    /// have delivered.
+    [[nodiscard]] std::expected<std::vector<Member>, std::string> to_land(
+        std::string_view self,
+        std::string_view group,
+        const std::vector<std::string>& forks,
+        const DeliveryLookup& deliveries) const;
+
+    /// Records that @p session_id's work landed.
+    void mark_landed(std::string_view session_id);
+
     [[nodiscard]] const Group* group(std::string_view name) const noexcept;
 
 private:

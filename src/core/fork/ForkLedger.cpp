@@ -115,6 +115,79 @@ void ForkLedger::settle(const Announcement& announcement) {
     }
 }
 
+std::expected<std::vector<Member>, std::string> ForkLedger::to_land(
+    std::string_view self,
+    std::string_view group,
+    const std::vector<std::string>& forks,
+    const DeliveryLookup& deliveries) const {
+    const auto member_of = [&](std::string_view id) -> std::optional<Member> {
+        const auto it = std::ranges::find(lineage_.children, id, &Child::session_id);
+        if (it == lineage_.children.end()) return std::nullopt;
+        return Member{.child = *it, .delivery = deliveries(it->session_id)};
+    };
+
+    std::vector<Member> chosen;
+    if (!self.empty()) {
+        auto member = member_of(self);
+        if (!member) return std::unexpected("The thread that started this fork no longer lists it.");
+        chosen.push_back(std::move(*member));
+    } else if (!group.empty()) {
+        if (this->group(group) == nullptr) {
+            return std::unexpected(std::format("This conversation has no group '{}'.", group));
+        }
+        chosen = members(group, deliveries);
+        std::erase_if(chosen, [](const Member& member) { return member.child.landed; });
+        if (chosen.empty()) {
+            return std::unexpected(std::format("Every fork of group '{}' has landed.", group));
+        }
+    } else if (!forks.empty()) {
+        for (const auto& id : forks) {
+            auto member = member_of(id);
+            if (!member) {
+                return std::unexpected(std::format("'{}' is not a fork of this conversation.", id));
+            }
+            const bool listed = std::ranges::any_of(chosen, [&](const Member& known) {
+                return known.child.session_id == id;
+            });
+            if (!listed) chosen.push_back(std::move(*member));
+        }
+    } else {
+        for (auto& member : members({}, deliveries)) {
+            if (!member.child.branch.empty() && !member.child.landed && member.delivery) {
+                chosen.push_back(std::move(member));
+            }
+        }
+        if (chosen.empty()) {
+            return std::unexpected(
+                "No delivered fork of this conversation has work in a worktree to land.");
+        }
+    }
+
+    for (const auto& member : chosen) {
+        const auto& child = member.child;
+        if (child.landed) {
+            return std::unexpected(std::format("\"{}\" ({}) has already landed.", child.title,
+                                               child.session_id));
+        }
+        if (child.branch.empty()) {
+            return std::unexpected(std::format(
+                "\"{}\" ({}) works in this checkout, so its changes are already there.",
+                child.title, child.session_id));
+        }
+        if (self.empty() && !member.delivery) {
+            return std::unexpected(std::format(
+                "\"{}\" ({}) has not delivered, so its work may be unfinished. Land it once it "
+                "delivers, or ask it to land its own work.",
+                child.title, child.session_id));
+        }
+    }
+    return chosen;
+}
+
+void ForkLedger::mark_landed(std::string_view session_id) {
+    if (auto* child = find_child(session_id)) child->landed = true;
+}
+
 const Group* ForkLedger::group(std::string_view name) const noexcept {
     const auto it = std::ranges::find(lineage_.groups, name, &Group::name);
     return it == lineage_.groups.end() ? nullptr : &*it;

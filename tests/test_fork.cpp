@@ -183,6 +183,50 @@ TEST_CASE("A fork that delivers again after its group joined is news on its own"
     CHECK(ledger.due(deliveries.lookup()).empty());
 }
 
+TEST_CASE("Landing takes delivered worktree forks and refuses the rest up front",
+          "[fork][ledger][land]") {
+    forks::Lineage lineage;
+    forks::ForkLedger ledger(lineage);
+    Deliveries deliveries;
+    auto in_worktree = [](std::string id, std::string group) {
+        auto made = child(std::move(id), std::move(group));
+        made.branch = "filo/fork-" + made.session_id;
+        return made;
+    };
+    ledger.record(in_worktree("done", "g"), {});
+    ledger.record(in_worktree("busy", "g"), {});
+    ledger.record(child("shared", "s"), {});
+    deliveries.deliver("done");
+    deliveries.deliver("shared");
+    const std::vector<std::string> none;
+
+    // Every delivered fork with work in a worktree.
+    const auto all = ledger.to_land({}, {}, none, deliveries.lookup());
+    REQUIRE(all.has_value());
+    REQUIRE(all->size() == 1);
+    CHECK(all->front().child.session_id == "done");
+
+    CHECK_THAT(ledger.to_land({}, "g", none, deliveries.lookup()).error(),
+               ContainsSubstring("\"title\" (busy) has not delivered"));
+    CHECK_THAT(ledger.to_land({}, {}, {"shared"}, deliveries.lookup()).error(),
+               ContainsSubstring("already there"));
+    CHECK_THAT(ledger.to_land({}, {}, {"nobody"}, deliveries.lookup()).error(),
+               ContainsSubstring("not a fork of this conversation"));
+    CHECK_THAT(ledger.to_land({}, "missing", none, deliveries.lookup()).error(),
+               ContainsSubstring("no group"));
+    // A fork landing itself needs no delivery, and is listed once.
+    const auto self = ledger.to_land("busy", {}, none, deliveries.lookup());
+    REQUIRE(self.has_value());
+    CHECK(self->size() == 1);
+    CHECK(ledger.to_land({}, {}, {"done", "done"}, deliveries.lookup())->size() == 1);
+
+    ledger.mark_landed("done");
+    CHECK_THAT(ledger.to_land({}, {}, {"done"}, deliveries.lookup()).error(),
+               ContainsSubstring("already landed"));
+    CHECK_THAT(ledger.to_land({}, {}, none, deliveries.lookup()).error(),
+               ContainsSubstring("No delivered fork"));
+}
+
 TEST_CASE("A follow-up waits for every fork to finish its assignment", "[fork][ledger]") {
     forks::Lineage lineage;
     forks::ForkLedger ledger(lineage);

@@ -1,5 +1,6 @@
 #include "MutationScope.hpp"
 
+#include "../tools/ForkActions.hpp"
 #include "../tools/PatchTargets.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../utils/JsonUtils.hpp"
@@ -76,7 +77,7 @@ MutationScope inert(std::string_view, const Context&) {
 /// Most fork actions only save session files; landing writes the forks' work
 /// into a checkout, wherever it changed.
 MutationScope fork_call(std::string_view args, const Context&) {
-    if (core::utils::json::string_field(args, "action") != "land") return {};
+    if (!core::tools::lands_fork(core::tools::names::kFork, args)) return {};
     return MutationScope{.unbounded = true, .tool = std::string(core::tools::names::kFork)};
 }
 

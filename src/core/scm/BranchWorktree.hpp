@@ -36,8 +36,8 @@ namespace core::scm {
 
 /// Removes the worktree at @p root, deletes @p branch and the ref keeping its
 /// starting point (pin_start_tree): for a fork that never started, or once
-/// its work landed.
-void remove_branch_worktree(const std::filesystem::path& repository,
+/// its work landed. False when the worktree or the branch is still there.
+bool remove_branch_worktree(const std::filesystem::path& repository,
                             const std::filesystem::path& root,
                             std::string_view branch);
 

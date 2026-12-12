@@ -47,6 +47,21 @@ using ChangedFiles = std::function<std::vector<std::string>(std::string_view ses
 /// One line for the parent's transcript.
 [[nodiscard]] std::string report_notice(const Announcement& announcement);
 
+/// How landing brought a fork's work in: "by a merge", "as uncommitted changes".
+[[nodiscard]] std::string_view landing_phrase(Landing how) noexcept;
+
+/// What became of a landed fork's worktree and branch at @p root.
+[[nodiscard]] std::string cleanup_text(bool removed, std::string_view root,
+                                       std::string_view branch);
+
+/// What the parent hears when fork @p child landed its own work in @p checkout.
+[[nodiscard]] std::string self_landing_report(const Child& child, std::string_view checkout,
+                                              Landing how, std::string_view cleanup);
+
+/// The line a landed fork's transcript gets.
+[[nodiscard]] std::string landing_notice(std::string_view checkout, Landing how,
+                                         std::string_view cleanup);
+
 /// True when @p announcement should start the parent's follow-up turn.
 [[nodiscard]] bool starts_follow_up(const Announcement& announcement) noexcept;
 

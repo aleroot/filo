@@ -104,6 +104,11 @@ private:
     [[nodiscard]] ThreadRuntime::Ptr parent_of(const ThreadRuntime::Ptr& fork,
                                                const core::fork::Origin& origin) const;
     void reconcile_locked(const ThreadRuntime::Ptr& parent);
+    /// Lands @p child's worktree in the checkout it stands in for, records it
+    /// on @p parent and tells the threads concerned.
+    [[nodiscard]] core::fork::LandedFork land_one(const ThreadRuntime::Ptr& parent,
+                                                  const core::fork::Child& child,
+                                                  core::fork::Landing how, bool lands_itself);
     void settle(const ThreadRuntime::Ptr& parent, const core::fork::Announcement& announcement);
     /// @p parent read @p heard's deliveries in a tool result (wait, status):
     /// no report repeats them, and each group they cover whole joins, except

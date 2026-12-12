@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../permissions/CommandPolicy.hpp"
+#include "../tools/ForkActions.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../utils/JsonUtils.hpp"
 
@@ -153,11 +154,8 @@ enum class PermissionProfile {
     // Starting a fork opens a thread that works on its own, as a task does.
     // Landing one writes its work into the user's checkout and deletes its
     // branch, as a merge would. The fork's other actions only read or report.
-    const bool is_fork = tool_name == core::tools::names::kFork;
-    const bool spawns_agent = is_task
-        || (is_fork && core::utils::json::string_field(tool_args, "action") == "start");
-    const bool lands_fork =
-        is_fork && core::utils::json::string_field(tool_args, "action") == "land";
+    const bool spawns_agent = is_task || core::tools::starts_fork(tool_name, tool_args);
+    const bool lands_fork = core::tools::lands_fork(tool_name, tool_args);
     const bool is_shell = core::tools::names::is_terminal_tool(tool_name);
     const bool is_verification =
         core::tools::names::is_verification_tool(tool_name);

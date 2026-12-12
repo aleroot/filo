@@ -452,149 +452,74 @@ std::expected<fork::LandReport, std::string> ThreadForker::land(std::string_view
             "its turn ends.");
     }
     auto metadata = parent->metadata();
-    fork::ForkLedger ledger(metadata.forks);
-    const auto deliveries = lookup();
-
-    std::vector<fork::Member> targets;
-    if (lands_itself) {
-        const auto it =
-            std::ranges::find(metadata.forks.children, runtime->session_id(), &fork::Child::session_id);
-        if (it == metadata.forks.children.end()) {
-            return std::unexpected("The thread that started this fork no longer lists it.");
-        }
-        targets.push_back(fork::Member{.child = *it, .delivery = deliveries(it->session_id)});
-    } else if (!order.group.empty()) {
-        if (ledger.group(order.group) == nullptr) {
-            return std::unexpected(std::format("This conversation has no group '{}'.", order.group));
-        }
-        targets = ledger.members(order.group, deliveries);
-        std::erase_if(targets, [](const fork::Member& member) { return member.child.landed; });
-        if (targets.empty()) {
-            return std::unexpected(std::format("Every fork of group '{}' has landed.", order.group));
-        }
-    } else if (!order.forks.empty()) {
-        for (const auto& id : order.forks) {
-            const auto it = std::ranges::find(metadata.forks.children, id, &fork::Child::session_id);
-            if (it == metadata.forks.children.end()) {
-                return std::unexpected(std::format("'{}' is not a fork of this conversation.", id));
-            }
-            if (std::ranges::any_of(targets, [&](const fork::Member& known) {
-                    return known.child.session_id == id;
-                })) {
-                continue;
-            }
-            targets.push_back(fork::Member{.child = *it, .delivery = deliveries(id)});
-        }
-    } else {
-        // Every delivered fork whose work still waits in a worktree.
-        for (auto& member : ledger.members({}, deliveries)) {
-            if (!member.child.branch.empty() && !member.child.landed && member.delivery) {
-                targets.push_back(std::move(member));
-            }
-        }
-        if (targets.empty()) {
-            return std::unexpected(
-                "No delivered fork of this conversation has work in a worktree to land.");
-        }
-    }
-    // Everything is checked before anything lands, so a refusal here changes
-    // nothing.
-    for (const auto& member : targets) {
-        const auto& child = member.child;
-        if (child.landed) {
-            return std::unexpected(std::format("\"{}\" ({}) has already landed.", child.title,
-                                               child.session_id));
-        }
-        if (child.branch.empty()) {
-            return std::unexpected(std::format(
-                "\"{}\" ({}) works in this checkout, so its changes are already there.",
-                child.title, child.session_id));
-        }
-        if (!lands_itself && !member.delivery) {
-            return std::unexpected(std::format(
-                "\"{}\" ({}) has not delivered, so its work may be unfinished. Land it once it "
-                "delivers, or ask it to land its own work.",
-                child.title, child.session_id));
-        }
+    auto targets = fork::ForkLedger(metadata.forks).to_land(
+        lands_itself ? runtime->session_id() : std::string{}, order.group, order.forks, lookup());
+    if (!targets) return std::unexpected(targets.error());
+    for (const auto& member : *targets) {
         // A fork landing itself runs this from its own turn.
-        if (const auto working = threads_.find(child.session_id);
+        if (const auto working = threads_.find(member.child.session_id);
             working && working != runtime && working->turn_active()) {
             return std::unexpected(std::format(
-                "\"{}\" ({}) is working right now; land it once it delivers.", child.title,
-                child.session_id));
+                "\"{}\" ({}) is working right now; land it once it delivers.",
+                member.child.title, member.child.session_id));
         }
     }
 
     fork::LandReport report{.how = order.how, .own_work = lands_itself};
-    for (const auto& member : targets) {
-        const auto& child = member.child;
-        auto& entry = report.forks.emplace_back(fork::LandedFork{
-            .fork_id = child.session_id,
-            .title = child.title,
-            .branch = child.branch,
-        });
-        const auto located = core::scm::locate_branch_worktree(
-            child.working_dir, child.branch, child.checkout);
-        if (!located) {
-            entry.error = located.error();
-            break;
-        }
-        const auto& root = located->root;
-        const auto& repository = located->repository;
-        entry.checkout = repository.string();
-        auto landed = core::scm::land_branch_worktree(
-            repository, root, child.branch, child.start_tree,
-            order.how == fork::Landing::merge ? core::scm::LandAs::merge
-                                              : core::scm::LandAs::changes);
-        if (!landed) {
-            entry.error = std::move(landed.error());
-            break;
-        }
-        entry.landed = true;
-        entry.files = std::move(landed->files);
-        entry.merge_commit = std::move(landed->merge_commit);
-        core::scm::remove_branch_worktree(repository, root, child.branch);
-        std::error_code ec;
-        if (std::filesystem::exists(root, ec)
-            || core::scm::worktree::run(core::scm::worktree::git(
-                   repository, "rev-parse --verify --quiet "
-                       + core::scm::worktree::quote("refs/heads/" + child.branch)))
-                       .exit_code == 0) {
-            entry.leftover = std::format(
-                "The work landed, but {} or branch {} could not be removed; remove them with "
-                "`git worktree remove` and `git branch -D`.",
-                root.string(), child.branch);
-        }
-        parent->mutate_metadata([&](ThreadRuntimeMetadata& live) {
-            for (auto& known : live.forks.children) {
-                if (known.session_id == child.session_id) known.landed = true;
-            }
-        });
-        port_.save(parent);
-        const std::string how = order.how == fork::Landing::merge ? "by a merge"
-                                                                  : "as uncommitted changes";
-        const std::string cleanup = entry.leftover.empty()
-            ? std::string("Its worktree and branch were removed.")
-            : entry.leftover;
-        if (lands_itself) {
-            static_cast<void>(port_.tell(parent, core::llm::Message{
-                .role = "user",
-                .content = std::format(
-                    "[Fork report]\nFork \"{}\" ({}) landed its own work in {} {}, at its "
-                    "user's request. {} This report comes from the fork, not from the user.\n"
-                    "Files a fork changed may differ from what you read earlier in this "
-                    "conversation; read them again before relying on them.\n",
-                    child.title, child.session_id, repository.string(), how, cleanup),
-                .synthetic = true,
-            }));
-        }
-        if (const auto landed_fork = threads_.find(child.session_id)) {
-            port_.notify(landed_fork, transcript_line(std::format(
-                "\xe2\x91\x82  Landed in {} {}. {}", repository.string(), how, cleanup)));
-        }
+    for (const auto& member : *targets) {
+        auto entry = land_one(parent, member.child, order.how, lands_itself);
+        const bool landed = entry.landed;
+        report.forks.push_back(std::move(entry));
+        if (!landed) break;  // nothing after a refusal is tried
     }
-
     return report;
+}
+
+fork::LandedFork ThreadForker::land_one(const ThreadRuntime::Ptr& parent, const fork::Child& child,
+                                        fork::Landing how, bool lands_itself) {
+    fork::LandedFork entry{
+        .fork_id = child.session_id,
+        .title = child.title,
+        .branch = child.branch,
+    };
+    const auto located =
+        core::scm::locate_branch_worktree(child.working_dir, child.branch, child.checkout);
+    if (!located) {
+        entry.error = located.error();
+        return entry;
+    }
+    const auto& [root, repository] = *located;
+    entry.checkout = repository.string();
+    auto landed = core::scm::land_branch_worktree(
+        repository, root, child.branch, child.start_tree,
+        how == fork::Landing::merge ? core::scm::LandAs::merge : core::scm::LandAs::changes);
+    if (!landed) {
+        entry.error = std::move(landed.error());
+        return entry;
+    }
+    entry.landed = true;
+    entry.files = std::move(landed->files);
+    entry.merge_commit = std::move(landed->merge_commit);
+    const bool removed = core::scm::remove_branch_worktree(repository, root, child.branch);
+    if (!removed) entry.leftover = fork::cleanup_text(false, root.string(), child.branch);
+
+    parent->mutate_metadata([&](ThreadRuntimeMetadata& live) {
+        fork::ForkLedger(live.forks).mark_landed(child.session_id);
+    });
+    port_.save(parent);
+    const auto cleanup = fork::cleanup_text(removed, root.string(), child.branch);
+    if (lands_itself) {
+        static_cast<void>(port_.tell(parent, core::llm::Message{
+            .role = "user",
+            .content = fork::self_landing_report(child, entry.checkout, how, cleanup),
+            .synthetic = true,
+        }));
+    }
+    if (const auto landed_fork = threads_.find(child.session_id)) {
+        port_.notify(landed_fork,
+                     transcript_line(fork::landing_notice(entry.checkout, how, cleanup)));
+    }
+    return entry;
 }
 
 void ThreadForker::reconcile(const ThreadRuntime::Ptr& parent) {

@@ -12,6 +12,11 @@ namespace {
 /// Files named in a report before the rest are counted.
 constexpr std::size_t kListedFiles = 12;
 
+/// Closes every report of work that reached the parent's files.
+constexpr std::string_view kReadAgain =
+    "Files a fork changed may differ from what you read earlier in this conversation; read "
+    "them again before relying on them.\n";
+
 [[nodiscard]] std::string_view inheritance_line(Inheritance inheritance) noexcept {
     switch (inheritance) {
         case Inheritance::full:
@@ -147,8 +152,8 @@ std::string report_text(const Announcement& announcement, const ChangedFiles& ch
     for (std::size_t i = 0; i < announcement.members.size(); ++i) {
         append_member(out, i + 1, announcement.members[i], changed_files);
     }
-    out += "\nFiles a fork changed may differ from what you read earlier in this "
-           "conversation; read them again before relying on them.\n";
+    out += '\n';
+    out += kReadAgain;
 
     if (announcement.then.empty()) return out;
     if (announcement.all_done()) {
@@ -186,6 +191,30 @@ std::string report_notice(const Announcement& announcement) {
     }
     if (starts_follow_up(announcement)) out += ". Starting the follow-up.";
     return out;
+}
+
+std::string_view landing_phrase(Landing how) noexcept {
+    return how == Landing::merge ? "by a merge" : "as uncommitted changes";
+}
+
+std::string cleanup_text(bool removed, std::string_view root, std::string_view branch) {
+    if (removed) return "Its worktree and branch were removed.";
+    return std::format("The work landed, but {} or branch {} could not be removed; remove them "
+                       "with `git worktree remove` and `git branch -D`.",
+                       root, branch);
+}
+
+std::string self_landing_report(const Child& child, std::string_view checkout, Landing how,
+                                std::string_view cleanup) {
+    return std::format(
+        "[Fork report]\nFork \"{}\" ({}) landed its own work in {} {}, at its user's request. "
+        "{} This report comes from the fork, not from the user.\n{}",
+        child.title, child.session_id, checkout, landing_phrase(how), cleanup, kReadAgain);
+}
+
+std::string landing_notice(std::string_view checkout, Landing how, std::string_view cleanup) {
+    return std::format("\xe2\x91\x82  Landed in {} {}. {}", checkout, landing_phrase(how),
+                       cleanup);
 }
 
 bool starts_follow_up(const Announcement& announcement) noexcept {

@@ -106,7 +106,7 @@ std::expected<void, std::string> add_branch_worktree(const std::filesystem::path
     return {};
 }
 
-void remove_branch_worktree(const std::filesystem::path& repository,
+bool remove_branch_worktree(const std::filesystem::path& repository,
                             const std::filesystem::path& root,
                             std::string_view branch) {
     std::error_code ec;
@@ -118,6 +118,15 @@ void remove_branch_worktree(const std::filesystem::path& repository,
     static_cast<void>(worktree::run(worktree::git(repository, "worktree prune")));
     static_cast<void>(worktree::run(worktree::git(
         repository, "branch -D " + worktree::quote(branch))));
+    // Gone only when verified gone: show-ref exits 1 for a missing ref, and
+    // anything else (an unreadable repository) proves nothing.
+    const bool branch_gone =
+        worktree::run(worktree::git(repository, "show-ref --verify --quiet "
+                                        + worktree::quote(std::format("refs/heads/{}", branch))))
+            .exit_code == 1;
+    ec.clear();
+    const bool root_gone = !std::filesystem::exists(root, ec) && !ec;
+    return root_gone && branch_gone;
 }
 
 namespace {

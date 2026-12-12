@@ -2,6 +2,7 @@
 
 #include "SubagentOrchestrator.hpp"
 #include "../permissions/CommandPolicy.hpp"
+#include "../tools/ForkActions.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../tools/read/ReadTypes.hpp"
 #include "../tools/read/SerializedPathRecovery.hpp"
@@ -72,9 +73,7 @@ PlannedToolCall plan_tool_call(const core::llm::ToolCall& call,
 
     // Landing a fork writes into a checkout wherever the fork worked; its other
     // actions touch only Filo's own state.
-    const bool lands_fork =
-        name == kFork && core::utils::json::string_field(args, "action") == "land";
-    if (lands_fork) {
+    if (core::tools::lands_fork(name, args)) {
         accesses = all_tool_access();
     } else if (name == kGetCurrentTime || name == kWriteTodos || name == kReadToolResult
         || name == kConversation || name == kRequestUserInputAsync
