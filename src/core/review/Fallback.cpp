@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <format>
 #include <functional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -122,8 +123,8 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
 // Whether a usable candidate follows @p index: a reviewer with none after it
 // keeps going past a provider failure, since nobody could take over.
 [[nodiscard]] bool has_successor(const core::config::ModelChain& chain, std::size_t index) {
-    return std::any_of(chain.candidates.begin() + static_cast<std::ptrdiff_t>(index) + 1,
-                       chain.candidates.end(), &core::config::ModelCandidate::usable);
+    return std::ranges::any_of(chain.candidates | std::views::drop(static_cast<std::ptrdiff_t>(index) + 1),
+                               &core::config::ModelCandidate::usable);
 }
 
 } // namespace
