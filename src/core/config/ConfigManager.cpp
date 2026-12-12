@@ -633,6 +633,8 @@ SubagentConfig merge_subagent(const SubagentConfig& base, const SubagentConfig& 
     if (!overlay.provider.empty()) merged.provider = overlay.provider;
     if (!overlay.model.empty()) merged.model = overlay.model;
     if (overlay.reasoning_effort.has_value()) merged.reasoning_effort = overlay.reasoning_effort;
+    if (overlay.alternatives.has_value()) merged.alternatives = overlay.alternatives;
+    if (overlay.avoid_conversation.has_value()) merged.avoid_conversation = overlay.avoid_conversation;
     if (overlay.response_format.has_value()) merged.response_format = overlay.response_format;
     if (overlay.allowed_tools.has_value()) merged.allowed_tools = overlay.allowed_tools;
     if (overlay.use_allow_list.has_value()) merged.use_allow_list = overlay.use_allow_list;
@@ -1026,6 +1028,44 @@ ProviderConfig parse_provider(simdjson::dom::object provider_obj, ProviderConfig
     return provider;
 }
 
+// `reasoning_effort` of `object`, canonical; unset when absent or invalid
+// (with a warning naming @p key).
+std::optional<std::string> parse_subagent_effort(std::string_view key, simdjson::dom::object object) {
+    std::string_view value;
+    if (object["reasoning_effort"].get(value)) return std::nullopt;
+    if (auto effort = core::llm::parse_effort_selection(value)) return std::move(*effort);
+    core::logging::warn("subagents.{}.reasoning_effort '{}' is not one of {}; ignored",
+                        key, value, core::llm::selectable_effort_levels());
+    return std::nullopt;
+}
+
+std::vector<ModelChoice> parse_model_alternatives(std::string_view name, simdjson::dom::array entries) {
+    std::vector<ModelChoice> alternatives;
+    std::size_t index = 0;
+    for (simdjson::dom::element entry : entries) {
+        const std::string key = std::format("{}.alternatives[{}]", name, index++);
+        simdjson::dom::object object;
+        std::string_view value;
+        ModelChoice choice;
+        if (entry.get(object) == simdjson::SUCCESS) {
+            if (!object["provider"].get(value)) choice.provider = std::string(value);
+            if (!object["model"].get(value)) choice.model = std::string(value);
+            choice.reasoning_effort = parse_subagent_effort(key, object);
+        }
+        if (choice.provider.empty() && choice.model.empty()) {
+            core::logging::warn("subagents.{} needs a provider or a model; ignored", key);
+            continue;
+        }
+        if (alternatives.size() == kMaxModelAlternatives) {
+            core::logging::warn("subagents.{}.alternatives lists more than {}; the rest are ignored",
+                                name, kMaxModelAlternatives);
+            break;
+        }
+        alternatives.push_back(std::move(choice));
+    }
+    return alternatives;
+}
+
 SubagentConfig parse_subagent(std::string_view name,
                               simdjson::dom::object subagent_obj,
                               SubagentConfig subagent = {}) {
@@ -1035,12 +1075,17 @@ SubagentConfig parse_subagent(std::string_view name,
     if (!subagent_obj["prompt"].get(value)) subagent.prompt = std::string(value);
     if (!subagent_obj["provider"].get(value)) subagent.provider = std::string(value);
     if (!subagent_obj["model"].get(value)) subagent.model = std::string(value);
-    if (!subagent_obj["reasoning_effort"].get(value)) {
-        if (auto effort = core::llm::parse_effort_selection(value)) {
-            subagent.reasoning_effort = std::move(*effort);
+    if (auto effort = parse_subagent_effort(name, subagent_obj)) subagent.reasoning_effort = std::move(effort);
+    simdjson::dom::array alternatives;
+    if (!subagent_obj["alternatives"].get(alternatives)) {
+        subagent.alternatives = parse_model_alternatives(name, alternatives);
+    }
+    if (!subagent_obj["avoid_conversation"].get(value)) {
+        if (auto avoid = parse_avoid_conversation(value)) {
+            subagent.avoid_conversation = *avoid;
         } else {
-            core::logging::warn("subagents.{}.reasoning_effort '{}' is not one of {}; ignored",
-                                name, value, core::llm::selectable_effort_levels());
+            core::logging::warn("subagents.{}.avoid_conversation '{}' is not model, provider or none; ignored",
+                                name, value);
         }
     }
 

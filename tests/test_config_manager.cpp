@@ -404,6 +404,73 @@ TEST_CASE("A subagent's reasoning_effort is parsed, layered and validated", "[co
     fs::remove_all(sandbox);
 }
 
+TEST_CASE("A subagent's alternatives and avoid_conversation are parsed and layered",
+          "[config][model-chain]") {
+    const fs::path sandbox = make_temp_dir("filo_config_subagent_alternatives");
+    const fs::path xdg_home = sandbox / "xdg";
+    const fs::path project_dir = sandbox / "project";
+    ScopedEnvVar xdg("XDG_CONFIG_HOME", xdg_home.string());
+
+    write_text(xdg_home / "filo" / "config.json", R"({
+        "subagents": {
+            "code-review": {
+                "provider": "openai", "model": "gpt-6.1-terra",
+                "alternatives": [
+                    { "provider": "minimax", "model": "MiniMax-M3.1-Flash", "reasoning_effort": "high" },
+                    { "reasoning_effort": "low" },
+                    "claude",
+                    { "model": "gpt-6", "reasoning_effort": "extreme" },
+                    { "provider": "a" }, { "provider": "b" }
+                ],
+                "avoid_conversation": "provider"
+            },
+            "explore": {
+                "alternatives": [{ "provider": "grok" }],
+                "avoid_conversation": "sometimes"
+            },
+            "general": { "alternatives": [{ "provider": "grok" }], "avoid_conversation": "model" }
+        }
+    })");
+    write_text(project_dir / ".filo" / "config.json", R"({
+        "subagents": {
+            "code-review": { "model": "gpt-6.2" },
+            "general": { "alternatives": [], "avoid_conversation": "none" }
+        }
+    })");
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.load(project_dir);
+    const auto& subagents = manager.get_config().subagents;
+
+    // Entries with neither provider nor model are dropped, an invalid effort
+    // is dropped from its entry, and the list stops at the cap.
+    const auto& review = subagents.at("code-review");
+    REQUIRE(review.alternatives.has_value());
+    REQUIRE(review.alternatives->size() == core::config::kMaxModelAlternatives);
+    CHECK((*review.alternatives)[0].provider == "minimax");
+    CHECK((*review.alternatives)[0].model == "MiniMax-M3.1-Flash");
+    CHECK((*review.alternatives)[0].reasoning_effort == std::optional<std::string>("high"));
+    CHECK((*review.alternatives)[1].model == "gpt-6");
+    CHECK_FALSE((*review.alternatives)[1].reasoning_effort.has_value());
+    CHECK((*review.alternatives)[2].provider == "a");
+    // A workspace overlay that changes the model keeps the base's fallbacks.
+    CHECK(review.model == "gpt-6.2");
+    CHECK(review.avoid_conversation == core::config::AvoidConversation::Provider);
+
+    const auto& explore = subagents.at("explore");
+    REQUIRE(explore.alternatives.has_value());
+    CHECK(explore.alternatives->size() == 1);
+    CHECK_FALSE(explore.avoid_conversation.has_value());
+
+    // An overlay can clear them.
+    const auto& general = subagents.at("general");
+    REQUIRE(general.alternatives.has_value());
+    CHECK(general.alternatives->empty());
+    CHECK(general.avoid_conversation == core::config::AvoidConversation::None);
+
+    fs::remove_all(sandbox);
+}
+
 TEST_CASE("ConfigManager applies active profile overlays with inheritance", "[config][profiles]") {
     const fs::path sandbox = make_temp_dir("filo_config_profiles_apply");
     const fs::path xdg_home = sandbox / "xdg";

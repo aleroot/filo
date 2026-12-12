@@ -581,23 +581,31 @@ TEST_CASE("a review run by another model names it in the summary", "[review][fin
     CHECK_THAT(render_report(report), ContainsSubstring("**Reviewed by:** gpt-6.1-terra"));
 }
 
-TEST_CASE("select_reviewer follows subagents.code-review and falls back to the conversation",
+TEST_CASE("reviewer_chain follows subagents.code-review and ends on the conversation",
           "[review][reviewer]") {
     core::config::AppConfig config;
     config.providers["openai"].model = "gpt-6.2";
     config.providers["grok"].model = "grok-5";
     config.providers["bare"].model = "";
+    // The first reviewer of the chain, as the review runs it.
+    const auto first = [&config]() -> std::optional<ReviewerSelection> {
+        const auto chain = reviewer_chain(config, "openai", "gpt-6.2");
+        const auto* candidate = chain.first_usable();
+        if (candidate == nullptr) return std::nullopt;
+        return selection_of(*candidate);
+    };
 
     SECTION("nothing configured reviews with the conversation's model, unlabelled") {
-        const auto selected = select_reviewer(config, "openai", "gpt-6.2");
+        const auto selected = first();
         REQUIRE(selected.has_value());
         CHECK(selected->provider == "openai");
         CHECK(selected->model == "gpt-6.2");
         CHECK(reviewer_label(*selected, "openai", "gpt-6.2").empty());
+        CHECK(reviewer_chain(config, "openai", "gpt-6.2").candidates.size() == 1);
     }
     SECTION("a model alone stays on the conversation's provider") {
         config.subagents["code-review"].model = "gpt-6.1-terra";
-        const auto selected = select_reviewer(config, "openai", "gpt-6.2");
+        const auto selected = first();
         REQUIRE(selected.has_value());
         CHECK(selected->provider == "openai");
         CHECK(selected->model == "gpt-6.1-terra");
@@ -605,36 +613,49 @@ TEST_CASE("select_reviewer follows subagents.code-review and falls back to the c
     }
     SECTION("a configured model equal to the conversation's is not labelled") {
         config.subagents["code-review"].model = "gpt-6.2";
-        const auto selected = select_reviewer(config, "openai", "gpt-6.2");
+        const auto selected = first();
         REQUIRE(selected.has_value());
         CHECK(reviewer_label(*selected, "openai", "gpt-6.2").empty());
     }
     SECTION("another provider without a model uses that provider's model") {
         config.subagents["code-review"].provider = "grok";
-        const auto selected = select_reviewer(config, "openai", "gpt-6.2");
+        const auto selected = first();
         REQUIRE(selected.has_value());
         CHECK(selected->provider == "grok");
         CHECK(selected->model == "grok-5");
         CHECK(reviewer_label(*selected, "openai", "gpt-6.2") == "grok · grok-5");
     }
-    SECTION("another provider with no model anywhere is an error") {
+    SECTION("another provider with no model anywhere is a problem the conversation follows") {
         config.subagents["code-review"].provider = "bare";
-        const auto selected = select_reviewer(config, "openai", "gpt-6.2");
-        REQUIRE_FALSE(selected.has_value());
-        CHECK_THAT(selected.error(), ContainsSubstring("subagents.code-review.model"));
+        const auto chain = reviewer_chain(config, "openai", "gpt-6.2");
+        REQUIRE(chain.candidates.size() == 2);
+        CHECK_THAT(chain.candidates[0].problem, ContainsSubstring("subagents.code-review.model"));
+        CHECK(chain.candidates[1].conversation);
+    }
+    SECTION("alternatives follow, and avoid_conversation puts the conversation's provider last") {
+        auto& review = config.subagents["code-review"];
+        review.provider = "openai";
+        review.model = "gpt-6.1-terra";
+        review.alternatives = std::vector<core::config::ModelChoice>{{.provider = "grok"}};
+        review.avoid_conversation = core::config::AvoidConversation::Provider;
+        const auto chain = reviewer_chain(config, "openai", "gpt-6.2");
+        REQUIRE(chain.candidates.size() == 3);
+        CHECK(chain.candidates[0].label() == "grok · grok-5");
+        CHECK(chain.candidates[1].label() == "openai · gpt-6.1-terra");
+        CHECK(chain.candidates[2].conversation);
     }
     SECTION("the review runs at medium unless the profile names an effort") {
-        auto selected = select_reviewer(config, "openai", "gpt-6.2");
+        auto selected = first();
         REQUIRE(selected.has_value());
         CHECK(selected->effort == kReviewEffort);
         config.subagents["code-review"].reasoning_effort = "xhigh";
-        selected = select_reviewer(config, "openai", "gpt-6.2");
+        selected = first();
         REQUIRE(selected.has_value());
         CHECK(selected->effort == "xhigh");
         // An effort alone does not make the reviewer another model.
         CHECK(reviewer_label(*selected, "openai", "gpt-6.2").empty());
         config.subagents["code-review"].reasoning_effort = "";
-        selected = select_reviewer(config, "openai", "gpt-6.2");
+        selected = first();
         REQUIRE(selected.has_value());
         CHECK(selected->effort.empty());
     }

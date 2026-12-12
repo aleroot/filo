@@ -32,16 +32,17 @@ struct ReviewerSelection {
     std::string effort = std::string(kReviewEffort);
 };
 
-/// Pure resolution, free of provider state:
-///   - `subagents.code-review.provider` / `.model` win when set;
-///   - a provider without a model uses that provider's configured model;
-///   - anything unset falls back to the conversation's own provider/model.
-/// Fails only when a different provider is named and no model can be found
-/// for it; without configuration it always returns the conversation's own.
-[[nodiscard]] std::expected<ReviewerSelection, std::string>
-select_reviewer(const core::config::AppConfig& config,
-                std::string_view session_provider,
-                std::string_view session_model);
+/// The reviewers to try, in order: `subagents.code-review` (its provider and
+/// model, then its `alternatives`, with `avoid_conversation` applied) closed
+/// by the conversation's own model. Pure, free of provider state.
+[[nodiscard]] core::config::ModelChain
+reviewer_chain(const core::config::AppConfig& config,
+               std::string_view session_provider,
+               std::string_view session_model);
+
+/// A usable candidate as a reviewer: the review runs at its effort, else at
+/// kReviewEffort.
+[[nodiscard]] ReviewerSelection selection_of(const core::config::ModelCandidate& candidate);
 
 /// What the review UI shows: empty when the conversation's own model reviews,
 /// the model when only the model differs, "provider · model" otherwise.
@@ -55,10 +56,16 @@ struct Reviewer {
     std::string label;
 };
 
-/// Resolves the reviewer from the loaded configuration and acquires its
-/// provider: its own instance (a fork of the conversation's when the
-/// provider is the same), so no review request shares one with the
-/// conversation's.
+/// Acquires @p candidate (usable) as a reviewer: its own provider instance
+/// (a fork of the conversation's when the provider is the same), so no
+/// review request shares one with the conversation's. Fails when its
+/// provider is not available.
+[[nodiscard]] std::expected<Reviewer, std::string>
+acquire_reviewer(const core::agent::Agent& session_agent,
+                 const core::config::ModelCandidate& candidate);
+
+/// The first reviewer of reviewer_chain that can be acquired, for a review
+/// that runs as one turn; fails with every reason when none can.
 [[nodiscard]] std::expected<Reviewer, std::string>
 resolve_reviewer(const core::agent::Agent& session_agent);
 

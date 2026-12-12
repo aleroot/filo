@@ -264,28 +264,24 @@ private:
     std::vector<Entry> entries_;
 };
 
-// One result from the campaigns: coverage and scope from the campaign that
-// saw every changed file, outcomes from both.
+// One result from the campaigns: coverage and scope from the first, which
+// saw every changed file, outcomes from all of them.
 void merge_runs(const ReviewRuns& runs,
                 const RequestedPaths& requested,
                 WorkspaceReview& review) {
-    const CampaignResult& whole = runs.primary.has_value() ? *runs.primary : *runs.fallback;
+    const CampaignResult& whole = runs.campaigns.front().result;
     review.skipped_paths = whole.report.skipped_paths;
     review.files_in_scope = whole.files_in_scope;
     review.files_outside_scope = whole.files_outside_scope;
     review.unmatched_paths = requested.as_written(whole.unmatched_scope_paths);
 
-    for (const auto* run : {&runs.primary, &runs.fallback}) {
-        if (run->has_value()) review.files_reviewed += (*run)->files_reviewed;
-    }
+    for (const auto& campaign : runs.campaigns) review.files_reviewed += campaign.result.files_reviewed;
     review.fallback_files = runs.files_taken_over();
-    if (runs.fallback.has_value() || review.fallback_files > 0) {
+    if (runs.taken_over() || review.fallback_files > 0) {
         review.fallback_reviewer = runs.fallback_reviewer;
         review.fallback_reason = runs.fallback_reason;
         // Only hedged units: the reason is why the reviewer went quiet.
-        if (review.fallback_reason.empty() && runs.primary.has_value()) {
-            review.fallback_reason = runs.primary->hedge_reason;
-        }
+        if (review.fallback_reason.empty()) review.fallback_reason = whole.hedge_reason;
     }
 
     Report merged = merged_report(runs);
@@ -370,7 +366,7 @@ WorkspaceReview review_workspace(
         .summarize = false,
     });
     review.reviewer = runs.reviewer;
-    if (!runs.primary.has_value() && !runs.fallback.has_value()) {
+    if (runs.campaigns.empty()) {
         review.error = runs.error.empty() ? std::string("review was interrupted") : runs.error;
         return review;
     }

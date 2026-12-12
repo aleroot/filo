@@ -490,7 +490,7 @@ std::string TaskService::execute(std::string_view json_args,
 
     auto& tool_manager = core::tools::ToolManager::get_instance();
     core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
-    const auto plan = orchestrator.build_execution_plan(core::agent::SubagentOrchestrator::ExecutionRequest{
+    core::agent::SubagentOrchestrator::ExecutionRequest plan_request{
         .worker = request->worker.empty() ? std::string_view(item.worker) : std::string_view(request->worker),
         .worker_label = "worker",
         .parent_mode = item.mode,
@@ -503,7 +503,20 @@ std::string TaskService::execute(std::string_view json_args,
         .max_steps_override = request->max_steps > 0 ? std::optional<int>{request->max_steps}
             : item.max_steps > 0 ? std::optional<int>{item.max_steps} : std::nullopt,
         .workspace_roots = worker_context->workspace_view().ordered_roots(),
-    });
+    };
+    // Work nobody pinned to a model starts on the first its worker's chain
+    // offers (alternatives, avoid_conversation), and keeps it once saved.
+    const auto chain = plan_request.provider_override.empty() && plan_request.model_override.empty()
+            && conversation.provider
+        ? orchestrator.worker_model_chain(plan_request.worker, plan_request.workspace_roots,
+                                          {.provider = conversation.provider_name, .model = conversation.model})
+        : core::config::ModelChain{};
+    if (const auto* first = chain.first_usable()) {
+        plan_request.provider_override = first->provider;
+        plan_request.model_override = first->model;
+        plan_request.effort_override = first->reasoning_effort;
+    }
+    const auto plan = orchestrator.build_execution_plan(plan_request);
     if (!plan) {
         return error_json(plan.error());
     }
@@ -552,6 +565,8 @@ std::string TaskService::execute(std::string_view json_args,
         .cancellation_requested = control
             ? std::function<bool()>{[control]() { return control->cancel_requested(); }}
             : std::function<bool()>{},
+        // The profile's or the chosen alternative's; unset = the model's default.
+        .effort = plan->effort.value_or(""),
         .execution_journal = std::make_shared<core::session::ExecutionJournal>(),
         .execution_lease = gate,
         .isolated_context = plan->isolated,

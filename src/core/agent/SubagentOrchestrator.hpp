@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../config/ModelChain.hpp"
 #include "../context/SessionContext.hpp"
 #include "../llm/LLMProvider.hpp"
 #include "../llm/Models.hpp"
@@ -103,6 +104,9 @@ public:
         bool prefer_inherited_provider = false;
         std::string_view provider_override = {};
         std::string_view model_override = {};
+        /// Replaces the profile's `reasoning_effort` when set (a chain
+        /// candidate's own).
+        std::optional<std::string> effort_override = std::nullopt;
         std::optional<int> max_steps_override = std::nullopt;
         /// Workspace whose agent definition files (agents/*.md) are offered
         /// as profiles, i.e. the session's ordered roots; empty = only the
@@ -148,14 +152,13 @@ public:
         const std::vector<std::filesystem::path>& workspace_roots = {}) const;
     [[nodiscard]] std::expected<ExecutionPlan, std::string> build_execution_plan(
         const ExecutionRequest& request) const;
-    /// The plan for running @p worker on the conversation's own provider and
-    /// model, after the worker's own provider failed before doing any work.
-    /// Nullopt when the conversation has no provider to take it over.
-    [[nodiscard]] std::optional<ExecutionPlan> build_fallback_plan(
+    /// The models @p worker runs on, in order (core::config::ModelChain): its
+    /// own, its alternatives, then the conversation's. Empty for a worker
+    /// that does not exist.
+    [[nodiscard]] core::config::ModelChain worker_model_chain(
         std::string_view worker,
-        int max_steps,
-        const std::shared_ptr<core::llm::LLMProvider>& provider,
-        const RunContext& context) const;
+        const std::vector<std::filesystem::path>& workspace_roots,
+        core::config::ConversationModel conversation) const;
     [[nodiscard]] std::string available_worker_names(
         const std::vector<std::filesystem::path>& workspace_roots = {}) const;
     [[nodiscard]] bool task_is_read_only(
@@ -179,6 +182,9 @@ private:
         std::string provider_override;
         std::string model_override;
         std::optional<std::string> effort = {};
+        /// `subagents.<name>.alternatives` and `.avoid_conversation`.
+        std::vector<core::config::ModelChoice> alternatives = {};
+        core::config::AvoidConversation avoid_conversation = core::config::AvoidConversation::None;
         std::optional<core::llm::ResponseFormat> response_format = {};
         std::unordered_set<std::string> allowed_tools;
         bool use_allow_list = false;
@@ -188,7 +194,12 @@ private:
         bool isolated = false;
         /// Only tools whose annotations declare them read-only.
         bool read_only_tools = false;
+
+        [[nodiscard]] core::config::ModelPreference model_preference() const;
     };
+
+    /// The configuration the orchestrator was given, else the loaded one.
+    [[nodiscard]] const core::config::AppConfig& active_config() const;
 
     struct TaskSession {
         std::string id;

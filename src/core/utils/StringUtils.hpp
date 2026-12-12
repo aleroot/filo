@@ -171,4 +171,12 @@ find_case_insensitive(std::string_view haystack, std::string_view needle) {
     return escaped;
 }
 
+/// Appends @p part to @p text, after @p separator when @p text is not empty;
+/// an empty part adds nothing.
+inline void append_separated(std::string& text, std::string_view part, std::string_view separator) {
+    if (part.empty()) return;
+    if (!text.empty()) text += separator;
+    text += part;
+}
+
 } // namespace core::utils::str

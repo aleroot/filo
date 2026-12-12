@@ -528,24 +528,14 @@ MaintenanceOutcome apply_maintenance_verdicts(
 MaintainerSelection resolve_memory_maintainer(const core::config::AppConfig& config,
                                               std::string_view conversation_provider,
                                               std::string_view conversation_model) {
-    MaintainerSelection selection{std::string(conversation_provider), std::string(conversation_model)};
-    const auto it = config.subagents.find(std::string(kMemoryMaintainerProfile));
-    if (it == config.subagents.end()) return selection;
-    const auto& configured = it->second;
-    selection.effort = configured.reasoning_effort.value_or("");
-    if (!configured.provider.empty() && configured.provider != conversation_provider) {
-        selection.provider = configured.provider;
-        selection.model = configured.model;
-        if (selection.model.empty()) {
-            if (const auto provider = config.providers.find(selection.provider);
-                provider != config.providers.end()) {
-                selection.model = provider->second.model;
-            }
-        }
-    } else if (!configured.model.empty()) {
-        selection.model = configured.model;
-    }
-    return selection;
+    const auto chain = core::config::resolve_model_chain(
+        config, kMemoryMaintainerProfile, core::config::model_preference(config, kMemoryMaintainerProfile),
+        {.provider = conversation_provider, .model = conversation_model});
+    // A background run that fails is simply retried at the next interval,
+    // so only the first model that can run is taken.
+    const auto* first = chain.first_usable();
+    if (first == nullptr) return {std::string(conversation_provider), std::string(conversation_model)};
+    return {first->provider, first->model, first->reasoning_effort.value_or("")};
 }
 
 std::optional<MaintenanceLease> MaintenanceLease::acquire() {

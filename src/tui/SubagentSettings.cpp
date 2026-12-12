@@ -53,10 +53,7 @@ effective_subagent_choice(const core::config::AppConfig& config, std::string_vie
 }
 
 std::string describe_subagent_choice(const core::config::SubagentModelChoice& choice) {
-    if (choice.provider.empty() && choice.model.empty()) return "Conversation's model";
-    if (choice.provider.empty()) return choice.model;
-    if (choice.model.empty()) return std::format("{} · its default model", choice.provider);
-    return std::format("{} · {}", choice.provider, choice.model);
+    return core::config::describe(core::config::ModelChoice{.provider = choice.provider, .model = choice.model});
 }
 
 ModelSelectionSnapshot
@@ -97,11 +94,19 @@ subagent_settings_rows(const core::config::AppConfig& config,
     rows.reserve(names.size());
     for (auto& name : names) {
         std::string description;
-        std::string effort;
+        std::string details;  // effort, alternatives
         if (const auto it = config.subagents.find(name); it != config.subagents.end()) {
             description = it->second.description;
             if (const auto& level = it->second.reasoning_effort) {
-                effort = std::format(" · effort {}", level->empty() ? "auto" : *level);
+                details = std::format(" · effort {}", level->empty() ? "auto" : *level);
+            }
+            // The reader takes only its own model (ReaderProfile.cpp).
+            if (name != core::tools::read::kReaderProfile) {
+                if (const auto fallbacks = core::config::describe_fallbacks(
+                        core::config::model_preference(it->second));
+                    !fallbacks.empty()) {
+                    details += " · " + fallbacks;
+                }
             }
         }
         if (auto note = extra_note(name); !note.empty()) {
@@ -111,7 +116,7 @@ subagent_settings_rows(const core::config::AppConfig& config,
             .name = name,
             .value = (name == core::tools::read::kReaderProfile
                 ? describe_reader(config)
-                : describe_subagent_choice(effective_subagent_choice(config, name))) + effort,
+                : describe_subagent_choice(effective_subagent_choice(config, name))) + details,
             .description = std::move(description),
             .inherited = !scoped.contains(name),
         });

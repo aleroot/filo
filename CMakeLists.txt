@@ -316,6 +316,7 @@ set(FILO_CORE_SOURCES
     src/core/config/ConfigManager.cpp
     src/core/config/ConfigSource.cpp
     src/core/config/SubagentOverlay.cpp
+    src/core/config/ModelChain.cpp
     src/core/config/ConfigDocument.cpp
     src/core/config/ModelDefaultsPersistence.cpp
     src/core/config/SessionModelOverride.cpp
@@ -969,6 +970,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_history_compaction_planner.cpp
     tests/test_config_manager.cpp
     tests/test_config_overlay.cpp
+    tests/test_model_chain.cpp
     tests/test_subagent_settings.cpp
     tests/test_effort_settings.cpp
     tests/test_model_defaults_persistence.cpp
@@ -1310,6 +1312,7 @@ source_group(
         tests/test_review_card.cpp
         tests/test_history.cpp
         tests/test_config_manager.cpp
+        tests/test_model_chain.cpp
         tests/test_model_defaults_persistence.cpp
         tests/test_session_model_override.cpp
         tests/test_context_mentions.cpp

@@ -1,6 +1,9 @@
 #include "ReaderProfile.hpp"
 #include "ReadTypes.hpp"
 
+#include "core/logging/Logger.hpp"
+
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -51,6 +54,15 @@ resolve_reader_profile(const core::config::AppConfig& config) {
         it != config.subagents.end()) {
         const auto& profile = it->second;
         effort = profile.reasoning_effort.value_or("");
+        // One request answers a question, with no conversation to avoid and
+        // nothing to retry on: the reader takes only its own model.
+        if ((profile.alternatives && !profile.alternatives->empty()) || profile.avoid_conversation) {
+            static std::once_flag announced;
+            std::call_once(announced, [] {
+                core::logging::warn("subagents.reader uses only its provider and model; "
+                                    "alternatives and avoid_conversation are ignored");
+            });
+        }
         if (profile.enabled.value_or(true)
             && !profile.provider.empty() && !profile.model.empty()) {
             return ReaderProfileSelection{profile.provider, profile.model, std::move(effort)};

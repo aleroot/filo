@@ -337,7 +337,7 @@ std::string SubagentOrchestrator::execute_task(
             kMaxDelegationDepth));
     }
 
-    auto plan = build_execution_plan(ExecutionRequest{
+    const ExecutionRequest base_request{
         .worker = subagent_type,
         .worker_label = "subagent_type",
         .parent_mode = context.parent_mode,
@@ -347,7 +347,44 @@ std::string SubagentOrchestrator::execute_task(
         .prefer_inherited_provider = true,
         .max_steps_override = *max_steps,
         .workspace_roots = context.session_context.workspace_view().ordered_roots(),
-    });
+    };
+    // The models this worker may run on, in order. Without a usable one (an
+    // unknown worker, or a conversation whose provider has no name), the
+    // worker resolves its own.
+    const auto chain = worker_model_chain(
+        subagent_type, base_request.workspace_roots,
+        {.provider = context.active_provider_name, .model = context.active_model});
+    std::size_t next_candidate = 0;
+    // The plan for the next candidate that can run; why each one before it
+    // could not goes to @p skipped.
+    const auto next_plan = [&](std::string& skipped) -> std::optional<ExecutionPlan> {
+        while (next_candidate < chain.candidates.size()) {
+            const auto& candidate = chain.candidates[next_candidate++];
+            if (!candidate.usable()) {
+                core::utils::str::append_separated(skipped, candidate.problem, "; ");
+                continue;
+            }
+            ExecutionRequest request = base_request;
+            request.provider_override = candidate.provider;
+            request.model_override = candidate.model;
+            request.effort_override = candidate.reasoning_effort;
+            auto plan = build_execution_plan(request);
+            if (plan) return std::move(*plan);
+            core::utils::str::append_separated(
+                skipped, std::format("{}: {}", candidate.label(), plan.error()), "; ");
+        }
+        return std::nullopt;
+    };
+
+    std::string skipped;
+    auto plan = chain.first_usable() == nullptr
+        ? build_execution_plan(base_request)
+        : [&]() -> std::expected<ExecutionPlan, std::string> {
+              if (auto first = next_plan(skipped)) return std::move(*first);
+              return std::unexpected(skipped.empty()
+                  ? std::string("No provider is available for delegated task execution.")
+                  : skipped);
+          }();
     if (!plan) {
         return render_error_json(plan.error());
     }
@@ -489,47 +526,51 @@ std::string SubagentOrchestrator::execute_task(
         return result;
     };
 
-    const ExecutionPlan* used_plan = &*plan;
     auto ran = run_plan(*plan, resume_state);
     if (!ran) return render_error_json(ran.error());
-    std::string fallback_note;
+    std::string fallback_note = skipped.empty()
+        ? std::string()
+        : std::format("[{}; this task ran on {} · {} instead.]\n",
+                      skipped, plan->provider_name, plan->model_name);
 
-    // A worker on its own provider that failed before doing anything runs
-    // once on the conversation's provider and model instead, as reviews do,
-    // rather than leaving the work undone. The slot and the task's session
-    // lock stay held across both runs: the first has settled by then.
-    const bool cancelled = context.cancellation_requested && context.cancellation_requested();
-    std::optional<ExecutionPlan> fallback_plan;
-    if (!cancelled && failed_before_any_work(*ran)
-        && plan->provider_name != context.active_provider_name) {
-        fallback_plan = build_fallback_plan(subagent_type, plan->max_steps, provider, context);
-        if (fallback_plan) {
-            if (auto second = run_plan(*fallback_plan, resume_state)) {
-                fallback_note = std::format(
-                    "[{} · {} failed before doing any work ({}); this task ran on {} · {} instead.]\n",
-                    plan->provider_name, plan->model_name,
-                    core::utils::str::trim_ascii_copy(ran->final_text),
-                    fallback_plan->provider_name, fallback_plan->model_name);
-                ran = std::move(second);
-                used_plan = &*fallback_plan;
-            }
-        }
+    // A worker that failed before doing anything (signed out, out of quota,
+    // unreachable) runs on the next model of its chain instead, as reviews
+    // do, rather than leaving the work undone. The slot and the task's
+    // session lock stay held across the runs: each has settled by then.
+    const auto cancelled = [&] {
+        return context.cancellation_requested && context.cancellation_requested();
+    };
+    while (!cancelled() && failed_before_any_work(*ran)) {
+        std::string unavailable;
+        auto fallback = next_plan(unavailable);
+        if (!fallback) break;
+        fallback->max_steps = plan->max_steps;
+        auto second = run_plan(*fallback, resume_state);
+        if (!second) break;
+        fallback_note += std::format(
+            "[{} · {} failed before doing any work ({}){}; this task ran on {} · {} instead.]\n",
+            plan->provider_name, plan->model_name,
+            core::utils::str::trim_ascii_copy(ran->final_text),
+            unavailable.empty() ? std::string() : "; " + unavailable,
+            fallback->provider_name, fallback->model_name);
+        ran = std::move(second);
+        *plan = std::move(*fallback);
     }
     const auto& result = *ran;
 
     session->pending_run = result.settled;
-    session->max_steps = used_plan->max_steps;
+    session->max_steps = plan->max_steps;
 
     {
         std::lock_guard session_lock(session->mutex);
-        session->model = used_plan->model_name;
+        session->model = plan->model_name;
         session->history = result.history;
         session->context_summary = result.context_summary;
     }
 
     return render_success_json(
         *session,
-        *used_plan,
+        *plan,
         fallback_note.empty() ? result.final_text : fallback_note + result.final_text,
         result.status(),
         result.reason(),
@@ -544,29 +585,30 @@ std::string SubagentOrchestrator::execute_task(
             : std::string{});
 }
 
-std::optional<SubagentOrchestrator::ExecutionPlan> SubagentOrchestrator::build_fallback_plan(
+core::config::ModelPreference SubagentOrchestrator::Profile::model_preference() const {
+    return core::config::ModelPreference{
+        .primary = core::config::ModelChoice{
+            .provider = provider_override,
+            .model = model_override,
+            .reasoning_effort = effort,
+        },
+        .alternatives = alternatives,
+        .avoid = avoid_conversation,
+    };
+}
+
+core::config::ModelChain SubagentOrchestrator::worker_model_chain(
     std::string_view worker,
-    int max_steps,
-    const std::shared_ptr<core::llm::LLMProvider>& provider,
-    const RunContext& context) const {
-    if (!provider || context.active_provider_name.empty() || context.active_model.empty()) {
-        return std::nullopt;
-    }
-    auto plan = build_execution_plan(ExecutionRequest{
-        .worker = worker,
-        .worker_label = "subagent_type",
-        .parent_mode = context.parent_mode,
-        .inherited_provider = provider,
-        .inherited_provider_name = context.active_provider_name,
-        .inherited_model = context.active_model,
-        .prefer_inherited_provider = true,
-        .provider_override = context.active_provider_name,
-        .model_override = context.active_model,
-        .max_steps_override = max_steps,
-        .workspace_roots = context.session_context.workspace_view().ordered_roots(),
-    });
-    if (!plan) return std::nullopt;
-    return std::move(*plan);
+    const std::vector<std::filesystem::path>& workspace_roots,
+    core::config::ConversationModel conversation) const {
+    const auto profile = find_profile(worker.empty() ? "general" : worker, workspace_roots);
+    if (!profile) return {};
+    return core::config::resolve_model_chain(active_config(), profile->name,
+                                             profile->model_preference(), conversation);
+}
+
+const core::config::AppConfig& SubagentOrchestrator::active_config() const {
+    return app_config_ != nullptr ? *app_config_ : core::config::ConfigManager::get_instance().get_config();
 }
 
 void SubagentOrchestrator::clear_sessions() {
@@ -695,9 +737,7 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
             available_worker_names(request.workspace_roots)));
     }
 
-    const core::config::AppConfig& config = app_config_ != nullptr
-        ? *app_config_
-        : core::config::ConfigManager::get_instance().get_config();
+    const core::config::AppConfig& config = active_config();
 
     std::string provider_name = request.provider_override.empty()
         ? profile->provider_override
@@ -779,7 +819,7 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
         .provider = std::move(resolved_provider),
         .provider_name = std::move(provider_name),
         .model_name = std::move(model_name),
-        .effort = profile->effort,
+        .effort = request.effort_override ? request.effort_override : profile->effort,
         .response_format = profile->response_format,
         .tools = std::move(tools),
         .allow_task_tool = profile->allow_task_tool,
@@ -846,6 +886,10 @@ void SubagentOrchestrator::apply_config_overrides(
         if (!config_profile.provider.empty()) it->provider_override = config_profile.provider;
         if (!config_profile.model.empty()) it->model_override = config_profile.model;
         if (config_profile.reasoning_effort.has_value()) it->effort = config_profile.reasoning_effort;
+        if (config_profile.alternatives.has_value()) it->alternatives = *config_profile.alternatives;
+        if (config_profile.avoid_conversation.has_value()) {
+            it->avoid_conversation = *config_profile.avoid_conversation;
+        }
         if (config_profile.response_format.has_value()) {
             it->response_format = config_profile.response_format;
         }
@@ -909,8 +953,9 @@ std::string SubagentOrchestrator::build_task_description(
             const std::string_view model = profile.model_override.empty()
                 ? "inherit parent"
                 : std::string_view(profile.model_override);
+            const std::string fallbacks = core::config::describe_fallbacks(profile.model_preference());
             description += std::format(
-                "- {}: {} [provider: {}; model: {}{}; model steps: {}{}{}{}]\n",
+                "- {}: {} [provider: {}; model: {}{}{}; model steps: {}{}{}{}]\n",
                 profile.name,
                 profile.description,
                 provider,
@@ -918,6 +963,7 @@ std::string SubagentOrchestrator::build_task_description(
                 profile.effort
                     ? std::format("; effort: {}", profile.effort->empty() ? "auto" : *profile.effort)
                     : std::string(),
+                fallbacks.empty() ? std::string() : "; " + fallbacks,
                 profile.max_steps,
                 profile.read_only_tools ? "; read-only, shell limited to commands that change nothing" : "",
                 profile.allow_task_tool ? "; may delegate to subagents" : "",

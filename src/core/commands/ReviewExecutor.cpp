@@ -587,16 +587,17 @@ make_progress_renderer(const CommandContext& ctx, std::string hint) {
     return files == 1 ? std::string("file") : std::format("{} files", files);
 }
 
-// Who reviewed, for the report's "Reviewed by" line: the configured reviewer,
-// and the conversation's model for whatever that reviewer could not take.
+// Who reviewed, for the report's "Reviewed by" line: the first reviewer, and
+// the models that took over whatever it could not take.
 [[nodiscard]] std::string reviewed_by(const core::review::ReviewRuns& runs) {
     const int taken = runs.files_taken_over();
-    if (!runs.fallback.has_value() && taken == 0) return runs.reviewer;
-    if (!runs.primary.has_value()) {
+    if (!runs.taken_over() && taken == 0) return runs.reviewer;
+    const auto& first = runs.campaigns.front();
+    if (!first.first_choice) {
         return std::format("{} (the configured reviewer could not run)", runs.fallback_reviewer);
     }
     return std::format("{}; {} for the {} it could not review",
-                       runs.reviewer,
+                       runs.reviewer.empty() ? first.reviewer : runs.reviewer,
                        runs.fallback_reviewer,
                        files_phrase(static_cast<std::size_t>(taken)));
 }
@@ -624,8 +625,8 @@ void run_grouped_review(const CommandContext& ctx,
     auto agent = ctx.agent;
 
     // The configured reviewer first; what it cannot review (signed out, out
-    // of quota, unreachable) goes to the conversation's own model, as for
-    // the review tool.
+    // of quota, unreachable) goes to its alternatives and then to the
+    // conversation's own model, as for the review tool.
     const auto runs = core::review::run_with_fallback(agent, root, input, {
         .on_progress = make_progress_renderer(ctx, hint),
         .cancellation_requested = [agent] { return agent && agent->is_stop_requested(); },
@@ -634,7 +635,7 @@ void run_grouped_review(const CommandContext& ctx,
             ctx.append_history_fn(fallback_notice(notice));
         },
     });
-    if (!runs.primary.has_value() && !runs.fallback.has_value()) {
+    if (runs.campaigns.empty()) {
         ctx.append_history_fn(std::format("\n✗  Review failed: {}\n", runs.error));
         stop_activity();
         return;
@@ -643,8 +644,7 @@ void run_grouped_review(const CommandContext& ctx,
     auto report = core::review::merged_report(runs);
     report.reviewer = reviewed_by(runs);
     // The campaign that ran last speaks for the units nobody reviewed.
-    const std::string& last_error = runs.fallback.has_value() ? runs.fallback->error
-                                                              : runs.primary->error;
+    const std::string& last_error = runs.campaigns.back().result.error;
 
     const auto publish_report = [&](std::string_view trailer) {
         auto rendered = render_review(report, trailer);
@@ -665,7 +665,7 @@ void run_grouped_review(const CommandContext& ctx,
         return;
     }
     if (report.groups_reviewed == 0 && !last_error.empty()) {
-        // With two campaigns the units can have failed for different reasons;
+        // With several campaigns the units can have failed for different reasons;
         // each is worth seeing.
         std::string failure = std::format("\n✗  Review failed: {}\n", last_error);
         if (report.warnings.size() > 1) {

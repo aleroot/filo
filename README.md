@@ -214,6 +214,24 @@ The built-in `code-review` profile also decides who reviews: `/review` and the `
 }
 ```
 
+A subagent can also list `alternatives`: up to three more models, tried in order when the one before cannot serve the work. That happens when the model is signed out, out of quota or unreachable, or its provider is not configured. The conversation's own model is always the last resort. `avoid_conversation` keeps a subagent off the model the conversation runs on unless nothing else can serve it: `"model"` avoids that exact model, `"provider"` avoids everything on the conversation's provider. A review should come from a model that did not write the code, so with this configuration an OpenAI conversation is reviewed by MiniMax first and every other conversation by GPT-6.1 Terra:
+
+```json
+{
+  "subagents": {
+    "code-review": {
+      "provider": "openai", "model": "gpt-6.1-terra",
+      "alternatives": [
+        { "provider": "minimax", "model": "MiniMax-M3.1-Flash", "reasoning_effort": "high" }
+      ],
+      "avoid_conversation": "provider"
+    }
+  }
+}
+```
+
+Each alternative takes `provider`, `model` and `reasoning_effort`. Fields it leaves out work as they do for the profile itself, and an alternative without its own effort uses the profile's. The same keys apply to `explore`, `general` and your own profiles. A delegated task moves to the next model only when its worker failed before using any tool. A review moves only the files its reviewer could not review, and the report says who reviewed what. `memory` uses the first model of its list that can run. `reader` takes only its own `provider` and `model`.
+
 The model of each subagent can also be chosen in `/settings` → **Agents**: Enter opens the model picker for the selected agent and Backspace returns it to the inherited model. Choices are saved in `subagents.json`, next to `settings.json` for the User scope and in `.filo/` for the Workspace scope (under `--config`, in that config's own state directory), and apply to every open conversation at once.
 
 </details>

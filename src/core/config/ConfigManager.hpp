@@ -11,6 +11,7 @@
 #include <memory>
 #include "core/llm/ResponseFormat.hpp"
 #include "core/llm/routing/PolicyConfig.hpp"
+#include "ModelChain.hpp"
 #include "SubagentOverlay.hpp"
 
 namespace core::config {
@@ -267,6 +268,12 @@ struct SubagentConfig {
     /// Unset keeps what the subagent runs at without it (a task worker the
     /// parent turn's effort, a review medium).
     std::optional<std::string> reasoning_effort = {};
+    /// `alternatives`: the models to run on, in order, when this one cannot
+    /// (see ModelChain.hpp). Unset inherits a lower layer's; [] clears it.
+    std::optional<std::vector<ModelChoice>> alternatives = {};
+    /// `avoid_conversation`: "model" or "provider" moves the conversation's
+    /// own model, or its provider, after every other choice.
+    std::optional<AvoidConversation> avoid_conversation = {};
     std::optional<core::llm::ResponseFormat> response_format = {};
 
     std::optional<std::vector<std::string>> allowed_tools = {};

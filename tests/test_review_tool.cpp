@@ -808,6 +808,62 @@ TEST_CASE("A reviewer that cannot work hands its units to the conversation's mod
     CHECK_THAT(json, ContainsSubstring(R"("fallback":{"files":2,)"));
 }
 
+TEST_CASE("A reviewer's units go through its alternatives before the conversation's model",
+          "[review][tool][fallback][model-chain]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(R"({"subagents":{"code-review":{
+        "provider":"review-chain-test-first","model":"broken-model",
+        "alternatives":[{"provider":"review-chain-test-missing","model":"m"},
+                        {"provider":"review-chain-test-second","model":"broken-model"}]}}})");
+    auto first = std::make_shared<BrokenProvider>();
+    auto second = std::make_shared<BrokenProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-chain-test-first", first);
+    core::llm::ProviderManager::get_instance().register_provider("review-chain-test-second", second);
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const auto review = review_workspace(agent, repo.root(), "uncommitted");
+
+    CHECK(review.ok);
+    CHECK(review.reviewer == "review-chain-test-first · broken-model");
+    // Each reviewer of the chain was tried in order; the one that is not
+    // configured at all is passed over with its reason.
+    CHECK(first->calls.load() >= 1);
+    CHECK(second->calls.load() >= 1);
+    CHECK(review.fallback_reviewer
+          == "review-chain-test-second · broken-model, then conversation-test · conversation-model");
+    CHECK_THAT(review.fallback_reason, ContainsSubstring("review-chain-test-first"));
+    CHECK_THAT(review.fallback_reason, ContainsSubstring("'review-chain-test-missing' is not available"));
+    CHECK_THAT(review.fallback_reason, ContainsSubstring("review-chain-test-second"));
+    CHECK(review.fallback_files == 2);
+    CHECK(review.files_reviewed == 2);
+    CHECK(review.failed_groups.empty());
+    REQUIRE(review.findings.blocking.size() == 1);
+}
+
+TEST_CASE("avoid_conversation reviews an OpenAI conversation with another provider first",
+          "[review][tool][model-chain]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(R"({"subagents":{"code-review":{
+        "provider":"conversation-test","model":"conversation-model",
+        "alternatives":[{"provider":"review-avoid-test-other","model":"other-model"}],
+        "avoid_conversation":"provider"}}})");
+    auto other = std::make_shared<BrokenProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-avoid-test-other", other);
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const auto review = review_workspace(agent, repo.root(), "uncommitted");
+
+    CHECK(review.ok);
+    CHECK(review.reviewer == "review-avoid-test-other · other-model");
+    CHECK(other->calls.load() >= 1);
+    CHECK(review.fallback_reviewer == "conversation-test · conversation-model");
+    CHECK(review.files_reviewed == 2);
+}
+
 TEST_CASE("The review tool path scopes, carries notes, and sends a lean prompt",
           "[review][tool][scope]") {
     GitRepo repo;
@@ -988,22 +1044,23 @@ TEST_CASE("A merged report no longer calls the units the rerun reviewed failures
     const FailedGroup never{.label = "delta.cpp", .reason = "not reached",
                             .paths = {"delta.cpp"}, .kind = UnitFailure::NotReached};
     ReviewRuns runs;
-    runs.primary = CampaignResult{};
-    runs.primary->report.groups_reviewed = 1;
-    runs.primary->report.overall_explanation = "alpha is fine." + failed_groups_sentence(2);
-    runs.primary->report.failed_groups = {quota, bad_answer};
-    runs.primary->report.warnings = {failure_warning(quota), failure_warning(bad_answer)};
-    runs.primary->unreached = {never};
+    runs.campaigns.push_back({.reviewer = "openai · gpt-6.1-terra", .first_choice = true});
+    auto& primary = runs.campaigns.back().result;
+    primary.report.groups_reviewed = 1;
+    primary.report.overall_explanation = "alpha is fine." + failed_groups_sentence(2);
+    primary.report.failed_groups = {quota, bad_answer};
+    primary.report.warnings = {failure_warning(quota), failure_warning(bad_answer)};
+    primary.unreached = {never};
 
     // Without a rerun every failure stands, the unreached unit included.
     const auto alone = merged_report(runs);
     CHECK(alone.failed_groups.size() == 3);
     CHECK(alone.warnings.size() == 3);
-    CHECK(alone.overall_explanation == runs.primary->report.overall_explanation);
+    CHECK(alone.overall_explanation == runs.campaigns.front().result.report.overall_explanation);
 
-    runs.fallback = CampaignResult{};
-    runs.fallback->report.groups_reviewed = 2;
-    runs.fallback->report.overall_explanation = "beta and delta are fine.";
+    runs.campaigns.push_back({.reviewer = "claude · opus"});
+    runs.campaigns.back().result.report.groups_reviewed = 2;
+    runs.campaigns.back().result.report.overall_explanation = "beta and delta are fine.";
     const auto merged = merged_report(runs);
     // Only the answer the reviewer got wrong is still a failure.
     REQUIRE(merged.failed_groups.size() == 1);

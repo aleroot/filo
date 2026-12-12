@@ -6,8 +6,11 @@
 #include "TurnRunner.hpp"
 
 #include "../agent/Agent.hpp"
+#include "../config/ConfigManager.hpp"
+#include "../utils/StringUtils.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <format>
 #include <functional>
 #include <utility>
@@ -80,13 +83,13 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
                        session_agent.get_active_model_name());
 }
 
-// The files of every unit the configured reviewer failed at the provider,
-// timed out on, or never reached; `reason` gets the first real failure.
-[[nodiscard]] std::vector<std::string> files_to_rerun(const CampaignResult& primary,
+// The files of every unit @p campaign failed at the provider, timed out on,
+// or never reached; `reason` gets its first real failure.
+[[nodiscard]] std::vector<std::string> files_to_rerun(const CampaignResult& campaign,
                                                       std::string_view reviewer,
                                                       std::string& reason) {
     std::vector<std::string> paths;
-    for (const auto* groups : {&primary.report.failed_groups, &primary.unreached}) {
+    for (const auto* groups : {&campaign.report.failed_groups, &campaign.unreached}) {
         for (const auto& group : *groups) {
             if (!retry_elsewhere(group)) continue;
             if (reason.empty() && group.kind != UnitFailure::NotReached) {
@@ -102,6 +105,13 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
     return options.cancellation_requested && options.cancellation_requested();
 }
 
+// Whether a usable candidate follows @p index: a reviewer with none after it
+// keeps going past a provider failure, since nobody could take over.
+[[nodiscard]] bool has_successor(const core::config::ModelChain& chain, std::size_t index) {
+    return std::any_of(chain.candidates.begin() + static_cast<std::ptrdiff_t>(index) + 1,
+                       chain.candidates.end(), &core::config::ModelCandidate::usable);
+}
+
 } // namespace
 
 ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_agent,
@@ -113,83 +123,94 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
         runs.error = "review requires an active agent";
         return runs;
     }
-    // The configured reviewer's campaign; units where it goes quiet are raced
-    // on the conversation's model, which is then named for them.
-    auto run_primary = [&](const std::shared_ptr<core::agent::Agent>& agent,
-                           bool distinct_reviewer,
-                           const std::string& effort) {
-        runs.primary = run_campaign(agent, input, distinct_reviewer, options,
-                                    hedge_factory(session_agent, root), effort, runs.reviewer);
-        if (runs.primary->hedged_files > 0) runs.fallback_reviewer = conversation_label(*session_agent);
-    };
-    auto configured = resolve_reviewer(*session_agent);
-    if (configured && configured->label.empty()) {
-        auto agent = pointed_at(make_review_agent(*session_agent, *configured), root);
-        if (!agent) {
-            runs.error = "review requires an active provider";
-            return runs;
-        }
-        run_primary(agent, false, configured->selection.effort);
-        return runs;
-    }
-    if (configured) {
-        runs.reviewer = configured->label;
-        if (auto agent = pointed_at(make_review_agent(*session_agent, *configured), root)) {
-            run_primary(agent, true, configured->selection.effort);
-        } else {
-            runs.fallback_reason = std::format("{} has no provider", configured->label);
-        }
-    } else {
-        runs.fallback_reason = configured.error();
+    const std::string session_provider = session_agent->get_active_provider_name();
+    const std::string session_model = session_agent->get_active_model_name();
+    const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
+                                      session_provider, session_model);
+    if (!chain.candidates.empty() && chain.candidates.front().usable()) {
+        runs.reviewer = reviewer_label(selection_of(chain.candidates.front()),
+                                       session_provider, session_model);
     }
 
-    CampaignInput rerun = input;
-    std::size_t rerun_files = 0;
-    if (runs.primary.has_value()) {
-        if (runs.primary->interrupted) return runs;
-        auto paths = files_to_rerun(*runs.primary, runs.reviewer, runs.fallback_reason);
-        if (paths.empty()) return runs;
-        rerun_files = paths.size();
+    CampaignInput remaining = input;
+    std::size_t remaining_files = 0;  // 0 = every file of the input
+    std::string reason;               // why the reviewer before gave up
+    for (std::size_t index = 0; index < chain.candidates.size(); ++index) {
+        const auto& candidate = chain.candidates[index];
+        if (!candidate.usable()) {
+            core::utils::str::append_separated(reason, candidate.problem, "; ");
+            continue;
+        }
+        if (cancelled(options)) {
+            // Stopped before the rerun: what the reviewer left is unreviewed
+            // because of the stop, which callers report as an interruption.
+            if (runs.campaigns.empty()) {
+                runs.error = "review was interrupted";
+            } else {
+                runs.campaigns.back().result.interrupted = true;
+            }
+            return runs;
+        }
+        auto reviewer = acquire_reviewer(*session_agent, candidate);
+        if (!reviewer) {
+            core::utils::str::append_separated(reason, reviewer.error(), "; ");
+            continue;
+        }
+        auto agent = pointed_at(make_review_agent(*session_agent, *reviewer), root);
+        if (!agent) {
+            core::utils::str::append_separated(
+                reason, std::format("{} has no provider", candidate.label()), "; ");
+            continue;
+        }
+        if (index > 0) {
+            core::utils::str::append_separated(runs.fallback_reason, reason, "; ");
+            if (options.on_fallback) {
+                options.on_fallback(FallbackNotice{
+                    .files = remaining_files,
+                    .reviewer = runs.campaigns.empty() ? runs.reviewer : runs.campaigns.back().reviewer,
+                    .fallback_reviewer = candidate.label(),
+                    .reason = reason,
+                });
+            }
+        }
+        reason.clear();
+        // Units a reviewer goes quiet on are raced on the conversation's
+        // model, which is then named for them.
+        runs.campaigns.push_back(ReviewCampaign{
+            .reviewer = candidate.label(),
+            .first_choice = index == 0,
+            .result = run_campaign(agent, remaining, has_successor(chain, index), options,
+                                   hedge_factory(session_agent, root), reviewer->selection.effort,
+                                   candidate.conversation ? std::string() : candidate.label()),
+        });
+        const auto& ran = runs.campaigns.back();
+        if (ran.result.interrupted) break;
+        auto paths = files_to_rerun(ran.result, ran.reviewer, reason);
+        if (paths.empty()) break;
+        remaining_files = paths.size();
         // Worktree-relative, as git reported them, and exact files: the
         // rerun must not pick up anything another unit covered.
-        rerun.scope_paths = std::move(paths);
-        rerun.scope_exact_files = true;
+        remaining.scope_paths = std::move(paths);
+        remaining.scope_exact_files = true;
     }
-    if (cancelled(options)) {
-        // Stopped before the rerun: what the reviewer left is unreviewed
-        // because of the stop, which callers report as an interruption.
-        if (runs.primary.has_value()) {
-            runs.primary->interrupted = true;
-        } else {
-            runs.error = "review was interrupted";
-        }
+
+    if (runs.campaigns.empty()) {
+        runs.error = reason.empty() ? std::string("review requires an active provider") : reason;
         return runs;
     }
-    const auto fallback = conversation_reviewer(*session_agent);
-    auto agent = pointed_at(make_review_agent(*session_agent, fallback), root);
-    if (!agent) {
-        runs.error = runs.fallback_reason.empty()
-            ? std::string("review requires an active provider")
-            : runs.fallback_reason;
-        return runs;
+    for (const auto& campaign : runs.campaigns) {
+        if (campaign.first_choice) continue;
+        core::utils::str::append_separated(runs.fallback_reviewer, campaign.reviewer, ", then ");
     }
-    runs.fallback_reviewer = conversation_label(*session_agent);
-    if (options.on_fallback) {
-        options.on_fallback(FallbackNotice{
-            .files = rerun_files,
-            .reviewer = runs.reviewer,
-            .fallback_reviewer = runs.fallback_reviewer,
-            .reason = runs.fallback_reason,
-        });
+    if (runs.fallback_reviewer.empty() && runs.campaigns.front().result.hedged_files > 0) {
+        runs.fallback_reviewer = conversation_label(*session_agent);
     }
-    runs.fallback = run_campaign(agent, rerun, false, options, hedge_factory(session_agent, root),
-                                 fallback.selection.effort);
     return runs;
 }
 
 Report merged_report(const ReviewRuns& runs) {
     // A campaign's report with the units it never reached listed as failed
-    // and, unless @p keep_retried, without the units the rerun took over:
+    // and, unless @p keep_retried, without the units the next one took over:
     // their failure is no longer the outcome. The review notes follow the
     // list, since /review shows failures only there.
     const auto outcome = [](const CampaignResult& campaign, bool keep_retried) {
@@ -218,11 +239,13 @@ Report merged_report(const ReviewRuns& runs) {
         }
         return report;
     };
-    const bool reran = runs.fallback.has_value();
-    if (!runs.primary.has_value()) return outcome(*runs.fallback, true);
-    Report primary = outcome(*runs.primary, !reran);
-    if (!reran) return primary;
-    return combine_reports(primary, outcome(*runs.fallback, true));
+    const auto& campaigns = runs.campaigns;
+    // Each campaign but the last handed its retried failures to the next.
+    Report merged = outcome(campaigns.front().result, campaigns.size() == 1);
+    for (std::size_t i = 1; i < campaigns.size(); ++i) {
+        merged = combine_reports(merged, outcome(campaigns[i].result, i + 1 == campaigns.size()));
+    }
+    return merged;
 }
 
 } // namespace core::review

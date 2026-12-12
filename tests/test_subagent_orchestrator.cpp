@@ -1235,3 +1235,98 @@ TEST_CASE("A worker that fails on the conversation's own provider is not run twi
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"failed")"));
     CHECK_THAT(result, !Catch::Matchers::ContainsSubstring("instead"));
 }
+
+TEST_CASE("A worker that fails before any work walks its alternatives, then the conversation",
+          "[agent][orchestration][model-chain]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto first = std::make_shared<ScriptedProvider>();
+    first->responses.push_back(core::llm::StreamChunk::make_error("Authentication required."));
+    auto second = std::make_shared<ScriptedProvider>();
+    second->responses.push_back(core::llm::StreamChunk::make_error("Usage limit reached."));
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    core::llm::ProviderManager::get_instance().register_provider("test-chain-first-provider", first);
+    core::llm::ProviderManager::get_instance().register_provider("test-chain-second-provider", second);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Worker with alternatives.";
+    worker.provider = "test-chain-first-provider";
+    worker.model = "first-model";
+    worker.alternatives = std::vector<core::config::ModelChoice>{
+        {.provider = "test-chain-unconfigured-provider", .model = "m"},
+        {.provider = "test-chain-second-provider", .model = "second-model"},
+    };
+    config.subagents["chained"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto description = orchestrator.task_tool_definition().function.description;
+    CHECK_THAT(description, Catch::Matchers::ContainsSubstring(
+        "then test-chain-unconfigured-provider · m, test-chain-second-provider · second-model"));
+
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"chain","prompt":"run task","subagent_type":"chained","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = {},
+        });
+
+    CHECK(first->calls == 1);
+    CHECK(second->calls == 1);
+    const auto requests = parent_provider->requests_snapshot();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().model == "claude-opus-5-5");
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(
+        "this task ran on test-chain-second-provider · second-model instead"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("test-chain-unconfigured-provider · m: "));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("Usage limit reached."));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(
+        "this task ran on test-parent-provider · claude-opus-5-5 instead"));
+}
+
+TEST_CASE("A worker that avoids the conversation's provider starts on its alternative",
+          "[agent][orchestration][model-chain]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto other = std::make_shared<RecordingProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    core::llm::ProviderManager::get_instance().register_provider("test-avoid-other-provider", other);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Second opinion.";
+    worker.provider = "test-parent-provider";
+    worker.model = "another-parent-model";
+    worker.reasoning_effort = "high";
+    worker.alternatives = std::vector<core::config::ModelChoice>{
+        {.provider = "test-avoid-other-provider", .model = "other-model"},
+    };
+    worker.avoid_conversation = core::config::AvoidConversation::Provider;
+    config.subagents["second-opinion"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"avoid","prompt":"run task","subagent_type":"second-opinion","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = {},
+        });
+
+    CHECK(parent_provider->requests_snapshot().empty());
+    const auto requests = other->requests_snapshot();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().model == "other-model");
+    // The profile's effort is the alternative's too.
+    CHECK(requests.front().effort == "high");
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, !Catch::Matchers::ContainsSubstring("instead"));
+}

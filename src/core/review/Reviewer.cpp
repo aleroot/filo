@@ -5,6 +5,7 @@
 #include "../agent/Agent.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
+#include "../utils/StringUtils.hpp"
 
 #include <exception>
 #include <format>
@@ -27,35 +28,30 @@ own_instance(std::shared_ptr<core::llm::LLMProvider> provider) {
 
 } // namespace
 
-std::expected<ReviewerSelection, std::string>
-select_reviewer(const core::config::AppConfig& config,
-                std::string_view session_provider,
-                std::string_view session_model) {
-    std::string provider;
-    std::string model;
-    std::string effort = std::string(kReviewEffort);
-    if (const auto it = config.subagents.find(std::string(kReviewerProfile));
-        it != config.subagents.end()) {
-        provider = it->second.provider;
-        model = it->second.model;
-        effort = it->second.reasoning_effort.value_or(effort);
+core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
+                                        std::string_view session_provider,
+                                        std::string_view session_model) {
+    auto chain = core::config::resolve_model_chain(
+        config, kReviewerProfile, core::config::model_preference(config, kReviewerProfile),
+        {.provider = session_provider, .model = session_model});
+    // A conversation whose provider has no name still reviews on its own
+    // provider instance (acquire_reviewer matches it by that empty name).
+    if (chain.first_usable() == nullptr) {
+        chain.candidates.push_back(core::config::ModelCandidate{
+            .provider = std::string(session_provider),
+            .model = std::string(session_model),
+            .conversation = true,
+        });
     }
-    const bool other_provider = !provider.empty() && provider != session_provider;
-    if (provider.empty()) provider = std::string(session_provider);
-    if (model.empty()) {
-        if (!other_provider) {
-            model = std::string(session_model);
-        } else if (const auto it = config.providers.find(provider);
-                   it != config.providers.end()) {
-            model = it->second.model;
-        }
-    }
-    if (model.empty() && other_provider) {
-        return std::unexpected(std::format(
-            "Review provider '{}' has no model; set subagents.{}.model.",
-            provider, kReviewerProfile));
-    }
-    return ReviewerSelection{std::move(provider), std::move(model), std::move(effort)};
+    return chain;
+}
+
+ReviewerSelection selection_of(const core::config::ModelCandidate& candidate) {
+    return ReviewerSelection{
+        .provider = candidate.provider,
+        .model = candidate.model,
+        .effort = candidate.reasoning_effort.value_or(std::string(kReviewEffort)),
+    };
 }
 
 std::string reviewer_label(const ReviewerSelection& reviewer,
@@ -68,19 +64,16 @@ std::string reviewer_label(const ReviewerSelection& reviewer,
     return {};
 }
 
-std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& session_agent) {
-    const auto& config = core::config::ConfigManager::get_instance().get_config();
+std::expected<Reviewer, std::string> acquire_reviewer(const core::agent::Agent& session_agent,
+                                                      const core::config::ModelCandidate& candidate) {
     const std::string session_provider = session_agent.get_active_provider_name();
-    const std::string session_model = session_agent.get_active_model_name();
-    auto selection = select_reviewer(config, session_provider, session_model);
-    if (!selection) return std::unexpected(selection.error());
-
     Reviewer reviewer{
         .provider = {},
-        .selection = std::move(*selection),
+        .selection = selection_of(candidate),
         .label = {},
     };
-    reviewer.label = reviewer_label(reviewer.selection, session_provider, session_model);
+    reviewer.label = reviewer_label(reviewer.selection, session_provider,
+                                    session_agent.get_active_model_name());
     if (reviewer.selection.provider == session_provider) {
         reviewer.provider = own_instance(session_agent.get_provider());
         return reviewer;
@@ -98,6 +91,7 @@ std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& 
     } catch (const std::exception&) {
     }
     if (!reviewer.provider) {
+        const auto& config = core::config::ConfigManager::get_instance().get_config();
         if (const auto it = config.providers.find(name); it != config.providers.end()) {
             reviewer.provider = core::llm::ProviderFactory::create_provider(name, it->second);
         }
@@ -106,6 +100,21 @@ std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& 
         return std::unexpected(std::format("Review provider '{}' is not available.", name));
     }
     return reviewer;
+}
+
+std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& session_agent) {
+    const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
+                                      session_agent.get_active_provider_name(),
+                                      session_agent.get_active_model_name());
+    std::string reasons;
+    for (const auto& candidate : chain.candidates) {
+        const std::expected<Reviewer, std::string> reviewer = candidate.usable()
+            ? acquire_reviewer(session_agent, candidate)
+            : std::unexpected(candidate.problem);
+        if (reviewer) return reviewer;
+        core::utils::str::append_separated(reasons, reviewer.error(), " ");
+    }
+    return std::unexpected(reasons.empty() ? std::string("review requires an active provider") : reasons);
 }
 
 Reviewer conversation_reviewer(const core::agent::Agent& session_agent) {
