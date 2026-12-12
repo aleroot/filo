@@ -3,6 +3,8 @@
 
 #include "core/config/ConfigManager.hpp"
 #include "core/config/ModelChain.hpp"
+#include "core/llm/LLMProvider.hpp"
+#include "core/llm/routing/ModelChainHealth.hpp"
 
 #include <string>
 #include <vector>
@@ -131,6 +133,26 @@ TEST_CASE("Without a conversation only the configured choices remain", "[model-c
     CHECK(resolve_model_chain(providers(), "general", {}, {}).candidates.empty());
 }
 
+TEST_CASE("A candidate the caller finds unavailable is skipped, but never the conversation",
+          "[model-chain]") {
+    const ModelPreference preference{
+        .primary = {.provider = "minimax"},
+        .alternatives = {{.provider = "claude", .model = "claude-sonnet-5-5"}, {.provider = "openai"}},
+    };
+    const CandidateCheck cooling = [](const ModelCandidate& candidate) {
+        return candidate.provider == "claude" || candidate.provider == "openai"
+            ? candidate.provider + " is rate limited."
+            : std::string();
+    };
+    const auto chain = resolve_model_chain(providers(), "code-review", preference, kOpenAI, cooling);
+    REQUIRE(chain.candidates.size() == 3);
+    CHECK(chain.candidates[0].usable());
+    CHECK(chain.candidates[1].problem == "claude is rate limited.");
+    // openai · gpt-6 is the conversation's own model: it keeps its place.
+    CHECK(chain.candidates[2].conversation);
+    CHECK(chain.candidates[2].usable());
+}
+
 TEST_CASE("A preference describes what it adds to its own choice", "[model-chain]") {
     CHECK(describe_fallbacks({}).empty());
     const ModelPreference preference{
@@ -143,4 +165,38 @@ TEST_CASE("A preference describes what it adds to its own choice", "[model-chain
     CHECK(describe(ModelChoice{}) == "Conversation's model");
     CHECK(parse_avoid_conversation("model") == AvoidConversation::Model);
     CHECK_FALSE(parse_avoid_conversation("Model").has_value());
+}
+
+namespace {
+
+// Answers with whatever rate-limit state it is told to report.
+class ReportingProvider final : public core::llm::LLMProvider {
+public:
+    void report(const core::llm::protocols::RateLimitInfo& info) { set_last_rate_limit_info(info); }
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        callback(core::llm::StreamChunk::make_error("unused"));
+    }
+};
+
+} // namespace
+
+TEST_CASE("A provider that reported a rate limit is skipped until it resets", "[model-chain]") {
+    using namespace core::llm::routing;
+    constexpr std::string_view kProvider = "model-chain-health-test";
+    const ModelCandidate candidate{.provider = std::string(kProvider), .model = "m"};
+    const auto cooldowns = model_chain_cooldowns();
+    CHECK(cooldowns(candidate).empty());
+
+    ReportingProvider provider;
+    provider.report({.retry_after = 3600, .is_rate_limited = true});
+    observe_model_chain_provider(kProvider, provider);
+    const auto reason = cooldowns(candidate);
+    CHECK_THAT(reason, ContainsSubstring("model-chain-health-test is rate limited"));
+    CHECK_THAT(reason, ContainsSubstring("resumes in 59m") || ContainsSubstring("resumes in 1h 00m"));
+
+    // A normal answer ends the cooldown.
+    provider.report({});
+    observe_model_chain_provider(kProvider, provider);
+    CHECK(cooldowns(candidate).empty());
 }

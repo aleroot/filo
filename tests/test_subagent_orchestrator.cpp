@@ -9,6 +9,7 @@
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
 #include "core/llm/ProviderManager.hpp"
+#include "core/llm/routing/ModelChainHealth.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "core/tools/WriteFileTool.hpp"
 #include "core/tools/ReadTool.hpp"
@@ -150,6 +151,19 @@ public:
             return;
         }
         callback(responses[calls++]);
+    }
+};
+
+// Out of quota: reports the rate limit a 429 or an empty plan carries and
+// fails the request.
+class OutOfQuotaProvider final : public core::llm::LLMProvider {
+public:
+    std::atomic<int> calls{0};
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        calls.fetch_add(1);
+        set_last_rate_limit_info({.retry_after = 3600, .is_rate_limited = true});
+        callback(core::llm::StreamChunk::make_error("M Plan usage exhausted."));
     }
 };
 
@@ -1329,4 +1343,46 @@ TEST_CASE("A worker that avoids the conversation's provider starts on its altern
     CHECK(requests.front().effort == "high");
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
     CHECK_THAT(result, !Catch::Matchers::ContainsSubstring("instead"));
+}
+
+TEST_CASE("A worker provider out of quota is passed over by later tasks until it resets",
+          "[agent][orchestration][model-chain]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto exhausted = std::make_shared<OutOfQuotaProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    core::llm::ProviderManager::get_instance().register_provider("test-quota-worker-provider", exhausted);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Worker on an exhausted plan.";
+    worker.provider = "test-quota-worker-provider";
+    worker.model = "flash";
+    config.subagents["exhausted"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto run = [&] {
+        return orchestrator.execute_task(
+            R"({"description":"quota","prompt":"run task","subagent_type":"exhausted","fork_turns":"none"})",
+            parent_provider,
+            {
+                .active_provider_name = "test-parent-provider",
+                .active_model = "claude-opus-5-5",
+                .parent_mode = "BUILD",
+                .session_context = session_context,
+                .permission_check = {},
+            });
+    };
+
+    const auto first = run();
+    CHECK(exhausted->calls.load() == 1);
+    CHECK_THAT(first, Catch::Matchers::ContainsSubstring("failed before doing any work"));
+
+    const auto second = run();
+    CHECK(exhausted->calls.load() == 1);
+    CHECK_THAT(second, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(second, Catch::Matchers::ContainsSubstring(
+        "test-quota-worker-provider is rate limited (retry after 3600s); skipped until it resumes in"));
+    CHECK(parent_provider->requests_snapshot().size() == 2);
+    core::llm::routing::model_chain_health().observe_success("test-quota-worker-provider");
 }

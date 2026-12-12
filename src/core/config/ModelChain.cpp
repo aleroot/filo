@@ -118,7 +118,8 @@ std::string ModelChain::problems() const {
 ModelChain resolve_model_chain(const AppConfig& config,
                                std::string_view name,
                                const ModelPreference& preference,
-                               ConversationModel conversation) {
+                               ConversationModel conversation,
+                               const CandidateCheck& unavailable) {
     ModelChain chain;
     const auto add = [&](std::optional<ModelCandidate> candidate) {
         if (!candidate) return;
@@ -143,6 +144,11 @@ ModelChain resolve_model_chain(const AppConfig& config,
     std::ranges::stable_partition(chain.candidates, [](const ModelCandidate& candidate) {
         return !candidate.avoided;
     });
+    if (unavailable) {
+        for (auto& candidate : chain.candidates) {
+            if (candidate.usable() && !candidate.conversation) candidate.problem = unavailable(candidate);
+        }
+    }
     if (!conversation.provider.empty() && !conversation.model.empty()) {
         add(ModelCandidate{
             .provider = std::string(conversation.provider),

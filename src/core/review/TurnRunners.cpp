@@ -295,10 +295,12 @@ private:
 AgentTurnRunner::AgentTurnRunner(
     std::shared_ptr<core::agent::Agent> agent,
     std::function<bool()> cancellation_requested,
-    TurnTimeouts timeouts)
+    TurnTimeouts timeouts,
+    TurnObserver on_turn_end)
     : agent_(std::move(agent)),
       cancellation_requested_(std::move(cancellation_requested)),
-      timeouts_(timeouts) {}
+      timeouts_(timeouts),
+      on_turn_end_(std::move(on_turn_end)) {}
 
 AgentTurnRunner::~AgentTurnRunner() {
     if (!previous_turn_ended_ || previous_turn_ended_(std::chrono::milliseconds(0))) return;
@@ -336,7 +338,8 @@ std::unique_ptr<TurnRunner> AgentTurnRunner::fork_for_parallel_request() const {
     return std::make_unique<AgentTurnRunner>(
         std::move(isolated_agent),
         cancellation_requested_,
-        timeouts_);
+        timeouts_,
+        on_turn_end_);
 }
 
 TurnRunner::Response AgentTurnRunner::run(const Request& request) {
@@ -428,7 +431,9 @@ TurnRunner::Response AgentTurnRunner::run(const Request& request) {
     // safely return without racing a late provider/tool completion. The
     // unit's own conversation is kept first, for a turn that continues it.
     auto restore_history = [agent = agent_, history, summary, mode,
-                            conversation = conversation_]() mutable {
+                            conversation = conversation_,
+                            on_turn_end = on_turn_end_]() mutable {
+        if (on_turn_end) on_turn_end(*agent);
         auto unit = agent->get_history();
         {
             std::lock_guard lock(conversation->mutex);

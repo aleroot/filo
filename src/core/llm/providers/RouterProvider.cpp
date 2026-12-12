@@ -16,6 +16,8 @@ namespace core::llm::providers {
 
 namespace {
 
+using core::llm::routing::format_wait_duration;
+
 [[nodiscard]] std::string extract_latest_user_prompt(const ChatRequest& request) {
     for (auto it = request.messages.rbegin(); it != request.messages.rend(); ++it) {
         if (it->role == "user" && !it->content.empty()) {
@@ -67,19 +69,6 @@ namespace {
 
 [[nodiscard]] bool is_retryable_error(const std::exception& e) noexcept {
     return is_retryable_message(e.what());
-}
-
-// "1h 05m" / "12m 30s" / "45s" — compact human durations for cooldown and
-// countdown notices.
-[[nodiscard]] std::string format_wait_duration(std::chrono::seconds duration) {
-    const auto total = duration.count();
-    if (total <= 0) return "0s";
-    const auto hours   = total / 3600;
-    const auto minutes = (total % 3600) / 60;
-    const auto seconds = total % 60;
-    if (hours > 0) return std::format("{}h {:02}m", hours, minutes);
-    if (minutes > 0) return std::format("{}m {:02}s", minutes, seconds);
-    return std::format("{}s", seconds);
 }
 
 [[nodiscard]] std::string format_wall_clock(

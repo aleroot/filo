@@ -7,6 +7,7 @@
 
 #include "../agent/Agent.hpp"
 #include "../config/ConfigManager.hpp"
+#include "../llm/routing/ModelChainHealth.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
@@ -40,6 +41,16 @@ namespace {
     return agent;
 }
 
+// Feeds every turn's rate-limit state into the model-chain cooldowns, so a
+// provider out of quota is passed over by the next review or task.
+[[nodiscard]] AgentTurnRunner::TurnObserver observing(std::string provider) {
+    return [provider = std::move(provider)](const core::agent::Agent& agent) {
+        if (const auto used = agent.get_provider()) {
+            core::llm::routing::observe_model_chain_provider(provider, *used);
+        }
+    };
+}
+
 // Runs a unit whose review turn went quiet on the conversation's own model,
 // over a connection of its own, while the quiet turn keeps running.
 [[nodiscard]] Engine::HedgeRunnerFactory
@@ -53,7 +64,8 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
         if (!reviewer.provider || reviewer.provider == session_agent->get_provider()) return {};
         auto agent = pointed_at(make_review_agent(*session_agent, reviewer), root);
         if (!agent) return {};
-        return std::make_unique<AgentTurnRunner>(std::move(agent), std::move(stop));
+        return std::make_unique<AgentTurnRunner>(std::move(agent), std::move(stop), TurnTimeouts{},
+                                                 observing(reviewer.selection.provider));
     };
 }
 
@@ -63,9 +75,11 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
                                           const ReviewRunOptions& options,
                                           Engine::HedgeRunnerFactory make_hedge_runner,
                                           std::string effort,
-                                          std::string hedge_label = {}) {
+                                          std::string hedge_label,
+                                          AgentTurnRunner::TurnObserver on_turn_end) {
     Engine engine({
-        .runner = std::make_unique<AgentTurnRunner>(review_agent, options.cancellation_requested),
+        .runner = std::make_unique<AgentTurnRunner>(review_agent, options.cancellation_requested,
+                                                    TurnTimeouts{}, std::move(on_turn_end)),
         .cancellation_requested = options.cancellation_requested,
         .on_progress = options.on_progress,
         .summarize = options.summarize,
@@ -126,7 +140,8 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
     const std::string session_provider = session_agent->get_active_provider_name();
     const std::string session_model = session_agent->get_active_model_name();
     const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
-                                      session_provider, session_model);
+                                      session_provider, session_model,
+                                      core::llm::routing::model_chain_cooldowns());
     if (!chain.candidates.empty() && chain.candidates.front().usable()) {
         runs.reviewer = reviewer_label(selection_of(chain.candidates.front()),
                                        session_provider, session_model);
@@ -181,7 +196,8 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             .first_choice = index == 0,
             .result = run_campaign(agent, remaining, has_successor(chain, index), options,
                                    hedge_factory(session_agent, root), reviewer->selection.effort,
-                                   candidate.conversation ? std::string() : candidate.label()),
+                                   candidate.conversation ? std::string() : candidate.label(),
+                                   observing(candidate.provider)),
         });
         const auto& ran = runs.campaigns.back();
         if (ran.result.interrupted) break;

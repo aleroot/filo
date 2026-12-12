@@ -409,6 +409,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/PromptCacheCalibration.cpp
     src/core/llm/routing/PolicyConfig.cpp
     src/core/llm/routing/ProviderHealth.cpp
+    src/core/llm/routing/ModelChainHealth.cpp
     src/core/llm/routing/PolicyLoader.cpp
     src/core/llm/routing/RouterEngine.cpp
     src/core/llm/routing/CacheAffinity.cpp

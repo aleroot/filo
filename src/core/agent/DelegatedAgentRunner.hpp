@@ -122,6 +122,11 @@ public:
         // must not resume that mutable worker until its invocation has settled.
         std::shared_future<void> settled;
 
+        /// The invocation has ended: its provider no longer runs for it.
+        [[nodiscard]] bool has_settled() const {
+            return !settled.valid()
+                || settled.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        }
         [[nodiscard]] bool timed_out() const noexcept { return stop_reason == StopReason::TimedOut; }
         [[nodiscard]] bool cancelled() const noexcept { return stop_reason == StopReason::Cancelled; }
         [[nodiscard]] std::string_view status() const noexcept {

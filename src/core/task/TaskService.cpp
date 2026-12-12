@@ -4,6 +4,7 @@
 #include "../agent/DelegationBudget.hpp"
 #include "../agent/SubagentOrchestrator.hpp"
 #include "../config/ConfigManager.hpp"
+#include "../llm/routing/ModelChainHealth.hpp"
 #include "../session/SessionHandoff.hpp"
 #include "../session/SessionStore.hpp"
 #include "../tools/PatchTargets.hpp"
@@ -573,6 +574,9 @@ std::string TaskService::execute(std::string_view json_args,
         .completion_check = true,
     });
     gate->pending_run = run_result.settled;
+    if (run_result.has_settled()) {
+        core::llm::routing::observe_model_chain_provider(plan->provider_name, *plan->provider);
+    }
     const auto evidence = collect_run_evidence(run_result.history, *worker_context);
 
     core::session::SessionData session_data;
@@ -618,7 +622,7 @@ std::string TaskService::execute(std::string_view json_args,
     }
 
     return build_result_json(*request, item,
-        !run_result.settled.valid() || run_result.settled.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready);
+        run_result.has_settled());
 }
 
 } // namespace core::task

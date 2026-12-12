@@ -232,6 +232,8 @@ A subagent can also list `alternatives`: up to three more models, tried in order
 
 Each alternative takes `provider`, `model` and `reasoning_effort`. Fields it leaves out work as they do for the profile itself, and an alternative without its own effort uses the profile's. The same keys apply to `explore`, `general` and your own profiles. A delegated task moves to the next model only when its worker failed before using any tool. A review moves only the files its reviewer could not review, and the report says who reviewed what. `memory` uses the first model of its list that can run. `reader` takes only its own `provider` and `model`.
 
+A provider that reports a rate limit (an exhausted plan quota included) is passed over by every subagent's list until the reset it reported, so a new review or task does not spend a failed request finding out again. The conversation's own model is never passed over.
+
 The model of each subagent can also be chosen in `/settings` → **Agents**: Enter opens the model picker for the selected agent and Backspace returns it to the inherited model. Choices are saved in `subagents.json`, next to `settings.json` for the User scope and in `.filo/` for the Workspace scope (under `--config`, in that config's own state directory), and apply to every open conversation at once.
 
 </details>

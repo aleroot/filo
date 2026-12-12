@@ -19,6 +19,17 @@ namespace {
 
 } // namespace
 
+std::string format_wait_duration(std::chrono::seconds duration) {
+    const auto total = duration.count();
+    if (total <= 0) return "0s";
+    const auto hours   = total / 3600;
+    const auto minutes = (total % 3600) / 60;
+    const auto seconds = total % 60;
+    if (hours > 0) return std::format("{}h {:02}m", hours, minutes);
+    if (minutes > 0) return std::format("{}m {:02}s", minutes, seconds);
+    return std::format("{}s", seconds);
+}
+
 std::optional<std::chrono::system_clock::time_point> rate_limit_cooldown_deadline(
     const protocols::RateLimitInfo& info,
     std::chrono::system_clock::time_point now) {

@@ -34,11 +34,13 @@ struct ReviewerSelection {
 
 /// The reviewers to try, in order: `subagents.code-review` (its provider and
 /// model, then its `alternatives`, with `avoid_conversation` applied) closed
-/// by the conversation's own model. Pure, free of provider state.
+/// by the conversation's own model. A provider @p unavailable names is passed
+/// over; the reviews pass core::llm::routing::model_chain_cooldowns().
 [[nodiscard]] core::config::ModelChain
 reviewer_chain(const core::config::AppConfig& config,
                std::string_view session_provider,
-               std::string_view session_model);
+               std::string_view session_model,
+               const core::config::CandidateCheck& unavailable = {});
 
 /// A usable candidate as a reviewer: the review runs at its effort, else at
 /// kReviewEffort.

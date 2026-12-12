@@ -5,6 +5,7 @@
 #include "../agent/Agent.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
+#include "../llm/routing/ModelChainHealth.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <exception>
@@ -30,10 +31,11 @@ own_instance(std::shared_ptr<core::llm::LLMProvider> provider) {
 
 core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
                                         std::string_view session_provider,
-                                        std::string_view session_model) {
+                                        std::string_view session_model,
+                                        const core::config::CandidateCheck& unavailable) {
     auto chain = core::config::resolve_model_chain(
         config, kReviewerProfile, core::config::model_preference(config, kReviewerProfile),
-        {.provider = session_provider, .model = session_model});
+        {.provider = session_provider, .model = session_model}, unavailable);
     // A conversation whose provider has no name still reviews on its own
     // provider instance (acquire_reviewer matches it by that empty name).
     if (chain.first_usable() == nullptr) {
@@ -105,7 +107,8 @@ std::expected<Reviewer, std::string> acquire_reviewer(const core::agent::Agent& 
 std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& session_agent) {
     const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
                                       session_agent.get_active_provider_name(),
-                                      session_agent.get_active_model_name());
+                                      session_agent.get_active_model_name(),
+                                      core::llm::routing::model_chain_cooldowns());
     std::string reasons;
     for (const auto& candidate : chain.candidates) {
         const std::expected<Reviewer, std::string> reviewer = candidate.usable()

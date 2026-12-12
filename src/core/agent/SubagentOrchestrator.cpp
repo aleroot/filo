@@ -11,6 +11,7 @@
 #include "../fork/ConversationFork.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
+#include "../llm/routing/ModelChainHealth.hpp"
 #include "../logging/Logger.hpp"
 #include "../session/SessionStore.hpp"
 #include "../tools/TaskTool.hpp"
@@ -76,18 +77,11 @@ private:
     bool acquired_ = false;
 };
 
-/// Whether the worker has stopped for good: a cancelled or non-cooperative
-/// provider can outlive its result.
-[[nodiscard]] bool has_settled(const DelegatedAgentRunner::Result& result) {
-    return !result.settled.valid()
-        || result.settled.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
-}
-
 /// Whether the worker stopped on an error before calling any tool: its
 /// provider could not serve it (signed out, out of quota, unreachable).
 [[nodiscard]] bool failed_before_any_work(const DelegatedAgentRunner::Result& result) {
     return result.stop_reason == DelegatedAgentRunner::Result::StopReason::Failed
-        && result.tool_calls_total == 0 && has_settled(result);
+        && result.tool_calls_total == 0 && result.has_settled();
 }
 
 [[nodiscard]] bool is_write_destructive_tool(std::string_view tool_name) {
@@ -485,6 +479,7 @@ std::string SubagentOrchestrator::execute_task(
             }
         }
 
+        const auto observed = execution_provider;
         auto result = DelegatedAgentRunner::run({
             .provider = std::move(execution_provider),
             .provider_name = run.provider_name,
@@ -523,6 +518,9 @@ std::string SubagentOrchestrator::execute_task(
             .completion_check = true,
         });
         if (serial_provider_lock.owns_lock()) pending_serial_run_ = result.settled;
+        // A worker still running past its result could report a limit later,
+        // or a stale one now: only a settled run says how its provider is.
+        if (result.has_settled()) core::llm::routing::observe_model_chain_provider(run.provider_name, *observed);
         return result;
     };
 
@@ -574,7 +572,7 @@ std::string SubagentOrchestrator::execute_task(
         fallback_note.empty() ? result.final_text : fallback_note + result.final_text,
         result.status(),
         result.reason(),
-        has_settled(result),
+        result.has_settled(),
         result.steps,
         result.tool_calls_total,
         result.tool_calls_total - result.tool_calls_success,
@@ -604,7 +602,8 @@ core::config::ModelChain SubagentOrchestrator::worker_model_chain(
     const auto profile = find_profile(worker.empty() ? "general" : worker, workspace_roots);
     if (!profile) return {};
     return core::config::resolve_model_chain(active_config(), profile->name,
-                                             profile->model_preference(), conversation);
+                                             profile->model_preference(), conversation,
+                                             core::llm::routing::model_chain_cooldowns());
 }
 
 const core::config::AppConfig& SubagentOrchestrator::active_config() const {

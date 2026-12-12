@@ -71,6 +71,10 @@ struct ProviderHealthSnapshot {
 rate_limit_cooldown_deadline(const protocols::RateLimitInfo& info,
                              std::chrono::system_clock::time_point now);
 
+/// "1h 05m" / "12m 30s" / "45s": compact human durations for cooldown and
+/// countdown notices.
+[[nodiscard]] std::string format_wait_duration(std::chrono::seconds duration);
+
 class ProviderHealthRegistry {
 public:
     using Clock = std::chrono::system_clock;

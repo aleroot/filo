@@ -99,10 +99,15 @@ struct TurnTimeouts {
 // previous group's patch or JSON.
 class AgentTurnRunner final : public TurnRunner {
 public:
+    /// Called with the runner's agent once each of its turns has ended, on
+    /// this runner and on every fork of it.
+    using TurnObserver = std::function<void(const core::agent::Agent&)>;
+
     explicit AgentTurnRunner(
         std::shared_ptr<core::agent::Agent> agent,
         std::function<bool()> cancellation_requested = {},
-        TurnTimeouts timeouts = {});
+        TurnTimeouts timeouts = {},
+        TurnObserver on_turn_end = {});
     /// Stops a turn this runner handed back that is still running and waits
     /// a bounded time for it to end, so no thread keeps using the agent
     /// after its runner is gone.
@@ -129,6 +134,7 @@ private:
     std::shared_ptr<core::agent::Agent> agent_;
     std::function<bool()> cancellation_requested_;
     TurnTimeouts timeouts_;
+    TurnObserver on_turn_end_;
     std::shared_ptr<Conversation> conversation_ = std::make_shared<Conversation>();
     /// Set while a turn this runner handed back has not yet ended and left
     /// send_message on its thread; waits up to the given time for it.

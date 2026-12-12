@@ -13,6 +13,7 @@
 #include "core/config/ConfigManager.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/ProviderManager.hpp"
+#include "core/llm/routing/ModelChainHealth.hpp"
 #include "core/review/Engine.hpp"
 #include "core/review/Fallback.hpp"
 #include "core/review/Findings.hpp"
@@ -200,6 +201,20 @@ public:
                          std::function<void(const core::llm::StreamChunk&)> callback) override {
         calls.fetch_add(1);
         callback(core::llm::StreamChunk::make_error("[Authentication required.]"));
+    }
+};
+
+// Out of quota: says so in its rate-limit state, as a provider does from a
+// 429 or a plan quota at zero, and fails the request.
+class OutOfQuotaProvider final : public core::llm::LLMProvider {
+public:
+    std::atomic<int> calls{0};
+
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        calls.fetch_add(1);
+        set_last_rate_limit_info({.retry_after = 3600, .is_rate_limited = true});
+        callback(core::llm::StreamChunk::make_error("[M Plan usage exhausted]"));
     }
 };
 
@@ -840,6 +855,33 @@ TEST_CASE("A reviewer's units go through its alternatives before the conversatio
     CHECK(review.files_reviewed == 2);
     CHECK(review.failed_groups.empty());
     REQUIRE(review.findings.blocking.size() == 1);
+}
+
+TEST_CASE("A reviewer out of quota is skipped by the next review until it resets",
+          "[review][tool][fallback][model-chain]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(R"({"subagents":{"code-review":{
+        "provider":"review-quota-test-exhausted","model":"flash"}}})");
+    auto exhausted = std::make_shared<OutOfQuotaProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-quota-test-exhausted", exhausted);
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const auto first = review_workspace(agent, repo.root(), "uncommitted");
+    CHECK(first.ok);
+    CHECK(first.fallback_reviewer == "conversation-test · conversation-model");
+    const int calls = exhausted->calls.load();
+    CHECK(calls >= 1);
+
+    const auto second = review_workspace(agent, repo.root(), "uncommitted");
+    CHECK(second.ok);
+    // No request is spent finding out again.
+    CHECK(exhausted->calls.load() == calls);
+    CHECK_THAT(second.fallback_reason, ContainsSubstring(
+        "review-quota-test-exhausted is rate limited (retry after 3600s); skipped until it resumes in"));
+    CHECK(second.files_reviewed == 2);
+    core::llm::routing::model_chain_health().observe_success("review-quota-test-exhausted");
 }
 
 TEST_CASE("avoid_conversation reviews an OpenAI conversation with another provider first",

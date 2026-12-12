@@ -4,6 +4,7 @@
 #include "DelegatedAgentRunner.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
+#include "../llm/routing/ModelChainHealth.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../session/SessionStore.hpp"
 #include "../tools/ToolManager.hpp"
@@ -527,10 +528,11 @@ MaintenanceOutcome apply_maintenance_verdicts(
 
 MaintainerSelection resolve_memory_maintainer(const core::config::AppConfig& config,
                                               std::string_view conversation_provider,
-                                              std::string_view conversation_model) {
+                                              std::string_view conversation_model,
+                                              const core::config::CandidateCheck& unavailable) {
     const auto chain = core::config::resolve_model_chain(
         config, kMemoryMaintainerProfile, core::config::model_preference(config, kMemoryMaintainerProfile),
-        {.provider = conversation_provider, .model = conversation_model});
+        {.provider = conversation_provider, .model = conversation_model}, unavailable);
     // A background run that fails is simply retried at the next interval,
     // so only the first model that can run is taken.
     const auto* first = chain.first_usable();
@@ -602,7 +604,8 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
 
         const auto& config = core::config::ConfigManager::get_instance().get_config();
         const auto selection = resolve_memory_maintainer(
-            config, request.conversation_provider_name, request.conversation_model);
+            config, request.conversation_provider_name, request.conversation_model,
+            core::llm::routing::model_chain_cooldowns());
         auto provider = acquire_provider(config, selection, request);
         if (!provider) {
             return {.skipped = std::format("provider '{}' is unavailable", selection.provider)};
@@ -626,6 +629,13 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
             auto attempt_provider = attempt == 0 ? provider : acquire_provider(config, selection, request);
             if (!attempt_provider) break;
             if (request.cancellation_requested && request.cancellation_requested()) break;
+            // A first attempt that ran out of quota is not repeated into it.
+            if (const auto cooling = core::llm::routing::model_chain_cooldown(selection.provider);
+                attempt > 0 && !cooling.empty()) {
+                failure = cooling;
+                break;
+            }
+            const auto observed = attempt_provider;
             const auto result = DelegatedAgentRunner::run({
                 .provider = std::move(attempt_provider),
                 .provider_name = selection.provider,
@@ -648,6 +658,9 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
                 .effort = selection.effort,
                 .isolated_context = true,
             });
+            if (result.has_settled()) {
+                core::llm::routing::observe_model_chain_provider(selection.provider, *observed);
+            }
             tool_calls += static_cast<std::size_t>(result.tool_calls_total);
             // A worker cut short still answers in its final step; a cancelled
             // or failed one may not have.

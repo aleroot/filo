@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -87,12 +88,20 @@ struct ModelChain {
     [[nodiscard]] std::string problems() const;
 };
 
-/// Pure: reads only `config.providers` for a provider's configured model.
-/// @p name only words the problems.
+/// Why a usable candidate cannot serve right now (its provider is cooling
+/// down after a rate limit, say), or empty when it can. Supplied by the
+/// caller, so the chain stays free of provider state.
+using CandidateCheck = std::function<std::string(const ModelCandidate&)>;
+
+/// Reads only `config.providers` for a provider's configured model, and
+/// @p unavailable for every usable candidate but the conversation's own,
+/// which is demonstrably working: what it names becomes that candidate's
+/// problem. @p name only words the problems.
 [[nodiscard]] ModelChain resolve_model_chain(const AppConfig& config,
                                              std::string_view name,
                                              const ModelPreference& preference,
-                                             ConversationModel conversation);
+                                             ConversationModel conversation,
+                                             const CandidateCheck& unavailable = {});
 
 /// "provider · model", with the parts a choice leaves to the conversation
 /// spelled out; for settings and tool descriptions.
