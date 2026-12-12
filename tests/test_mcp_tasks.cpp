@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "TestSessionContext.hpp"
+#include "WorkerCompletionSupport.hpp"
 #include "core/config/ConfigManager.hpp"
 #include "core/agent/DelegatedAgentRunner.hpp"
 #include "core/agent/SubagentOrchestrator.hpp"
@@ -48,6 +49,7 @@ public:
         const core::llm::ChatRequest& request,
         std::function<void(const core::llm::StreamChunk&)> callback) override
     {
+        if (test_support::answer_completion_check(request, callback)) return;
         {
             std::lock_guard lock(mutex_);
             requests_.push_back(request);
@@ -80,6 +82,7 @@ public:
         const core::llm::ChatRequest& request,
         std::function<void(const core::llm::StreamChunk&)> callback) override
     {
+        if (test_support::answer_completion_check(request, callback)) return;
         {
             std::unique_lock lock(mutex_);
             requests_.push_back(request);

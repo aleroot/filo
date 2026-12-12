@@ -2,6 +2,9 @@
 
 #include "../utils/StringUtils.hpp"
 
+#include <algorithm>
+#include <format>
+
 // The rules and the one-time check follow the idea of oh-my-pi's subagent
 // completion contract and yield reminder (can1357/oh-my-pi, MIT): a worker's
 // reply is its whole result, and giving up is a last resort.
@@ -13,6 +16,27 @@ namespace {
 /// What a worker replies to the check when its report stands. A token, not a
 /// phrase, so the check does not depend on the language the worker writes in.
 constexpr std::string_view kReportFinal = "REPORT_FINAL";
+
+/// Tools named in a message before the rest are only counted, so a worker
+/// with a large MCP tool set does not get a page of names.
+constexpr std::size_t kMaxListedTools = 40;
+
+/// "a, b, c", or "a, b, and 12 more" past kMaxListedTools.
+[[nodiscard]] std::string tool_list(std::span<const std::string> tools) {
+    std::string list;
+    const std::size_t listed = std::min(tools.size(), kMaxListedTools);
+    for (std::size_t i = 0; i < listed; ++i) {
+        if (i > 0) list += ", ";
+        list += tools[i];
+    }
+    if (tools.size() > listed) list += std::format(", and {} more", tools.size() - listed);
+    return list;
+}
+
+/// The worker has tools and has never called one of them.
+[[nodiscard]] bool never_used_tools(const TurnOutcome& outcome) {
+    return !called_tools(outcome.tool_calls, outcome.called_tools_earlier) && !outcome.offered_tools.empty();
+}
 
 /// Trims whitespace and the markup a model wraps a lone token in.
 [[nodiscard]] std::string_view trim_token(std::string_view text) {
@@ -32,19 +56,37 @@ std::string_view rules() {
 
 bool should_check(const TurnOutcome& outcome) {
     return outcome.answered && !outcome.failed && !outcome.stopped && !outcome.budget_reached
-        && outcome.tool_calls > 0
+        && (outcome.tool_calls > 0 || never_used_tools(outcome))
         && outcome.max_steps - outcome.steps_used >= kMinStepsLeftForCheck;
 }
 
-std::string_view check_prompt() {
-    static const std::string prompt = std::string(
-        "[Completion check]\n"
+std::string check_prompt(const TurnOutcome& outcome) {
+    std::string prompt = "[Completion check]\n";
+    if (never_used_tools(outcome)) {
+        prompt += std::format(
+            "You replied without calling any tool. This run gives you these tools, and they "
+            "work: {}. If your reply says you have no tools or cannot use them, that is "
+            "mistaken: call the tools the task needs now. A blocker stands only once a tool "
+            "has shown it.\n",
+            tool_list(outcome.offered_tools));
+    }
+    prompt += std::format(
         "Your reply goes back to the agent that delegated this task as your result. Compare "
         "it with the task first. If part of the task is still open and your tools can move it "
         "forward, continue the work now, then reply with the complete updated report; it "
         "replaces the earlier one. If the report already answers the task, or no tool could "
-        "change it, reply with exactly ") + std::string(kReportFinal) + " and nothing else.";
+        "change it, reply with exactly {} and nothing else.",
+        kReportFinal);
     return prompt;
+}
+
+std::string unused_tools_note(bool called_tools, std::span<const std::string> offered_tools) {
+    if (called_tools || offered_tools.empty()) return {};
+    return std::format(
+        "The worker called no tools, although it had these: {}. If its result says it had no "
+        "tools or could not use them, that is mistaken: resume it with this task_id and tell "
+        "it so, rather than doing the work another way.",
+        tool_list(offered_tools));
 }
 
 std::string resolve_report(std::string earlier, std::string_view reply) {

@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "TestSessionContext.hpp"
+#include "WorkerCompletionSupport.hpp"
 #include "core/agent/Agent.hpp"
 #include "core/agent/BoostPipeline.hpp"
 #include "core/scm/EphemeralWorktree.hpp"
@@ -115,6 +116,7 @@ public:
 
   void stream_response(const core::llm::ChatRequest &request,
                        std::function<void(const core::llm::StreamChunk &)> callback) override {
+    if (test_support::answer_completion_check(request, callback)) return;
     {
       std::lock_guard lock(mutex);
       requests.push_back(request);

@@ -4,6 +4,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "TestSessionContext.hpp"
+#include "WorkerCompletionSupport.hpp"
 #include "core/agent/Agent.hpp"
 #include "core/agent/RepositoryContextMessage.hpp"
 #include "core/scm/GitWorkspaceCoordinator.hpp"
@@ -527,6 +528,7 @@ public:
   void stream_response(
       const core::llm::ChatRequest &request,
       std::function<void(const core::llm::StreamChunk &)> callback) override {
+    if (test_support::answer_completion_check(request, callback)) return;
     {
       std::lock_guard lock(mutex_);
       requests_.push_back(request);
@@ -1159,6 +1161,7 @@ public:
     void stream_response(
         const core::llm::ChatRequest& request,
         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        if (test_support::answer_completion_check(request, callback)) return;
         const bool parent_follow_up = std::ranges::any_of(
             request.messages,
             [](const core::llm::Message& message) { return message.role == "tool"; });

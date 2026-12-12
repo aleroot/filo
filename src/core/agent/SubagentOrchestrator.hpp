@@ -245,7 +245,8 @@ private:
         bool resumable,
         int steps,
         int tool_calls,
-        int failed_tool_calls) const;
+        int failed_tool_calls,
+        std::string_view note) const;
 
     [[nodiscard]] static std::string render_error_json(std::string_view error);
     [[nodiscard]] static std::string normalize_agent_name(std::string_view name);

@@ -226,6 +226,10 @@ public:
     /// Check if the current/last turn ended with an error (provider, transport, or configuration failure). Reset when a new turn starts.
     [[nodiscard]] bool last_turn_failed() const;
 
+    /// Names of the tools offered by the latest model request that offered
+    /// any, in request order. Empty until a request offers tools.
+    [[nodiscard]] std::vector<std::string> offered_tool_names() const;
+
     /// True from user-message admission until the turn's single completion
     /// callback wins. Session/history replacement must not run while this is
     /// true.
@@ -985,6 +989,8 @@ private:
     /// whose tools are the same says so instead of repeating ~20 KB of schema.
     std::string journal_request_tools_;
     std::string journal_context_session_id_;
+    /// What offered_tool_names() returns; guarded by history_mutex_.
+    std::vector<std::string> offered_tool_names_;
     /// Raw tool output journaled as `tool_result`, by call, until its history
     /// message is journaled: when that message carries the same text, it
     /// refers to the result instead of writing the output a second time.

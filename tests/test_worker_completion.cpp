@@ -179,14 +179,47 @@ TEST_CASE("Workers are asked to check a report they gave with steps to spare",
     SECTION("failed turn") { outcome.failed = true; }
     SECTION("stopped turn") { outcome.stopped = true; }
     SECTION("budget reached") { outcome.budget_reached = true; }
-    SECTION("answered without tools") { outcome.tool_calls = 0; }
+    SECTION("answered without tools, having none") { outcome.tool_calls = 0; }
     SECTION("one step left") { outcome.steps_used = outcome.max_steps - completion::kMinStepsLeftForCheck + 1; }
     CHECK_FALSE(completion::should_check(outcome));
 }
 
+TEST_CASE("A worker that answered without calling the tools it had is checked",
+          "[agent][orchestration][completion]") {
+    const completion::TurnOutcome unused{
+        .answered = true, .steps_used = 1, .max_steps = 10, .tool_calls = 0,
+        .offered_tools = {"read", "grep_search"}};
+    CHECK(completion::should_check(unused));
+    // It is told which tools it has, so a belief that it has none does not stand.
+    const auto prompt = completion::check_prompt(unused);
+    CHECK_THAT(prompt, ContainsSubstring("without calling any tool"));
+    CHECK_THAT(prompt, ContainsSubstring("read, grep_search"));
+    CHECK_THAT(prompt, ContainsSubstring("REPORT_FINAL"));
+
+    auto used = unused;
+    used.tool_calls = 1;
+    CHECK_THAT(completion::check_prompt(used), !ContainsSubstring("without calling any tool"));
+
+    // A resumed worker may answer from what its earlier runs found.
+    auto resumed = unused;
+    resumed.called_tools_earlier = true;
+    CHECK_FALSE(completion::should_check(resumed));
+}
+
+TEST_CASE("A long tool list is cut in the messages that name it",
+          "[agent][orchestration][completion]") {
+    std::vector<std::string> tools;
+    for (int i = 0; i < 45; ++i) tools.push_back(std::format("tool_{}", i));
+    const auto note = completion::unused_tools_note(false, tools);
+    CHECK_THAT(note, ContainsSubstring("tool_39, and 5 more"));
+    CHECK_THAT(note, !ContainsSubstring("tool_40"));
+    CHECK(completion::unused_tools_note(true, tools).empty());
+    CHECK(completion::unused_tools_note(false, {}).empty());
+}
+
 TEST_CASE("A reply to the completion check replaces the report unless it confirms it",
           "[agent][orchestration][completion]") {
-    CHECK_THAT(std::string(completion::check_prompt()), ContainsSubstring("REPORT_FINAL"));
+    CHECK_THAT(completion::check_prompt({.tool_calls = 1}), ContainsSubstring("REPORT_FINAL"));
     for (const std::string_view confirmation : {"REPORT_FINAL", "`REPORT_FINAL`.", "  **REPORT_FINAL**\n", ""}) {
         INFO(confirmation);
         CHECK(completion::resolve_report("earlier", confirmation) == "earlier");
@@ -236,22 +269,74 @@ TEST_CASE("A completion check that fails leaves the report standing",
     CHECK_THAT(result, ContainsSubstring("I could not finish: the listing was cut."));
 }
 
-TEST_CASE("A worker that answers without tools is not checked",
-          "[agent][orchestration][completion]") {
-    class Answering final : public core::llm::LLMProvider {
-    public:
-        int calls = 0;
-        void stream_response(const core::llm::ChatRequest&,
-                             std::function<void(const core::llm::StreamChunk&)> callback) override {
-            ++calls;
-            callback(text("The answer."));
+/// A worker that first claims it has no tools. Asked to check, it either
+/// lists the directory and reports, or confirms that it needed no tool.
+class ToollessClaimWorker final : public core::llm::LLMProvider {
+public:
+    enum class OnCheck { UseTools, Confirm };
+
+    explicit ToollessClaimWorker(OnCheck on_check) : on_check_(on_check) {}
+
+    void stream_response(const core::llm::ChatRequest& request,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
         }
-    };
-    auto provider = std::make_shared<Answering>();
+        const auto& messages = request.messages;
+        if (std::ranges::find_if(messages, is_check) == messages.end()) {
+            callback(text("I can't do this: I don't have access to the workspace tools here."));
+            return;
+        }
+        if (on_check_ == OnCheck::Confirm) {
+            callback(text("REPORT_FINAL"));
+            return;
+        }
+        const bool listed = std::ranges::any_of(messages, [](const auto& m) { return m.role == "tool"; });
+        callback(listed ? text("Listed every file.") : list_directory_call(1));
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    OnCheck on_check_;
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+};
+
+TEST_CASE("A worker that claims it has no tools is told its tools and does the work",
+          "[agent][orchestration][completion][regression]") {
+    auto provider = std::make_shared<ToollessClaimWorker>(ToollessClaimWorker::OnCheck::UseTools);
     const auto result = run_explore_task(provider);
     INFO(result);
-    CHECK_THAT(result, ContainsSubstring("The answer."));
-    CHECK(provider->calls == 1);
+    CHECK_THAT(result, ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, ContainsSubstring("Listed every file."));
+    CHECK_THAT(result, !ContainsSubstring("don't have access"));
+    CHECK_THAT(result, ContainsSubstring(R"("tool_calls":1)"));
+    CHECK_THAT(result, !ContainsSubstring(R"("note")"));
+
+    const auto requests = provider->requests();
+    REQUIRE(requests.size() == 3);
+    const auto check = std::ranges::find_if(requests[1].messages, is_check);
+    REQUIRE(check != requests[1].messages.end());
+    CHECK_THAT(check->content, ContainsSubstring("without calling any tool"));
+    CHECK_THAT(check->content, ContainsSubstring("list_directory"));
+}
+
+TEST_CASE("A worker that keeps a tool-less answer returns it with a note to its parent",
+          "[agent][orchestration][completion][regression]") {
+    auto provider = std::make_shared<ToollessClaimWorker>(ToollessClaimWorker::OnCheck::Confirm);
+    const auto result = run_explore_task(provider);
+    INFO(result);
+    CHECK_THAT(result, ContainsSubstring("don't have access to the workspace tools"));
+    CHECK(provider->requests().size() == 2);
+    // The parent learns the claim is wrong instead of working around it.
+    CHECK_THAT(result, ContainsSubstring(R"("note":"The worker called no tools, although it had these: )"));
+    CHECK_THAT(result, ContainsSubstring("list_directory"));
+    CHECK_THAT(result, ContainsSubstring("resume it with this task_id"));
 }
 
 TEST_CASE("A worker that times out still returns what it found",

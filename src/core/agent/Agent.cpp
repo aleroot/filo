@@ -830,6 +830,11 @@ bool Agent::last_turn_failed() const {
     return turn_failed_.load(std::memory_order_acquire);
 }
 
+std::vector<std::string> Agent::offered_tool_names() const {
+    std::lock_guard lock(history_mutex_);
+    return offered_tool_names_;
+}
+
 bool Agent::turn_in_progress() const noexcept {
     return turn_in_progress_.load(std::memory_order_acquire);
 }
@@ -3777,6 +3782,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
 
     {
         std::lock_guard lock(history_mutex_);
+        // A final step that withholds tools does not take back what earlier
+        // steps offered.
+        if (!request.tools.empty()) {
+            offered_tool_names_.clear();
+            for (const auto& tool : request.tools) offered_tool_names_.push_back(tool.function.name);
+        }
         if (execution_journal_) {
             core::llm::ChatRequest context;
             context.model = request.model;

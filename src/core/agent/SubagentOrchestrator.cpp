@@ -5,6 +5,7 @@
 #include "AgentMode.hpp"
 #include "DelegatedAgentRunner.hpp"
 #include "DelegationBudget.hpp"
+#include "WorkerCompletion.hpp"
 #include "../config/BuiltinSubagents.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../fork/ConversationFork.hpp"
@@ -535,7 +536,12 @@ std::string SubagentOrchestrator::execute_task(
         has_settled(result),
         result.steps,
         result.tool_calls_total,
-        result.tool_calls_total - result.tool_calls_success);
+        result.tool_calls_total - result.tool_calls_success,
+        // Only an answer can wrongly claim the worker lacked tools; a failed
+        // or stopped worker says why itself (signed out, out of quota).
+        result.stop_reason == DelegatedAgentRunner::Result::StopReason::Completed
+            ? worker_completion::unused_tools_note(result.called_tools, result.offered_tools)
+            : std::string{});
 }
 
 std::optional<SubagentOrchestrator::ExecutionPlan> SubagentOrchestrator::build_fallback_plan(
@@ -1048,7 +1054,8 @@ std::string SubagentOrchestrator::render_success_json(
     bool resumable,
     int steps,
     int tool_calls,
-    int failed_tool_calls) const {
+    int failed_tool_calls,
+    std::string_view note) const {
 
     core::utils::JsonWriter writer(1024 + result_text.size());
     {
@@ -1079,6 +1086,7 @@ std::string SubagentOrchestrator::render_success_json(
         writer.kv_num("tool_calls", tool_calls);
         writer.comma();
         writer.kv_num("failed_tool_calls", failed_tool_calls);
+        if (!note.empty()) writer.comma().kv_str("note", note);
     }
 
     return std::move(writer).take();

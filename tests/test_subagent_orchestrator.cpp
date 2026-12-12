@@ -19,6 +19,7 @@
 #include "core/policy/PolicySnapshot.hpp"
 #include "core/policy/PolicyRules.hpp"
 #include "TestSessionContext.hpp"
+#include "WorkerCompletionSupport.hpp"
 
 #include <simdjson.h>
 
@@ -40,6 +41,7 @@ public:
     void stream_response(
         const core::llm::ChatRequest& request,
         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        if (test_support::answer_completion_check(request, callback)) return;
 
         int call_index = 0;
         {
@@ -100,6 +102,7 @@ public:
 
     void stream_response(const core::llm::ChatRequest& request,
                          std::function<void(const core::llm::StreamChunk&)> callback) override {
+        if (test_support::answer_completion_check(request, callback)) return;
         int call = 0;
         {
             std::unique_lock lock(mutex_);

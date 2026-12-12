@@ -114,6 +114,10 @@ public:
         int steps = 0;
         int tool_calls_total = 0;
         int tool_calls_success = 0;
+        /// The tools the worker's requests offered it (Agent::offered_tool_names).
+        std::vector<std::string> offered_tools;
+        /// The worker called a tool in this run or in an earlier one it resumed.
+        bool called_tools = false;
         // A cancelled/non-cooperative provider can outlive the result. Callers
         // must not resume that mutable worker until its invocation has settled.
         std::shared_future<void> settled;
