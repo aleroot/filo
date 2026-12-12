@@ -1811,7 +1811,7 @@ TEST_CASE("KimiOAuthFlow - common headers match managed Kimi Code platform",
     const auto headers = core::auth::KimiOAuthFlow::getCommonHeaders(session.device_id());
 
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
-    REQUIRE(headers.at("X-Msh-Version") == "2.9.1");
+    REQUIRE(headers.at("X-Msh-Version") == "2.10.0");
     REQUIRE_FALSE(headers.at("X-Msh-Device-Name").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Device-Model").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Os-Version").empty());
@@ -1852,7 +1852,7 @@ TEST_CASE("KimiProtocol - headers identify Kimi CLI and preserve OAuth device id
 
     const auto headers = protocol.build_headers(auth);
 
-    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.9.1");
+    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.10.0");
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
     REQUIRE(headers.at("X-Msh-Device-Id") == "device-from-jwt");
     REQUIRE(headers.at("Authorization") == "Bearer token");
@@ -2352,6 +2352,20 @@ TEST_CASE("KimiProtocol - tool schemas satisfy Moonshot's MFJS validator",
         CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("additionalProperties":{"enum":["x"],"type":"string"})"));
         // A $ref is typed by its target, so it is left alone.
         CHECK_THAT(schema, Catch::Matchers::ContainsSubstring(R"("a":{"$ref":"#/$defs/A"})"));
+    }
+    SECTION("a root union keeps an object root type") {
+        // MCP tools often declare top-level anyOf/oneOf (kimi-code #6273).
+        const auto any_of = kimi_tool_parameters(
+            R"({"anyOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]})");
+        CHECK_THAT(any_of, Catch::Matchers::EndsWith(R"(],"type":"object"})"));
+        const auto one_of = kimi_tool_parameters(
+            R"({"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}}]})");
+        CHECK_THAT(one_of, Catch::Matchers::EndsWith(R"(],"type":"object"})"));
+    }
+    SECTION("a nullable root type array narrows to object") {
+        const auto schema = kimi_tool_parameters(
+            R"({"type":["object","null"],"properties":{"a":{"type":"string"}}})");
+        CHECK(schema == R"({"properties":{"a":{"type":"string"}},"type":"object"})");
     }
 }
 

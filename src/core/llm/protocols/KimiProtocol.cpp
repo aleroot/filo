@@ -642,7 +642,7 @@ void write_kimi_schema(core::utils::JsonWriter& writer,
     for (const auto field : object) {
         const std::string_view key = field.key;
         if (key == "additionalItems" || (key == "items" && (is_tuple || items_is_bool))
-            || (key == "maxItems" && bound)) {
+            || (key == "maxItems" && bound) || (key == "type" && !fallback_type.empty())) {
             continue;
         }
         has_type = has_type || key == "type";
@@ -680,10 +680,11 @@ void write_kimi_schema(core::utils::JsonWriter& writer,
         write_kimi_schema(writer, *rest_items, true);
     }
     if (bound) next("maxItems").number(*bound);
-    if (needs_type && !has_type && !core::utils::json::schema::has_schema_combinator(object)) {
-        next("type").str(fallback_type.empty()
-            ? core::utils::json::schema::inferred_type_name(object)
-            : fallback_type);
+    if (!fallback_type.empty()) {
+        next("type").str(fallback_type);
+    } else if (needs_type && !has_type
+               && !core::utils::json::schema::has_schema_combinator(object)) {
+        next("type").str(core::utils::json::schema::inferred_type_name(object));
     }
 }
 
@@ -698,8 +699,10 @@ void write_kimi_schema(core::utils::JsonWriter& writer,
         return std::string(schema);
     }
     core::utils::JsonWriter writer(schema.size() + 128);
-    // MFJS requires `"type":"object"` on a parameters root; a property
-    // schema's type is inferred like any other position.
+    // MFJS requires exactly `"type":"object"` on a parameters root, even
+    // beside anyOf/oneOf, and rejects a type array there (probed live
+    // 2026-12-12; kimi-code #6273). A property schema's type is inferred
+    // like any other position.
     write_kimi_schema(writer, root, true,
                       normalize_root_property ? std::string_view{} : "object");
     return std::move(writer).take();
