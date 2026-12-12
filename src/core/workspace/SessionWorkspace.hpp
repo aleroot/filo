@@ -250,6 +250,17 @@ public:
         return added;
     }
 
+    // Remove only an explicit directory grant. Never touch files on disk.
+    bool remove_additional_directory(const std::filesystem::path& directory) {
+        const auto root = resolve_path(directory);
+        if (root == snapshot_.primary || is_attached_file(snapshot_, root)
+            || std::erase(snapshot_.additional, root) == 0) {
+            return false;
+        }
+        ++snapshot_.version;
+        return true;
+    }
+
     // Replaces the primary workspace root in place. Validates that the new
     // root exists as a directory before normalizing and applying it, and
     // drops any additional roots that are now redundant (nested under the

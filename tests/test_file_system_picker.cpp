@@ -2,6 +2,8 @@
 
 #include "tui/FileSystemPicker.hpp"
 #include "tui/FileSystemPickerView.hpp"
+#include "tui/WorkspaceFolderPicker.hpp"
+#include "tui/KeyInput.hpp"
 
 #include <ftxui/component/event.hpp>
 #include <ftxui/dom/node.hpp>
@@ -618,4 +620,71 @@ TEST_CASE("The panel surfaces the status message over the static hint",
 
     CHECK(output.find("Static hint.") == std::string::npos);
     CHECK(output.find("is not a readable directory") != std::string::npos);
+}
+
+TEST_CASE("Workspace folder picker offers actions for the selected directory",
+          "[tui][file_system_picker][workspace]") {
+    REQUIRE(tui::is_ctrl_letter_event(ftxui::Event::Special("\x13"), 's'));
+    const TempTree tree;
+    core::workspace::SessionWorkspace workspace({
+        .primary = tree.root() / "alpha", .enforce = true});
+    const auto extra = tree.root() / "beta";
+    REQUIRE(tui::workspace_folder_actions(workspace, workspace.primary()).empty());
+    const auto nested = tui::workspace_folder_actions(workspace, workspace.primary() / "nested");
+    REQUIRE(nested.size() == 1);
+    CHECK(nested.front().value == "change");
+    const auto outside = tui::workspace_folder_actions(workspace, extra);
+    REQUIRE(outside.size() == 2);
+    CHECK(outside[0].value == "add");
+    CHECK(outside[1].value == "change");
+
+    REQUIRE(workspace.add_additional_paths({extra, tree.root() / "notes.md"}) == 2);
+    FileSystemPickerState state;
+    tui::open_file_system_picker(state, tui::workspace_folder_picker(workspace));
+    CHECK(state.directory == workspace.primary());
+    CHECK(index_of(state, "Use this folder") < 0);
+    REQUIRE(state.selected == index_of(state, "Added · beta"));
+    state.filter = "beta";
+    tui::refresh_file_system_picker_filter(state);
+    REQUIRE(state.visible.size() == 1);
+    REQUIRE(state.visible.front().role == FileSystemRowRole::QuickRoot);
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(80),
+                                       ftxui::Dimension::Fixed(24));
+    ftxui::Render(screen, tui::render_file_system_picker_panel(state));
+    CHECK(screen.ToString().find("Tab actions") != std::string::npos);
+    const auto result = tui::handle_file_system_picker_event(state, ftxui::Event::Tab);
+    REQUIRE(result.action == FileSystemPickerAction::Confirm);
+    CHECK(result.path == workspace.resolve_path(extra));
+    const auto actions = tui::workspace_folder_actions(workspace, result.path);
+    REQUIRE(actions.size() == 2);
+    CHECK(actions[0].value == "change");
+    CHECK(actions[1].value == "remove");
+
+    const auto version = workspace.version();
+    CHECK_FALSE(workspace.remove_additional_directory(workspace.primary()));
+    CHECK_FALSE(workspace.remove_additional_directory(tree.root() / "notes.md"));
+    CHECK(workspace.remove_additional_directory(extra));
+    CHECK_FALSE(workspace.remove_additional_directory(extra));
+    CHECK(workspace.version() == version + 1);
+    CHECK_FALSE(workspace.allows_write(extra));
+    CHECK(workspace.allows_read(tree.root() / "notes.md"));
+    CHECK(std::filesystem::is_directory(extra));
+}
+
+TEST_CASE("Explicit workspace actions use the same browser without a second menu",
+          "[tui][file_system_picker][workspace]") {
+    const TempTree tree;
+    core::workspace::SessionWorkspace workspace({
+        .primary = tree.root() / "alpha", .additional = {tree.root() / "beta"}, .enforce = true});
+    for (const std::string_view action : {"add", "change"}) {
+        FileSystemPickerState state;
+        tui::open_file_system_picker(state, tui::workspace_folder_picker(workspace, action));
+        CHECK(state.directory == workspace.primary());
+        CHECK_FALSE(state.request.opens_actions);
+        state.selected = index_of(state, "Added · beta");
+        REQUIRE(state.selected >= 0);
+        const auto result = tui::handle_file_system_picker_event(state, ftxui::Event::Tab);
+        CHECK(result.action == (action == "change" ? FileSystemPickerAction::Confirm
+                                                  : FileSystemPickerAction::None));
+    }
 }

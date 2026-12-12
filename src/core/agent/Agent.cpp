@@ -1301,6 +1301,15 @@ std::size_t Agent::grant_workspace_paths(
     return added;
 }
 
+bool Agent::remove_workspace_directory(const std::filesystem::path& directory) {
+    std::lock_guard lock(history_mutex_);
+    if (!session_context_.remove_workspace_directory(directory)) {
+        return false;
+    }
+    refresh_stable_prompt_state_unlocked();
+    return true;
+}
+
 bool Agent::change_workspace_root(const std::filesystem::path& new_primary) {
     std::lock_guard lock(history_mutex_);
     const bool changed = session_context_.set_workspace_primary(new_primary);

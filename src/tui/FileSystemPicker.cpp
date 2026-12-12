@@ -95,10 +95,11 @@ constexpr int kPageJump = 10;
 void append_synthetic_rows(const std::filesystem::path& directory,
                            const FileSystemPickerRequest& request,
                            std::vector<FileSystemRow>& rows) {
-    if (request.target == FileSystemPickerTarget::Directory) {
+    if (request.target == FileSystemPickerTarget::Directory
+        && directory != request.excluded_directory) {
         rows.push_back(FileSystemRow{
             .role = FileSystemRowRole::ConfirmCurrent,
-            .label = "Use this folder",
+            .label = request.opens_actions ? "Actions for this folder" : "Use this folder",
             .detail = abbreviate_user_path(directory),
             .path = directory,
             .selectable = true,
@@ -133,6 +134,7 @@ void append_synthetic_rows(const std::filesystem::path& directory,
             .label = root.label,
             .detail = abbreviate_user_path(target),
             .path = target,
+            .selectable = root.selectable && request.target == FileSystemPickerTarget::Directory,
             .navigable = true,
         });
     }
@@ -309,7 +311,7 @@ void leave_path_entry_mode(FileSystemPickerState& state) {
 }
 
 /// Tab on the focused row: take it as the answer without opening it. Silently
-/// inert on `..` and quick roots, which are waypoints rather than candidates.
+/// inert on `..` and navigation-only quick roots.
 [[nodiscard]] FileSystemPickerEventResult choose_focused_row(FileSystemPickerState& state) {
     const FileSystemRow* row = focused_file_system_row(state);
     if (row == nullptr || !row->selectable) {
@@ -427,7 +429,8 @@ FileSystemListing list_file_system_rows(const std::filesystem::path& directory,
                 .role = FileSystemRowRole::Directory,
                 .label = name + "/",
                 .path = path,
-                .selectable = request.target == FileSystemPickerTarget::Directory,
+                .selectable = request.target == FileSystemPickerTarget::Directory
+                    && path != request.excluded_directory,
                 .navigable = true,
             });
             continue;
@@ -532,7 +535,8 @@ void refresh_file_system_picker_filter(FileSystemPickerState& state) {
     std::vector<Ranked> ranked;
     ranked.reserve(state.rows.size());
     for (const auto& row : state.rows) {
-        if (!is_real_entry(row.role)) {
+        if (!is_real_entry(row.role)
+            && !(row.role == FileSystemRowRole::QuickRoot && row.selectable)) {
             continue;
         }
         if (const auto score = score_file_system_match(row.label, lower_query)) {
@@ -636,6 +640,12 @@ void open_file_system_picker(FileSystemPickerState& state,
         // and starting on "Use this folder" would put two synthetic rows between
         // the cursor and the first folder worth opening.
         state.selected = std::max(0, first_real_entry(state.visible));
+        if (state.request.opens_actions) {
+            const auto first = std::ranges::find(state.visible, true, &FileSystemRow::selectable);
+            if (first != state.visible.end()) {
+                state.selected = static_cast<int>(first - state.visible.begin());
+            }
+        }
         return;
     }
     state.status = "No readable directory to browse.";

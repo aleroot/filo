@@ -31,6 +31,14 @@ std::size_t SessionContext::extend_workspace(
     return added;
 }
 
+bool SessionContext::remove_workspace_directory(const std::filesystem::path& directory) {
+    if (!workspace.remove_additional_directory(directory)) {
+        return false;
+    }
+    path_visibility.reset();
+    return true;
+}
+
 bool SessionContext::set_workspace_primary(const std::filesystem::path& new_primary) {
     const bool changed = workspace.set_primary(new_primary);
     if (changed) {

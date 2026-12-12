@@ -50,6 +50,7 @@ enum class FileSystemPickerTarget : std::uint8_t {
 struct FileSystemQuickRoot {
     std::string label;
     std::filesystem::path path;
+    bool selectable = false;  ///< Allow Tab to choose this shortcut directly.
 };
 
 /// Configuration of one browsing session. Everything here is fixed for the
@@ -69,6 +70,10 @@ struct FileSystemPickerRequest {
     /// better with them: an empty-looking folder is otherwise indistinguishable
     /// from a folder full of files.
     bool show_context_files = true;
+    /// A navigation-only folder with no action on the directory itself.
+    std::filesystem::path excluded_directory = {};
+    /// Confirmation leads to an action menu that can return to this listing.
+    bool opens_actions = false;
 };
 
 /// Why a row exists. Roles drive affordances and rendering, and keep synthetic

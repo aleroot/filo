@@ -708,6 +708,11 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         REQUIRE(executor.try_execute(ctx.text, ctx) == true);
         REQUIRE_THAT(*mock_history, Catch::Matchers::ContainsSubstring("was not added"));
 
+        REQUIRE(ctx.agent->remove_workspace_directory(extra_dir));
+        CHECK_FALSE(ctx.agent->workspace_snapshot().allows_read(extra_dir));
+        CHECK_FALSE(ctx.agent->remove_workspace_directory(primary_dir));
+        CHECK(std::filesystem::is_directory(extra_dir));
+
         std::filesystem::remove_all(extra_dir, ec);
         std::filesystem::remove_all(primary_dir, ec);
     }

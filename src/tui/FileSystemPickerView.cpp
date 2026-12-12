@@ -28,9 +28,9 @@ constexpr int kScrollMargin = 3;
 /// Teaches the Tab accelerator on the focused row only. Showing it on every
 /// folder would be pure noise: it carries no information that distinguishes
 /// one row from another.
-[[nodiscard]] std::string choose_marker(const FileSystemRow& row, bool focused) {
+[[nodiscard]] std::string choose_marker(const FileSystemRow& row, bool focused, bool actions) {
     return focused && row.selectable && row.navigable
-        ? std::string("   \xe2\x87\xa5 use")
+        ? std::string(actions ? "   ⇥ actions" : "   ⇥ use")
         : std::string{};
 }
 
@@ -76,7 +76,7 @@ constexpr int kScrollMargin = 3;
     return fit_column_right(shorten_path(detail, width), width);
 }
 
-[[nodiscard]] Element render_row(const FileSystemRow& row, bool focused) {
+[[nodiscard]] Element render_row(const FileSystemRow& row, bool focused, bool actions) {
     const Color accent = focused ? Color{Color::Black} : role_color(row);
     const Color label_color = focused
         ? Color{Color::Black}
@@ -93,7 +93,7 @@ constexpr int kScrollMargin = 3;
     auto line = hbox({
         text(std::format(" {} ", role_glyph(row))) | color(accent),
         std::move(label),
-        text(choose_marker(row, focused)) | color(accent) | ftxui::bold,
+        text(choose_marker(row, focused, actions)) | color(accent) | ftxui::bold,
         filler(),
         text(right_align_detail(row.detail, kDetailWidth))
             | color(focused ? Color{Color::Black} : Color{ColorTextMuted}),
@@ -105,7 +105,7 @@ constexpr int kScrollMargin = 3;
 /// selection is kept `kScrollMargin` rows away from the edges when possible.
 [[nodiscard]] std::vector<Element> render_viewport(
     const std::vector<FileSystemRow>& rows,
-    int selected) {
+    int selected, bool actions) {
     const int total = static_cast<int>(rows.size());
     if (total == 0) {
         return {text("  Nothing here matches.") | dim};
@@ -126,7 +126,7 @@ constexpr int kScrollMargin = 3;
     }
     for (int index = first; index < last; ++index) {
         elements.push_back(render_row(rows[static_cast<std::size_t>(index)],
-                                      index == selected));
+                                      index == selected, actions));
     }
     if (const int below = total - last; below > 0) {
         elements.push_back(hbox({
@@ -142,6 +142,9 @@ constexpr int kScrollMargin = 3;
 [[nodiscard]] std::string_view decision_hints(const FileSystemPickerState& state) {
     if (state.mode == FileSystemPickerMode::PathEntry) {
         return "Tab complete   Enter go   Esc back ";
+    }
+    if (state.request.opens_actions) {
+        return "Enter open   Tab actions   Esc cancel ";
     }
     // Naming Enter and Tab separately is what teaches the drill-down model:
     // Enter goes deeper, Tab commits the folder under the cursor.
@@ -241,7 +244,7 @@ Element render_file_system_picker_panel(const FileSystemPickerState& state) {
                separator(),
                render_locator(state),
                separator(),
-               vbox(render_viewport(state.visible, state.selected)),
+               vbox(render_viewport(state.visible, state.selected, state.request.opens_actions)),
                filler(),
                render_footer(state),
            })

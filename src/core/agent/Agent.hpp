@@ -247,6 +247,7 @@ public:
     // reaches the model as a [Session Update] message (step_scope_unlocked).
     std::size_t grant_workspace_paths(
         const std::vector<std::filesystem::path>& paths);
+    bool remove_workspace_directory(const std::filesystem::path& directory);
     // Atomically replaces the session's primary workspace root and refreshes
     // prompt state that describes or depends on it; a running turn learns of
     // it as for grant_workspace_paths. Unlike

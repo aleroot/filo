@@ -11,6 +11,7 @@
 #include "CodeBlockRunServices.hpp"
 #include "FileSystemPicker.hpp"
 #include "FileSystemPickerView.hpp"
+#include "WorkspaceFolderPicker.hpp"
 #include "KeyInput.hpp"
 #include "MemoryMenu.hpp"
 #include "ModelCatalogWatch.hpp"
@@ -1376,6 +1377,7 @@ RunResult run(RunOptions opts) {
         std::vector<tui::OptionPickerRow> options;
         std::function<std::string(std::string_view)> on_select = {};
         bool prefill_input = false;
+        bool return_to_files = false;
     };
     CommandOptionPickerState command_option_picker_state;
 
@@ -6254,46 +6256,77 @@ RunResult run(RunOptions opts) {
         wake_ui();
     };
 
-    /// `/workspace add` and `/workspace change` used to prefill the command and
-    /// leave the user to type an absolute path from memory. Both now browse.
-    auto open_workspace_directory_picker = [&](std::string_view action) -> bool {
-        const bool changing = action == "change";
-        if (!changing && !agent) {
-            return false;  // Nothing owns the workspace to extend.
-        }
-
-        FileSystemPickerRequest request{
-            .title = changing ? "CHANGE WORKING DIRECTORY" : "ADD WORKSPACE FOLDER",
-            // The panel documents its own keys; a caller hint should explain
-            // the consequence of choosing, which the keys cannot convey.
-            .hint = changing
-                ? "The folder you choose becomes the primary working directory."
-                : "The folder you choose gains session read/write access.",
-            .target = FileSystemPickerTarget::Directory,
-        };
-
-        open_file_picker(std::move(request), [&, changing](const std::filesystem::path& chosen) {
-            if (changing) {
-                const auto result = change_workspace_root(chosen.string());
-                append_history(std::format(
-                    "\n{}\n",
-                    result.ok ? "\xe2\x9c\x93  " + result.message
-                              : "\xe2\x9c\x97  " + result.message));
-                return;
+    auto apply_workspace_folder = [&](std::string_view action, const std::filesystem::path& chosen) {
+        if (action == "remove") {
+            if (agent->remove_workspace_directory(chosen)) {
+                reload_steering(agent->session_context_snapshot().steering_policy);
+                refresh_mention_index();
+                append_history(std::format("\n✓  Removed '{}' from this workspace.\n", chosen.string()));
+            } else {
+                append_history("\n✗  Only additional workspace folders can be removed.\n");
             }
-            const auto added = agent->grant_workspace_paths({chosen});
+            return;
+        }
+        if (action == "change") {
+            const auto result = change_workspace_root(chosen.string());
             append_history(std::format(
                 "\n{}\n",
-                added > 0
-                    ? std::format("\xe2\x9c\x93  Added '{}' to the workspace.{}", chosen.string(),
-                                  agent->turn_in_progress()
-                                      ? " The running turn is told at its next step."
-                                      : "")
-                    : std::format(
-                        "\xe2\x9c\x97  '{}' was not added. It must be an existing directory "
-                        "that isn't already in scope.",
-                        chosen.string())));
-        });
+                result.ok ? "\xe2\x9c\x93  " + result.message
+                          : "\xe2\x9c\x97  " + result.message));
+            return;
+        }
+        const auto added = agent->grant_workspace_paths({chosen});
+        if (added > 0) {
+            refresh_mention_index();
+        }
+        append_history(std::format(
+            "\n{}\n",
+            added > 0
+                ? std::format("\xe2\x9c\x93  Added '{}' to the workspace.{}", chosen.string(),
+                              agent->turn_in_progress()
+                                  ? " The running turn is told at its next step."
+                                  : "")
+                : std::format(
+                    "\xe2\x9c\x97  '{}' was not added. It must be an existing directory "
+                    "that isn't already in scope.",
+                    chosen.string())));
+    };
+
+    // Ctrl+S chooses the folder first. Explicit /workspace actions skip the menu.
+    auto open_workspace_directory_picker = [&](std::string_view action) -> bool {
+        if (!agent) {
+            return false;
+        }
+        auto request = workspace_folder_picker(agent->workspace_snapshot(), action);
+        auto select_folder = [&, action = std::string(action)](const std::filesystem::path& folder) {
+            if (!action.empty()) {
+                apply_workspace_folder(action, folder);
+                return;
+            }
+            const auto workspace = agent->workspace_snapshot();
+            const auto chosen = workspace.resolve_path(folder);
+            CommandOptionPickerState menu{
+                .active = true,
+                .command_name = "/workspace",
+                .title = "WORKSPACE",
+                .current_value = core::utils::path::abbreviate_user_path(workspace.primary()),
+                .help_text = "Esc back · Selected folder  " + core::utils::path::abbreviate_user_path(chosen),
+                .options = workspace_folder_actions(workspace, chosen),
+                .on_select = [&, chosen](std::string_view action) -> std::string {
+                    apply_workspace_folder(action, chosen);
+                    return {};
+                },
+                .return_to_files = true,
+            };
+            std::lock_guard lock(ui_mutex);
+            if (menu.options.empty()) {
+                file_picker_state.active = true;
+                file_picker_state.status = "Already the primary folder. Choose another folder.";
+                return;
+            }
+            command_option_picker_state = std::move(menu);
+        };
+        open_file_picker(std::move(request), std::move(select_folder));
         return true;
     };
 
@@ -6435,8 +6468,12 @@ RunResult run(RunOptions opts) {
         } else if (command_name == "/advisor") {
             return false;
         } else if (command_name == "/workspace" || command_name == "/dir" || command_name == "/dirs") {
+            next.command_name = "/workspace";
             next.title = "WORKSPACE";
-            next.help_text = "Enter opens selection. Esc closes this panel.";
+            if (agent) {
+                next.current_value = core::utils::path::abbreviate_user_path(agent->workspace_snapshot().primary());
+            }
+            next.help_text = "Ctrl+S opens the folder browser directly. Esc closes this panel.";
             const auto policy = agent ? agent->session_context_snapshot().steering_policy : core::context::SteeringPolicy{};
             next.options = {
                 {.value = "add", .label = "Add directory",
@@ -6446,6 +6483,8 @@ RunResult run(RunOptions opts) {
                 {.value = "steering", .label = "Steering files...",
                  .description = std::format("Inspect mode, switch to custom folder/file, or load/unload files (Current: {}).",
                                             core::context::format_steering_policy(policy))},
+                {.value = "manage", .label = "Manage folders (Ctrl+S)",
+                 .description = "Browse folders to add, change or remove."},
             };
             next.on_select = [&](std::string_view value) -> std::string {
                 if (value == "steering") {
@@ -6454,7 +6493,7 @@ RunResult run(RunOptions opts) {
                     }
                     return {};
                 }
-                open_workspace_directory_picker(value);
+                open_workspace_directory_picker(value == "manage" ? std::string_view{} : value);
                 return {};
             };
         } else if (command_name == "/steering" || command_name == "/agents" || command_name == "/steer") {
@@ -10819,7 +10858,13 @@ RunResult run(RunOptions opts) {
                 command_option_picker_was_active = true;
                 const int option_count =
                     static_cast<int>(command_option_picker_state.options.size());
-                if (event == Event::ArrowUp) {
+                if (is_ctrl_letter_event(event, 's')
+                    && command_option_picker_state.command_name == "/workspace"
+                    && !command_option_picker_state.return_to_files) {
+                    command_option_choice = "manage";
+                    command_option_on_select = command_option_picker_state.on_select;
+                    command_option_picker_state.active = false;
+                } else if (event == Event::ArrowUp) {
                     if (option_count > 0) {
                         command_option_picker_state.selected =
                             (command_option_picker_state.selected + option_count - 1)
@@ -10843,6 +10888,9 @@ RunResult run(RunOptions opts) {
                     }
                 } else if (event == Event::Escape) {
                     command_option_picker_state.active = false;
+                    if (command_option_picker_state.return_to_files) {
+                        file_picker_state.active = true;
+                    }
                 } else {
                     for (int n = 1; n <= std::min(option_count, 9); ++n) {
                         if (event == Event::Character(static_cast<char>('0' + n))) {
@@ -11475,7 +11523,11 @@ RunResult run(RunOptions opts) {
             if (file_picker_state.active) {
                 file_picker_result =
                     handle_file_system_picker_event(file_picker_state, event);
-                if (file_picker_result.action != FileSystemPickerAction::None) {
+                if (file_picker_result.action == FileSystemPickerAction::Confirm
+                    && file_picker_state.request.opens_actions) {
+                    // Esc from the action menu resumes the exact filter and cursor.
+                    file_picker_confirm = file_picker_on_confirm;
+                } else if (file_picker_result.action != FileSystemPickerAction::None) {
                     file_picker_confirm = std::exchange(file_picker_on_confirm, {});
                 }
             }
@@ -11811,6 +11863,9 @@ RunResult run(RunOptions opts) {
             current_mode_idx = (current_mode_idx + 1) % static_cast<int>(modes.size());
             agent->set_mode(modes[current_mode_idx].first);
             return true;
+        }
+        if (is_ctrl_letter_event(event, 's')) {
+            return open_workspace_directory_picker({});
         }
         if (is_ctrl_p_event(event)) {
             return open_model_picker();
