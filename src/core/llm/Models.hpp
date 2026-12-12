@@ -930,6 +930,31 @@ struct StreamChunk {
     }
 };
 
+struct Tool {
+    std::string type = "function";
+    core::tools::ToolDefinition function;
+};
+
+/// A change to the tools a conversation declares, recorded on the message
+/// after which it took effect. A protocol that accepts tool declarations in
+/// the conversation (Kimi `system` messages with `tools` / `unload_tools`)
+/// replays them there, so the request's top-level tool list never changes
+/// and the provider's prompt cache survives a tool-set change. Every other
+/// protocol ignores them and sends the current tools (see ToolDeclarations.hpp).
+struct ToolDeclarationChange {
+    /// The conversation's first declaration: @c declared is the whole tool
+    /// set, sent as the request's top-level tools.
+    bool baseline = false;
+    /// Unloaded before @c declared is applied. A redefined tool appears in
+    /// both lists: a provider refuses to redeclare a tool still declared.
+    std::vector<std::string> removed = {};
+    std::vector<Tool> declared = {};
+
+    [[nodiscard]] bool empty() const noexcept {
+        return !baseline && removed.empty() && declared.empty();
+    }
+};
+
 struct Message {
     std::string role = {};
     std::string content = {};
@@ -952,11 +977,9 @@ struct Message {
     // Display-only: how the transcript lays this message out (e.g. one section
     // per review comment). Persisted for resume, never sent upstream.
     std::vector<DisplaySection> display_sections = {};
-};
-
-struct Tool {
-    std::string type = "function";
-    core::tools::ToolDefinition function;
+    // Context record: the tools the conversation declared after this message.
+    // Persisted; sent only by protocols that declare tools in the conversation.
+    ToolDeclarationChange tool_declarations = {};
 };
 
 struct ChatRequest {
@@ -1034,6 +1057,10 @@ struct ChatRequest {
     /// request for the same reason as `catalog_context_window`: discovery is
     /// provider-scoped and never reaches the global registry.
     std::optional<std::string> catalog_wire_protocol = {};
+    /// Set by apply_tool_declarations: `tools` is the conversation's baseline
+    /// and each Message::tool_declarations change is sent in place, as a
+    /// `system` message with `unload_tools` / `tools`.
+    bool tool_declarations_replayed = false;
     /// Output verbosity the serving endpoint's live catalog prescribes for
     /// `model`, sent as `text.verbosity`. Copied for the same reason.
     std::optional<std::string> catalog_verbosity = {};
@@ -1461,6 +1488,62 @@ struct Serializer {
         SystemPromptLayout system_prompt_layout = SystemPromptLayout::Leading;
     };
 
+    /// One tool in the Chat Completions `tools` shape, without a cache anchor.
+    static std::string serialize_tool(const Tool& tool, const Options& options) {
+        if (options.serialize_tool_override) {
+            if (auto serialized = options.serialize_tool_override(tool); serialized.has_value()) {
+                return std::move(*serialized);
+            }
+        }
+        const auto& def = tool.function;
+        std::string serialized_tool = R"({"type":")" + tool.type + R"(","function":{"name":")" + core::utils::escape_json_string(def.name) + R"(","description":")" + core::utils::escape_json_string(def.description) + R"(","parameters":)";
+        const std::string canonical_schema =
+            core::tools::schema::canonical_input_schema(def);
+        const auto strict_schema = options.strict_tools.has_value()
+            ? core::tools::schema::strict_input_schema(
+                  canonical_schema, *options.strict_tools)
+            : std::nullopt;
+        const std::string_view schema = strict_schema.has_value()
+            ? std::string_view(*strict_schema)
+            : std::string_view(canonical_schema);
+        serialized_tool += options.transform_tool_schema
+            ? options.transform_tool_schema(schema, false)
+            : std::string(schema);
+        if (strict_schema.has_value()) {
+            serialized_tool += R"(,"strict":true)";
+        }
+        serialized_tool += "}}";
+        return serialized_tool;
+    }
+
+    /// The `system` messages that replay one recorded declaration change:
+    /// unloads first, in a message of their own (an endpoint refuses both in
+    /// one message, and a redefined tool must be unloaded before it is
+    /// declared again).
+    static void append_tool_declaration_messages(std::string& payload,
+                                                 const ToolDeclarationChange& change,
+                                                 const Options& options) {
+        if (change.baseline) return;
+        if (!change.removed.empty()) {
+            payload += R"(,{"role":"system","unload_tools":[)";
+            for (std::size_t i = 0; i < change.removed.size(); ++i) {
+                if (i > 0) payload += ',';
+                payload += '"';
+                payload += core::utils::escape_json_string(change.removed[i]);
+                payload += '"';
+            }
+            payload += "]}";
+        }
+        if (!change.declared.empty()) {
+            payload += R"(,{"role":"system","tools":[)";
+            for (std::size_t i = 0; i < change.declared.size(); ++i) {
+                if (i > 0) payload += ',';
+                payload += serialize_tool(change.declared[i], options);
+            }
+            payload += "]}";
+        }
+    }
+
     static std::string serialize(const ChatRequest& req) {
         return serialize(req, Options{});
     }
@@ -1506,46 +1589,9 @@ struct Serializer {
         if (!req.tools.empty()) {
             payload += R"(,"tools":[)";
             for (size_t i = 0; i < req.tools.size(); ++i) {
-                const auto& def = req.tools[i].function;
-                std::string serialized_tool;
-                if (options.serialize_tool_override) {
-                    if (auto serialized = options.serialize_tool_override(req.tools[i]);
-                        serialized.has_value()) {
-                        serialized_tool = std::move(*serialized);
-                        if (options.prompt_cache.last_tool
-                            && i + 1 == req.tools.size()
-                            && serialized_tool.ends_with('}')) {
-                            serialized_tool.pop_back();
-                            serialized_tool += R"(,"cache_control":{"type":"ephemeral"}})";
-                        }
-                        payload += serialized_tool;
-                        if (i < req.tools.size() - 1) payload += ",";
-                        continue;
-                    }
-                }
-
-                const auto transform_schema = [&options](std::string_view schema,
-                                                         bool root_is_property) {
-                    if (options.transform_tool_schema) {
-                        return options.transform_tool_schema(schema, root_is_property);
-                    }
-                    return std::string(schema);
-                };
-
-                serialized_tool += R"({"type":")" + req.tools[i].type + R"(","function":{"name":")" + core::utils::escape_json_string(def.name) + R"(","description":")" + core::utils::escape_json_string(def.description) + R"(","parameters":)";
-                const std::string canonical_schema =
-                    core::tools::schema::canonical_input_schema(def);
-                const auto strict_schema = options.strict_tools.has_value()
-                    ? core::tools::schema::strict_input_schema(
-                          canonical_schema, *options.strict_tools)
-                    : std::nullopt;
-                serialized_tool += transform_schema(
-                    strict_schema.value_or(canonical_schema), false);
-                if (strict_schema.has_value()) {
-                    serialized_tool += R"(,"strict":true)";
-                }
-                serialized_tool += "}}";
-                if (options.prompt_cache.last_tool && i + 1 == req.tools.size()) {
+                std::string serialized_tool = serialize_tool(req.tools[i], options);
+                if (options.prompt_cache.last_tool && i + 1 == req.tools.size()
+                    && serialized_tool.ends_with('}')) {
                     serialized_tool.pop_back();
                     serialized_tool += R"(,"cache_control":{"type":"ephemeral"}})";
                 }
@@ -1785,6 +1831,10 @@ struct Serializer {
             }
 
             payload += "}";
+            if (req.tool_declarations_replayed) {
+                append_tool_declaration_messages(
+                    payload, req.messages[i].tool_declarations, options);
+            }
         }
         // The dynamic tail goes last so its churn never moves the bytes the
         // prefix cache matches on. It carries no cache anchor: it changes on

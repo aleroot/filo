@@ -2,6 +2,7 @@
 #include "ExecutionJournal.hpp"
 #include "../changes/RecoveryStore.hpp"
 #include "../llm/MediaSnapshots.hpp"
+#include "../llm/ToolDeclarations.hpp"
 
 #include "ActiveSessionLease.hpp"
 #include "ThreadCatalog.hpp"
@@ -451,6 +452,10 @@ void append_message_json(std::string& out, const core::llm::Message& msg) {
         out += ",\"turn_changes\":";
         core::changes::append_turn_changes_json(out, msg.turn_changes);
     }
+    if (!msg.tool_declarations.empty()) {
+        out += ",\"tool_declarations\":";
+        core::llm::append_tool_declarations_json(out, msg.tool_declarations);
+    }
     if (!msg.display_sections.empty()) {
         out += ",\"display_sections\":[";
         for (std::size_t i = 0; i < msg.display_sections.size(); ++i) {
@@ -631,6 +636,10 @@ void append_goal_graph_json(std::string& out,
     simdjson::dom::object turn_changes_obj;
     if (msg_el["turn_changes"].get(turn_changes_obj) == simdjson::SUCCESS) {
         msg.turn_changes = core::changes::parse_turn_changes_json(turn_changes_obj);
+    }
+    simdjson::dom::object tool_declarations_obj;
+    if (msg_el["tool_declarations"].get(tool_declarations_obj) == simdjson::SUCCESS) {
+        msg.tool_declarations = core::llm::parse_tool_declarations_json(tool_declarations_obj);
     }
 
     simdjson::dom::array sections_arr;

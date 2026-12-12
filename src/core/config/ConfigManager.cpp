@@ -1537,6 +1537,7 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
                 server.oauth_client_id = std::string(value);
             if (!srv["oauth_client_secret"].get(value))
                 server.oauth_client_secret = std::string(value);
+            if (bool deferred = false; !srv["deferred"].get(deferred)) server.deferred = deferred;
 
             // request_timeout_ms | timeout_ms | timeout (seconds)
             int64_t timeout_ms = 0;
@@ -2036,6 +2037,8 @@ std::string serialize_mcp_servers_overlay(const std::vector<McpServerConfig>& se
                 writer.comma().key("request_timeout_ms").number(
                     static_cast<int64_t>(server.request_timeout_ms));
             }
+            // Always written: an overlay must be able to undo an inherited `true`.
+            writer.comma().kv_bool("deferred", server.deferred);
             if (!server.oauth_client_id.empty()) {
                 writer.comma().kv_str("oauth_client_id", server.oauth_client_id);
             }

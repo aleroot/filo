@@ -31,7 +31,11 @@ namespace core::mcp {
 //
 // Each connect starts a new *round*. A newer round, or shutdown_all(),
 // supersedes the previous one: a superseded handshake that completes later is
-// shut down on its own thread and never registers anything.
+// shut down on its own thread and never registers anything. A server the new
+// round configures again keeps its tools and session until its new handshake
+// settles; its tools are then replaced in place, and only those it no longer
+// offers (or all of them, if it failed) are unregistered. So a reload never
+// makes a returning tool vanish from a request built meanwhile.
 //
 // Guarantees: every server of a round settles exactly once (connected or
 // failed), whatever throws, so wait_until_settled() always returns; on a
@@ -57,8 +61,10 @@ public:
     McpConnectionManager& operator=(const McpConnectionManager&) = delete;
 
     // Start connecting every server in config.mcp_servers and return at once.
-    // Replaces the previous set: its tools are unregistered before this
-    // returns and its sessions are shut down in the background. Every
+    // Replaces the previous set: the tools of servers this configuration no
+    // longer names are unregistered before this returns and their sessions
+    // are shut down in the background; a server it names again keeps its
+    // tools until its new connection settles. Every
     // configured server is published as connecting before this returns, so
     // configured_count() and server_statuses() are complete immediately.
     void connect_all_async(const core::config::AppConfig& config,

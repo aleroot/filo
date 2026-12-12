@@ -54,6 +54,8 @@ inline constexpr std::string_view kSleep = "sleep";
 // The name an exec script views an image file by: a `read` of the file whose
 // result is the image as a data URL (ExecTool.hpp).
 inline constexpr std::string_view kViewImage = "view_image";
+// Loads deferred tools into the conversation (SelectTools.hpp).
+inline constexpr std::string_view kSelectTools = "select_tools";
 
 // Display titles of the tools the Agent serves itself. They are never
 // registered in ToolManager, so its title lookup falls back to
@@ -63,6 +65,7 @@ inline constexpr std::string_view kReadToolResultTitle = "Read Tool Result";
 inline constexpr std::string_view kTaskTitle = "Subagent";
 inline constexpr std::string_view kReviewTitle = "Review";
 inline constexpr std::string_view kSleepTitle = "Sleep";
+inline constexpr std::string_view kSelectToolsTitle = "Load Tools";
 
 [[nodiscard]] constexpr std::string_view
 agent_tool_title(std::string_view tool_name) noexcept {
@@ -71,6 +74,7 @@ agent_tool_title(std::string_view tool_name) noexcept {
     if (tool_name == kTask) return kTaskTitle;
     if (tool_name == kReview) return kReviewTitle;
     if (tool_name == kSleep) return kSleepTitle;
+    if (tool_name == kSelectTools) return kSelectToolsTitle;
     return {};
 }
 

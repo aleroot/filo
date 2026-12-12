@@ -212,6 +212,9 @@ private:
     [[nodiscard]] std::string request_model(const ChatRequest& request) const;
     /// @p model (else the configured default) as the catalog keys it.
     [[nodiscard]] std::string card_model(std::string_view model) const;
+    /// What this endpoint's catalog says about @p model accepting tool changes
+    /// as conversation messages; nullopt when it has no row for the model.
+    [[nodiscard]] std::optional<bool> catalog_declares_tools(std::string_view model) const noexcept;
     /// The identity of this provider and endpoint. A continuation item
     /// belongs to it, so another provider or endpoint never replays it.
     [[nodiscard]] std::string continuation_service() const;

@@ -675,6 +675,25 @@ open at once.
 
 </details>
 
+### Deferred MCP tools
+
+An MCP server with many tools costs their full schemas on every request. Mark it
+`"deferred": true` in `mcp_servers` (`config.json` or `./.filo/config.json`) and
+its tools are listed by name and a one-line summary in a `select_tools` tool
+instead; the model loads the ones it needs and calls them from its next step.
+A loaded tool stays loaded for the conversation (until a compaction drops the
+call that loaded it). This works with every provider.
+
+```json
+{"mcp_servers": [{"name": "linear", "transport": "http", "url": "https://mcp.linear.app/mcp", "deferred": true}]}
+```
+
+Changing the tools a request offers normally invalidates the provider's prompt
+cache. On Kimi Code models whose catalog sets `supports_dynamic_tools`, Filo
+instead declares added, removed or changed tools as messages in the
+conversation, so loading a tool, reconnecting an MCP server or switching to a
+read-only mode keeps the cache.
+
 ### Slash commands
 
 | Command | What it does |

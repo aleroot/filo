@@ -127,6 +127,7 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
             check(server, {"transport", "command", "url", "auth", "oauth_client_id", "oauth_client_secret"}, string, "a string");
             check(server, {"args", "env"}, strings, "an array of strings");
             check(server, {"request_timeout_ms", "timeout_ms"}, integer, "an integer");
+            check(server, {"deferred"}, boolean, "a boolean");
             check(server, {"oauth_scopes"}, [&](const auto& v) { return string(v) || strings(v); }, "a string or string array");
             check(server, {"headers"}, [&](const auto& v) {
                 return strings(v) || (v.is_object() && std::ranges::all_of(v.members(), [&](const auto& field) { return string(field.second); }));

@@ -714,6 +714,27 @@ TEST_CASE("ConfigManager resets state on repeated loads instead of duplicating M
     fs::remove_all(sandbox);
 }
 
+TEST_CASE("ConfigManager reads a deferred MCP server", "[config][select-tools]") {
+    const fs::path sandbox = make_temp_dir("filo_config_deferred_mcp");
+    const fs::path xdg_home = sandbox / "xdg";
+    ScopedEnvVar xdg("XDG_CONFIG_HOME", xdg_home.string());
+    write_text(xdg_home / "filo" / "config.json", R"({
+        "mcp_servers": [
+            { "name": "lazy", "transport": "stdio", "command": "lazy-mcp", "deferred": true },
+            { "name": "eager", "transport": "stdio", "command": "eager-mcp" }
+        ]
+    })");
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.load(sandbox / "project");
+    const auto& servers = manager.get_config().mcp_servers;
+    REQUIRE(servers.size() == 2);
+    CHECK(servers[0].deferred);
+    CHECK_FALSE(servers[1].deferred);
+
+    fs::remove_all(sandbox);
+}
+
 TEST_CASE("ConfigManager merges managed user and workspace settings with expected precedence",
           "[config]") {
     const fs::path sandbox = make_temp_dir("filo_managed_settings_precedence");

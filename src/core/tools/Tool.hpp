@@ -168,6 +168,10 @@ struct ToolDefinition {
     bool agent_only = false;
     /// Optional primary string argument shown in MCP activity rows.
     std::string primary_argument = {};
+    /// Offered to the model only once it loads the tool with `select_tools`
+    /// (SelectTools.hpp). Set by the registry from how the tool was
+    /// registered, never by the tool or a server's metadata.
+    bool deferred = false;
 };
 
 [[nodiscard]] constexpr bool tool_allows_transport(

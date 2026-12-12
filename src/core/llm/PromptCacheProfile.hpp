@@ -76,6 +76,12 @@ struct PromptCacheProfile {
     /// uncached input price; zero when the provider publishes no price.
     std::uint16_t read_cost_percent = 0;
     std::uint16_t write_cost_percent = 0;
+    /// A change to the tools a request offers keeps the cached prefix: the
+    /// conversation declares the change in a message instead of changing the
+    /// request's top-level tools (core/llm/ToolDeclarations.hpp). A protocol
+    /// sets it when its wire can say so; the provider clears it for a model
+    /// its endpoint's catalog says does not accept it.
+    bool tool_changes_in_conversation = false;
 
     [[nodiscard]] constexpr bool remote() const noexcept {
         return ttl.count() > 0;

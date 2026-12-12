@@ -303,6 +303,9 @@ struct ModelInfo {
     /// merge_model_metadata does not copy it onto a curated card, and the JSON
     /// registry does not read or write it.
     std::string wire_protocol = {};
+    /// The serving endpoint accepts tools declared in the conversation (Kimi
+    /// `supports_dynamic_tools`). Provider-scoped like wire_protocol.
+    bool declares_tools_in_messages = false;
     /// `text.verbosity` the serving endpoint's live catalog asks clients to
     /// send (Codex: `default_verbosity` when `support_verbosity`). Empty means
     /// omit the field. Provider-scoped like wire_protocol.

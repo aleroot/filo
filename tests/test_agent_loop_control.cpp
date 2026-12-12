@@ -1,3 +1,4 @@
+#include "core/llm/ToolDeclarations.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -4469,6 +4470,114 @@ TEST_CASE("Agent records the provider's conversation control items once per chan
     REQUIRE(efforts.size() == 2);
     CHECK(efforts[0].contains(R"("effort":"high")"));
     CHECK(efforts[1].contains(R"("effort":"low")"));
+}
+
+// A provider whose endpoint takes tool changes as conversation messages, the
+// way Kimi's dynamic tools do.
+class DeclaredToolsProvider final : public core::llm::LLMProvider {
+public:
+    explicit DeclaredToolsProvider(bool declares) : declares_(declares) {}
+
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+        }
+        callback(core::llm::StreamChunk::make_content("ok"));
+        callback(core::llm::StreamChunk::make_final());
+    }
+
+    [[nodiscard]] core::llm::PromptCacheProfile prompt_cache_profile(std::string_view) const noexcept override {
+        auto profile = core::llm::PromptCacheProfile::documented(std::chrono::minutes{5}, false);
+        profile.tool_changes_in_conversation = declares_;
+        return profile;
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    bool declares_;
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+};
+
+[[nodiscard]] bool offers_tool(const core::llm::ChatRequest& request, std::string_view name) {
+    return std::ranges::any_of(request.tools, [&](const core::llm::Tool& tool) {
+        return tool.function.name == name;
+    });
+}
+
+TEST_CASE("Agent records tool-set changes where they happen for a provider that declares them",
+          "[agent][tool-declarations]") {
+    auto provider = std::make_shared<DeclaredToolsProvider>(true);
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<NamedNoopTool>("alpha"));
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+
+    send_and_wait(agent, "first question");
+    tools.register_tool(std::make_shared<NamedNoopTool>("beta"));
+    send_and_wait(agent, "second question");
+
+    const auto history = agent->get_history();
+    std::vector<const core::llm::Message*> recorded;
+    for (const auto& message : history) {
+        if (!message.tool_declarations.empty()) recorded.push_back(&message);
+    }
+    REQUIRE(recorded.size() == 2);
+    CHECK(recorded[0]->content == "first question");
+    CHECK(recorded[0]->tool_declarations.baseline);
+    CHECK(recorded[1]->content == "second question");
+    REQUIRE(recorded[1]->tool_declarations.declared.size() == 1);
+    CHECK(recorded[1]->tool_declarations.declared[0].function.name == "beta");
+    CHECK(recorded[1]->tool_declarations.removed.empty());
+
+    // The request carries the same record the history keeps.
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    CHECK(offers_tool(requests[1], "beta"));
+    CHECK(core::llm::declared_tools(requests[1].messages).has_value());
+}
+
+TEST_CASE("Agent records no tool declarations for a provider that cannot replay them",
+          "[agent][tool-declarations]") {
+    auto provider = std::make_shared<DeclaredToolsProvider>(false);
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<NamedNoopTool>("alpha"));
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+
+    send_and_wait(agent, "first question");
+    for (const auto& message : agent->get_history()) {
+        CHECK(message.tool_declarations.empty());
+    }
+}
+
+TEST_CASE("Agent offers a deferred tool only through select_tools until it is selected",
+          "[agent][select-tools]") {
+    auto provider = std::make_shared<DeclaredToolsProvider>(false);
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<NamedNoopTool>("alpha"));
+    tools.register_tool(std::make_shared<NamedNoopTool>("lazy_search"),
+                        core::tools::ToolRegistration{.deferred = true});
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+
+    send_and_wait(agent, "first question");
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 1);
+    CHECK(offers_tool(requests[0], "alpha"));
+    CHECK_FALSE(offers_tool(requests[0], "lazy_search"));
+    REQUIRE(offers_tool(requests[0], core::tools::names::kSelectTools));
+    const auto select = std::ranges::find_if(requests[0].tools, [](const core::llm::Tool& tool) {
+        return tool.function.name == core::tools::names::kSelectTools;
+    });
+    CHECK(select->function.description.contains("- lazy_search"));
 }
 
 TEST_CASE("Agent records a retraction only after the item it retires",

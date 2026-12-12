@@ -58,6 +58,18 @@ public:
         gate_.notify_all();
     }
 
+    /// Hold the next initialize answers back again, until release().
+    void hold() {
+        std::lock_guard lock(mutex_);
+        released_ = false;
+    }
+
+    /// Offer @p tool instead from the next tools/list on.
+    void set_tool(std::string tool) {
+        std::lock_guard lock(mutex_);
+        tool_ = std::move(tool);
+    }
+
     [[nodiscard]] std::string url() const { return std::format("http://127.0.0.1:{}/mcp", port_); }
     [[nodiscard]] int deletes() const { return deletes_.load(); }
 
@@ -81,6 +93,7 @@ private:
                      R"("serverInfo":{"name":"fake","version":"1"}})";
             response.set_header("Mcp-Session-Id", "fake-session");
         } else if (method == "tools/list") {
+            std::lock_guard lock(mutex_);
             result = std::format(
                 R"({{"tools":[{{"name":"{}","description":"d","inputSchema":{{"type":"object"}}}}]}})",
                 tool_);
@@ -212,8 +225,8 @@ TEST_CASE("A newer MCP round supersedes a handshake still in flight", "[mcp][con
     CHECK(connections.connected_count() == 1);
 }
 
-TEST_CASE("Reconnecting MCP servers unregisters the old tools at once and shuts them down "
-          "in the background",
+TEST_CASE("Reconnecting to other MCP servers unregisters the old tools at once and shuts them "
+          "down in the background",
           "[mcp][connections]") {
     FakeMcpServer first("first_tool", 0ms);
     FakeMcpServer second("second_tool", 5s);
@@ -231,6 +244,77 @@ TEST_CASE("Reconnecting MCP servers unregisters the old tools at once and shuts 
     CHECK(connections.connected_count() == 0);
     CHECK(eventually([&] { return first.deletes() == 1; }));
     second.release();
+}
+
+TEST_CASE("Reloading MCP keeps a returning server's tool registered until it reconnects",
+          "[mcp][connections]") {
+    FakeMcpServer server("kept_tool", 5s);
+    server.release();
+    core::tools::ToolManager tools;
+    auto& connections = McpConnectionManager::get_instance();
+    const Disconnect disconnect;
+    connections.connect_all(config_of({http_server("kept", server)}), tools);
+    REQUIRE(tools.has_tool("kept_tool"));
+
+    // Sample the registry the whole time a request could be built from it.
+    std::atomic<int> gaps{0};
+    std::jthread sampler([&](const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            if (!tools.has_tool("kept_tool")) ++gaps;
+        }
+    });
+
+    server.hold();
+    connections.connect_all_async(config_of({http_server("kept", server)}), tools);
+    CHECK_FALSE(connections.wait_until_settled(50ms));
+    CHECK(tools.has_tool("kept_tool"));
+    CHECK(connections.registered_tool_names() == std::vector<std::string>{"kept/kept_tool"});
+    CHECK(server.deletes() == 0);  // the held tool's session still serves it
+
+    server.release();
+    REQUIRE(connections.wait_until_settled(5s));
+    sampler.request_stop();
+    sampler.join();
+    CHECK(gaps.load() == 0);
+    CHECK(state_of(connections, 0) == McpServerState::connected);
+    CHECK(connections.registered_tool_names() == std::vector<std::string>{"kept/kept_tool"});
+    // Only once replaced is the previous session shut down.
+    CHECK(eventually([&] { return server.deletes() == 1; }));
+}
+
+TEST_CASE("A reconnected MCP server loses only the tools it no longer offers",
+          "[mcp][connections]") {
+    FakeMcpServer server("old_tool", 0ms);
+    core::tools::ToolManager tools;
+    auto& connections = McpConnectionManager::get_instance();
+    const Disconnect disconnect;
+    connections.connect_all(config_of({http_server("changing", server)}), tools);
+    REQUIRE(tools.has_tool("old_tool"));
+
+    server.set_tool("new_tool");
+    connections.connect_all(config_of({http_server("changing", server)}), tools);
+    CHECK_FALSE(tools.has_tool("old_tool"));
+    CHECK(tools.has_tool("new_tool"));
+    CHECK(connections.registered_tool_names() == std::vector<std::string>{"changing/new_tool"});
+}
+
+TEST_CASE("A reloaded MCP server that fails to reconnect loses its tools",
+          "[mcp][connections]") {
+    FakeMcpServer server("flaky_tool", 0ms);
+    core::tools::ToolManager tools;
+    auto& connections = McpConnectionManager::get_instance();
+    const Disconnect disconnect;
+    auto flaky = http_server("flaky", server);
+    connections.connect_all(config_of({flaky}), tools);
+    REQUIRE(tools.has_tool("flaky_tool"));
+
+    flaky.url = "http://127.0.0.1:1/mcp";
+    connections.connect_all_async(config_of({flaky}), tools);
+    REQUIRE(connections.wait_until_settled(10s));
+    CHECK(state_of(connections, 0) == McpServerState::failed);
+    CHECK_FALSE(tools.has_tool("flaky_tool"));
+    CHECK(connections.registered_tool_names().empty());
+    CHECK(eventually([&] { return server.deletes() == 1; }));
 }
 
 TEST_CASE("Shutting MCP down is bounded while a handshake hangs", "[mcp][connections]") {

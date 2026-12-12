@@ -176,6 +176,9 @@ struct McpServerConfig {
     std::vector<std::string> oauth_scopes;
     std::string oauth_client_id;     // skip DCR when pre-registered
     std::string oauth_client_secret; // confidential clients only (0600 store)
+    // The server's tools are listed by select_tools and offered to the model
+    // only once it loads them (core/tools/SelectTools.hpp).
+    bool deferred = false;
     /// Runtime context; not part of the persisted server configuration.
     std::shared_ptr<const ConfigSource> config_source = {};
 };

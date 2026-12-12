@@ -26,6 +26,12 @@ namespace core::tools::shell { class ShellSessions; }
 
 namespace core::tools {
 
+/// How a registered tool is disclosed to the model.
+struct ToolRegistration {
+    /// Listed by `select_tools` and offered once selected (SelectTools.hpp).
+    bool deferred = false;
+};
+
 class ToolManager {
 public:
     // Omitted services are owned per instance; callers may explicitly share them.
@@ -64,10 +70,10 @@ public:
 
     // Thread-safe: called from both the main (TUI) thread and the daemon thread
     // at startup. Overwrites silently if a tool with the same name already exists.
-    void register_tool(std::shared_ptr<Tool> tool) {
+    void register_tool(std::shared_ptr<Tool> tool, ToolRegistration registration = {}) {
         auto def = tool->get_definition();
         std::lock_guard lock(mutex_);
-        tools_[def.name] = {std::move(tool), std::move(def.title)};
+        tools_[def.name] = {std::move(tool), std::move(def.title), registration.deferred};
     }
 
     // Thread-safe remove: useful for replacing dynamic tool sets (e.g. MCP).
@@ -93,7 +99,7 @@ public:
         for (const auto& [name, registered] : tools_) {
             core::llm::Tool entry;
             entry.type = "function";
-            entry.function = registered.tool->get_definition();
+            entry.function = definition_of(registered);
             if (!tool_allows_transport(entry.function, transport)) continue;
             if (!landrun_allows_tool(
                     core::landrun::LandrunSettings::instance().mode(),
@@ -142,7 +148,7 @@ public:
         std::lock_guard lock(mutex_);
         const auto* registered = find_tool_unlocked(name);
         if (!registered) return std::nullopt;
-        auto definition = registered->tool->get_definition();
+        auto definition = definition_of(*registered);
         if (!tool_allows_transport(definition, transport)) return std::nullopt;
         return definition;
     }
@@ -192,7 +198,14 @@ private:
     struct RegisteredTool {
         std::shared_ptr<Tool> tool;
         std::string title;
+        bool deferred = false;
     };
+
+    [[nodiscard]] static ToolDefinition definition_of(const RegisteredTool& registered) {
+        auto definition = registered.tool->get_definition();
+        definition.deferred = registered.deferred;
+        return definition;
+    }
 
     [[nodiscard]] const RegisteredTool* find_tool_unlocked(std::string_view name) const {
         const std::string key{name};

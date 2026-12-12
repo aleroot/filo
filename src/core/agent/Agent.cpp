@@ -13,6 +13,8 @@
 #include "../llm/ModelCatalogDiscovery.hpp"
 #include "../llm/ModelRegistry.hpp"
 #include "../llm/ToolCallAssembly.hpp"
+#include "../llm/ToolDeclarations.hpp"
+#include "../tools/SelectTools.hpp"
 #include "../llm/ToolTranscript.hpp"
 #include "../llm/OneShotCompletion.hpp"
 #include "../llm/ReasoningEffortResolution.hpp"
@@ -2695,6 +2697,11 @@ std::optional<core::tools::ToolDefinition> Agent::resolve_tool_definition(
     }
     if (tool_name == names::kWriteTodos) return todo_tool_.get_definition();
     if (tool_name == names::kReadToolResult) return read_tool_result_tool_.get_definition();
+    if (tool_name == names::kSelectTools) {
+        auto tools = skill_manager_.get_all_tools(session_context_snapshot().transport);
+        std::erase_if(tools, [](const core::llm::Tool& tool) { return !tool.function.deferred; });
+        return core::tools::select_tools_definition(tools);
+    }
     if (tool_name == names::kReview) return core::tools::review_tool_definition();
     if (tool_name == names::kRequestUserInputAsync) {
         return core::tools::request_user_input_async_definition();
@@ -2807,6 +2814,10 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
     }
     if (name == names::kReadToolResult) {
         return read_tool_result_tool_.execute(arguments, scope.session_context);
+    }
+    if (name == names::kSelectTools) {
+        return core::tools::execute_select_tools(
+            arguments, skill_manager_.get_all_tools(scope.session_context.transport));
     }
     if (name == names::kReview) {
         return core::tools::execute_review_tool(*this, arguments, scope.cancelled);
@@ -3389,6 +3400,31 @@ bool Agent::record_conversation_control_items(
     return true;
 }
 
+bool Agent::record_tool_declarations(
+    const std::shared_ptr<TurnState>& turn_state,
+    core::llm::ChatRequest& request,
+    std::size_t history_size,
+    const std::shared_ptr<core::llm::LLMProvider>& provider) {
+    // A request that offers no tools (a final handoff) changes nothing the
+    // conversation declares.
+    if (!provider || request.tools.empty() || history_size == 0
+        || history_size > request.messages.size()) {
+        return true;
+    }
+    if (!provider->prompt_cache_profile(request.model).tool_changes_in_conversation) return true;
+    const bool current = apply_to_history_if_turn_current(
+        turn_state, [&](std::vector<core::llm::Message>& history) {
+            if (history_size > history.size()) return;
+            core::llm::record_tool_declarations(
+                std::span(history).first(history_size), request.tools);
+        });
+    if (!current) return false;
+    // The request carries a copy of the history: it gets the same record.
+    core::llm::record_tool_declarations(
+        std::span(request.messages).first(history_size), request.tools);
+    return true;
+}
+
 void Agent::step(std::function<void(const std::string&)> text_callback,
                  std::function<void(const std::string&, const std::string&)> tool_callback,
                  std::function<void()> done_callback,
@@ -3729,6 +3765,14 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
       std::erase_if(request.tools, [](const core::llm::Tool &t) {
         return core::tools::names::is_write_destructive_tool(t.function.name);
       });
+    }
+    // After every filter, so select_tools lists only tools this request may offer.
+    core::tools::offer_deferred_tools(
+        request.tools, request.messages,
+        tool_is_allowed_for_turn(core::tools::names::kSelectTools, turn_callbacks));
+    if (!record_tool_declarations(turn_state, request, request_history_size, provider)) {
+        done_callback();
+        return;
     }
 
     {

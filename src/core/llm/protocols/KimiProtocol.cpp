@@ -1191,6 +1191,10 @@ PromptCacheProfile KimiProtocol::prompt_cache_profile(
     auto profile = PromptCacheProfile::documented(
         std::chrono::seconds{5min},
         /*replay_renews=*/true);
+    // `system` messages carrying `tools` / `unload_tools` (kimi-code
+    // dynamically_loaded_tools), on models whose catalog sets
+    // `supports_dynamic_tools`.
+    profile.tool_changes_in_conversation = true;
     if (is_kimi_k3_model(model)) {
         profile = profile.with_costs(
             /*read_percent=*/10, /*write_percent=*/100);

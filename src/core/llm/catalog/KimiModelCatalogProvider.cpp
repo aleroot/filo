@@ -362,6 +362,9 @@ ModelCatalogResult KimiModelCatalogProvider::parse_models_response(
         }
         info.reasoning = kimi_reasoning_profile(reasoning);
         info.wire_protocol = kimi_catalog_wire_protocol(model);
+        // kimi-code: supportsDynamicTools → capability dynamically_loaded_tools.
+        info.declares_tools_in_messages =
+            model.optional_boolean("supports_dynamic_tools").value_or(false);
         info.tier = catalog::infer_tier(
             info.canonical_id,
             info.supports(ModelCapability::Reasoning));

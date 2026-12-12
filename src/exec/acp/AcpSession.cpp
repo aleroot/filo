@@ -137,6 +137,8 @@ private:
     for (const auto& variable : server.env) out += variable + "\n";
     out += "|\n";
     for (const auto& [name, value] : server.headers) out += name + "=" + value + "\n";
+    // Deferral is decided when the server's tools are registered.
+    if (server.deferred) out += "deferred\n";
     return out;
 }
 

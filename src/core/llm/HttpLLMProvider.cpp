@@ -2,6 +2,7 @@
 #include "ModelMetadata.hpp"
 #include "ModelRegistry.hpp"
 #include "ReasoningEffortResolution.hpp"
+#include "ToolDeclarations.hpp"
 #include "protocols/ApiProtocol.hpp"
 #include "transport/CurlWebSocketTransport.hpp"
 #include "transport/HttpHeaderUtils.hpp"
@@ -789,7 +790,22 @@ PromptCacheProfile HttpLLMProvider::prompt_cache_profile(
     if (!protocol_ || looks_like_loopback_base_url(base_url_)) {
         return PromptCacheProfile::none();
     }
-    return protocol_->prompt_cache_profile(model);
+    auto profile = protocol_->prompt_cache_profile(model);
+    // A conversation may record tool changes before the catalog has answered;
+    // apply_tool_declarations sends them only once it confirms the model.
+    profile.tool_changes_in_conversation = profile.tool_changes_in_conversation
+        && catalog_declares_tools(card_model(model)).value_or(true);
+    return profile;
+}
+
+std::optional<bool> HttpLLMProvider::catalog_declares_tools(std::string_view model) const noexcept {
+    try {
+        const auto info = provider_model_info(model);
+        if (!info) return std::nullopt;
+        return info->declares_tools_in_messages;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 ProviderCapabilities HttpLLMProvider::capabilities() const {
@@ -881,6 +897,12 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
         }
         project_live_catalog(effective_request, metadata_model);
         apply_configured_effort(effective_request);
+        // The catalog is loaded by now: send recorded changes only for a model
+        // it confirms.
+        apply_tool_declarations(
+            effective_request,
+            prompt_cache_profile(metadata_model).tool_changes_in_conversation
+                && catalog_declares_tools(metadata_model).value_or(false));
         const auto metadata_info = resolved_model_info(metadata_model);
         // Same reasoning as the projections above: copy this endpoint's concrete
         // output limit onto the request, so serializers that require or honor

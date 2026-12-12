@@ -18,6 +18,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace core::mcp {
 
@@ -48,6 +49,7 @@ struct Attempt {
     std::shared_ptr<McpServerActivity> activity;
     std::string error;
     std::chrono::milliseconds duration{0};
+    core::tools::ToolRegistration registration;
 
     [[nodiscard]] bool succeeded() const noexcept { return session && error.empty(); }
 };
@@ -111,6 +113,7 @@ Attempt attempt_connection(const core::config::McpServerConfig& config,
         attempt.session = std::move(session);
         attempt.activity = std::make_shared<McpServerActivity>();
         attempt.tools = make_server_tools(attempt.session, attempt.tool_defs, config.name, attempt.activity);
+        attempt.registration.deferred = config.deferred;
     } catch (const std::exception& e) {
         attempt.error = e.what();
     } catch (...) {
@@ -166,9 +169,12 @@ void unregister_mcp_tools(core::tools::ToolManager& tool_manager, const std::vec
 // Invariants, all guarded by `mutex`:
 //   * every server of the current round settles exactly once: `pending`
 //     drops by one per server, whatever happened, so waiters always wake;
-//   * `tool_owner` maps each registered MCP tool name to the configuration
-//     index of the server that registered it; `servers[i].tool_names` is the
-//     inverse. A name absent from `tool_owner` is never touched;
+//   * `tool_owner` maps each MCP tool name the current round registered to
+//     the configuration index of its server; `servers[i].tool_names` is the
+//     inverse. `held` lists the earlier rounds' servers the current round
+//     reconnects: their tools and sessions stay until the same-named server
+//     settles, so a reload never makes a returning tool vanish. Every other
+//     name is never touched;
 //   * an MCP tool never replaces a non-MCP tool (built-in, skill).
 //
 // Lock order: listener_mutex is never taken while mutex is held, and nothing
@@ -197,6 +203,7 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
     std::size_t background = 0;    // live background threads, any round
     core::tools::ToolManager* tool_manager = nullptr;
     std::vector<ServerEntry> servers;   // configuration order
+    std::vector<ServerEntry> held;      // earlier rounds, awaiting their successor
     std::vector<StatusEntry> statuses;  // configuration order
     std::unordered_map<std::string, std::size_t> tool_owner;
     std::shared_ptr<McpSamplingBridge> sampling_bridge;
@@ -249,31 +256,52 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
         return connect_round == round && tool_manager && index < statuses.size();
     }
 
-    /// Start a new round: retire the previous one's servers and hand back
-    /// their sessions for teardown.
+    /// Start a new round. The previous servers are held while the new round
+    /// reconnects them into the same ToolManager; every other one is retired
+    /// now. Hands back the retired sessions for teardown.
     [[nodiscard]] std::vector<SessionPtr> begin_round_locked(std::vector<StatusEntry> round_statuses,
                                                              core::tools::ToolManager* manager) {
         ++round;
-        auto retired = retire_locked();
+        held.append_range(std::move(servers));
+        servers.clear();
+        tool_owner.clear();
+        auto retired = release_held_locked([&](const ServerEntry& server) {
+            return manager != tool_manager
+                || !std::ranges::contains(round_statuses, server.name,
+                                          [](const StatusEntry& entry) { return entry.status.name; });
+        });
         tool_manager = manager;
         statuses = std::move(round_statuses);
         pending = manager ? statuses.size() : 0;
         return retired;
     }
 
-    /// Detach every server: unregister its tools and hand back its sessions.
-    [[nodiscard]] std::vector<SessionPtr> retire_locked() {
+    /// Drop the held servers @p retire selects: unregister the tools they
+    /// still own and hand back their sessions.
+    template <class Predicate>
+    [[nodiscard]] std::vector<SessionPtr> release_held_locked(Predicate retire) {
         std::vector<SessionPtr> sessions;
-        sessions.reserve(servers.size());
         std::vector<std::string> names;
-        for (auto& server : servers) {
+        std::erase_if(held, [&](ServerEntry& server) {
+            if (!retire(std::as_const(server))) return false;
             names.append_range(server.tool_names);
             sessions.push_back(std::move(server.session));
-        }
-        servers.clear();
-        tool_owner.clear();
+            return true;
+        });
         if (tool_manager) unregister_mcp_tools(*tool_manager, names);
         return sessions;
+    }
+
+    /// Take @p tool_name over from the held server that registered it. False
+    /// when no held server owns it as an MCP tool any more. A clash with a
+    /// held tool goes to whichever server settles first; once both have, the
+    /// usual configuration-order rule applies, so a later server that fails
+    /// never takes the name away from one that connected.
+    [[nodiscard]] bool claim_held_locked(const std::string& tool_name) {
+        for (auto& server : held) {
+            if (std::erase(server.tool_names, tool_name) > 0) return is_mcp_tool(*tool_manager, tool_name);
+        }
+        return false;
     }
 
     /// Register a connected server's tools and record it. On a clash with
@@ -288,11 +316,11 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
             if (const auto owner = tool_owner.find(tool_name); owner != tool_owner.end()) {
                 if (owner->second > index) continue;
                 if (owner->second != index) disown_locked(tool_name, owner->second);
-            } else if (tool_manager->has_tool(tool_name)) {
+            } else if (!claim_held_locked(tool_name) && tool_manager->has_tool(tool_name)) {
                 shadowed.push_back(std::move(tool_name));
                 continue;
             }
-            tool_manager->register_tool(tool);
+            tool_manager->register_tool(tool, attempt.registration);
             tool_owner.insert_or_assign(tool_name, index);
             if (!std::ranges::contains(entry.tool_names, tool_name)) {
                 entry.tool_names.push_back(std::move(tool_name));
@@ -350,10 +378,13 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
     /// Settle server @p index of @p connect_round with @p attempt. A session
     /// that is not adopted (superseded round, failed registration) is shut
     /// down here, so call it on a background thread whenever it has one.
+    /// Either way the server's predecessor is released: the tools it still
+    /// owns go, and its session is shut down.
     void record(std::uint64_t connect_round, std::size_t index,
                 const core::config::McpServerConfig& config, Attempt attempt) noexcept {
         auto outcome = Outcome::superseded;
         std::vector<std::string> shadowed;
+        std::vector<SessionPtr> released;
         {
             std::lock_guard lock(mutex);
             if (is_current_locked(connect_round, index)) {
@@ -364,9 +395,14 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
                 } catch (...) {
                     outcome = Outcome::failed;
                 }
+                try {
+                    released = release_held_locked(
+                        [&](const ServerEntry& server) { return server.name == config.name; });
+                } catch (...) {}
             }
         }
         changed.notify_all();
+        teardown(std::move(released));
 
         if (attempt.session && outcome != Outcome::adopted) {
             try { attempt.session->shutdown(); } catch (...) {}
@@ -554,11 +590,13 @@ std::size_t McpConnectionManager::configured_count() const noexcept {
 std::vector<std::string> McpConnectionManager::registered_tool_names() const {
     std::lock_guard lock(state_->mutex);
     std::vector<std::string> names;
-    for (const auto& server : state_->servers) {
+    const auto append = [&](const State::ServerEntry& server) {
         names.append_range(server.tool_names | std::views::transform([&](const std::string& tool) {
             return std::format("{}/{}", server.name, tool);
         }));
-    }
+    };
+    std::ranges::for_each(state_->servers, append);
+    std::ranges::for_each(state_->held, append);
     return names;
 }
 

@@ -906,6 +906,18 @@ private:
         core::llm::ChatRequest& request,
         const std::shared_ptr<core::llm::LLMProvider>& provider);
 
+    /// Records how the tools @p request offers differ from the ones the
+    /// conversation declared, on the last of its first @p history_size
+    /// messages, in the history and in the request alike, when the provider
+    /// keeps its prompt cache that way (PromptCacheProfile::
+    /// tool_changes_in_conversation, core/llm/ToolDeclarations.hpp).
+    /// Returns false when the conversation was replaced under the turn.
+    bool record_tool_declarations(
+        const std::shared_ptr<TurnState>& turn_state,
+        core::llm::ChatRequest& request,
+        std::size_t history_size,
+        const std::shared_ptr<core::llm::LLMProvider>& provider);
+
     /// The advisor this turn declares. A turn declares one advisor for all of
     /// its steps: the request's tool list must not change under a turn.
     core::llm::AdvisorPlan advisor_plan_for_turn(

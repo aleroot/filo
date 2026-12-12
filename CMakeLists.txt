@@ -495,6 +495,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/ArgumentCoercion.cpp
     src/core/tools/StrictToolSchema.cpp
     src/core/llm/ToolCallAssembly.cpp
+    src/core/llm/ToolDeclarations.cpp
     src/core/llm/ToolTranscript.cpp
     src/core/llm/ToolCallIds.cpp
     src/core/llm/ConversationDigest.cpp
@@ -627,6 +628,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/MemoryTool.cpp
     src/core/tools/TodoTool.cpp
     src/core/tools/ReadToolResultTool.cpp
+    src/core/tools/SelectTools.cpp
     src/core/tools/ReviewTool.cpp
     src/core/tools/ExecTool.cpp
     src/core/tools/ToolResultMedia.cpp
@@ -1004,6 +1006,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_minimax_image.cpp
     tests/test_usage_snapshot_cache.cpp
     tests/test_kimi_provider.cpp
+    tests/test_tool_declarations.cpp
+    tests/test_select_tools.cpp
     tests/test_qwen_provider.cpp
     tests/test_qwen_oauth.cpp
     tests/test_qwen_subscription.cpp
