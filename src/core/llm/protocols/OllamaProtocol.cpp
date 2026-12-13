@@ -1,6 +1,7 @@
 #include "OllamaProtocol.hpp"
 #include "../Models.hpp"
 #include "../../tools/ToolSchema.hpp"
+#include "../../utils/JsonUtils.hpp"
 #include <charconv>
 #include <cstdio>
 #include <simdjson.h>

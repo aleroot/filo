@@ -17,6 +17,7 @@
 #include "core/llm/PlanCreditPricing.hpp"
 #include "core/llm/Models.hpp"
 #include "core/utils/ClientPlatform.hpp"
+#include "core/utils/Base64.hpp"
 
 #include <chrono>
 #include <filesystem>

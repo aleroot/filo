@@ -2,6 +2,8 @@
 
 #include "ToolCallDeduplicator.hpp"
 
+#include <simdjson.h>
+
 #include <algorithm>
 #include <format>
 #include <string>

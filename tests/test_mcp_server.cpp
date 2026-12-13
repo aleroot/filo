@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>

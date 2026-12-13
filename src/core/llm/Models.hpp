@@ -1,36 +1,28 @@
 #pragma once
 
-#include <string>
-#include <vector>
+#include "../changes/FileChange.hpp"
+#include "../context/PromptPlan.hpp"
+#include "../tools/StrictToolSchema.hpp"
+#include "../tools/Tool.hpp"
+#include "Advisor.hpp"
+#include "CatalogToolMode.hpp"
+#include "DisplaySection.hpp"
+#include "PromptCacheProfile.hpp"
+#include "ReasoningCapabilities.hpp"
+#include "ResponseFormat.hpp"
+
 #include <algorithm>
-#include <format>
-#include <optional>
-#include <ranges>
-#include <unordered_map>
-#include <sstream>
-#include <iomanip>
-#include <iterator>
-#include <charconv>
-#include <cmath>
-#include <istream>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <fstream>
-#include "../changes/FileChange.hpp"
-#include "../tools/Tool.hpp"
-#include "../tools/StrictToolSchema.hpp"
-#include "CatalogToolMode.hpp"
-#include "../tools/ToolSchema.hpp"
-#include "../context/PromptPlan.hpp"
-#include "../utils/Base64.hpp"
-#include "../utils/JsonUtils.hpp"
-#include "../utils/MimeUtils.hpp"
-#include "PromptCacheProfile.hpp"
-#include "ResponseFormat.hpp"
-#include "ReasoningCapabilities.hpp"
-#include "Advisor.hpp"
-#include "DisplaySection.hpp"
+#include <iosfwd>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace core::llm {
 
@@ -95,10 +87,8 @@ enum class ContentPartType {
 };
 
 /// `data:<mime>;base64,<payload>`: the one spelling of inline media.
-[[nodiscard]] inline std::string make_data_url(std::string_view mime_type,
-                                               std::string_view base64_payload) {
-    return std::format("data:{};base64,{}", mime_type, base64_payload);
-}
+[[nodiscard]] std::string make_data_url(std::string_view mime_type,
+                                        std::string_view base64_payload);
 
 /// One piece of a message. Media in conversation history is resent with
 /// every later request, so it must not depend on what its file holds then:
@@ -143,11 +133,7 @@ struct ContentPart {
     /// An image that carries @p bytes inline, whatever @p value holds later.
     [[nodiscard]] static ContentPart make_pinned_image(std::string value,
                                                        std::string mime,
-                                                       std::string_view bytes) {
-        auto part = make_image(std::move(value), std::move(mime));
-        part.url = make_data_url(part.mime_type, core::utils::Base64::encode(bytes));
-        return part;
-    }
+                                                       std::string_view bytes);
 
     [[nodiscard]] static ContentPart make_video(std::string value,
                                                 std::string mime = {}) {
@@ -223,21 +209,7 @@ struct ContentPart {
 
 /// The media type the Responses API names for an audio MIME spelling
 /// (codex-rs canonical_audio_mime), or empty for a format it does not take.
-[[nodiscard]] inline std::string_view canonical_audio_mime(std::string_view mime) noexcept {
-    std::string lower(mime);
-    std::ranges::transform(lower, lower.begin(), [](unsigned char ch) {
-        return core::utils::ascii::to_lower(static_cast<char>(ch));
-    });
-    if (lower == "audio/wav" || lower == "audio/x-wav" || lower == "audio/wave"
-        || lower == "audio/vnd.wave") {
-        return "audio/wav";
-    }
-    if (lower == "audio/mpeg" || lower == "audio/mp3") return "audio/mpeg";
-    if (lower == "audio/mp4" || lower == "audio/m4a" || lower == "audio/x-m4a") return "audio/mp4";
-    if (lower == "audio/webm") return "audio/webm";
-    if (lower == "audio/ogg") return "audio/ogg";
-    return {};
-}
+[[nodiscard]] std::string_view canonical_audio_mime(std::string_view mime) noexcept;
 
 [[nodiscard]] inline bool is_audio_mime(std::string_view mime_type) noexcept {
     return !canonical_audio_mime(mime_type).empty();
@@ -245,17 +217,7 @@ struct ContentPart {
 
 /// The audio media type a file name says, or empty when it names no
 /// recording Filo attaches. `.webm` stays a video.
-[[nodiscard]] inline std::string_view audio_mime_for_path(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    std::ranges::transform(ext, ext.begin(), [](unsigned char ch) {
-        return core::utils::ascii::to_lower(static_cast<char>(ch));
-    });
-    if (ext == ".wav") return "audio/wav";
-    if (ext == ".mp3") return "audio/mpeg";
-    if (ext == ".m4a") return "audio/mp4";
-    if (ext == ".ogg") return "audio/ogg";
-    return {};
-}
+[[nodiscard]] std::string_view audio_mime_for_path(const std::filesystem::path& path);
 
 [[nodiscard]] inline bool is_data_url_for_media(ContentPartType type,
                                                 std::string_view url) noexcept {
@@ -374,173 +336,13 @@ struct InlineDataUrl {
 // and Ollama cannot accept that string as a URL source: their image blocks
 // want a media type plus raw base64. Returns nullopt for anything else,
 // including a non-base64 data URL.
-[[nodiscard]] inline std::optional<InlineDataUrl> decode_inline_data_url(
+[[nodiscard]] std::optional<InlineDataUrl> decode_inline_data_url(
     ContentPartType type,
-    std::string_view url) {
-    if (!is_data_url_for_media(type, url)) {
-        return std::nullopt;
-    }
-    const auto comma = url.find(',');
-    if (comma == std::string_view::npos || comma <= 5) {
-        return std::nullopt;
-    }
-    const auto header = url.substr(5, comma - 5);
-    const auto semi = header.find(';');
-    if (semi == std::string_view::npos || semi == 0) {
-        return std::nullopt;
-    }
-    const auto mime = header.substr(0, semi);
-    if ((type == ContentPartType::Image && !mime.starts_with("image/"))
-        || (type == ContentPartType::Video && !is_video_mime(mime))
-        || (type == ContentPartType::Audio && !mime.starts_with("audio/"))) {
-        return std::nullopt;
-    }
-    bool base64_param = false;
-    for (std::size_t pos = semi; pos < header.size();) {
-        const auto next = header.find(';', pos + 1);
-        const auto end = next == std::string_view::npos ? header.size() : next;
-        if (header.substr(pos + 1, end - (pos + 1)) == "base64") {
-            base64_param = true;
-        }
-        if (next == std::string_view::npos) break;
-        pos = next;
-    }
-    if (!base64_param) {
-        return std::nullopt;
-    }
+    std::string_view url);
 
-    std::string payload;
-    payload.reserve(url.size() - comma - 1);
-    for (const char ch : url.substr(comma + 1)) {
-        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
-        payload.push_back(ch);
-    }
-    if (payload.empty() || payload.size() % 4 == 1) {
-        return std::nullopt;
-    }
-    while (payload.size() % 4 != 0) {
-        payload.push_back('=');
-    }
-    const auto decoded = core::utils::Base64::decode(payload);
-    if (!decoded.has_value()) {
-        return std::nullopt;
-    }
-    return InlineDataUrl{
-        .mime_type = std::string(mime),
-        .base64_data = std::move(payload),
-        .decoded_size = decoded->size(),
-    };
-}
-
-[[nodiscard]] inline std::optional<EncodedMediaPart> encode_media_part(
+[[nodiscard]] std::optional<EncodedMediaPart> encode_media_part(
     const ContentPart& part,
-    std::uintmax_t max_inline_video_bytes = kMaxInlineVideoBytes) {
-    if (!is_media_part(part.type)) {
-        return std::nullopt;
-    }
-
-    if (!part.url.empty()) {
-        if (const auto inline_url = decode_inline_data_url(part.type, part.url)) {
-            // Oversized videos stay URL references: OpenAI can still pass the
-            // data URL through, and inline-only providers refuse them the same
-            // way they refuse an oversized local file.
-            const bool inline_allowed = part.type != ContentPartType::Video
-                || inline_url->decoded_size <= max_inline_video_bytes;
-            return EncodedMediaPart{
-                .type = part.type,
-                .path = part.path,
-                .url = part.url,
-                .media_id = part.media_id,
-                .mime_type = inline_allowed ? inline_url->mime_type : part.mime_type,
-                .base64_data = inline_allowed ? inline_url->base64_data : std::string{},
-                .detail = part.detail.empty() ? "auto" : part.detail,
-            };
-        }
-        if (!(is_data_url_for_media(part.type, part.url) && !part.path.empty())) {
-            if (!is_media_reference_url(part.type, part.url)
-                || (is_data_url_for_media(part.type, part.url) && part.url.ends_with(','))) {
-                // A data URL without bytes carries no media: every API
-                // rejects an empty source.
-                return std::nullopt;
-            }
-            return EncodedMediaPart{
-                .type = part.type,
-                .path = part.path,
-                .url = part.url,
-                .media_id = part.media_id,
-                .mime_type = part.mime_type,
-                .detail = part.detail.empty() ? "auto" : part.detail,
-            };
-        }
-    }
-
-    if (part.media_file().empty()) {
-        return std::nullopt;
-    }
-
-    const std::filesystem::path path = part.media_file();
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec)) {
-        return std::nullopt;
-    }
-
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        return std::nullopt;
-    }
-
-    input.seekg(0, std::ios::end);
-    // An empty file is no image or video (a render being rewritten, a
-    // truncated download): an empty source fails the whole request.
-    const std::streamoff size = input.tellg();
-    if (size <= 0) {
-        return std::nullopt;
-    }
-    if (part.type == ContentPartType::Video
-        && static_cast<std::uintmax_t>(size) > max_inline_video_bytes) {
-        return std::nullopt;
-    }
-    if (part.type == ContentPartType::Audio
-        && static_cast<std::uintmax_t>(size) > kMaxLocalAudioBytes) {
-        return std::nullopt;
-    }
-    input.seekg(0, std::ios::beg);
-
-    std::string bytes(static_cast<std::size_t>(size), '\0');
-    input.read(bytes.data(), static_cast<std::streamsize>(size));
-    if (!input) {
-        return std::nullopt;
-    }
-
-    // The type comes from the name the part was given: a snapshot is named
-    // by its contents only.
-    std::string mime_type = part.mime_type.empty()
-        ? (part.type == ContentPartType::Audio
-               ? std::string(audio_mime_for_path(part.path))
-               : core::utils::mime::guess_type(part.path, false))
-        : part.mime_type;
-    if (part.type == ContentPartType::Image && !mime_type.starts_with("image/")) {
-        return std::nullopt;
-    }
-    if (part.type == ContentPartType::Video && !is_video_mime(mime_type)) {
-        return std::nullopt;
-    }
-    if (part.type == ContentPartType::Audio) {
-        if (!is_audio_mime(mime_type)) return std::nullopt;
-        mime_type = std::string(canonical_audio_mime(mime_type));
-    }
-
-    const bool recovered_from_bad_data_url = is_data_url_for_media(part.type, part.url);
-    return EncodedMediaPart{
-        .type = part.type,
-        .path = part.path,
-        .url = recovered_from_bad_data_url ? std::string{} : part.url,
-        .media_id = part.media_id,
-        .mime_type = std::move(mime_type),
-        .base64_data = core::utils::Base64::encode(bytes),
-        .detail = part.detail.empty() ? "auto" : part.detail,
-    };
-}
+    std::uintmax_t max_inline_video_bytes = kMaxInlineVideoBytes);
 
 /// codex-rs utils/audio placeholders: what the model reads in place of a
 /// recording the Responses API would refuse.
@@ -555,74 +357,16 @@ inline constexpr std::string_view kUnsupportedAudioFormatPlaceholder =
 /// The media type an audio part is sent as: its own, the one its data URL
 /// names, or the one its file name says. Empty when none is a recording
 /// format the Responses API accepts.
-[[nodiscard]] inline std::string audio_part_mime(const ContentPart& part) {
-    std::string_view mime = part.mime_type;
-    if (mime.empty() && part.url.starts_with("data:")) {
-        const std::string_view url = part.url;
-        const auto end = url.find_first_of(";,");
-        if (end != std::string_view::npos) mime = url.substr(5, end - 5);
-    }
-    if (mime.empty()) mime = audio_mime_for_path(part.path);
-    return std::string(canonical_audio_mime(mime));
-}
+[[nodiscard]] std::string audio_part_mime(const ContentPart& part);
 
 /// Decoded bytes an audio part carries: its data URL's payload, else its
 /// local file. nullopt when neither holds any.
-[[nodiscard]] inline std::optional<std::uintmax_t> audio_part_decoded_bytes(
-    const ContentPart& part) noexcept {
-    if (part.url.starts_with("data:")) {
-        const auto comma = part.url.find(',');
-        if (comma == std::string::npos || comma + 1 >= part.url.size()) return std::nullopt;
-        const std::string_view payload = std::string_view(part.url).substr(comma + 1);
-        const auto padding = payload.size() - payload.find_last_not_of('=') - 1;
-        const std::size_t decoded = payload.size() / 4 * 3;
-        const std::size_t pad = std::min<std::size_t>(padding, 2);
-        if (decoded <= pad) return std::nullopt;
-        return decoded - pad;
-    }
-    if (part.media_file().empty()) return std::nullopt;
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(part.media_file(), ec);
-    if (ec || size == 0) return std::nullopt;
-    return size;
-}
+[[nodiscard]] std::optional<std::uintmax_t> audio_part_decoded_bytes(
+    const ContentPart& part) noexcept;
 
 /// Seconds of sound a RIFF/WAVE file holds, read from its `fmt ` byte rate
 /// and its `data` chunk size. nullopt for anything else.
-[[nodiscard]] inline std::optional<double> wav_duration_seconds(std::istream& input) {
-    const auto u32 = [](const unsigned char* p) {
-        return static_cast<std::uint32_t>(p[0]) | static_cast<std::uint32_t>(p[1]) << 8
-            | static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[3]) << 24;
-    };
-    unsigned char riff[12];
-    if (!input.read(reinterpret_cast<char*>(riff), sizeof(riff))
-        || std::string_view(reinterpret_cast<const char*>(riff), 4) != "RIFF"
-        || std::string_view(reinterpret_cast<const char*>(riff) + 8, 4) != "WAVE") {
-        return std::nullopt;
-    }
-    std::uint32_t byte_rate = 0;
-    for (int chunks = 0; chunks < 64; ++chunks) {
-        unsigned char header[8];
-        if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) return std::nullopt;
-        const std::string_view id(reinterpret_cast<const char*>(header), 4);
-        const std::uint32_t size = u32(header + 4);
-        if (id == "fmt ") {
-            unsigned char fmt[16];
-            if (size < sizeof(fmt) || !input.read(reinterpret_cast<char*>(fmt), sizeof(fmt))) {
-                return std::nullopt;
-            }
-            byte_rate = u32(fmt + 8);
-            input.seekg(static_cast<std::streamoff>(size - sizeof(fmt) + (size & 1)), std::ios::cur);
-        } else if (id == "data") {
-            if (byte_rate == 0) return std::nullopt;
-            return static_cast<double>(size) / byte_rate;
-        } else {
-            input.seekg(static_cast<std::streamoff>(size + (size & 1)), std::ios::cur);
-        }
-        if (!input) return std::nullopt;
-    }
-    return std::nullopt;
-}
+[[nodiscard]] std::optional<double> wav_duration_seconds(std::istream& input);
 
 /// Responses API audio understanding: about 600 context tokens a minute.
 inline constexpr std::size_t kAudioTokensPerSecond = 10;
@@ -632,32 +376,7 @@ inline constexpr std::size_t kMaxAudioSeconds = 20 * 60;
 
 /// Context tokens an audio part takes: its WAV duration when the header
 /// says it, else the full allowance of one recording.
-[[nodiscard]] inline std::size_t estimated_audio_tokens(const ContentPart& part) noexcept {
-    constexpr std::size_t kReserved = kMaxAudioSeconds * kAudioTokensPerSecond;
-    try {
-        std::optional<double> seconds;
-        if (part.url.starts_with("data:")) {
-            const auto comma = part.url.find(',');
-            if (comma != std::string::npos) {
-                // The header lies in the first bytes; 4 KiB of base64 holds it.
-                std::string head = part.url.substr(comma + 1, 4096);
-                head.resize(head.size() / 4 * 4);
-                if (auto bytes = core::utils::Base64::decode(head)) {
-                    std::istringstream stream(std::move(*bytes));
-                    seconds = wav_duration_seconds(stream);
-                }
-            }
-        } else if (!part.media_file().empty()) {
-            std::ifstream input(part.media_file(), std::ios::binary);
-            if (input) seconds = wav_duration_seconds(input);
-        }
-        if (!seconds || *seconds <= 0) return kReserved;
-        return std::min(kReserved,
-                        static_cast<std::size_t>(std::ceil(*seconds)) * kAudioTokensPerSecond);
-    } catch (...) {
-        return kReserved;
-    }
-}
+[[nodiscard]] std::size_t estimated_audio_tokens(const ContentPart& part) noexcept;
 
 [[nodiscard]] inline std::optional<EncodedImagePart> encode_image_part(
     const ContentPart& part) {
@@ -703,25 +422,8 @@ inline constexpr std::size_t kMaxAudioSeconds = 20 * 60;
     return false;
 }
 
-[[nodiscard]] inline std::string render_content_parts_as_text(
-    const std::vector<ContentPart>& parts) {
-    std::string text;
-    for (const auto& part : parts) {
-        if (part.type == ContentPartType::Text) {
-            text += part.text;
-            continue;
-        }
-
-        text += describe_media_attachment(
-            part.type,
-            media_reference(part).empty()
-                ? std::string_view{part.type == ContentPartType::Video   ? "<video>"
-                                   : part.type == ContentPartType::Audio ? "<audio>"
-                                                                         : "<image>"}
-                : media_reference(part));
-    }
-    return text;
-}
+[[nodiscard]] std::string render_content_parts_as_text(
+    const std::vector<ContentPart>& parts);
 
 [[nodiscard]] inline std::string collapse_text_parts(const std::vector<ContentPart>& parts) {
     std::string text;
@@ -781,14 +483,8 @@ struct ContinuationItem {
     }
 };
 
-[[nodiscard]] inline bool has_valid_continuation_payload(
-    const ContinuationItem& item) {
-    if (item.payload.empty()) return false;
-    simdjson::dom::parser parser;
-    simdjson::padded_string padded(item.payload);
-    simdjson::dom::object object;
-    return parser.parse(padded).get(object) == simdjson::SUCCESS;
-}
+[[nodiscard]] bool has_valid_continuation_payload(
+    const ContinuationItem& item);
 
 struct AuthenticationRecoveryRequest {
     std::string provider_id;
@@ -1234,40 +930,15 @@ struct MediaDegradationOptions {
 
 /// codex-rs mcp_tool_call.rs sanitize_mcp_tool_result_for_model: what a model
 /// reads in place of media a tool returned that it cannot take.
-[[nodiscard]] inline std::string omitted_tool_media_note(ContentPartType type) {
-    return std::format("<{} content omitted because you do not support {} input>",
-                       media_kind(type), media_kind(type));
-}
+[[nodiscard]] std::string omitted_tool_media_note(ContentPartType type);
 
 /// A tool result keeps the media this model takes and its text; each part
 /// it cannot take leaves a note saying so, after the result's text.
-inline void degrade_tool_result_media(Message& msg, const MediaDegradationOptions options) {
-    for (const auto& part : msg.content_parts) {
-        if (!degrades_media_part(part, options)) continue;
-        if (!msg.content.empty()) msg.content += '\n';
-        msg.content += omitted_tool_media_note(part.type);
-    }
-    std::erase_if(msg.content_parts, [&](const ContentPart& part) { return degrades_media_part(part, options); });
-}
+void degrade_tool_result_media(Message& msg, const MediaDegradationOptions options);
 
-inline void degrade_historical_media_inputs(
+void degrade_historical_media_inputs(
     ChatRequest& req,
-    MediaDegradationOptions options = {}) {
-    bool kept_latest_user = false;
-    for (auto it = req.messages.rbegin(); it != req.messages.rend(); ++it) {
-        if (it->role == "user" && !kept_latest_user) {
-            kept_latest_user = true;
-            continue;
-        }
-
-        if (!message_has_degradable_media_input(*it, options)) continue;
-        if (it->role == "tool") {
-            degrade_tool_result_media(*it, options);
-        } else {
-            degrade_message_to_text_only(*it);
-        }
-    }
-}
+    MediaDegradationOptions options = {});
 
 inline void degrade_historical_image_inputs(ChatRequest& req) {
     degrade_historical_media_inputs(req, {.images = true, .videos = false, .audio = false});
@@ -1302,85 +973,12 @@ inline constexpr std::uintmax_t kMaxToolResultImageBytes = 10 * 1024 * 1024;
 /// above; each detached result says how to view the file again. An image is
 /// evicted only by newer ones, so once out it stays out and the rewritten
 /// prefix is stable across later requests.
-inline void bound_tool_result_media(ChatRequest& req) {
-    std::size_t kept = 0;
-    std::uintmax_t bytes = 0;
-    bool full = false;
-    for (auto& message : std::views::reverse(req.messages)) {
-        if (message.role != "tool") continue;
-        auto media = std::ranges::stable_partition(message.content_parts, [](const ContentPart& part) {
-            return !is_media_part(part.type);
-        });
-        if (media.empty()) continue;
-        for (const auto& part : media) {
-            // Pinned bytes are what is sent, whatever the file holds now. A
-            // file that vanished costs nothing: the serializer sends a note.
-            std::error_code ec;
-            std::uintmax_t size = 0;
-            if (const auto comma = part.url.find(',');
-                is_data_url_for_media(part.type, part.url) && comma != std::string::npos) {
-                size = (part.url.size() - comma - 1) / 4 * 3;
-            } else {
-                size = part.media_file().empty()
-                    ? part.url.size()
-                    : std::filesystem::file_size(part.media_file(), ec);
-            }
-            const auto cost = ec ? 0 : size;
-            full = full || kept == kMaxToolResultImages || bytes + cost > kMaxToolResultImageBytes;
-            if (full) break;
-            ++kept;
-            bytes += cost;
-        }
-        if (!full) continue;
-        for (const auto& part : media) {
-            message.content += std::format(
-                "\n[The {} of this result was detached: newer tool images fill the request. "
-                "Read {} again to view it.]",
-                media_kind(part.type), media_reference(part));
-        }
-        message.content_parts.erase(media.begin(), media.end());
-    }
-}
+void bound_tool_result_media(ChatRequest& req);
 
 /// Rewrites media on `tool` messages for a wire format that cannot carry it
 /// there. Deterministic in the history, so every request of a conversation
 /// rewrites the same prefix the same way and prompt caches still match.
-inline void place_tool_result_media(ChatRequest& req, ToolResultMediaPlacement placement) {
-    if (placement == ToolResultMediaPlacement::native) return;
-    const auto tool_media = [](const Message& msg) {
-        return msg.role == "tool" && std::ranges::any_of(msg.content_parts, [](const ContentPart& part) {
-            return is_media_part(part.type);
-        });
-    };
-    if (std::ranges::none_of(req.messages, tool_media)) return;
-
-    std::vector<Message> messages;
-    messages.reserve(req.messages.size() + 4);
-    for (std::size_t i = 0; i < req.messages.size(); ++i) {
-        if (req.messages[i].role != "tool") {
-            messages.push_back(std::move(req.messages[i]));
-            continue;
-        }
-        Message follow_up{.role = "user", .synthetic = true};
-        for (; i < req.messages.size() && req.messages[i].role == "tool"; ++i) {
-            auto& result = req.messages[i];
-            if (tool_media(result)) {
-                for (auto& part : result.content_parts) {
-                    if (placement != ToolResultMediaPlacement::follow_up_user || !is_media_part(part.type)) continue;
-                    follow_up.content_parts.push_back(ContentPart::make_text(std::format(
-                        "[The {} returned by tool call {} ({}): {}]",
-                        media_kind(part.type), result.tool_call_id, result.name, media_reference(part))));
-                    follow_up.content_parts.push_back(std::move(part));
-                }
-                degrade_message_to_text_only(result);
-            }
-            messages.push_back(std::move(result));
-        }
-        --i;
-        if (!follow_up.content_parts.empty()) messages.push_back(std::move(follow_up));
-    }
-    req.messages = std::move(messages);
-}
+void place_tool_result_media(ChatRequest& req, ToolResultMediaPlacement placement);
 
 /// The single entry point a provider calls: bounds the tool-result media of
 /// a request, then places it where `placement` says the wire format can
@@ -1405,21 +1003,7 @@ inline void fit_tool_result_media(ChatRequest& req, ToolResultMediaPlacement pla
 
 /// Replaces the `count` oldest image parts with a text placeholder so a
 /// request fits a provider's per-request image limit.
-inline void evict_oldest_image_inputs(ChatRequest& req, std::size_t count) {
-    for (auto& message : req.messages) {
-        for (auto& part : message.content_parts) {
-            if (count == 0) {
-                return;
-            }
-            if (part.type != ContentPartType::Image) {
-                continue;
-            }
-            part = ContentPart::make_text(
-                "[Attached image omitted from this request to stay within the provider image limit]");
-            --count;
-        }
-    }
-}
+void evict_oldest_image_inputs(ChatRequest& req, std::size_t count);
 
 struct Serializer {
     enum class ReasoningContentPolicy {
@@ -1489,32 +1073,7 @@ struct Serializer {
     };
 
     /// One tool in the Chat Completions `tools` shape, without a cache anchor.
-    static std::string serialize_tool(const Tool& tool, const Options& options) {
-        if (options.serialize_tool_override) {
-            if (auto serialized = options.serialize_tool_override(tool); serialized.has_value()) {
-                return std::move(*serialized);
-            }
-        }
-        const auto& def = tool.function;
-        std::string serialized_tool = R"({"type":")" + tool.type + R"(","function":{"name":")" + core::utils::escape_json_string(def.name) + R"(","description":")" + core::utils::escape_json_string(def.description) + R"(","parameters":)";
-        const std::string canonical_schema =
-            core::tools::schema::canonical_input_schema(def);
-        const auto strict_schema = options.strict_tools.has_value()
-            ? core::tools::schema::strict_input_schema(
-                  canonical_schema, *options.strict_tools)
-            : std::nullopt;
-        const std::string_view schema = strict_schema.has_value()
-            ? std::string_view(*strict_schema)
-            : std::string_view(canonical_schema);
-        serialized_tool += options.transform_tool_schema
-            ? options.transform_tool_schema(schema, false)
-            : std::string(schema);
-        if (strict_schema.has_value()) {
-            serialized_tool += R"(,"strict":true)";
-        }
-        serialized_tool += "}}";
-        return serialized_tool;
-    }
+    static std::string serialize_tool(const Tool& tool, const Options& options);
 
     /// The `system` messages that replay one recorded declaration change:
     /// unloads first, in a message of their own (an endpoint refuses both in
@@ -1522,330 +1081,11 @@ struct Serializer {
     /// declared again).
     static void append_tool_declaration_messages(std::string& payload,
                                                  const ToolDeclarationChange& change,
-                                                 const Options& options) {
-        if (change.baseline) return;
-        if (!change.removed.empty()) {
-            payload += R"(,{"role":"system","unload_tools":[)";
-            for (std::size_t i = 0; i < change.removed.size(); ++i) {
-                if (i > 0) payload += ',';
-                payload += '"';
-                payload += core::utils::escape_json_string(change.removed[i]);
-                payload += '"';
-            }
-            payload += "]}";
-        }
-        if (!change.declared.empty()) {
-            payload += R"(,{"role":"system","tools":[)";
-            for (std::size_t i = 0; i < change.declared.size(); ++i) {
-                if (i > 0) payload += ',';
-                payload += serialize_tool(change.declared[i], options);
-            }
-            payload += "]}";
-        }
-    }
+                                                 const Options& options);
 
-    static std::string serialize(const ChatRequest& req) {
-        return serialize(req, Options{});
-    }
+    static std::string serialize(const ChatRequest& req);
 
-    static std::string serialize(const ChatRequest& req, const Options& options) {
-        std::string payload;
-        payload.reserve(estimated_request_bytes(req));
-        payload += R"({"model":")";
-        payload += core::utils::escape_json_string(req.model);
-        payload += R"(","stream":)";
-        payload += req.stream ? "true" : "false";
-        
-        // C++26 optimization: Use std::to_chars when available (faster than std::to_string).
-        if (req.temperature.has_value()) {
-            payload += R"(,"temperature":)";
-            // Note: C++26 adds floating-point to_chars; use snprintf as high-performance fallback
-            char tmp[32];
-            int n = std::snprintf(tmp, sizeof(tmp), "%.6g", req.temperature.value());
-            if (n > 0 && n < static_cast<int>(sizeof(tmp))) {
-                payload.append(tmp, n);
-            }
-        }
-        if (req.max_tokens.has_value()) {
-            payload += R"(,")";
-            payload += core::utils::escape_json_string(options.max_tokens_field);
-            payload += R"(":)";
-            char tmp[32];
-            auto [ptr, _] = std::to_chars(tmp, tmp + sizeof(tmp), req.max_tokens.value());
-            payload.append(tmp, ptr);
-        }
-        
-        // Response format (JSON mode / structured outputs)
-        if (req.response_format.is_structured()) {
-            payload += R"(,"response_format":{"type":")";
-            payload += req.response_format.to_string();
-            payload += '"';
-            if (req.response_format.type == ResponseFormat::Type::JsonSchema && !req.response_format.schema.empty()) {
-                payload += R"(,"schema":)" + req.response_format.schema;
-            }
-            payload += "}";
-        }
-
-        if (!req.tools.empty()) {
-            payload += R"(,"tools":[)";
-            for (size_t i = 0; i < req.tools.size(); ++i) {
-                std::string serialized_tool = serialize_tool(req.tools[i], options);
-                if (options.prompt_cache.last_tool && i + 1 == req.tools.size()
-                    && serialized_tool.ends_with('}')) {
-                    serialized_tool.pop_back();
-                    serialized_tool += R"(,"cache_control":{"type":"ephemeral"}})";
-                }
-                payload += serialized_tool;
-                if (i < req.tools.size() - 1) payload += ",";
-            }
-            payload += "]";
-        }
-
-        payload += R"(,"messages":[)";
-        // When the request carries a structured prompt plan, the plan owns the
-        // system prompt (mirroring AnthropicProtocol::append_system_field).
-        // Keep all layers in one leading message unless the protocol supports
-        // moving Dynamic layers behind the conversation for prefix caching.
-        // System-role messages are legacy carriers of the same content.
-        const bool plan_owns_system = !req.prompt_plan.empty();
-        const bool split_system = options.system_prompt_layout
-            == SystemPromptLayout::DynamicTail;
-        const std::string plan_system = plan_owns_system
-            ? (split_system
-                   ? req.prompt_plan.render_through(
-                         core::context::PromptStability::Session)
-                   : req.prompt_plan.render())
-            : std::string{};
-        const std::string plan_dynamic = plan_owns_system && split_system
-            ? req.prompt_plan.render_from(
-                  core::context::PromptStability::Dynamic)
-            : std::string{};
-        const auto append_system_message = [&](std::string_view content,
-                                              bool cache_message) {
-            payload += R"({"role":"system")";
-            if (cache_message) {
-                payload += R"(,"content":[{"type":"text","text":")";
-                payload += core::utils::escape_json_string(content);
-                payload += R"(","cache_control":{"type":"ephemeral"}}])";
-            } else {
-                payload += R"(,"content":")";
-                payload += core::utils::escape_json_string(content);
-                payload += '"';
-            }
-            payload += '}';
-        };
-        const auto first_system = std::ranges::find_if(
-            req.messages, [](const Message& message) {
-                return message.role == "system";
-            });
-        const std::size_t first_system_index = first_system == req.messages.end()
-            ? req.messages.size()
-            : static_cast<std::size_t>(std::distance(req.messages.begin(), first_system));
-        bool wrote_message = false;
-        if (!plan_system.empty()) {
-            append_system_message(
-                plan_system, options.prompt_cache.first_system_message);
-            wrote_message = true;
-        }
-        for (size_t i = 0; i < req.messages.size(); ++i) {
-            if (plan_owns_system && req.messages[i].role == "system") continue;
-            if (wrote_message) payload += ',';
-            wrote_message = true;
-            const bool cache_message =
-                (options.prompt_cache.first_system_message
-                 && !plan_owns_system
-                 && i == first_system_index)
-                || (options.prompt_cache.latest_message
-                    && i + 1 == req.messages.size());
-            payload += R"({"role":")";
-            payload += core::utils::escape_json_string(req.messages[i].role);
-            payload += "\"";
-
-            if (!req.messages[i].name.empty()) {
-                payload += R"(,"name":")" + core::utils::escape_json_string(req.messages[i].name) + "\"";
-            }
-            if (!req.messages[i].tool_call_id.empty()) {
-                payload += R"(,"tool_call_id":")" + core::utils::escape_json_string(req.messages[i].tool_call_id) + "\"";
-            }
-
-            // Vendor extension: only replay reasoning owned by this wire
-            // protocol. Legacy messages have no provenance and retain the old
-            // behavior for backward-compatible session resumes. When a
-            // provider requires a structurally present field (Kimi preserved
-            // thinking), foreign reasoning is replaced with an empty value.
-            const bool reasoning_owned =
-                req.messages[i].reasoning_protocol.empty()
-                || (!options.reasoning_protocol.empty()
-                    && req.messages[i].reasoning_protocol
-                        == options.reasoning_protocol);
-            const bool emit_thinking_blocks =
-                options.reasoning_layout == ReasoningContentLayout::ThinkingBlocks
-                && req.messages[i].role == "assistant"
-                && reasoning_owned
-                && !req.messages[i].reasoning_content.empty();
-
-            if (emit_thinking_blocks) {
-                payload += R"(,"content":[{"type":"thinking","thinking":[{"type":"text","text":")";
-                payload += core::utils::escape_json_string(
-                    req.messages[i].reasoning_content);
-                payload += "\"}]";
-                payload += '}';
-                if (!req.messages[i].content.empty()) {
-                    payload += R"(,{"type":"text","text":")";
-                    payload += core::utils::escape_json_string(req.messages[i].content);
-                    payload += "\"}";
-                }
-                payload += ']';
-            } else if (!req.messages[i].content_parts.empty()) {
-                std::vector<std::string> serialized_parts;
-                serialized_parts.reserve(req.messages[i].content_parts.size() + 1);
-                bool has_text_part = false;
-                for (const auto& part : req.messages[i].content_parts) {
-                    if (part.type == ContentPartType::Text && !part.text.empty()) {
-                        has_text_part = true;
-                        break;
-                    }
-                }
-                if (!has_text_part && !req.messages[i].content.empty()
-                    && req.messages[i].content
-                        != render_content_parts_as_text(req.messages[i].content_parts)) {
-                    serialized_parts.push_back(
-                        R"({"type":"text","text":")"
-                        + core::utils::escape_json_string(req.messages[i].content)
-                        + R"("})");
-                }
-                for (const auto& part : req.messages[i].content_parts) {
-                    if (part.type == ContentPartType::Text) {
-                        if (part.text.empty()) continue;
-                        serialized_parts.push_back(
-                            R"({"type":"text","text":")"
-                            + core::utils::escape_json_string(part.text)
-                            + R"("})");
-                        continue;
-                    }
-
-                    // Chat Completions has no `audio_url` part: a recording
-                    // is sent as the note that it could not be.
-                    if (const auto encoded = part.type == ContentPartType::Audio
-                            ? std::nullopt
-                            : encode_media_part(part);
-                        encoded.has_value()) {
-                        std::string serialized_part;
-                        const std::string_view kind = media_kind(encoded->type);
-                        serialized_part += R"({"type":")";
-                        serialized_part += kind;
-                        serialized_part += R"(_url",")";
-                        serialized_part += kind;
-                        serialized_part += R"(_url":{"url":")";
-                        serialized_part += core::utils::escape_json_string(encoded->data_url());
-                        serialized_part += R"(")";
-                        if (!encoded->media_id.empty()) {
-                            serialized_part += R"(,"id":")";
-                            serialized_part += core::utils::escape_json_string(encoded->media_id);
-                            serialized_part += R"(")";
-                        }
-                        if (encoded->type == ContentPartType::Image) {
-                            serialized_part += R"(,"detail":")";
-                            serialized_part += core::utils::escape_json_string(encoded->detail);
-                            serialized_part += R"(")";
-                        }
-                        serialized_part += "}}";
-                        serialized_parts.push_back(std::move(serialized_part));
-                    } else {
-                        serialized_parts.push_back(
-                            R"({"type":"text","text":")"
-                            + core::utils::escape_json_string(
-                                unavailable_media_attachment_text(
-                                    part.type, media_reference(part)))
-                            + R"("})");
-                    }
-                }
-                if (serialized_parts.empty()) {
-                    serialized_parts.push_back(
-                        R"({"type":"text","text":")"
-                        + core::utils::escape_json_string(req.messages[i].content)
-                        + R"("})");
-                }
-                if (cache_message && serialized_parts.back().ends_with('}')) {
-                    serialized_parts.back().pop_back();
-                    serialized_parts.back() +=
-                        R"(,"cache_control":{"type":"ephemeral"}})";
-                }
-                payload += R"(,"content":[)";
-                for (std::size_t part_index = 0;
-                     part_index < serialized_parts.size(); ++part_index) {
-                    if (part_index != 0) payload += ',';
-                    payload += serialized_parts[part_index];
-                }
-                payload += "]";
-            } else if (!req.messages[i].content.empty()) {
-                if (cache_message) {
-                    payload += R"(,"content":[{"type":"text","text":")"
-                        + core::utils::escape_json_string(req.messages[i].content)
-                        + R"(","cache_control":{"type":"ephemeral"}}])";
-                } else {
-                    payload += R"(,"content":")"
-                        + core::utils::escape_json_string(req.messages[i].content)
-                        + "\"";
-                }
-            } else if (req.messages[i].role == "assistant"
-                       && (options.empty_assistant_content_policy
-                               == EmptyAssistantContentPolicy::EmptyString
-                           || (options.empty_assistant_content_policy
-                                   == EmptyAssistantContentPolicy::EmptyStringWhenReasoning
-                               && !req.messages[i].reasoning_content.empty()))) {
-                payload += R"(,"content":"")";
-            } else {
-                // `content` is nullable for an assistant tool call, but the
-                // field itself is still required by OpenAI-compatible APIs.
-                payload += R"(,"content":null)";
-            }
-
-            if (!req.messages[i].tool_calls.empty()) {
-                payload += R"(,"tool_calls":[)";
-                for (size_t j = 0; j < req.messages[i].tool_calls.size(); ++j) {
-                    const auto& tc = req.messages[i].tool_calls[j];
-                    payload += R"({"id":")" + core::utils::escape_json_string(tc.id) + R"(","type":")" + core::utils::escape_json_string(tc.type) + R"(","function":{"name":")" + core::utils::escape_json_string(tc.function.name) + R"(","arguments":")" + core::utils::escape_json_string(tc.function.arguments) + R"("}})";
-                    if (j < req.messages[i].tool_calls.size() - 1) payload += ",";
-                }
-                payload += "]";
-            }
-
-            const bool emit_non_empty_reasoning =
-                options.reasoning_layout == ReasoningContentLayout::SiblingField
-                && options.reasoning_content_policy
-                    == ReasoningContentPolicy::NonEmptyOwned
-                && reasoning_owned
-                && !req.messages[i].reasoning_content.empty();
-            const bool emit_required_assistant_reasoning =
-                options.reasoning_layout == ReasoningContentLayout::SiblingField
-                && options.reasoning_content_policy
-                    == ReasoningContentPolicy::EveryAssistant
-                && req.messages[i].role == "assistant";
-            if (emit_non_empty_reasoning || emit_required_assistant_reasoning) {
-                const std::string_view reasoning = reasoning_owned
-                    ? std::string_view{req.messages[i].reasoning_content}
-                    : std::string_view{};
-                payload += ",\"reasoning_content\":\""
-                    + core::utils::escape_json_string(reasoning) + "\"";
-            }
-
-            payload += "}";
-            if (req.tool_declarations_replayed) {
-                append_tool_declaration_messages(
-                    payload, req.messages[i].tool_declarations, options);
-            }
-        }
-        // The dynamic tail goes last so its churn never moves the bytes the
-        // prefix cache matches on. It carries no cache anchor: it changes on
-        // most turns, so caching through it would only waste cache storage.
-        if (!plan_dynamic.empty()) {
-            if (wrote_message) payload += ',';
-            append_system_message(plan_dynamic, false);
-        }
-        payload += "]}";
-        return payload;
-    }
+    static std::string serialize(const ChatRequest& req, const Options& options);
 };
 
 } // namespace core::llm

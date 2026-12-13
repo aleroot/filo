@@ -361,6 +361,8 @@ set(FILO_CORE_SOURCES
     src/core/llm/catalog/QwenSubscriptionModelCatalogProvider.cpp
     src/core/llm/catalog/XaiModelCatalogProvider.cpp
     src/core/llm/MimoModelTraits.cpp
+    src/core/llm/Models.cpp
+    src/core/llm/Serializer.cpp
     src/core/llm/ModelRegistry.cpp
     src/core/llm/ProviderCatalogGrouping.cpp
     src/core/llm/ProviderClientIdentity.cpp

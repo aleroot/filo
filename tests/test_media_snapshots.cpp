@@ -5,6 +5,7 @@
 #include "core/llm/MediaSnapshots.hpp"
 #include "core/llm/Models.hpp"
 #include "core/session/SessionStore.hpp"
+#include "core/utils/Base64.hpp"
 
 #include <cstdlib>
 #include <filesystem>

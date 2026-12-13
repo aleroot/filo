@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string_view>

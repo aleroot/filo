@@ -13,6 +13,7 @@
 #include <format>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>

@@ -1,0 +1,474 @@
+#include "Models.hpp"
+
+#include "../utils/AsciiUtils.hpp"
+#include "../utils/Base64.hpp"
+#include "../utils/MimeUtils.hpp"
+
+#include <simdjson.h>
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <fstream>
+#include <ranges>
+#include <sstream>
+
+namespace core::llm {
+
+std::string make_data_url(std::string_view mime_type,
+                          std::string_view base64_payload) {
+    return std::format("data:{};base64,{}", mime_type, base64_payload);
+}
+
+ContentPart ContentPart::make_pinned_image(std::string value,
+                                           std::string mime,
+                                           std::string_view bytes) {
+    auto part = make_image(std::move(value), std::move(mime));
+    part.url = make_data_url(part.mime_type, core::utils::Base64::encode(bytes));
+    return part;
+}
+
+std::string_view canonical_audio_mime(std::string_view mime) noexcept {
+    std::string lower(mime);
+    std::ranges::transform(lower, lower.begin(), [](unsigned char ch) {
+        return core::utils::ascii::to_lower(static_cast<char>(ch));
+    });
+    if (lower == "audio/wav" || lower == "audio/x-wav" || lower == "audio/wave"
+        || lower == "audio/vnd.wave") {
+        return "audio/wav";
+    }
+    if (lower == "audio/mpeg" || lower == "audio/mp3") return "audio/mpeg";
+    if (lower == "audio/mp4" || lower == "audio/m4a" || lower == "audio/x-m4a") return "audio/mp4";
+    if (lower == "audio/webm") return "audio/webm";
+    if (lower == "audio/ogg") return "audio/ogg";
+    return {};
+}
+
+std::string_view audio_mime_for_path(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](unsigned char ch) {
+        return core::utils::ascii::to_lower(static_cast<char>(ch));
+    });
+    if (ext == ".wav") return "audio/wav";
+    if (ext == ".mp3") return "audio/mpeg";
+    if (ext == ".m4a") return "audio/mp4";
+    if (ext == ".ogg") return "audio/ogg";
+    return {};
+}
+
+std::optional<InlineDataUrl> decode_inline_data_url(
+    ContentPartType type,
+    std::string_view url) {
+    if (!is_data_url_for_media(type, url)) {
+        return std::nullopt;
+    }
+    const auto comma = url.find(',');
+    if (comma == std::string_view::npos || comma <= 5) {
+        return std::nullopt;
+    }
+    const auto header = url.substr(5, comma - 5);
+    const auto semi = header.find(';');
+    if (semi == std::string_view::npos || semi == 0) {
+        return std::nullopt;
+    }
+    const auto mime = header.substr(0, semi);
+    if ((type == ContentPartType::Image && !mime.starts_with("image/"))
+        || (type == ContentPartType::Video && !is_video_mime(mime))
+        || (type == ContentPartType::Audio && !mime.starts_with("audio/"))) {
+        return std::nullopt;
+    }
+    bool base64_param = false;
+    for (std::size_t pos = semi; pos < header.size();) {
+        const auto next = header.find(';', pos + 1);
+        const auto end = next == std::string_view::npos ? header.size() : next;
+        if (header.substr(pos + 1, end - (pos + 1)) == "base64") {
+            base64_param = true;
+        }
+        if (next == std::string_view::npos) break;
+        pos = next;
+    }
+    if (!base64_param) {
+        return std::nullopt;
+    }
+
+    std::string payload;
+    payload.reserve(url.size() - comma - 1);
+    for (const char ch : url.substr(comma + 1)) {
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+        payload.push_back(ch);
+    }
+    if (payload.empty() || payload.size() % 4 == 1) {
+        return std::nullopt;
+    }
+    while (payload.size() % 4 != 0) {
+        payload.push_back('=');
+    }
+    const auto decoded = core::utils::Base64::decode(payload);
+    if (!decoded.has_value()) {
+        return std::nullopt;
+    }
+    return InlineDataUrl{
+        .mime_type = std::string(mime),
+        .base64_data = std::move(payload),
+        .decoded_size = decoded->size(),
+    };
+}
+
+std::optional<EncodedMediaPart> encode_media_part(
+    const ContentPart& part,
+    std::uintmax_t max_inline_video_bytes) {
+    if (!is_media_part(part.type)) {
+        return std::nullopt;
+    }
+
+    if (!part.url.empty()) {
+        if (const auto inline_url = decode_inline_data_url(part.type, part.url)) {
+            // Oversized videos stay URL references: OpenAI can still pass the
+            // data URL through, and inline-only providers refuse them the same
+            // way they refuse an oversized local file.
+            const bool inline_allowed = part.type != ContentPartType::Video
+                || inline_url->decoded_size <= max_inline_video_bytes;
+            return EncodedMediaPart{
+                .type = part.type,
+                .path = part.path,
+                .url = part.url,
+                .media_id = part.media_id,
+                .mime_type = inline_allowed ? inline_url->mime_type : part.mime_type,
+                .base64_data = inline_allowed ? inline_url->base64_data : std::string{},
+                .detail = part.detail.empty() ? "auto" : part.detail,
+            };
+        }
+        if (!(is_data_url_for_media(part.type, part.url) && !part.path.empty())) {
+            if (!is_media_reference_url(part.type, part.url)
+                || (is_data_url_for_media(part.type, part.url) && part.url.ends_with(','))) {
+                // A data URL without bytes carries no media: every API
+                // rejects an empty source.
+                return std::nullopt;
+            }
+            return EncodedMediaPart{
+                .type = part.type,
+                .path = part.path,
+                .url = part.url,
+                .media_id = part.media_id,
+                .mime_type = part.mime_type,
+                .detail = part.detail.empty() ? "auto" : part.detail,
+            };
+        }
+    }
+
+    if (part.media_file().empty()) {
+        return std::nullopt;
+    }
+
+    const std::filesystem::path path = part.media_file();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        return std::nullopt;
+    }
+
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return std::nullopt;
+    }
+
+    input.seekg(0, std::ios::end);
+    // An empty file is no image or video (a render being rewritten, a
+    // truncated download): an empty source fails the whole request.
+    const std::streamoff size = input.tellg();
+    if (size <= 0) {
+        return std::nullopt;
+    }
+    if (part.type == ContentPartType::Video
+        && static_cast<std::uintmax_t>(size) > max_inline_video_bytes) {
+        return std::nullopt;
+    }
+    if (part.type == ContentPartType::Audio
+        && static_cast<std::uintmax_t>(size) > kMaxLocalAudioBytes) {
+        return std::nullopt;
+    }
+    input.seekg(0, std::ios::beg);
+
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(size));
+    if (!input) {
+        return std::nullopt;
+    }
+
+    // The type comes from the name the part was given: a snapshot is named
+    // by its contents only.
+    std::string mime_type = part.mime_type.empty()
+        ? (part.type == ContentPartType::Audio
+               ? std::string(audio_mime_for_path(part.path))
+               : core::utils::mime::guess_type(part.path, false))
+        : part.mime_type;
+    if (part.type == ContentPartType::Image && !mime_type.starts_with("image/")) {
+        return std::nullopt;
+    }
+    if (part.type == ContentPartType::Video && !is_video_mime(mime_type)) {
+        return std::nullopt;
+    }
+    if (part.type == ContentPartType::Audio) {
+        if (!is_audio_mime(mime_type)) return std::nullopt;
+        mime_type = std::string(canonical_audio_mime(mime_type));
+    }
+
+    const bool recovered_from_bad_data_url = is_data_url_for_media(part.type, part.url);
+    return EncodedMediaPart{
+        .type = part.type,
+        .path = part.path,
+        .url = recovered_from_bad_data_url ? std::string{} : part.url,
+        .media_id = part.media_id,
+        .mime_type = std::move(mime_type),
+        .base64_data = core::utils::Base64::encode(bytes),
+        .detail = part.detail.empty() ? "auto" : part.detail,
+    };
+}
+
+std::string audio_part_mime(const ContentPart& part) {
+    std::string_view mime = part.mime_type;
+    if (mime.empty() && part.url.starts_with("data:")) {
+        const std::string_view url = part.url;
+        const auto end = url.find_first_of(";,");
+        if (end != std::string_view::npos) mime = url.substr(5, end - 5);
+    }
+    if (mime.empty()) mime = audio_mime_for_path(part.path);
+    return std::string(canonical_audio_mime(mime));
+}
+
+std::optional<std::uintmax_t> audio_part_decoded_bytes(
+    const ContentPart& part) noexcept {
+    if (part.url.starts_with("data:")) {
+        const auto comma = part.url.find(',');
+        if (comma == std::string::npos || comma + 1 >= part.url.size()) return std::nullopt;
+        const std::string_view payload = std::string_view(part.url).substr(comma + 1);
+        const auto padding = payload.size() - payload.find_last_not_of('=') - 1;
+        const std::size_t decoded = payload.size() / 4 * 3;
+        const std::size_t pad = std::min<std::size_t>(padding, 2);
+        if (decoded <= pad) return std::nullopt;
+        return decoded - pad;
+    }
+    if (part.media_file().empty()) return std::nullopt;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(part.media_file(), ec);
+    if (ec || size == 0) return std::nullopt;
+    return size;
+}
+
+std::optional<double> wav_duration_seconds(std::istream& input) {
+    const auto u32 = [](const unsigned char* p) {
+        return static_cast<std::uint32_t>(p[0]) | static_cast<std::uint32_t>(p[1]) << 8
+            | static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[3]) << 24;
+    };
+    unsigned char riff[12];
+    if (!input.read(reinterpret_cast<char*>(riff), sizeof(riff))
+        || std::string_view(reinterpret_cast<const char*>(riff), 4) != "RIFF"
+        || std::string_view(reinterpret_cast<const char*>(riff) + 8, 4) != "WAVE") {
+        return std::nullopt;
+    }
+    std::uint32_t byte_rate = 0;
+    for (int chunks = 0; chunks < 64; ++chunks) {
+        unsigned char header[8];
+        if (!input.read(reinterpret_cast<char*>(header), sizeof(header))) return std::nullopt;
+        const std::string_view id(reinterpret_cast<const char*>(header), 4);
+        const std::uint32_t size = u32(header + 4);
+        if (id == "fmt ") {
+            unsigned char fmt[16];
+            if (size < sizeof(fmt) || !input.read(reinterpret_cast<char*>(fmt), sizeof(fmt))) {
+                return std::nullopt;
+            }
+            byte_rate = u32(fmt + 8);
+            input.seekg(static_cast<std::streamoff>(size - sizeof(fmt) + (size & 1)), std::ios::cur);
+        } else if (id == "data") {
+            if (byte_rate == 0) return std::nullopt;
+            return static_cast<double>(size) / byte_rate;
+        } else {
+            input.seekg(static_cast<std::streamoff>(size + (size & 1)), std::ios::cur);
+        }
+        if (!input) return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+std::size_t estimated_audio_tokens(const ContentPart& part) noexcept {
+    constexpr std::size_t kReserved = kMaxAudioSeconds * kAudioTokensPerSecond;
+    try {
+        std::optional<double> seconds;
+        if (part.url.starts_with("data:")) {
+            const auto comma = part.url.find(',');
+            if (comma != std::string::npos) {
+                // The header lies in the first bytes; 4 KiB of base64 holds it.
+                std::string head = part.url.substr(comma + 1, 4096);
+                head.resize(head.size() / 4 * 4);
+                if (auto bytes = core::utils::Base64::decode(head)) {
+                    std::istringstream stream(std::move(*bytes));
+                    seconds = wav_duration_seconds(stream);
+                }
+            }
+        } else if (!part.media_file().empty()) {
+            std::ifstream input(part.media_file(), std::ios::binary);
+            if (input) seconds = wav_duration_seconds(input);
+        }
+        if (!seconds || *seconds <= 0) return kReserved;
+        return std::min(kReserved,
+                        static_cast<std::size_t>(std::ceil(*seconds)) * kAudioTokensPerSecond);
+    } catch (...) {
+        return kReserved;
+    }
+}
+
+std::string render_content_parts_as_text(
+    const std::vector<ContentPart>& parts) {
+    std::string text;
+    for (const auto& part : parts) {
+        if (part.type == ContentPartType::Text) {
+            text += part.text;
+            continue;
+        }
+
+        text += describe_media_attachment(
+            part.type,
+            media_reference(part).empty()
+                ? std::string_view{part.type == ContentPartType::Video   ? "<video>"
+                                   : part.type == ContentPartType::Audio ? "<audio>"
+                                                                         : "<image>"}
+                : media_reference(part));
+    }
+    return text;
+}
+
+bool has_valid_continuation_payload(
+    const ContinuationItem& item) {
+    if (item.payload.empty()) return false;
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(item.payload);
+    simdjson::dom::object object;
+    return parser.parse(padded).get(object) == simdjson::SUCCESS;
+}
+
+std::string omitted_tool_media_note(ContentPartType type) {
+    return std::format("<{} content omitted because you do not support {} input>",
+                       media_kind(type), media_kind(type));
+}
+
+void degrade_tool_result_media(Message& msg, const MediaDegradationOptions options) {
+    for (const auto& part : msg.content_parts) {
+        if (!degrades_media_part(part, options)) continue;
+        if (!msg.content.empty()) msg.content += '\n';
+        msg.content += omitted_tool_media_note(part.type);
+    }
+    std::erase_if(msg.content_parts, [&](const ContentPart& part) { return degrades_media_part(part, options); });
+}
+
+void degrade_historical_media_inputs(
+    ChatRequest& req,
+    MediaDegradationOptions options) {
+    bool kept_latest_user = false;
+    for (auto it = req.messages.rbegin(); it != req.messages.rend(); ++it) {
+        if (it->role == "user" && !kept_latest_user) {
+            kept_latest_user = true;
+            continue;
+        }
+
+        if (!message_has_degradable_media_input(*it, options)) continue;
+        if (it->role == "tool") {
+            degrade_tool_result_media(*it, options);
+        } else {
+            degrade_message_to_text_only(*it);
+        }
+    }
+}
+
+void bound_tool_result_media(ChatRequest& req) {
+    std::size_t kept = 0;
+    std::uintmax_t bytes = 0;
+    bool full = false;
+    for (auto& message : std::views::reverse(req.messages)) {
+        if (message.role != "tool") continue;
+        auto media = std::ranges::stable_partition(message.content_parts, [](const ContentPart& part) {
+            return !is_media_part(part.type);
+        });
+        if (media.empty()) continue;
+        for (const auto& part : media) {
+            // Pinned bytes are what is sent, whatever the file holds now. A
+            // file that vanished costs nothing: the serializer sends a note.
+            std::error_code ec;
+            std::uintmax_t size = 0;
+            if (const auto comma = part.url.find(',');
+                is_data_url_for_media(part.type, part.url) && comma != std::string::npos) {
+                size = (part.url.size() - comma - 1) / 4 * 3;
+            } else {
+                size = part.media_file().empty()
+                    ? part.url.size()
+                    : std::filesystem::file_size(part.media_file(), ec);
+            }
+            const auto cost = ec ? 0 : size;
+            full = full || kept == kMaxToolResultImages || bytes + cost > kMaxToolResultImageBytes;
+            if (full) break;
+            ++kept;
+            bytes += cost;
+        }
+        if (!full) continue;
+        for (const auto& part : media) {
+            message.content += std::format(
+                "\n[The {} of this result was detached: newer tool images fill the request. "
+                "Read {} again to view it.]",
+                media_kind(part.type), media_reference(part));
+        }
+        message.content_parts.erase(media.begin(), media.end());
+    }
+}
+
+void place_tool_result_media(ChatRequest& req, ToolResultMediaPlacement placement) {
+    if (placement == ToolResultMediaPlacement::native) return;
+    const auto tool_media = [](const Message& msg) {
+        return msg.role == "tool" && std::ranges::any_of(msg.content_parts, [](const ContentPart& part) {
+            return is_media_part(part.type);
+        });
+    };
+    if (std::ranges::none_of(req.messages, tool_media)) return;
+
+    std::vector<Message> messages;
+    messages.reserve(req.messages.size() + 4);
+    for (std::size_t i = 0; i < req.messages.size(); ++i) {
+        if (req.messages[i].role != "tool") {
+            messages.push_back(std::move(req.messages[i]));
+            continue;
+        }
+        Message follow_up{.role = "user", .synthetic = true};
+        for (; i < req.messages.size() && req.messages[i].role == "tool"; ++i) {
+            auto& result = req.messages[i];
+            if (tool_media(result)) {
+                for (auto& part : result.content_parts) {
+                    if (placement != ToolResultMediaPlacement::follow_up_user || !is_media_part(part.type)) continue;
+                    follow_up.content_parts.push_back(ContentPart::make_text(std::format(
+                        "[The {} returned by tool call {} ({}): {}]",
+                        media_kind(part.type), result.tool_call_id, result.name, media_reference(part))));
+                    follow_up.content_parts.push_back(std::move(part));
+                }
+                degrade_message_to_text_only(result);
+            }
+            messages.push_back(std::move(result));
+        }
+        --i;
+        if (!follow_up.content_parts.empty()) messages.push_back(std::move(follow_up));
+    }
+    req.messages = std::move(messages);
+}
+
+void evict_oldest_image_inputs(ChatRequest& req, std::size_t count) {
+    for (auto& message : req.messages) {
+        for (auto& part : message.content_parts) {
+            if (count == 0) {
+                return;
+            }
+            if (part.type != ContentPartType::Image) {
+                continue;
+            }
+            part = ContentPart::make_text(
+                "[Attached image omitted from this request to stay within the provider image limit]");
+            --count;
+        }
+    }
+}
+
+} // namespace core::llm

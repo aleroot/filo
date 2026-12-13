@@ -2,6 +2,7 @@
 #include "core/llm/Models.hpp"
 #include "core/llm/ModelRegistry.hpp"
 #include "core/llm/QwenModelTraits.hpp"
+#include "core/tools/ToolSchema.hpp"
 
 #include "core/utils/StringUtils.hpp"
 

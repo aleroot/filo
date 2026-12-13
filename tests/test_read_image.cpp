@@ -6,6 +6,7 @@
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/tools/ReadTool.hpp"
 #include "core/tools/read/ImageFile.hpp"
+#include "core/utils/Base64.hpp"
 #include "core/utils/ImageHeader.hpp"
 #include "TestSessionContext.hpp"
 #include <simdjson.h>

@@ -13,6 +13,7 @@
 #include <simdjson.h>
 #include <algorithm>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <future>
 #include <thread>

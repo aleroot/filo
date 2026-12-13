@@ -34,8 +34,10 @@
 #include <cstdint>
 #include <ctime>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <random>
+#include <ranges>
 #include <unordered_set>
 #include <set>
 #include <tuple>

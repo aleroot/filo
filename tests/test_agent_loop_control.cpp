@@ -27,6 +27,7 @@
 #include "core/tools/TaskTool.hpp"
 #include "core/tools/VerificationTool.hpp"
 #include "core/tools/WriteFileTool.hpp"
+#include "core/utils/Base64.hpp"
 
 #include <algorithm>
 #include <filesystem>

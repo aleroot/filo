@@ -11,6 +11,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <iterator>
 #include <unordered_map>
 #include <fstream>
 #include <limits>

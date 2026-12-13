@@ -1,5 +1,7 @@
 #include "MiniMaxRequestBudget.hpp"
 
+#include "core/tools/ToolSchema.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 
