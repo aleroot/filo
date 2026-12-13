@@ -2,6 +2,9 @@
 
 #include <ftxui/component/event.hpp>
 
+#include <cstddef>
+#include <optional>
+
 namespace tui {
 
 /// Shared dismissal keys for read-only details panels.
@@ -21,6 +24,14 @@ bool is_panel_dismiss_event(const ftxui::Event& event);
 ///    same FTXUI task drain (since 7.0.3 posted tasks run before the frame is
 ///    drawn), which spins forever and freezes the UI.
 bool is_refresh_notification(const ftxui::Event& event);
+
+struct ThreadTabShortcut {
+    enum class Kind { Previous, Next, Number };
+    Kind kind;
+    std::size_t number = 0; // One-based, as displayed in the banner.
+};
+
+std::optional<ThreadTabShortcut> thread_tab_shortcut(const ftxui::Event& event);
 
 bool is_ctrl_letter_event(const ftxui::Event& event, char letter);
 

@@ -2838,7 +2838,7 @@ RunResult run(RunOptions opts) {
     // The host of the `fork` tool; built once every thread operation it uses exists.
     std::shared_ptr<ThreadForker> thread_forker;
     using SaveResult = std::optional<std::string>;
-    std::function<std::future<SaveResult>(ThreadRuntime::Ptr)> save_runtime_snapshot;
+    std::function<void(const ThreadRuntime::Ptr&)> save_nonempty_thread;
 
     // An agent for a thread of its own. It works in @p workspace when given
     // (a fork's directory), else in the visible thread's workspace. What
@@ -3045,21 +3045,12 @@ RunResult run(RunOptions opts) {
         return opened;
     };
 
-    auto resume_session = [&](const core::session::SessionData& data)
-        -> std::optional<std::string> {
-        if (data.session_id == session_id) {
-            return std::nullopt;
-        }
-
+    auto park_current_thread = [&]() {
         sync_runtime_metadata();
-        if (save_runtime_snapshot && !agent->get_history().empty()) {
-            save_runtime_snapshot(current_runtime);
-        }
+        if (save_nonempty_thread) save_nonempty_thread(current_runtime);
+    };
 
-        auto opened = open_thread(data, std::nullopt, nullptr);
-        if (!opened) return opened.error();
-        const auto target_runtime = *opened;
-
+    auto show_thread = [&](const ThreadRuntime::Ptr& target_runtime) {
         const auto metadata = target_runtime->metadata();
         const auto outgoing_runtime = current_runtime;
         {
@@ -3077,9 +3068,9 @@ RunResult run(RunOptions opts) {
             session_name       = metadata.session_name;
             session_created_at = metadata.created_at;
             session_file_path  = metadata.file_path;
-            goal_manager.restore(data.goal);
+            goal_manager.restore(metadata.goal);
             pending_goal_graph_snapshot =
-                data.goal_graph.has_value() ? data.goal_graph->snapshot : std::string{};
+                metadata.goal_graph.has_value() ? metadata.goal_graph->snapshot : std::string{};
             goal_engine.reset(); // rebuilt against the resumed session
             agent->set_session_goal(goal_manager.active_goal());
 
@@ -3114,6 +3105,15 @@ RunResult run(RunOptions opts) {
         wake_ui();
         // A parent opened again hears what its forks delivered meanwhile.
         if (thread_forker) thread_forker->reconcile(target_runtime);
+    };
+
+    auto resume_session = [&](const core::session::SessionData& data)
+        -> std::optional<std::string> {
+        if (data.session_id == session_id) return std::nullopt;
+        park_current_thread();
+        auto opened = open_thread(data, std::nullopt, nullptr);
+        if (!opened) return opened.error();
+        show_thread(*opened);
         return std::nullopt;
     };
 
@@ -6714,9 +6714,7 @@ RunResult run(RunOptions opts) {
     auto save_while_waiting = [&](std::string session_id) {
         static_cast<void>(post_ui_task([&, session_id = std::move(session_id)] {
             const auto runtime = thread_runtimes.find(session_id);
-            if (runtime && save_runtime_snapshot && !runtime->agent()->get_history().empty()) {
-                static_cast<void>(save_runtime_snapshot(runtime));
-            }
+            if (runtime && save_nonempty_thread) save_nonempty_thread(runtime);
         }));
     };
 
@@ -6928,7 +6926,9 @@ RunResult run(RunOptions opts) {
         wake_ui();
     };
 
-    save_runtime_snapshot = [&](ThreadRuntime::Ptr runtime)
+    enum class EmptyHistory { Save, Skip };
+    auto save_runtime_snapshot = [&](ThreadRuntime::Ptr runtime,
+                                     EmptyHistory empty = EmptyHistory::Save)
         -> std::future<SaveResult> {
         auto completion_promise = std::make_shared<std::promise<SaveResult>>();
         auto completion_future = completion_promise->get_future();
@@ -6937,7 +6937,13 @@ RunResult run(RunOptions opts) {
             return completion_future;
         }
         auto runtime_agent = runtime->agent();
+        // Checking emptiness separately would copy and validate the entire
+        // transcript twice on every tab switch.
         auto snap_messages = runtime_agent->get_history();
+        if (empty == EmptyHistory::Skip && snap_messages.empty()) {
+            completion_promise->set_value(std::nullopt);
+            return completion_future;
+        }
         // Stamp the live activity-phase duration onto the persisted assistant
         // messages so a resumed session can still render "Thought for Ns"
         // disclosures. The duration lives on the UI message; match it back to
@@ -7086,6 +7092,10 @@ RunResult run(RunOptions opts) {
             }
         }
         return completion_future;
+    };
+
+    save_nonempty_thread = [&](const ThreadRuntime::Ptr& runtime) {
+        save_runtime_snapshot(runtime, EmptyHistory::Skip);
     };
 
     auto save_session_snapshot = [&]() {
@@ -9090,7 +9100,7 @@ RunResult run(RunOptions opts) {
             },
         .save =
             [&](const ThreadRuntime::Ptr& runtime) {
-                if (save_runtime_snapshot) static_cast<void>(save_runtime_snapshot(runtime));
+                static_cast<void>(save_runtime_snapshot(runtime));
             },
         .notify =
             [&](const ThreadRuntime::Ptr& runtime, std::string line) {
@@ -9865,6 +9875,37 @@ RunResult run(RunOptions opts) {
                 || (document_pane.open && document_pane.pane_box.Contain(x, y));
         });
 
+    // Open tabs already own a session lease and a live agent. Switching
+    // needs neither a copy of the destination history nor a session reopen.
+    auto switch_thread_tab = [&](const ThreadRuntime::Ptr& target) {
+        if (!target || target == current_runtime) return;
+        {
+            std::lock_guard lock(ui_mutex);
+            session_picker_state = {};
+        }
+        park_current_thread();
+        show_thread(target);
+    };
+
+    auto navigate_thread_tabs = [&](ThreadTabShortcut shortcut) {
+        // Several keypresses can arrive between renders. Resolve each one
+        // against the live selection in the same queue order as the banner.
+        const auto tabs = thread_runtimes.ordered_snapshot();
+        if (tabs.size() < 2) return;
+        using Kind = ThreadTabShortcut::Kind;
+        if (shortcut.kind == Kind::Number) {
+            if (shortcut.number >= 1 && shortcut.number <= tabs.size()) {
+                switch_thread_tab(tabs[shortcut.number - 1]);
+            }
+            return;
+        }
+        const auto current = std::ranges::find(tabs, current_runtime);
+        if (current == tabs.end()) return;
+        const auto index = static_cast<std::size_t>(current - tabs.begin());
+        const auto step = shortcut.kind == Kind::Next ? 1 : tabs.size() - 1;
+        switch_thread_tab(tabs[(index + step) % tabs.size()]);
+    };
+
     // ── Event handling ───────────────────────────────────────────────────────
     // Between the terminal's bracketed-paste markers every key is pasted text.
     bool bracketed_paste_open = false;
@@ -9970,21 +10011,7 @@ RunResult run(RunOptions opts) {
                 if (!thread_tab_hitboxes[i].Contain(event.mouse().x, event.mouse().y)) {
                     continue;
                 }
-                const std::string target_session_id = thread_tab_session_ids[i];
-                if (target_session_id == session_id) {
-                    return true;
-                }
-                if (auto runtime = thread_runtimes.find(target_session_id)) {
-                    if (auto data = live_session_data(runtime)) {
-                        {
-                            std::lock_guard lock(ui_mutex);
-                            session_picker_state = {};
-                        }
-                        if (const auto error = resume_session(*data); error.has_value()) {
-                            append_history(std::format("\n✗  {}\n", *error));
-                        }
-                    }
-                }
+                switch_thread_tab(thread_runtimes.find(thread_tab_session_ids[i]));
                 return true;
             }
         }
@@ -10455,6 +10482,16 @@ RunResult run(RunOptions opts) {
             }
             input_component->TakeFocus();
             wake_ui();
+            return true;
+        }
+
+        // A pending question or approval belongs to its thread. Let the
+        // user leave it pending and come back, just like clicking another tab.
+        const auto tab_shortcut = bracketed_paste_open
+            ? std::nullopt : thread_tab_shortcut(event);
+        if (tab_shortcut && (thread_modals.permission_visible(session_id)
+                             || thread_modals.question_visible(session_id))) {
+            navigate_thread_tabs(*tab_shortcut);
             return true;
         }
 
@@ -11720,6 +11757,11 @@ RunResult run(RunOptions opts) {
         // pickers catch up on the next frame.
         if (bracketed_paste_open) {
             return false;
+        }
+
+        if (tab_shortcut) {
+            navigate_thread_tabs(*tab_shortcut);
+            return true;
         }
 
         auto command_snapshot = current_command_snapshot();

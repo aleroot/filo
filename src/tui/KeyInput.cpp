@@ -143,6 +143,26 @@ std::optional<unsigned char> ctrl_letter_control_byte(char letter) {
 
 } // namespace
 
+std::optional<ThreadTabShortcut> thread_tab_shortcut(const ftxui::Event& event) {
+    const std::string_view input = event.input();
+    using Kind = ThreadTabShortcut::Kind;
+    if (input == "\x1B[1;2D") return ThreadTabShortcut{Kind::Previous};
+    if (input == "\x1B[1;2C") return ThreadTabShortcut{Kind::Next};
+
+    // Only explicit Ctrl+digit reports are safe. Legacy bytes overlap with
+    // ordinary typing, Escape and Backspace.
+    int code = 0;
+    if (input.starts_with("\x1B[") && input.ends_with(";5u")) {
+        if (!parse_decimal(input.substr(2, input.size() - 5), code)) return std::nullopt;
+    } else {
+        const auto key = parse_modify_other_keys(input);
+        if (!key || key->second != 5) return std::nullopt;
+        code = key->first;
+    }
+    if (code < '1' || code > '9') return std::nullopt;
+    return ThreadTabShortcut{Kind::Number, static_cast<std::size_t>(code - '0')};
+}
+
 bool is_ctrl_letter_event(const ftxui::Event& event, char letter) {
     const std::string& input = event.input();
     const auto control_byte = ctrl_letter_control_byte(letter);

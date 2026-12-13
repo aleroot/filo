@@ -13,6 +13,7 @@ import re
 import select
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -62,16 +63,15 @@ with tempfile.TemporaryDirectory(prefix='filo-thread-smoke-') as tmp:
         while time.monotonic() < end:
             pump(.02)
         os.write(fd, b'\r')
-    def sessions():
-        result = []
-        for path in (root / 'data' / 'filo' / 'sessions').glob('*.json'):
-            try:
-                result.append(json.loads(path.read_text()))
-            except (json.JSONDecodeError, FileNotFoundError):
-                pass
-        return result
     def named(name):
-        return next((s for s in sessions() if s.get('name') == name), None)
+        # Read the current snapshot including any appended records.
+        dump = subprocess.run([binary, '--dump-session', name], cwd=first,
+                              env=env, capture_output=True)
+        if dump.returncode == 0:
+            session = json.loads(dump.stdout)
+            if session.get('name') == name:
+                return session
+        return None
     try:
         wait_for(lambda: b'BUILD' in output or b'gpt-4o-mini' in output, 'startup')
         command('/rename first')
@@ -96,14 +96,23 @@ with tempfile.TemporaryDirectory(prefix='filo-thread-smoke-') as tmp:
         command('/rename third')
         three = wait_for(lambda: named('third'), 'third session saved')
         assert pathlib.Path(three['working_dir']) == first, three
-        command('/resume ' + two['session_id'])
-        command('!pwd > second-pwd.txt')
+        # Start on 3. Wrap to 1, advance to 2, then park a draft with the
+        # cursor before its final character. Send switches without redraws.
+        left, right = b'\x1b[1;2D', b'\x1b[1;2C'
+        os.write(fd, right + right + b'!pwd > second-pwd.tt' + b'\x1b[D')
+        os.write(fd, left + left + b'!pwd > third-pwd.txt')  # 2 -> 1 -> 3
+        os.write(fd, b'\x1b[50;5u' + b'\x1b[57;5u')  # Ctrl+2, missing Ctrl+9
+        command('x')  # restored cursor turns .tt into .txt
         wait_for(lambda: (second / 'second-pwd.txt').exists(), 'shell uses second workspace')
         assert (second / 'second-pwd.txt').read_text().strip() == str(second)
         wait_for(lambda: named('second') and named('second').get('messages'), 'second shell saved')
-        command('/resume ' + one['session_id'])
+        # The second Left wrapped to 3. Recover its draft by number.
+        os.write(fd, b'\x1b[51;5u\r')
+        wait_for(lambda: (first / 'third-pwd.txt').exists(), 'previous wraps to third')
+        wait_for(lambda: 'third-pwd.txt' in json.dumps(named('third')), 'third draft restored')
+        os.write(fd, b'\x1b[27;5;49~')  # modifyOtherKeys Ctrl+1
         command('!sleep 1 && pwd > background-pwd.txt')
-        command('/resume ' + two['session_id'])
+        os.write(fd, right)
         wait_for(lambda: (first / 'background-pwd.txt').exists(), 'background shell workspace')
         wait_for(lambda: 'background-pwd.txt' in json.dumps(named('first').get('messages')),
                  'background thread saved while another tab is selected')
@@ -122,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix='filo-thread-smoke-') as tmp:
         exited = wait_for(exited_status, 'clean exit')
         assert exited[1] == 0, exited
         pid = None
-        print('PASS: thread creation, switching, relative workspace changes, shell cwd, and saved workspace isolation', flush=True)
+        print('PASS: thread creation, keyboard navigation, draft restoration, relative workspace changes, shell cwd, and saved workspace isolation', flush=True)
     finally:
         if pid is not None:
             try:

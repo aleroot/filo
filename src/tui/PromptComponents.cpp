@@ -656,10 +656,10 @@ Element single_cell(std::string_view glyph) {
 // the user must answer, live work (or a still circle while the turn only
 // waits for work it handed off), then a finished turn nobody has looked at
 // yet. The selected tab never asks for attention: its outcome is on screen.
-Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) {
+Element render_thread_tab(const ThreadTab& tab, std::size_t number, bool animate, std::size_t tick) {
     Color label_color = tab.active ? Color::Black
                                    : static_cast<Color>(ColorYellowBright);
-    Elements parts{text(" ")};
+    Elements parts{text(std::format(" {} ", number)) | color(label_color)};
     const auto add_marker = [&parts](Element glyph) {
         parts.push_back(std::move(glyph));
         parts.push_back(text(" "));
@@ -945,7 +945,7 @@ Element render_startup_banner_panel(std::string_view provider_name,
     if (show_thread_tabs) {
         Elements tabs;
         for (std::size_t i = 0; i < thread_tabs.size(); ++i) {
-            auto rendered = render_thread_tab(thread_tabs[i], animate, tick);
+            auto rendered = render_thread_tab(thread_tabs[i], i + 1, animate, tick);
             if (thread_tab_hitboxes) {
                 rendered = std::move(rendered) | reflect((*thread_tab_hitboxes)[i]);
             }

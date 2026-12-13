@@ -116,3 +116,33 @@ TEST_CASE("KeyInput detects Ctrl+Enter events", "[tui][key_input]") {
     // Garbage must not match.
     REQUIRE_FALSE(tui::is_ctrl_enter_event(ftxui::Event::Special("xyz")));
 }
+
+TEST_CASE("Thread shortcuts preserve editing keys and require explicit modifiers",
+          "[tui][key_input][threads]") {
+    using ftxui::Event;
+    using Kind = tui::ThreadTabShortcut::Kind;
+    const auto previous = tui::thread_tab_shortcut(Event::Special("\x1b[1;2D"));
+    const auto next = tui::thread_tab_shortcut(Event::Special("\x1b[1;2C"));
+    REQUIRE(previous);
+    REQUIRE(next);
+    CHECK(previous->kind == Kind::Previous);
+    CHECK(next->kind == Kind::Next);
+
+    for (int digit = 1; digit <= 9; ++digit) {
+        const auto code = std::to_string('0' + digit);
+        for (const auto& sequence : {"\x1b[" + code + ";5u", "\x1b[27;5;" + code + "~"}) {
+            const auto shortcut = tui::thread_tab_shortcut(Event::Special(sequence));
+            REQUIRE(shortcut);
+            CHECK(shortcut->kind == Kind::Number);
+            CHECK(shortcut->number == static_cast<std::size_t>(digit));
+        }
+    }
+
+    for (const auto& key : {Event::ArrowLeft, Event::ArrowRight, Event::ArrowLeftCtrl,
+                            Event::ArrowRightCtrl, Event::Escape, Event::Backspace,
+                            Event::Character('1'), Event::Special("\x1b[48;5u"),
+                            Event::Special("\x1b[49;6u"), Event::Special("\x1b[27;3;49~"),
+                            Event::Special("\x1b[49;5:3u")}) {
+        CHECK_FALSE(tui::thread_tab_shortcut(key));
+    }
+}
