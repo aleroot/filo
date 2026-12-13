@@ -591,6 +591,7 @@ public:
     void set_active_model(std::string model) {
         std::lock_guard lock(history_mutex_);
         active_model_ = std::move(model);
+        calibration_restore_pending_ = true;
         retarget_prompt_unlocked(active_model_);
         refresh_context_window_snapshot_unlocked();
     }
@@ -598,6 +599,7 @@ public:
     void set_provider(std::shared_ptr<core::llm::LLMProvider> provider) {
         std::lock_guard lock(history_mutex_);
         provider_ = std::move(provider);
+        calibration_restore_pending_ = true;
         refresh_context_window_snapshot_unlocked();
     }
 
@@ -1068,6 +1070,13 @@ private:
     void refresh_stable_prompt_prefix_unlocked();
     void mark_stable_prompt_prefix_dirty() noexcept { stable_prompt_prefix_dirty_ = true; }
     void refresh_context_window_snapshot_unlocked() noexcept;
+    /// Records what a provider measured for the request @p measurement
+    /// describes, on the last message that request carried as well.
+    void record_prompt_measurement_unlocked(
+        std::string target, const core::context::ContextMeasurement& measurement);
+    /// The calibration for the current target, first restored from the
+    /// measurement the history carries after a resume or a target change.
+    [[nodiscard]] const core::context::ContextCalibration* context_calibration_unlocked() noexcept;
     void apply_compaction_unlocked(
         std::string summary,
         HistoryCompactionPlan plan,
@@ -1232,7 +1241,6 @@ private:
     core::context::PromptPlan stable_prompt_plan_;
     std::string stable_prompt_prefix_;
     std::vector<std::string> stable_memory_entry_ids_;
-    std::size_t stable_prompt_prefix_tokens_ = 0;
     bool stable_prompt_prefix_dirty_ = true;
     /// Guarded by history_mutex_.
     core::tools::ToolSelection tool_selection_;
@@ -1271,6 +1279,8 @@ private:
     /// so a switch or a turn served elsewhere never borrows another
     /// tokenizer's numbers. Guarded by history_mutex_.
     core::context::ContextCalibration context_calibration_;
+    /// The history or its target changed since the calibration was restored.
+    bool calibration_restore_pending_ = true;
     core::session::SessionEfficiencyController efficiency_controller_;
     HistoryCompactor history_compactor_;
     std::function<void(const core::session::SessionEfficiencyDecision&)> efficiency_decision_fn_;

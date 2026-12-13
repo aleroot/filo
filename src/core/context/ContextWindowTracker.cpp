@@ -15,7 +15,17 @@ std::size_t generic_estimate(
     std::size_t total_chars = 0;
     // A recording costs tokens by its length, not by any text it carries.
     std::size_t audio_tokens = 0;
-    for (const auto& msg : history) {
+    // Where the latest user message starts the current turn: some models
+    // drop opaque state from before it (LLMProvider::context_chars).
+    std::size_t turn_start = 0;
+    for (std::size_t index = history.size(); index > 0; --index) {
+        if (history[index - 1].role == "user") {
+            turn_start = index - 1;
+            break;
+        }
+    }
+    for (std::size_t index = 0; index < history.size(); ++index) {
+        const auto& msg = history[index];
         for (const auto& part : msg.content_parts) {
             if (part.type == core::llm::ContentPartType::Audio) {
                 audio_tokens += core::llm::estimated_audio_tokens(part);
@@ -26,9 +36,13 @@ std::size_t generic_estimate(
         for (const auto& item : msg.continuation_items) {
             // Native block snapshots duplicate text, tools, and signed reasoning.
             if (item.kind == "assistant_content") continue;
+            if (!provider) {
+                total_chars += item.payload.size();
+                continue;
+            }
             // Another provider's or model's opaque state is not sent.
-            if (provider && !provider->replays(item, model)) continue;
-            total_chars += item.payload.size();
+            if (!provider->replays(item, model)) continue;
+            total_chars += provider->context_chars(item, model, index < turn_start);
         }
         for (const auto& tc : msg.tool_calls) {
             total_chars += tc.function.name.size() + tc.function.arguments.size();
@@ -93,31 +107,29 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
     const std::vector<core::llm::Message>& history,
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model,
-    std::size_t metered_tokens_to_exclude,
     const ContextCalibration* calibration) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
     const std::size_t estimated_context_tokens =
         context_tokens(history, provider, model, calibration);
-    const std::size_t metered_context_tokens =
-        estimated_context_tokens > metered_tokens_to_exclude
-            ? estimated_context_tokens - metered_tokens_to_exclude
-            : 0;
+    const int percent = provider ? std::clamp(provider->usable_context_percent(model), 1, 100) : 100;
+    const auto usable_context_tokens = static_cast<int32_t>(
+        static_cast<std::int64_t>(max_context_tokens) * percent / 100);
 
     int32_t remaining_pct = -1;
-    if (max_context_tokens > 0) {
-        const double remaining = static_cast<double>(max_context_tokens)
-            - static_cast<double>(metered_context_tokens);
+    if (usable_context_tokens > 0) {
+        const double remaining = static_cast<double>(usable_context_tokens)
+            - static_cast<double>(estimated_context_tokens);
         remaining_pct = remaining <= 0.0
             ? 0
             : static_cast<int32_t>(std::ceil(
-                (remaining / static_cast<double>(max_context_tokens)) * 100.0));
+                (remaining / static_cast<double>(usable_context_tokens)) * 100.0));
     }
 
     return ContextWindowSnapshot{
         .estimated_context_tokens = estimated_context_tokens,
-        .metered_context_tokens = metered_context_tokens,
         .max_context_tokens = max_context_tokens,
+        .usable_context_tokens = usable_context_tokens,
         .remaining_pct = remaining_pct,
     };
 }

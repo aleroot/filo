@@ -618,14 +618,15 @@ void AgentSession::publish_plan() {
 }
 
 void AgentSession::publish_usage() {
-    // `used` is what the next request carries, not the tokens spent so far.
+    // `used` is what the next request carries, not the tokens spent so far,
+    // and `size` the part of the window a prompt can fill.
     const auto context = agent_->context_window_snapshot();
-    if (context.max_context_tokens <= 0) return;
+    if (context.usable_context_tokens <= 0) return;
     const auto cost = core::budget::BudgetTracker::get_instance().session_cost_usd(id_);
     emit(usage_update(
         id_,
         static_cast<long long>(context.estimated_context_tokens),
-        context.max_context_tokens,
+        context.usable_context_tokens,
         cost > 0 ? std::optional<double>(cost) : std::nullopt));
 }
 

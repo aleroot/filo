@@ -29,6 +29,10 @@ namespace core::llm::conversation {
 /// Number of non-system messages in @p messages.
 [[nodiscard]] std::size_t turn_count(std::span<const Message> messages) noexcept;
 
+/// The last non-system message of @p messages, or nullptr when there is none:
+/// the message an anchor of @p messages sits on.
+[[nodiscard]] Message* last_message(std::span<Message> messages) noexcept;
+
 /// Digest of the first @p count non-system messages; nullopt when there are
 /// fewer than @p count.
 [[nodiscard]] std::optional<std::uint64_t> prefix_digest(

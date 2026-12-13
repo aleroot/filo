@@ -770,6 +770,17 @@ bool RouterProvider::replays(const ContinuationItem& item, std::string_view) con
     return !provider || provider->replays(item, model);
 }
 
+std::size_t RouterProvider::context_chars(const ContinuationItem& item, std::string_view,
+                                          bool before_turn) const noexcept {
+    const auto [provider, model] = last_route();
+    return provider ? provider->context_chars(item, model, before_turn) : item.payload.size();
+}
+
+int RouterProvider::usable_context_percent(std::string_view) const noexcept {
+    const auto [provider, model] = last_route();
+    return provider ? provider->usable_context_percent(model) : 100;
+}
+
 void RouterProvider::cancel() {
     // Abort an active wait-for-reset park before forwarding to providers.
     wait_aborted_.store(true, std::memory_order_release);

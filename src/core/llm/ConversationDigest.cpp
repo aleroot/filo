@@ -87,6 +87,13 @@ std::size_t turn_count(std::span<const Message> messages) noexcept {
     return count;
 }
 
+Message* last_message(std::span<Message> messages) noexcept {
+    for (auto index = messages.size(); index > 0; --index) {
+        if (messages[index - 1].role != "system") return &messages[index - 1];
+    }
+    return nullptr;
+}
+
 std::optional<std::uint64_t> prefix_digest(
     std::span<const Message> messages, std::size_t count) noexcept {
     std::uint64_t hash = kOffset;

@@ -1885,21 +1885,6 @@ void Agent::refresh_stable_prompt_prefix_unlocked() {
         : std::vector<std::string>{};
     stable_prompt_prefix_ = stable_prompt_plan_.render();
     prompt_settings_ = session_settings_unlocked();
-    if (stable_prompt_prefix_.empty()) {
-        stable_prompt_prefix_tokens_ = 0;
-    } else {
-        // Named, so the probe vector outlives the call unambiguously: GCC
-        // reports a dangling temporary when this is spelled inline inside a
-        // conditional expression.
-        const std::vector<core::llm::Message> prefix_probe{
-            core::llm::Message{
-                .role = "system",
-                .content = stable_prompt_prefix_,
-            },
-        };
-        stable_prompt_prefix_tokens_ =
-            core::context::ContextWindowTracker::estimate_tokens(prefix_probe);
-    }
     stable_prompt_prefix_dirty_ = false;
 }
 
@@ -1917,13 +1902,35 @@ void Agent::ensure_system_prompt() {
 }
 
 void Agent::refresh_context_window_snapshot_unlocked() noexcept {
+    // The whole prompt counts: the system prompt and tools take the same
+    // window the conversation does.
     context_window_snapshot_ = core::context::ContextWindowTracker::snapshot(
         history_,
         provider_,
         active_model_,
-        stable_prompt_prefix_tokens_,
-        &context_calibration_);
+        context_calibration_unlocked());
     ++history_revision_;
+}
+
+void Agent::record_prompt_measurement_unlocked(
+    std::string target, const core::context::ContextMeasurement& measurement) {
+    context_calibration_.record_on_history(std::move(target), measurement, history_);
+}
+
+const core::context::ContextCalibration* Agent::context_calibration_unlocked() noexcept {
+    if (!calibration_restore_pending_ || !provider_) return &context_calibration_;
+    calibration_restore_pending_ = false;
+    try {
+        context_calibration_.restore_from_history(
+            provider_->context_key(active_model_), history_,
+            [this](std::span<const core::llm::Message> measured) {
+                return core::context::ContextWindowTracker::estimate_for(
+                    std::vector(measured.begin(), measured.end()), provider_, active_model_);
+            });
+    } catch (...) {
+        // Restoring is best effort: the estimate stands until the next reply.
+    }
+    return &context_calibration_;
 }
 
 // ---------------------------------------------------------------------------
@@ -4217,17 +4224,15 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 if (!chunk.is_error && usage.prompt_tokens > 0 && provider) {
                     auto measurement = request_measurement;
                     measurement.prompt_tokens = static_cast<std::size_t>(usage.prompt_tokens);
-                    self->context_calibration_.record(
+                    self->record_prompt_measurement_unlocked(
                         provider->context_key(turn_state->model), measurement);
                 }
-                // Calibrated by the usage just recorded: the raw estimate
-                // counts opaque state (encrypted reasoning) by its length and
-                // can read twice the real prompt.
+                // Calibrated by the usage just recorded: an estimate can
+                // still be far from what the provider counts.
                 context_window = core::context::ContextWindowTracker::snapshot(
                     self->history_,
                     provider,
                     turn_state->model,
-                    0,
                     &self->context_calibration_);
                 self->efficiency_controller_.record_turn({
                     .prompt_tokens = usage.prompt_tokens,
@@ -5673,6 +5678,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
       journal_unlocked("resume", event.view());
     }
     history_ = std::move(messages);
+    calibration_restore_pending_ = true;
     refresh_stable_prompt_state_unlocked();
   }
   if (provider_to_reset) {
@@ -5938,7 +5944,7 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
             provider,
             model,
             auto_compact_policy_,
-            &context_calibration_);
+            context_calibration_unlocked());
         if (threshold > 0 && compaction.should_compact) {
             plan = HistoryCompactionPlanner::plan(
                 history_,

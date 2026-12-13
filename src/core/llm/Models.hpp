@@ -656,6 +656,14 @@ struct ToolDeclarationChange {
     }
 };
 
+/// The prompt size a provider reported for the request a message ended (the
+/// request carried the history up to and including that message).
+struct ReportedPromptSize {
+    std::string target;             ///< LLMProvider::context_key of the request.
+    std::size_t prompt_tokens = 0;  ///< 0: nothing was reported.
+    std::uint64_t digest = 0;       ///< conversation::Anchor digest of that history.
+};
+
 struct Message {
     std::string role = {};
     std::string content = {};
@@ -681,6 +689,9 @@ struct Message {
     // Context record: the tools the conversation declared after this message.
     // Persisted; sent only by protocols that declare tools in the conversation.
     ToolDeclarationChange tool_declarations = {};
+    // Context record: what the provider measured. Persisted so a resumed
+    // session counts its context from a measurement, never sent upstream.
+    ReportedPromptSize reported_prompt = {};
 };
 
 struct ChatRequest {

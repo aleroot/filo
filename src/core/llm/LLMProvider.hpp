@@ -240,6 +240,24 @@ public:
         return true;
     }
 
+    /// Characters @p item, which a request for @p model replays, adds to its
+    /// prompt, for a chars/4 estimate. @p before_turn: the item precedes the
+    /// latest user message, which some models drop opaque state before.
+    [[nodiscard]] virtual std::size_t context_chars(
+        const ContinuationItem& item,
+        [[maybe_unused]] std::string_view model,
+        [[maybe_unused]] bool before_turn) const noexcept {
+        return item.payload.size();
+    }
+
+    /// Share (1-100) of @p model's window a prompt can fill; the rest is
+    /// headroom the model keeps for its output (codex-rs
+    /// ModelInfo::effective_context_window_percent).
+    [[nodiscard]] virtual int usable_context_percent(
+        [[maybe_unused]] std::string_view model) const noexcept {
+        return 100;
+    }
+
     /// Loads what the endpoint publishes about @p model (its live catalog),
     /// waiting as the first request for it would. A turn calls it before it
     /// frames its prompt, so the first turn reads the same card as the rest.

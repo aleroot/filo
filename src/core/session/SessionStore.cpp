@@ -456,6 +456,13 @@ void append_message_json(std::string& out, const core::llm::Message& msg) {
         out += ",\"tool_declarations\":";
         core::llm::append_tool_declarations_json(out, msg.tool_declarations);
     }
+    if (const auto& reported = msg.reported_prompt; reported.prompt_tokens > 0) {
+        // The digest is a string: a JSON number loses 64-bit precision.
+        out += ",\"reported_prompt\":{\"target\":\"";
+        core::utils::append_escaped(out, reported.target);
+        out += std::format("\",\"prompt_tokens\":{},\"digest\":\"{:x}\"}}",
+                           reported.prompt_tokens, reported.digest);
+    }
     if (!msg.display_sections.empty()) {
         out += ",\"display_sections\":[";
         for (std::size_t i = 0; i < msg.display_sections.size(); ++i) {
@@ -640,6 +647,21 @@ void append_goal_graph_json(std::string& out,
     simdjson::dom::object tool_declarations_obj;
     if (msg_el["tool_declarations"].get(tool_declarations_obj) == simdjson::SUCCESS) {
         msg.tool_declarations = core::llm::parse_tool_declarations_json(tool_declarations_obj);
+    }
+    simdjson::dom::object reported_obj;
+    if (msg_el["reported_prompt"].get(reported_obj) == simdjson::SUCCESS) {
+        core::llm::ReportedPromptSize reported;
+        std::uint64_t tokens = 0;
+        std::string_view digest;
+        if (reported_obj["target"].get(sv) == simdjson::SUCCESS
+            && reported_obj["prompt_tokens"].get(tokens) == simdjson::SUCCESS
+            && reported_obj["digest"].get(digest) == simdjson::SUCCESS
+            && std::from_chars(digest.data(), digest.data() + digest.size(),
+                               reported.digest, 16).ec == std::errc{}) {
+            reported.target = std::string(sv);
+            reported.prompt_tokens = static_cast<std::size_t>(tokens);
+            msg.reported_prompt = std::move(reported);
+        }
     }
 
     simdjson::dom::array sections_arr;

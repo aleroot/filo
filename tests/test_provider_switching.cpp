@@ -19,8 +19,11 @@
 #include "core/llm/protocols/MistralProtocol.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
+#include "core/session/SessionStore.hpp"
 #include "core/tools/ToolManager.hpp"
 
+#include <chrono>
+#include <filesystem>
 #include <format>
 #include <future>
 
@@ -139,6 +142,178 @@ TEST_CASE("The context gauge follows each provider's own measurement across swit
     // survives it.
     agent->load_history({user_message("a different start")}, "", agent->get_mode());
     CHECK(agent->context_window_snapshot().estimated_context_tokens < 100'000);
+}
+
+TEST_CASE("A resumed conversation counts its context from the last measurement",
+          "[provider-switching][calibration][agent]") {
+    auto gpt = std::make_shared<MeasuringProvider>("gpt", 400'000, 200'000);
+    auto agent = std::make_shared<core::agent::Agent>(
+        gpt, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+    agent->set_active_model("gpt-model");
+    run_turn(*agent, "first question");
+
+    // The measurement rides on the last message the request carried: the
+    // one before the reply.
+    const auto history = agent->get_history();
+    REQUIRE(history.size() >= 2);
+    REQUIRE(history.back().role == "assistant");
+    const std::size_t measured = history.size() - 2;
+    CHECK(history[measured].reported_prompt.target == "gpt");
+    CHECK(history[measured].reported_prompt.prompt_tokens == 200'000);
+    CHECK(std::ranges::count_if(history, [](const Message& message) {
+              return message.reported_prompt.prompt_tokens > 0;
+          }) == 1);
+
+    // It is saved and loaded with the session.
+    const auto dir = std::filesystem::temp_directory_path()
+        / std::format("filo-reported-prompt-{}",
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+    core::session::SessionStore store(dir);
+    core::session::SessionData data;
+    data.session_id = "c0ffee01";
+    data.created_at = core::session::SessionStore::now_iso8601();
+    data.last_active_at = data.created_at;
+    data.messages = history;
+    REQUIRE(store.save(data));
+    const auto loaded = store.load_by_id("c0ffee01");
+    std::filesystem::remove_all(dir);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->messages.size() == history.size());
+    CHECK(loaded->messages[measured].reported_prompt.target == "gpt");
+    CHECK(loaded->messages[measured].reported_prompt.prompt_tokens == 200'000);
+    CHECK(loaded->messages[measured].reported_prompt.digest
+          == history[measured].reported_prompt.digest);
+
+    // A fresh process counts from it before the provider reports again.
+    auto resumed = std::make_shared<core::agent::Agent>(
+        gpt, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+    resumed->set_active_model("gpt-model");
+    resumed->load_history(loaded->messages, "", resumed->get_mode());
+    const auto restored = resumed->context_window_snapshot();
+    CHECK(restored.estimated_context_tokens >= 200'000);
+    CHECK(restored.estimated_context_tokens < 201'000);
+
+    // Another target never borrows it.
+    resumed->set_provider(std::make_shared<MeasuringProvider>("qwen", 1'000'000, 300'000));
+    CHECK(resumed->context_window_snapshot().estimated_context_tokens < 100'000);
+
+    // Nor does a history whose earlier part changed, as when a compaction
+    // keeps the measured message after a new summary.
+    resumed->set_provider(gpt);
+    auto rewritten = loaded->messages;
+    rewritten.insert(rewritten.begin(), user_message("summary of earlier turns"));
+    resumed->load_history(std::move(rewritten), "", resumed->get_mode());
+    CHECK(resumed->context_window_snapshot().estimated_context_tokens < 100'000);
+}
+
+TEST_CASE("A loaded history's newer measurement wins over an older one in memory",
+          "[provider-switching][calibration][agent]") {
+    // One target, two prompt sizes: the second turn measured more.
+    auto first = std::make_shared<MeasuringProvider>("gpt", 400'000, 200'000);
+    auto second = std::make_shared<MeasuringProvider>("gpt", 400'000, 250'000);
+    auto writer = std::make_shared<core::agent::Agent>(
+        first, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+    writer->set_active_model("gpt-model");
+    run_turn(*writer, "first question");
+    writer->set_provider(second);
+    run_turn(*writer, "second question");
+    const auto longer = writer->get_history();
+
+    // This process measured only the first turn of the same conversation.
+    auto reader = std::make_shared<core::agent::Agent>(
+        first, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+    reader->set_active_model("gpt-model");
+    run_turn(*reader, "first question");
+    REQUIRE(reader->context_window_snapshot().estimated_context_tokens < 201'000);
+
+    reader->load_history(longer, "", reader->get_mode());
+    const auto restored = reader->context_window_snapshot();
+    CHECK(restored.estimated_context_tokens >= 250'000);
+    CHECK(restored.estimated_context_tokens < 251'000);
+}
+
+TEST_CASE("ContextCalibration keeps a measurement with the history and restores the newest",
+          "[calibration]") {
+    using core::context::ContextCalibration;
+    using core::context::ContextMeasurement;
+    std::vector<Message> history{user_message("q"), assistant_message("a")};
+    const auto anchor = conversation::Anchor::of(history);
+    ContextMeasurement first{.prompt_tokens = 100, .estimated_tokens = 20, .anchor = anchor};
+
+    ContextCalibration calibration;
+    calibration.record_on_history("gpt", first, history);
+    // On the last message the request carried, not on anything after it.
+    CHECK(history[0].reported_prompt.prompt_tokens == 0);
+    REQUIRE(history[1].reported_prompt.prompt_tokens == 100);
+    CHECK(history[1].reported_prompt.target == "gpt");
+    CHECK(history[1].reported_prompt.digest == anchor.digest);
+    CHECK(calibration.calibrated("gpt", history, 20) == 100);
+
+    // A second request ending at a later message puts its measurement there.
+    history.push_back(user_message("q2"));
+    history.push_back(assistant_message("a2"));
+    ContextMeasurement second{.prompt_tokens = 200, .estimated_tokens = 40,
+                              .anchor = conversation::Anchor::of(history)};
+    calibration.record_on_history("gpt", second, history);
+    CHECK(history[1].reported_prompt.prompt_tokens == 100);
+    CHECK(history[3].reported_prompt.prompt_tokens == 200);
+
+    // A history that ends past the measured request: no message carries it.
+    history.push_back(user_message("q3"));
+    calibration.record_on_history("gpt", second, history);
+    CHECK(history[4].reported_prompt.prompt_tokens == 0);
+    history.pop_back();
+
+    // A fresh calibration adopts the newest recorded measurement, with the
+    // estimate of its own history, and nothing for another target.
+    ContextCalibration restored;
+    const auto estimate = [](std::span<const Message> messages) {
+        return conversation::turn_count(messages) * 10;
+    };
+    restored.restore_from_history("gpt", history, estimate);
+    CHECK(restored.calibrated("gpt", history, 40) == 200);
+    CHECK_FALSE(restored.calibrated("qwen", history, 40).has_value());
+
+    // A newer measurement already held is not replaced by the older one.
+    calibration.restore_from_history("gpt", history, estimate);
+    CHECK(calibration.calibrated("gpt", history, 40) == 200);
+
+    // A history whose earlier part changed carries no usable measurement.
+    history.insert(history.begin(), system_message("regenerated"));
+    history.insert(history.begin() + 1, assistant_message("summary"));
+    ContextCalibration rewritten;
+    rewritten.restore_from_history("gpt", history, estimate);
+    CHECK_FALSE(rewritten.calibrated("gpt", history, 60).has_value());
+}
+
+TEST_CASE("OpenAI's wires count encrypted state as codex-rs does",
+          "[provider-switching][calibration]") {
+    const protocols::OfficialOpenAIResponsesProtocol openai;
+    CHECK(openai.usable_context_percent() == 95);
+    // A summary that quotes the key must not be taken for it.
+    const ContinuationItem reasoning{
+        .provider = "openai",
+        .kind = "reasoning",
+        .payload = R"({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text",)"
+                   R"("text":"\"encrypted_content\":\"x\""}],"encrypted_content":")"
+            + std::string(4'000, 'A') + R"("})",
+    };
+    // codex-rs estimate_reasoning_length: 3/4 of the base64, less 650.
+    CHECK(openai.continuation_context_chars(reasoning, false) == 2'350);
+    // The model drops reasoning from before the latest user message.
+    CHECK(openai.continuation_context_chars(reasoning, true) == 0);
+    const ContinuationItem checkpoint{
+        .provider = "openai",
+        .kind = std::string(kCheckpointContinuationKind),
+        .payload = R"({"type":"compaction","encrypted_content":")" + std::string(3'000, 'A') + R"("})",
+    };
+    // codex-rs estimate_compaction_content_length; kept before any turn.
+    CHECK(openai.continuation_context_chars(checkpoint, true) == 1'000);
+
+    // Responses wires of other vendors keep the plain length and the whole window.
+    const protocols::OpenAIResponsesProtocol compatible;
+    CHECK(compatible.usable_context_percent() == 100);
+    CHECK(compatible.continuation_context_chars(reasoning, true) == reasoning.payload.size());
 }
 
 TEST_CASE("Tool-call ids another provider produced are rewritten to fit the target wire",

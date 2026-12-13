@@ -4,7 +4,9 @@
 #include "../llm/Models.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,6 +38,20 @@ public:
 
     void record(std::string key, ContextMeasurement measurement);
 
+    /// Records a measurement on @p history as well: on the last message the
+    /// measured request carried, when that is where @p history ends. The
+    /// measurement then travels with the history, saved and resumed with it.
+    void record_on_history(std::string key, ContextMeasurement measurement,
+                           std::vector<core::llm::Message>& history);
+
+    /// Adopts the newest measurement @p history carries for @p key that is
+    /// newer than what is already held. @p estimate_of gives the estimate
+    /// that request's history would take today.
+    void restore_from_history(
+        std::string_view key,
+        std::span<const core::llm::Message> history,
+        const std::function<std::size_t(std::span<const core::llm::Message>)>& estimate_of);
+
     /// Tokens @p history takes for @p key, given Filo's @p estimate of it;
     /// nullopt when @p key has no measurement that covers @p history.
     [[nodiscard]] std::optional<std::size_t> calibrated(
@@ -47,6 +63,11 @@ public:
     [[nodiscard]] bool empty() const noexcept { return targets_.empty(); }
 
 private:
+    /// How many turns of @p history the measurement for @p key covers; 0
+    /// when it has none that covers @p history.
+    [[nodiscard]] std::size_t measured_turns(
+        std::string_view key, std::span<const core::llm::Message> history) const;
+
     /// Most recently recorded first.
     std::vector<std::pair<std::string, ContextMeasurement>> targets_;
 };

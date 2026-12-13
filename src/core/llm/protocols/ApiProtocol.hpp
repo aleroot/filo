@@ -734,6 +734,14 @@ public:
     /// with one ContinuationItem of kind kCheckpointContinuationKind, and
     /// replay such an item in place of the history it condenses.
     [[nodiscard]] virtual bool supports_native_compaction() const noexcept { return false; }
+    /// Characters a replayed @p item adds to a prompt, for a chars/4
+    /// estimate. @p before_turn: it precedes the latest user message.
+    [[nodiscard]] virtual std::size_t continuation_context_chars(
+        const ContinuationItem& item, [[maybe_unused]] bool before_turn) const noexcept {
+        return item.payload.size();
+    }
+    /// Share (1-100) of a model's window a prompt can fill on this wire.
+    [[nodiscard]] virtual int usable_context_percent() const noexcept { return 100; }
     /// The protocol is a local inference server's own (Ollama), so an
     /// endpoint on this machine runs the model here rather than relaying it.
     [[nodiscard]] virtual bool serves_local_models() const noexcept { return false; }

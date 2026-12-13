@@ -12,8 +12,12 @@ namespace core::context {
 
 struct ContextWindowSnapshot {
     std::size_t estimated_context_tokens = 0;
-    std::size_t metered_context_tokens = 0;
     int32_t     max_context_tokens = 0;
+    /// The part of the window a prompt can fill: the window less the
+    /// provider's headroom (LLMProvider::usable_context_percent).
+    int32_t     usable_context_tokens = 0;
+    /// Share of the usable window still free, ceiled; -1 when the window
+    /// is unknown.
     int32_t     remaining_pct = -1;
 };
 
@@ -93,7 +97,6 @@ public:
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model,
-        std::size_t metered_tokens_to_exclude = 0,
         const ContextCalibration* calibration = nullptr) noexcept;
 
     [[nodiscard]] static int effective_compaction_threshold(

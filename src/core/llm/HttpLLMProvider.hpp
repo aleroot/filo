@@ -148,6 +148,11 @@ public:
     [[nodiscard]] int max_context_size_for(std::string_view model) const noexcept override;
     [[nodiscard]] bool replays(
         const ContinuationItem& item, std::string_view model) const noexcept override;
+    /// The wire's own rules (ApiProtocol::continuation_context_chars).
+    [[nodiscard]] std::size_t context_chars(
+        const ContinuationItem& item, std::string_view model, bool before_turn) const noexcept override;
+    /// The catalog's share for @p model, else the wire's default.
+    [[nodiscard]] int usable_context_percent(std::string_view model) const noexcept override;
     [[nodiscard]] std::optional<int> auto_compaction_limit(std::string_view model) const noexcept override;
     void prepare_model_metadata(std::string_view model) const override;
 

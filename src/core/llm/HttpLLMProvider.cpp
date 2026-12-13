@@ -394,6 +394,24 @@ bool HttpLLMProvider::replays(const ContinuationItem& item, std::string_view mod
                                          protocol_->accepts_legacy_continuation());
 }
 
+std::size_t HttpLLMProvider::context_chars(const ContinuationItem& item, std::string_view,
+                                           bool before_turn) const noexcept {
+    return protocol_ ? protocol_->continuation_context_chars(item, before_turn)
+                     : item.payload.size();
+}
+
+int HttpLLMProvider::usable_context_percent(std::string_view model) const noexcept {
+    try {
+        if (const auto info = provider_model_info(normalize_metadata_model(model, protocol_.get()));
+            info && info->effective_context_window_percent) {
+            return *info->effective_context_window_percent;
+        }
+    } catch (...) {
+        // Catalog lookup is advisory; the wire's default stands.
+    }
+    return protocol_ ? protocol_->usable_context_percent() : 100;
+}
+
 std::optional<int> HttpLLMProvider::auto_compaction_limit(std::string_view model) const noexcept {
     try {
         const auto info = provider_model_info(normalize_metadata_model(model, protocol_.get()));

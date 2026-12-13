@@ -312,6 +312,15 @@ public:
     [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {
         return ToolResultMediaPlacement::native;
     }
+    /// codex-rs ModelInfo::effective_context_window_percent's default: 95%
+    /// of the window is usable, the rest stays headroom.
+    [[nodiscard]] int usable_context_percent() const noexcept override { return 95; }
+    /// OpenAI's own reasoning and compaction items by their encrypted size,
+    /// as codex-rs estimates them (context_manager/history.rs). Reasoning
+    /// before the latest user message is dropped by the model and does not
+    /// count toward the prompt it reports.
+    [[nodiscard]] std::size_t continuation_context_chars(
+        const ContinuationItem& item, bool before_turn) const noexcept override;
 
 protected:
     /// https://developers.openai.com/api/docs/guides/persistent-reasoning

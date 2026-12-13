@@ -351,6 +351,9 @@ struct ModelInfo {
     std::vector<std::string> experimental_supported_tools;
     /// Provider-advertised automatic compaction threshold, when supplied.
     std::optional<int32_t> auto_compact_token_limit = {};
+    /// codex-rs `effective_context_window_percent`: the share of the window a
+    /// prompt can fill, when the catalog publishes one.
+    std::optional<int32_t> effective_context_window_percent = {};
     
     // ------------------------------------------------------------------------
     // Metadata

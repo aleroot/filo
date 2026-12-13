@@ -206,6 +206,10 @@ namespace {
         if (const auto limit = model.integer("auto_compact_token_limit"); limit > 0) {
             info.auto_compact_token_limit = limit;
         }
+        if (const auto percent = model.integer("effective_context_window_percent");
+            percent > 0 && percent <= 100) {
+            info.effective_context_window_percent = percent;
+        }
         info.reasoning.ultra = codex_ultra_profile(model, info.reasoning);
         info.reasoning.persistent = codex_persistent_profile(model, info.reasoning);
         // codex-rs ModelInfo::service_tiers / default_service_tier: the

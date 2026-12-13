@@ -3298,6 +3298,28 @@ OpenAIResponsesProtocol::classify_failure(std::string_view code,
     };
 }
 
+std::size_t OfficialOpenAIResponsesProtocol::continuation_context_chars(
+    const ContinuationItem& item, bool before_turn) const noexcept {
+    const bool reasoning = item.kind == "reasoning";
+    if (item.provider != "openai" || (!reasoning && item.kind != kCheckpointContinuationKind)) {
+        return item.payload.size();
+    }
+    if (reasoning && before_turn) return 0;
+    // Both payloads are compact JSON Filo wrote, and base64 holds no quote.
+    constexpr std::string_view key = R"("encrypted_content":")";
+    const auto start = item.payload.find(key);
+    if (start == std::string::npos) return item.payload.size();
+    const auto begin = start + key.size();
+    const auto end = item.payload.find('"', begin);
+    const std::size_t encrypted = (end == std::string::npos ? item.payload.size() : end) - begin;
+    // codex-rs estimate_reasoning_length and estimate_compaction_content_length.
+    if (reasoning) {
+        const std::size_t decoded = encrypted * 3 / 4;
+        return decoded > 650 ? decoded - 650 : 0;
+    }
+    return (encrypted + 2) / 3;
+}
+
 OpenAIResponsesProtocol::FailureVerdict OfficialOpenAIResponsesProtocol::classify_failure(
     std::string_view code,
     std::string_view message,

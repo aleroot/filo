@@ -45,6 +45,9 @@ public:
     [[nodiscard]] std::string context_key(std::string_view model) const override;
     [[nodiscard]] bool replays(
         const ContinuationItem& item, std::string_view model) const noexcept override;
+    [[nodiscard]] std::size_t context_chars(
+        const ContinuationItem& item, std::string_view model, bool before_turn) const noexcept override;
+    [[nodiscard]] int usable_context_percent(std::string_view model) const noexcept override;
     void cancel() override;
     void reset_conversation_state() override;
 

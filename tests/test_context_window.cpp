@@ -26,6 +26,16 @@ public:
     [[nodiscard]] std::string get_last_model() const override {
         return last_model;
     }
+    int usable_percent = 100;
+    [[nodiscard]] int usable_context_percent(std::string_view) const noexcept override {
+        return usable_percent;
+    }
+    bool drop_before_turn = false;
+    [[nodiscard]] std::size_t context_chars(const core::llm::ContinuationItem& item,
+                                            std::string_view,
+                                            bool before_turn) const noexcept override {
+        return drop_before_turn && before_turn ? 0 : item.payload.size();
+    }
 };
 
 core::llm::Message message_with_chars(std::size_t chars) {
@@ -133,35 +143,55 @@ TEST_CASE("ContextWindowTracker does not show 99 percent left before one percent
     CHECK(just_over_one_percent.remaining_pct == 99);
 }
 
-TEST_CASE("ContextWindowTracker excludes stable bootstrap from displayed context pressure",
+TEST_CASE("Context left counts the whole prompt against the usable window",
           "[context][window]") {
-    const std::vector<core::llm::Message> bootstrap_only{
-        message_with_chars(8'000),
+    // 272k window, 95% usable as codex-rs reports it: 258,400 tokens.
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 272'000;
+    provider->usable_percent = 95;
+    const std::vector<core::llm::Message> history{message_with_chars(4 * 100'000)};
+
+    const auto snapshot = core::context::ContextWindowTracker::snapshot(history, provider, "model");
+    CHECK(snapshot.estimated_context_tokens == 100'001);
+    CHECK(snapshot.max_context_tokens == 272'000);
+    CHECK(snapshot.usable_context_tokens == 258'400);
+    // 158,399 of 258,400 left: 61.3%, ceiled.
+    CHECK(snapshot.remaining_pct == 62);
+
+    // Without headroom the whole window is usable: 171,999 of 272,000 left.
+    provider->usable_percent = 100;
+    const auto whole = core::context::ContextWindowTracker::snapshot(history, provider, "model");
+    CHECK(whole.usable_context_tokens == 272'000);
+    CHECK(whole.remaining_pct == 64);
+
+    // At the 90% auto-compaction limit only the headroom's worth is left.
+    provider->usable_percent = 95;
+    const auto at_limit = core::context::ContextWindowTracker::snapshot(
+        {message_with_chars(4 * 244'800)}, provider, "model");
+    CHECK(at_limit.remaining_pct == 6);
+}
+
+TEST_CASE("The estimate asks the provider what each replayed item costs",
+          "[context][window]") {
+    auto provider = std::make_shared<FixedContextProvider>();
+    const auto item = [](std::string kind) {
+        return core::llm::ContinuationItem{.provider = "test", .kind = std::move(kind),
+                                           .payload = std::string(4'000, 'p')};
     };
-    const std::size_t bootstrap_tokens =
-        core::context::ContextWindowTracker::estimate_tokens(bootstrap_only);
-
-    const auto fresh_snapshot = core::context::ContextWindowTracker::snapshot(
-        bootstrap_only,
-        nullptr,
-        "claude-opus-4-8",
-        bootstrap_tokens);
-
-    CHECK(fresh_snapshot.estimated_context_tokens == 2'001);
-    CHECK(fresh_snapshot.metered_context_tokens == 0);
-    CHECK(fresh_snapshot.remaining_pct == 100);
-
-    std::vector<core::llm::Message> with_user_turn = bootstrap_only;
-    with_user_turn.push_back(message_with_chars(8'000));
-    const auto active_snapshot = core::context::ContextWindowTracker::snapshot(
-        with_user_turn,
-        nullptr,
-        "claude-opus-4-8",
-        bootstrap_tokens);
-
-    CHECK(active_snapshot.estimated_context_tokens == 4'001);
-    CHECK(active_snapshot.metered_context_tokens == 2'000);
-    CHECK(active_snapshot.remaining_pct == 99);
+    std::vector<core::llm::Message> history{
+        {.role = "user", .content = "first"},
+        {.role = "assistant", .continuation_items = {item("early")}},
+        {.role = "user", .content = "second"},
+        {.role = "assistant", .continuation_items = {item("late")}},
+    };
+    // The provider drops opaque state from before the latest user message.
+    provider->drop_before_turn = true;
+    CHECK(core::context::ContextWindowTracker::estimate_for(history, provider, "model")
+          == (5 + 6 + 4'000) / 4 + 1);
+    // Unchanged for a provider that keeps it.
+    provider->drop_before_turn = false;
+    CHECK(core::context::ContextWindowTracker::estimate_for(history, provider, "model")
+          == (5 + 6 + 8'000) / 4 + 1);
 }
 
 TEST_CASE("ContextWindowTracker falls back to provider last model for router-like providers",
