@@ -797,6 +797,20 @@ FileSystemPickerEventResult handle_file_system_picker_event(
         enter_path_entry_mode(state);
         return result;
     }
+    if (event.is_character() && event.character().size() == 1) {
+        const char key = event.character().front();
+        if (const auto shortcut = std::ranges::find(state.request.shortcuts, key,
+                                                    &FileSystemPickerShortcut::key);
+            shortcut != state.request.shortcuts.end()) {
+            auto chosen = choose_focused_row(state);
+            if (chosen.action == FileSystemPickerAction::Confirm) {
+                chosen.shortcut = shortcut->action;
+            } else {
+                state.status = std::format("Shift+{} acts on a folder. Move the cursor to one.", key);
+            }
+            return chosen;
+        }
+    }
     if (is_printable_character(event)) {
         // A leading '/' or '~' unambiguously means "I want to type a path", and
         // neither can start a filename fragment worth filtering on.

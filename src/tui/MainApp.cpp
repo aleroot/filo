@@ -1437,7 +1437,7 @@ RunResult run(RunOptions opts) {
     // state rather than inside it: the component stays free of application
     // concerns, and the per-frame state snapshot stays a cheap value copy.
     FileSystemPickerState file_picker_state;
-    std::function<void(const std::filesystem::path&)> file_picker_on_confirm;
+    std::function<void(const std::filesystem::path&, std::string_view)> file_picker_on_confirm;
 
     SessionPickerState session_picker_state;
 
@@ -6333,7 +6333,7 @@ RunResult run(RunOptions opts) {
     };
 
     auto open_file_picker = [&](FileSystemPickerRequest request,
-                               std::function<void(const std::filesystem::path&)> on_confirm) {
+                               std::function<void(const std::filesystem::path&, std::string_view)> on_confirm) {
         if (request.quick_roots.empty()) {
             request.quick_roots = file_picker_quick_roots();
         }
@@ -6441,13 +6441,26 @@ RunResult run(RunOptions opts) {
             return true;
         }
         auto request = workspace_folder_picker(agent->workspace_snapshot(), action);
-        auto select_folder = [&, action = std::string(action)](const std::filesystem::path& folder) {
+        auto select_folder = [&, action = std::string(action)](const std::filesystem::path& folder,
+                                                               std::string_view shortcut) {
             if (!action.empty()) {
                 apply_workspace_folder(action, folder);
                 return;
             }
             const auto workspace = agent->workspace_snapshot();
             const auto chosen = workspace.resolve_path(folder);
+            if (!shortcut.empty()) {
+                // A refused quick action keeps the browser open, filter and cursor intact.
+                if (auto refusal = workspace_folder_action_refusal(workspace, chosen, shortcut);
+                    !refusal.empty()) {
+                    std::lock_guard lock(ui_mutex);
+                    file_picker_state.active = true;
+                    file_picker_state.status = std::move(refusal);
+                    return;
+                }
+                apply_workspace_folder(shortcut, chosen);
+                return;
+            }
             CommandOptionPickerState menu{
                 .active = true,
                 .command_name = "/workspace",
@@ -6486,7 +6499,7 @@ RunResult run(RunOptions opts) {
                 .target = FileSystemPickerTarget::File,
                 .start_directory = workspace_root,
             },
-            [&, workspace_root](const std::filesystem::path& chosen) {
+            [&, workspace_root](const std::filesystem::path& chosen, std::string_view) {
                 // Workspace-relative mentions keep prompts short and portable;
                 // files outside it fall back to the absolute path.
                 std::error_code ec;
@@ -8283,7 +8296,7 @@ RunResult run(RunOptions opts) {
                     .target = FileSystemPickerTarget::File,
                     .start_directory = agent->workspace_snapshot().primary(),
                     .extensions = {".md", ".markdown"},
-                }, [&](const std::filesystem::path& path) {
+                }, [&](const std::filesystem::path& path, std::string_view) {
                     execute_memory_command("/memory load " + path.string());
                     open_memory_picker(tui::MemoryMenuPage::Entries, {});
                 });
@@ -11750,7 +11763,7 @@ RunResult run(RunOptions opts) {
         // The component owns the whole keyboard contract; MainApp only decides
         // what a confirmed path means, via the callback registered on open.
         FileSystemPickerEventResult file_picker_result;
-        std::function<void(const std::filesystem::path&)> file_picker_confirm;
+        std::function<void(const std::filesystem::path&, std::string_view)> file_picker_confirm;
         {
             std::lock_guard lock(ui_mutex);
             if (file_picker_state.active) {
@@ -11769,7 +11782,7 @@ RunResult run(RunOptions opts) {
             // Invoked outside the lock: handlers may re-enter the UI state.
             if (file_picker_result.action == FileSystemPickerAction::Confirm
                 && file_picker_confirm) {
-                file_picker_confirm(file_picker_result.path);
+                file_picker_confirm(file_picker_result.path, file_picker_result.shortcut);
             }
             wake_ui();
             return true;

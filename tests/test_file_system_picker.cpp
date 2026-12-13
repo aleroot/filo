@@ -708,6 +708,64 @@ TEST_CASE("Space chooses the focused folder when no filter is typed",
     CHECK(result.path == workspace.resolve_path(tree.root() / "beta"));
 }
 
+TEST_CASE("Shift+A, Shift+C and Shift+R act on the focused folder directly",
+          "[tui][file_system_picker][workspace]") {
+    const TempTree tree;
+    const auto beta = tree.root() / "beta";
+    core::workspace::SessionWorkspace workspace({
+        .primary = tree.root() / "alpha", .additional = {beta}, .enforce = true});
+    FileSystemPickerState state;
+    tui::open_file_system_picker(state, tui::workspace_folder_picker(workspace));
+    REQUIRE(state.selected == index_of(state, "Added · beta"));
+
+    const auto press = [&](char key) {
+        auto copy = state;
+        return tui::handle_file_system_picker_event(copy, ftxui::Event::Character(key));
+    };
+    const std::pair<char, std::string_view> keys[] = {{'A', "add"}, {'C', "change"}, {'R', "remove"}};
+    for (const auto& [key, action] : keys) {
+        const auto result = press(key);
+        REQUIRE(result.action == FileSystemPickerAction::Confirm);
+        CHECK(result.path == workspace.resolve_path(beta));
+        CHECK(result.shortcut == action);
+    }
+    CHECK(tui::workspace_folder_action_refusal(workspace, beta, "add") == "Already in the workspace.");
+    CHECK(tui::workspace_folder_action_refusal(workspace, beta, "change").empty());
+    CHECK(tui::workspace_folder_action_refusal(workspace, beta, "remove").empty());
+    CHECK(tui::workspace_folder_action_refusal(workspace, workspace.primary(), "remove")
+          == "The primary folder can only be changed, not removed.");
+    CHECK(tui::workspace_folder_action_refusal(workspace, workspace.primary() / "nested", "add")
+          == "Already in the workspace.");
+    CHECK(tui::workspace_folder_action_refusal(workspace, tree.root(), "add").empty());
+
+    // Lower case still filters, and so does a capital the caller did not bind.
+    type(state, "nE");
+    CHECK(state.active);
+    CHECK(state.filter == "nE");
+    CHECK(state.visible.front().label == "nested/");
+    const auto quick = tui::handle_file_system_picker_event(state, ftxui::Event::Character('C'));
+    REQUIRE(quick.action == FileSystemPickerAction::Confirm);
+    CHECK(quick.path == workspace.primary() / "nested");
+    CHECK(quick.shortcut == "change");
+
+    // `..` cannot be chosen, so the key explains itself instead of acting.
+    FileSystemPickerState parent;
+    tui::open_file_system_picker(parent, tui::workspace_folder_picker(workspace));
+    parent.selected = index_of(parent, "..");
+    REQUIRE(parent.selected >= 0);
+    CHECK(tui::handle_file_system_picker_event(parent, ftxui::Event::Character('A')).action
+          == FileSystemPickerAction::None);
+    CHECK(parent.active);
+    CHECK(parent.status.find("Shift+A") != std::string::npos);
+
+    // The explicit /workspace add and change browsers keep capitals as filter text.
+    FileSystemPickerState explicit_add;
+    tui::open_file_system_picker(explicit_add, tui::workspace_folder_picker(workspace, "add"));
+    CHECK(tui::handle_file_system_picker_event(explicit_add, ftxui::Event::Character('A')).action
+          == FileSystemPickerAction::None);
+    CHECK(explicit_add.filter == "A");
+}
+
 TEST_CASE("An added folder deleted from disk can still be removed",
           "[tui][file_system_picker][workspace]") {
     const TempTree tree;

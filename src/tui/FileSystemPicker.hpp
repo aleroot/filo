@@ -26,6 +26,8 @@
 //   Tab         Choose the highlighted folder *without* entering it — the
 //               accelerator for when the target is already on screen.
 //   ← / ⌫      Go up (⌫ clears the filter first, if there is one).
+//   Shift+key   A caller's quick action on the focused row (see
+//               `FileSystemPickerShortcut`); lower case keeps filtering.
 
 #include <cstdint>
 #include <filesystem>
@@ -56,6 +58,14 @@ struct FileSystemQuickRoot {
     bool keep_when_missing = false;
 };
 
+/// Chooses the focused row and names what to do with it in one keystroke, for
+/// callers whose confirmation otherwise opens an action menu. Keys are capital
+/// letters: the filter ignores case, so lower case still types into it.
+struct FileSystemPickerShortcut {
+    char key;            ///< Exact character, e.g. 'A'.
+    std::string action;  ///< Returned in `FileSystemPickerEventResult::shortcut`.
+};
+
 /// Configuration of one browsing session. Everything here is fixed for the
 /// lifetime of the picker except `show_hidden`, which the user can flip while
 /// browsing (Ctrl+A) — it is a view option, not a caller policy.
@@ -77,6 +87,7 @@ struct FileSystemPickerRequest {
     std::filesystem::path excluded_directory = {};
     /// Confirmation leads to an action menu that can return to this listing.
     bool opens_actions = false;
+    std::vector<FileSystemPickerShortcut> shortcuts = {};
 };
 
 /// Why a row exists. Roles drive affordances and rendering, and keep synthetic
@@ -139,6 +150,7 @@ struct FileSystemPickerEventResult {
     bool handled = false;
     FileSystemPickerAction action = FileSystemPickerAction::None;
     std::filesystem::path path = {};  ///< Meaningful only for `Confirm`.
+    std::string shortcut = {};        ///< The shortcut's action; empty for Space/Tab/Enter.
 };
 
 /// Upper bound on rows read from a single directory. Protects the render loop
