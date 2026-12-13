@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SessionContext.hpp"
+#include "../tools/ToolSelection.hpp"
 
 #include <filesystem>
 #include <string>
@@ -20,8 +21,10 @@ class PromptFraming {
 public:
     virtual ~PromptFraming() = default;
 
-    /// The instructions that open the prompt, for a turn in @p mode.
-    [[nodiscard]] virtual std::string runtime(std::string_view mode) const = 0;
+    /// The instructions that open the prompt, for a turn in @p mode that
+    /// offers the built-in tools of @p tools.
+    [[nodiscard]] virtual std::string runtime(std::string_view mode,
+                                              const core::tools::ToolSelection& tools) const = 0;
     /// The workspace the session works in.
     [[nodiscard]] virtual std::string workspace(const SessionContext& session_context) const = 0;
     /// The project instructions @p loaded carries, and @p withheld_notice
@@ -52,7 +55,8 @@ public:
     explicit FiloPromptFraming(const ModelGuidance* guidance = nullptr) noexcept
         : guidance_(guidance) {}
 
-    [[nodiscard]] std::string runtime(std::string_view mode) const override;
+    [[nodiscard]] std::string runtime(std::string_view mode,
+                                      const core::tools::ToolSelection& tools) const override;
     [[nodiscard]] std::string workspace(const SessionContext& session_context) const override;
     [[nodiscard]] std::string steering(const SteeringLoadResult& loaded,
                                        std::string_view withheld_notice) const override;

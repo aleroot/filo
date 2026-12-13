@@ -28,7 +28,7 @@ SemanticPromptProjection MemorySystem::semantic_prompt_projection(
 
     SemanticPromptProjection result;
     result.block = build_memory_prompt_block(state, projection.max_entries,
-        allow_auto_capture && context.memory_policy.generate_memories);
+        allow_auto_capture && context.memory_policy.generate_memories, projection.tools);
     if (!result.block.empty()) {
         result.recalled_entry_ids.reserve(state.entries.size());
         for (const auto& entry : state.entries) {

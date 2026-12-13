@@ -109,12 +109,20 @@ inline constexpr std::size_t kDefaultPromptEntries = 24;
 /// Total memory content one prompt carries, in characters.
 inline constexpr std::size_t kDefaultPromptBlockChars = 24'000;
 
+/// The tools the memory block may tell the model to call: a conversation
+/// can withhold them (/settings → Tools).
+struct MemoryPromptTools {
+    bool memory = true;
+    bool conversation = true;
+};
+
 /// What one prompt may carry from semantic memory, and what it is ranked
 /// against. See MemoryRelevance.hpp for the ordering and budget rules.
 struct PromptProjection {
     std::size_t max_entries = kDefaultPromptEntries;
     std::size_t max_block_chars = kDefaultPromptBlockChars;
     std::string relevance_query;
+    MemoryPromptTools tools = {};
 };
 
 struct MemoryMutationResult {
@@ -261,8 +269,12 @@ private:
 /// Inverse of serialize_memory_entry; nullopt when the id or content is missing.
 [[nodiscard]] std::optional<MemoryEntry> parse_memory_entry(std::string_view json);
 
+/// Without the `memory` tool there is no capture section and no pointer to
+/// the memories left out; without `conversation`, no pointer to earlier
+/// conversations.
 [[nodiscard]] std::string build_memory_prompt_block(const MemoryState& state,
                                                     std::size_t max_entries = 24,
-                                                    bool allow_auto_capture = true);
+                                                    bool allow_auto_capture = true,
+                                                    MemoryPromptTools tools = {});
 
 } // namespace core::memory

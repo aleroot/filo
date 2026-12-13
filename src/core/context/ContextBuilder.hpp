@@ -2,6 +2,7 @@
 
 #include "SessionContext.hpp"
 #include "PromptPlan.hpp"
+#include "../tools/ToolSelection.hpp"
 
 #include <memory>
 #include <optional>
@@ -48,6 +49,9 @@ public:
     // does not open a store: the composition root projects the prompt so the
     // assembler stays independent of persistence.
     ContextBuilder& with_memory_prompt(std::string prompt);
+    /// The built-in tools the conversation offers, which the runtime
+    /// instructions may name. Every tool by default.
+    ContextBuilder& with_tool_selection(core::tools::ToolSelection tools);
     ContextBuilder& include_project_context(bool include = true) noexcept;
     ContextBuilder& include_skill_catalog(bool include = true) noexcept;
     // Agents disable this and deliver snapshots as append-only synthetic messages.
@@ -60,6 +64,7 @@ public:
 private:
     const SessionContext& session_context_;
     std::string memory_prompt_;
+    core::tools::ToolSelection tools_;
     std::string mode_ = "BUILD";
     std::shared_ptr<const PromptFraming> framing_;
     bool include_project_context_ = true;

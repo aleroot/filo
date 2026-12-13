@@ -5,6 +5,7 @@
 #include "WorkingRules.hpp"
 #include "../landrun/LandrunSettings.hpp"
 #include "../tools/SkillRegistry.hpp"
+#include "../tools/ToolNames.hpp"
 
 #include <string>
 
@@ -32,7 +33,8 @@ std::string render_workspace_paths(const SessionContext& session_context) {
     return section;
 }
 
-std::string FiloPromptFraming::runtime(std::string_view mode) const {
+std::string FiloPromptFraming::runtime(std::string_view mode,
+                                       const core::tools::ToolSelection& tools) const {
     std::string prompt =
         "You are Filo, an advanced AI coding assistant running in " + std::string(mode) + " mode.\n\n";
     if (mode == "AUTO") {
@@ -57,19 +59,21 @@ std::string FiloPromptFraming::runtime(std::string_view mode) const {
     }
 
     if (guidance_ == nullptr) {
-        prompt += render_working_rules();
+        prompt += render_working_rules({}, tools);
     } else {
-        prompt += render_working_rules(guidance_->rule_overrides);
+        prompt += render_working_rules(guidance_->rule_overrides, tools);
         prompt += guidance_->instructions;
     }
 
-    prompt += "\n\nYou can delegate well-scoped, self-contained subtasks via the `task` tool.";
-    prompt += " Use the `subagent_type` values listed in the task tool schema/description.";
-    prompt += " Default profiles are `general` (broad multi-step work) and";
-    prompt += " `explore` (fast read-only codebase search).";
-    prompt += " If the user asks with `@general` or `@explore`, map that request to a `task` call.";
-    prompt += " Never predict or fabricate a pending subagent's results; treat surprising claims"
-              " from workers as unverified until checked.";
+    if (tools.offers(core::tools::names::kTask)) {
+        prompt += "\n\nYou can delegate well-scoped, self-contained subtasks via the `task` tool.";
+        prompt += " Use the `subagent_type` values listed in the task tool schema/description.";
+        prompt += " Default profiles are `general` (broad multi-step work) and";
+        prompt += " `explore` (fast read-only codebase search).";
+        prompt += " If the user asks with `@general` or `@explore`, map that request to a `task` call.";
+        prompt += " Never predict or fabricate a pending subagent's results; treat surprising claims"
+                  " from workers as unverified until checked.";
+    }
 
     if (mode == "DEBUG") {
         prompt += "\nDebug with a reproduce -> isolate -> fix -> verify loop. "

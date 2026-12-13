@@ -632,6 +632,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
     if (options.startup_effort.has_value()) {
         agent->set_effort_level(*options.startup_effort);
     }
+    agent->apply_tool_setting(core::config::ConfigManager::get_instance().get_config());
     // The provider-side advisor this process asked for.
     const auto startup_advisor = options.startup_advisor.has_value()
         ? core::llm::parse_advisor_selection(*options.startup_advisor)

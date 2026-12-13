@@ -19,6 +19,10 @@ namespace tui {
 inline constexpr std::string_view kAlreadyInheritingNotice =
     "This scope is already inheriting the effective value.";
 
+/// Said when E asks to type a value for a row that only takes its choices.
+inline constexpr std::string_view kListedValuesOnlyNotice =
+    "This setting only takes the listed values.";
+
 /// "Could not save User setting: <error>".
 [[nodiscard]] std::string settings_save_failed(core::config::SettingsScope scope,
                                                std::string_view error);

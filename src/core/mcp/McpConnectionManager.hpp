@@ -101,6 +101,12 @@ public:
     // most @p grace, so a dead server can never hold up the process exit.
     void shutdown_all(std::chrono::milliseconds grace = kDefaultShutdownGrace) noexcept;
 
+    // Offer the tools of server @p name with their schemas, or (@p deferred)
+    // only through select_tools, from the next request on. Lasts until the
+    // next connect_all_async(), whose configuration then decides; a server
+    // still connecting registers its tools this way once it settles.
+    void set_deferred(std::string_view name, bool deferred);
+
     // Servers whose handshake has completed in the latest round.
     [[nodiscard]] int connected_count() const noexcept;
 

@@ -625,7 +625,7 @@ provider. Use a provider you trust with that data.
 
 ## Settings
 
-Most day-to-day options live in the interactive TUI. Open **`/settings`** for user/workspace preferences (start mode, approval mode, UI chrome, prompt editor, diff comparer, auto-compaction, tool compression, steering mode, storage retention, default effort); `/settings <category>` opens one category directly. Model selection is separate via **`/model`**.
+Most day-to-day options live in the interactive TUI. Open **`/settings`** for user/workspace preferences (start mode, approval mode, UI chrome, prompt editor, diff comparer, auto-compaction, tool compression, steering mode, storage retention, default effort, tools); `/settings <category>` opens one category directly. Model selection is separate via **`/model`**.
 
 Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settings.json` (workspace). Workspace values override user values.
 
@@ -659,6 +659,8 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Cache Keep-Warm | `prompt_cache_keep_warm` | `ask` (default), `auto`, `compact` (at the notice, writes a summary from the warm cache; your next message uses it only if the cache has expired by then) |
 | Conversation Retention | `session_retention_days` | `0` (keep forever, default), `30`, `90`, `180`, `365`, or any number of days |
 | Revert History | `revert_history_days` | `1`, `7` (default), `30`, `0` (keep with the conversation), or any number of days |
+| Tools · Built-in | `builtin_tools` | `full` (default), `advanced`, `basic`, `minimal`, `none`, or a comma-separated list of tool names |
+| Tools · one MCP server | `mcp_tool_loading.<name>` | `loaded` (every schema in each request), `on_demand` (listed by `select_tools`); overrides the server's `deferred` |
 
 `--steering` on the command line overrides the saved `steering_mode` for that run only.
 
@@ -703,6 +705,35 @@ open at once.
 
 </details>
 
+### Choosing tools
+
+A capable model often does as well with a shell alone as with a toolbox, and
+spends fewer turns and tokens: it chains searches and edits into one command or
+script instead of one tool call per step (see Philipp Schmid's
+[“I deleted 90% of my harness”](https://www.youtube.com/watch?v=AnUH-wLTizU)).
+A weaker model mostly translates each tool call into a command and gains
+little. `/settings` → **Tools** (also `/settings tools`) lets you try it: a
+preset scale for Filo's built-in tools, a switch per tool, and a row per MCP
+server.
+
+| Preset | Built-in tools offered |
+|---|---|
+| Minimal | `run_terminal_command` |
+| Basic | adds what a shell does badly: `read` (images, PDFs, line ranges), `apply_patch` (exact multi-file edits), `web_search`, `fetch_url`, `AskUserQuestion` |
+| Advanced | adds `grep_search`, `file_search`, `list_directory`, `write_file`, `replace`, `run_verification`, `write_todos`, `task`, `memory`, `conversation` |
+| Full | every built-in tool (default), including ones added later |
+
+Switching a tool by hand makes a Custom selection; the scale keeps it one step
+to the left of Minimal while you try presets. Presets never remove MCP or skill
+tools, `read_tool_result` (which pages output a tool saved) or `select_tools`.
+The prompt follows the selection: without `task` it does not describe
+subagents, without `memory` it asks for no memory capture, and without the
+dedicated tools the working rules ask the model to combine steps into one
+command or script. Workflows that pick their own tools (`/review`, memory
+upkeep, subagent profiles) are not affected. A change applies to every open
+conversation from its next request; `filo -p` and ACP sessions read the setting
+when they start.
+
 ### Deferred MCP tools
 
 An MCP server with many tools costs their full schemas on every request. Mark it
@@ -715,6 +746,10 @@ call that loaded it). This works with every provider.
 ```json
 {"mcp_servers": [{"name": "linear", "transport": "http", "url": "https://mcp.linear.app/mcp", "deferred": true}]}
 ```
+
+The **Tools** page of `/settings` switches a server between Loaded and On demand
+without reconnecting it, and saves the choice as `mcp_tool_loading` in
+`settings.json`, over the server's own `deferred`.
 
 Changing the tools a request offers normally invalidates the provider's prompt
 cache. On Kimi Code models whose catalog sets `supports_dynamic_tools`, Filo

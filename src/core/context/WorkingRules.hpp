@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../tools/ToolSelection.hpp"
+
 #include <cstdint>
 #include <span>
 #include <string>
@@ -33,8 +35,10 @@ struct WorkingRuleOverride {
 /// The doctrine block: "\n\n[Working rules]" and one "- " bullet per rule, in
 /// declaration order. A rule named in @p overrides is rendered in the
 /// override's words, in the shared rule's place, so a model never reads two
-/// versions of the same rule.
+/// versions of the same rule. The tool rule names only the tools of
+/// @p tools, and without dedicated tools it asks for work through the shell.
 [[nodiscard]] std::string render_working_rules(
-    std::span<const WorkingRuleOverride> overrides = {});
+    std::span<const WorkingRuleOverride> overrides = {},
+    const core::tools::ToolSelection& tools = {});
 
 } // namespace core::context

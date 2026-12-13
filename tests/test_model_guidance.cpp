@@ -256,7 +256,7 @@ TEST_CASE("Each model gets the framing it was trained on, and nothing else decid
     // The catalog's `clock` adds the wait; the current time is standard.
     CHECK(codex->harness_tools()
           == std::vector<std::string>{"request_user_input_async", "send_message_to_user_async", "sleep"});
-    CHECK_THAT(codex->runtime("BUILD"), Catch::Matchers::StartsWith("You are Codex"));
+    CHECK_THAT(codex->runtime("BUILD", {}), Catch::Matchers::StartsWith("You are Codex"));
 
     const auto filo = prompt_framing_for("claude-opus-5-5", "BUILD", nullptr);
     CHECK_FALSE(filo->describes_mid_turn_messages());

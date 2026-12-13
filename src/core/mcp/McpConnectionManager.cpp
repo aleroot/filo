@@ -206,6 +206,8 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
     std::vector<ServerEntry> held;      // earlier rounds, awaiting their successor
     std::vector<StatusEntry> statuses;  // configuration order
     std::unordered_map<std::string, std::size_t> tool_owner;
+    // set_deferred() choices of the current round, by server name.
+    std::unordered_map<std::string, bool> deferred_overrides;
     std::shared_ptr<McpSamplingBridge> sampling_bridge;
 
     std::mutex listener_mutex;
@@ -265,6 +267,7 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
         held.append_range(std::move(servers));
         servers.clear();
         tool_owner.clear();
+        deferred_overrides.clear();
         auto retired = release_held_locked([&](const ServerEntry& server) {
             return manager != tool_manager
                 || !std::ranges::contains(round_statuses, server.name,
@@ -311,6 +314,10 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
     void adopt_locked(std::size_t index, const std::string& name, const Attempt& attempt,
                       std::vector<std::string>& shadowed) {
         ServerEntry entry{.name = name, .index = index, .session = attempt.session};
+        auto registration = attempt.registration;
+        if (const auto override = deferred_overrides.find(name); override != deferred_overrides.end()) {
+            registration.deferred = override->second;
+        }
         for (const auto& tool : attempt.tools) {
             auto tool_name = tool->get_definition().name;
             if (const auto owner = tool_owner.find(tool_name); owner != tool_owner.end()) {
@@ -320,7 +327,7 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
                 shadowed.push_back(std::move(tool_name));
                 continue;
             }
-            tool_manager->register_tool(tool, attempt.registration);
+            tool_manager->register_tool(tool, registration);
             tool_owner.insert_or_assign(tool_name, index);
             if (!std::ranges::contains(entry.tool_names, tool_name)) {
                 entry.tool_names.push_back(std::move(tool_name));
@@ -598,6 +605,15 @@ std::vector<std::string> McpConnectionManager::registered_tool_names() const {
     std::ranges::for_each(state_->servers, append);
     std::ranges::for_each(state_->held, append);
     return names;
+}
+
+void McpConnectionManager::set_deferred(std::string_view name, bool deferred) {
+    std::lock_guard lock(state_->mutex);
+    state_->deferred_overrides.insert_or_assign(std::string(name), deferred);
+    if (!state_->tool_manager) return;
+    for (const auto& server : state_->servers) {
+        if (server.name == name) state_->tool_manager->set_deferred(server.tool_names, deferred);
+    }
 }
 
 std::vector<McpServerStatus> McpConnectionManager::server_statuses() const {

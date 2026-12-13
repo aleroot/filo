@@ -82,6 +82,14 @@ public:
         return tools_.erase(name) > 0;
     }
 
+    // Thread-safe: how @p names are disclosed from the next request on.
+    void set_deferred(const std::vector<std::string>& names, bool deferred) {
+        std::lock_guard lock(mutex_);
+        for (const auto& name : names) {
+            if (const auto it = tools_.find(name); it != tools_.end()) it->second.deferred = deferred;
+        }
+    }
+
     // Thread-safe batch remove for efficiency when pruning many tools at once.
     void unregister_tools(const std::vector<std::string>& names) {
         std::lock_guard lock(mutex_);

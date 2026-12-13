@@ -22,6 +22,7 @@
 #include "../tools/ReadToolResultTool.hpp"
 #include "../tools/TodoTool.hpp"
 #include "../tools/ToolManager.hpp"
+#include "../tools/ToolSelection.hpp"
 #include "../verification/Verification.hpp"
 #include "AgentMode.hpp"
 #include "AutoTurnCoordinator.hpp"
@@ -141,6 +142,11 @@ public:
         std::optional<int> max_steps_override{};
         std::optional<core::llm::ResponseFormat> response_format_override{};
         std::vector<std::string> allowed_tools{};
+        /// Built-in tools the user switched off (/settings → Tools). The
+        /// Agent fills it from its tool selection for a turn that names no
+        /// allow-list: a workflow that names one (a review, memory upkeep)
+        /// chose its tools itself.
+        std::vector<std::string> withheld_tools{};
         std::string ledger_actor = "agent";
         bool allow_efficiency_rotation = true;
         bool allow_background_memory_review = true;
@@ -490,6 +496,13 @@ public:
     [[nodiscard]] std::string get_active_model_name() const;
     void set_effort_level(std::string effort);
     [[nodiscard]] std::string get_effort_level() const;
+
+    /// The built-in tools this conversation offers from its next request
+    /// on; the prompt then speaks only of those.
+    void set_tool_selection(core::tools::ToolSelection selection);
+    /// set_tool_selection() with the configured `builtin_tools`.
+    void apply_tool_setting(const core::config::AppConfig& app_config);
+    [[nodiscard]] core::tools::ToolSelection tool_selection() const;
 
     /// The advisor this conversation runs, once one has been declared.
     /// Empty before the first turn that asks for one.
@@ -1213,6 +1226,8 @@ private:
     std::vector<std::string> stable_memory_entry_ids_;
     std::size_t stable_prompt_prefix_tokens_ = 0;
     bool stable_prompt_prefix_dirty_ = true;
+    /// Guarded by history_mutex_.
+    core::tools::ToolSelection tool_selection_;
     /// How the stable prompt is written for the current model and mode
     /// (context::prompt_framing_for).
     std::shared_ptr<const core::context::PromptFraming> prompt_framing_;

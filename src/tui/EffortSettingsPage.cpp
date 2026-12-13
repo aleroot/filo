@@ -101,8 +101,7 @@ EffortSettingsPage::handle(const ftxui::Event& event, core::config::SettingsScop
         return Action{.kind = Action::Kind::Save, .row = row};
     }
     if (event == Event::Character('e') || event == Event::Character('E')) {
-        return Action{.kind = Action::Kind::Notice,
-                      .message = "This setting only takes the listed values."};
+        return Action{.kind = Action::Kind::Notice, .message = std::string(kListedValuesOnlyNotice)};
     }
     return std::nullopt;
 }

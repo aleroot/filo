@@ -138,6 +138,11 @@ ContextBuilder& ContextBuilder::with_framing(std::shared_ptr<const PromptFraming
     return *this;
 }
 
+ContextBuilder& ContextBuilder::with_tool_selection(core::tools::ToolSelection tools) {
+    tools_ = std::move(tools);
+    return *this;
+}
+
 ContextBuilder& ContextBuilder::with_memory_prompt(std::string prompt) {
     memory_prompt_ = std::move(prompt);
     return *this;
@@ -167,7 +172,7 @@ std::vector<ContextLayer> ContextBuilder::build_layers() const
         PromptStability::Stable,
         "runtime",
         session_context_.runtime_instructions.empty()
-            ? framing_->runtime(mode_)
+            ? framing_->runtime(mode_, tools_)
             : session_context_.runtime_instructions);
 
     append_layer(

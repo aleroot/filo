@@ -149,6 +149,7 @@
 #include "tui/EffortSettingsPage.hpp"
 #include "tui/SettingsInput.hpp"
 #include "tui/SubagentSettingsPage.hpp"
+#include "tui/ToolSettingsPage.hpp"
 #include "tui/TerminalTheme.hpp"
 #include <atomic>
 #include <cstdint>
@@ -932,6 +933,7 @@ RunResult run(RunOptions opts) {
     agent->set_active_provider_name(active_provider_name);
     agent->apply_auto_compact_setting(config);
     agent->set_effort_level(session_effort_value);
+    agent->apply_tool_setting(config);
 
     // ── Steering ─────────────────────────────────────────────────────────────
     // Steering is workspace-scoped, not primary-scoped: Fallback mode walks the
@@ -1853,11 +1855,15 @@ RunResult run(RunOptions opts) {
     // SubagentSettingsPage.
     settings_categories.emplace_back(kEffortSettingsCategory);
     settings_categories.emplace_back(kAgentsSettingsCategory);
+    settings_categories.emplace_back(kToolsSettingsCategory);
     const auto is_effort_category = [&](std::size_t category) {
         return settings_categories[category] == kEffortSettingsCategory;
     };
     const auto is_agents_category = [&](std::size_t category) {
         return settings_categories[category] == kAgentsSettingsCategory;
+    };
+    const auto is_tools_category = [&](std::size_t category) {
+        return settings_categories[category] == kToolsSettingsCategory;
     };
 
     // Overview blurbs; a category without one still renders, with its setting
@@ -1877,6 +1883,9 @@ RunResult run(RunOptions opts) {
              "whether the footer names it."},
             {std::string(kAgentsSettingsCategory),
              "Which model each subagent runs on, /review included."},
+            {std::string(kToolsSettingsCategory),
+             "The built-in tools the model is offered, from the shell alone to every tool, "
+             "and whether each MCP server's tools load up front or on demand."},
         };
         const auto it = kBlurbs.find(std::string(category));
         return it == kBlurbs.end() ? std::string{} : it->second;
@@ -2898,6 +2907,7 @@ RunResult run(RunOptions opts) {
         created->set_active_provider_name(provider_name);
         created->apply_auto_compact_setting(config);
         created->set_effort_level(parent ? parent->get_effort_level() : session_effort_value);
+        created->apply_tool_setting(config);
         created->set_active_model(!data.model.empty() ? data.model
             : parent ? parent->get_active_model_name()
                      : active_model_name);
@@ -4038,6 +4048,7 @@ RunResult run(RunOptions opts) {
         agent->apply_auto_compact_setting(config);
         prompt_cache_settings.store(core::agent::prompt_cache_guard_settings(config));
         agent->reload_subagent_profiles(config);
+        agent->apply_tool_setting(config);
 
         core::mcp::McpConnectionManager::get_instance().connect_all_async(
             config,
@@ -5686,6 +5697,8 @@ RunResult run(RunOptions opts) {
                 return settings.session_retention_days;
             case core::config::ManagedSettingKey::RevertHistoryDays:
                 return settings.revert_history_days;
+            case core::config::ManagedSettingKey::BuiltinTools:
+                return settings.builtin_tools;
         }
         return std::nullopt;
     };
@@ -5768,6 +5781,8 @@ RunResult run(RunOptions opts) {
             }
             case core::config::ManagedSettingKey::AdvisorModel:
                 return effective.advisor_model;
+            case core::config::ManagedSettingKey::BuiltinTools:
+                return effective.builtin_tools;
         }
         return {};
     };
@@ -5989,12 +6004,56 @@ RunResult run(RunOptions opts) {
                 .value_or(std::string{});
         });
 
-    // What a key on the Effort page asked for.
-    auto apply_effort_settings_action = [&](EffortSettingsPage::Action action) {
-        using Kind = EffortSettingsPage::Action::Kind;
+    // /settings → Tools. A save reaches every open conversation from its next
+    // request, and an MCP server's loading takes effect without reconnecting.
+    ConfigToolSettingsStore tool_settings_store(
+        config_manager,
+        [&agent] { return agent->workspace_snapshot().primary(); },
+        [&tool_manager](std::string_view name) {
+            // The Agent serves these itself; the rest exist once registered.
+            return name == core::tools::names::kTask || name == core::tools::names::kWriteTodos
+                || name == core::tools::names::kReview
+                || tool_manager.has_tool(std::string(name));
+        },
+        [] {
+            std::vector<McpServerToolFacts> servers;
+            for (const auto& status : core::mcp::McpConnectionManager::get_instance().server_statuses()) {
+                servers.push_back(McpServerToolFacts{
+                    .name = status.name,
+                    .tool_count = status.state == core::mcp::McpServerState::connected
+                        ? std::optional(status.tools.size())
+                        : std::nullopt,
+                });
+            }
+            return servers;
+        });
+    ToolSettingsPage tool_settings_page(
+        tool_settings_store, [&](const core::config::AppConfig& before) {
+            const auto& after = config_manager.get_config();
+            config.builtin_tools = after.builtin_tools;
+            agent->apply_tool_setting(after);
+            for (const auto& runtime : thread_runtimes.snapshot()) {
+                runtime->agent()->apply_tool_setting(after);
+            }
+            for (const auto& server : after.mcp_servers) {
+                const auto was = std::ranges::find(before.mcp_servers, server.name,
+                                                   &core::config::McpServerConfig::name);
+                if (was != before.mcp_servers.end() && was->deferred == server.deferred) continue;
+                core::mcp::McpConnectionManager::get_instance().set_deferred(server.name, server.deferred);
+                const auto mine = std::ranges::find(config.mcp_servers, server.name,
+                                                    &core::config::McpServerConfig::name);
+                if (mine != config.mcp_servers.end()) mine->deferred = server.deferred;
+            }
+            return std::string("applies from each conversation's next request");
+        });
+
+    // What a key on a page with Save/Back/Notice actions (Effort, Tools)
+    // asked for.
+    auto apply_settings_page_action = [&](auto& page, auto action) {
+        using Kind = typename decltype(action)::Kind;
         std::string status = std::move(action.message);
         if (action.kind == Kind::Save) {
-            status = effort_settings_page.save(settings_panel_state.scope, action);
+            status = page.save(settings_panel_state.scope, action);
         }
         {
             std::lock_guard lock(ui_mutex);
@@ -6630,6 +6689,7 @@ RunResult run(RunOptions opts) {
                 "Edit scoped app preferences here. Use /model for provider and session routing choices.";
         }
         effort_settings_page.open();
+        tool_settings_page.open();
         measure_storage_usage();
         wake_ui();
         return true;
@@ -6648,6 +6708,9 @@ RunResult run(RunOptions opts) {
         const auto category = static_cast<std::size_t>(found - settings_categories.begin());
         if (is_agents_category(category)) {
             subagent_settings_page.open();
+        }
+        if (is_tools_category(category)) {
+            tool_settings_page.open();
         }
         {
             std::lock_guard lock(ui_mutex);
@@ -10707,6 +10770,7 @@ RunResult run(RunOptions opts) {
         std::optional<std::string> settings_custom_text;
         std::optional<SubagentSettingsPage::Action> agents_action;
         std::optional<EffortSettingsPage::Action> effort_action;
+        std::optional<ToolSettingsPage::Action> tools_action;
         {
             std::lock_guard lock(ui_mutex);
             if (settings_panel_state.active) {
@@ -10737,11 +10801,16 @@ RunResult run(RunOptions opts) {
                     if (is_effort_category(static_cast<std::size_t>(row))) {
                         effort_settings_page.open();
                     }
+                    if (is_tools_category(static_cast<std::size_t>(row))) {
+                        tool_settings_page.open();
+                    }
                 };
                 const bool agents_page =
                     !overview && is_agents_category(*settings_panel_state.open_category);
                 const bool effort_page =
                     !overview && is_effort_category(*settings_panel_state.open_category);
+                const bool tools_page =
+                    !overview && is_tools_category(*settings_panel_state.open_category);
 
                 auto& text_entry = settings_panel_state.text_entry;
                 if (text_entry.active()) {
@@ -10762,6 +10831,9 @@ RunResult run(RunOptions opts) {
                         event, settings_panel_state.scope);
                 } else if (effort_page && event != Event::Tab) {
                     effort_action = effort_settings_page.handle(
+                        event, settings_panel_state.scope);
+                } else if (tools_page && event != Event::Tab) {
+                    tools_action = tool_settings_page.handle(
                         event, settings_panel_state.scope);
                 } else if (event == Event::ArrowUp) {
                     move_selection(-1);
@@ -10796,7 +10868,7 @@ RunResult run(RunOptions opts) {
                             "Type a value ({}). Enter saves, Esc cancels.", custom->hint);
                     } else {
                         settings_panel_state.status_message =
-                            "This setting only takes the listed values.";
+                            std::string(kListedValuesOnlyNotice);
                     }
                 } else if (event == Event::Escape) {
                     // Like /model: Esc walks one level up, and closes from the top.
@@ -10833,7 +10905,11 @@ RunResult run(RunOptions opts) {
                 return true;
             }
             if (effort_action) {
-                apply_effort_settings_action(std::move(*effort_action));
+                apply_settings_page_action(effort_settings_page, std::move(*effort_action));
+                return true;
+            }
+            if (tools_action) {
+                apply_settings_page_action(tool_settings_page, std::move(*tools_action));
                 return true;
             }
             if (settings_selected_index.has_value()
@@ -12529,6 +12605,9 @@ RunResult run(RunOptions opts) {
             const std::string scope_path = config_manager.get_settings_path(
                 settings_panel_scope,
                 agent->workspace_snapshot().primary()).string();
+            // Pages with a row per provider or tool can outgrow the terminal:
+            // draw as many rows as fit under the startup banner, and scroll.
+            const int scrolling_page_rows = std::clamp((Terminal::Size().dimy - 26) / 2, 3, 12);
             if (settings_panel_open_category.has_value()
                 && is_agents_category(*settings_panel_open_category)) {
                 bottom_el = render_settings_panel(
@@ -12542,8 +12621,6 @@ RunResult run(RunOptions opts) {
                     subagent_settings_page.note(settings_panel_scope));
             } else if (settings_panel_open_category.has_value()
                        && is_effort_category(*settings_panel_open_category)) {
-                // One row per provider can outgrow the terminal: draw as many
-                // as fit under the startup banner, and scroll the rest.
                 const std::string session_note = session_effort_value.empty()
                     ? std::string{}
                     : std::format(
@@ -12558,7 +12635,20 @@ RunResult run(RunOptions opts) {
                     effort_settings_page.selected(),
                     settings_panel_status,
                     session_note,
-                    std::clamp((Terminal::Size().dimy - 26) / 2, 3, 12));
+                    scrolling_page_rows);
+            } else if (settings_panel_open_category.has_value()
+                       && is_tools_category(*settings_panel_open_category)) {
+                bottom_el = render_settings_panel(
+                    settings_scope_label(settings_panel_scope),
+                    scope_path,
+                    kToolsSettingsCategory,
+                    tool_settings_page.panel_rows(settings_panel_scope),
+                    tool_settings_page.selected(),
+                    settings_panel_status,
+                    "Presets choose among Filo's built-in tools; MCP and skill tools stay. "
+                    "An MCP server loaded on demand is listed by select_tools, and the model "
+                    "loads the tools it needs.",
+                    scrolling_page_rows);
             } else if (settings_panel_open_category.has_value()) {
                 std::vector<SettingsPanelRow> settings_rows;
                 for (const int index :
@@ -12633,6 +12723,9 @@ RunResult run(RunOptions opts) {
                     summary += effort_summary;
                     if (set_in_scope > 0) {
                         summary += std::format(" · {} set in this scope", set_in_scope);
+                    }
+                    if (is_tools_category(category)) {
+                        summary = tool_settings_page.overview(settings_panel_scope);
                     }
                     if (settings_categories[category] == kStorageSettingsCategory) {
                         const auto usage = storage_usage_snapshot();

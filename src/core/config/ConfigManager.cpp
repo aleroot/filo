@@ -76,7 +76,7 @@ struct ManagedSettingDescriptor {
     std::optional<std::string> ManagedSettings::*slot;
 };
 
-static constexpr std::array<ManagedSettingDescriptor, 25> kManagedSettingDescriptors{{
+static constexpr std::array<ManagedSettingDescriptor, 26> kManagedSettingDescriptors{{
     { ManagedSettingKey::DefaultMode, "default_mode", &ManagedSettings::default_mode },
     { ManagedSettingKey::DefaultApprovalMode,
       "default_approval_mode",
@@ -130,6 +130,7 @@ static constexpr std::array<ManagedSettingDescriptor, 25> kManagedSettingDescrip
     { ManagedSettingKey::RevertHistoryDays,
       "revert_history_days",
       &ManagedSettings::revert_history_days },
+    { ManagedSettingKey::BuiltinTools, "builtin_tools", &ManagedSettings::builtin_tools },
 }};
 
 /// settings.json stores every managed value as a string; a numeric one that
@@ -271,6 +272,9 @@ void apply_managed_setting_value(ManagedSettingKey key,
         case ManagedSettingKey::PromptCacheKeepWarm:
             config.prompt_cache_keep_warm = value;
             break;
+        case ManagedSettingKey::BuiltinTools:
+            config.builtin_tools = value;
+            break;
         case ManagedSettingKey::SessionRetentionDays:
         case ManagedSettingKey::RevertHistoryDays:
             break;  // User-only: read from the user overlay, never a layer.
@@ -281,7 +285,7 @@ void apply_managed_setting_value(ManagedSettingKey key,
 } // namespace
 
 bool ManagedSettings::empty() const {
-    return provider_efforts.empty() && std::ranges::none_of(
+    return provider_efforts.empty() && mcp_tool_loading.empty() && std::ranges::none_of(
         kManagedSettingDescriptors,
         [this](const ManagedSettingDescriptor& descriptor) {
             return (this->*(descriptor.slot)).has_value();
@@ -1305,6 +1309,12 @@ ManagedSettings parse_managed_settings_json(simdjson::padded_string json) {
             }
         }
     }
+    simdjson::dom::object loading;
+    if (!doc["mcp_tool_loading"].get(loading)) {
+        for (const auto [name, entry] : loading) {
+            if (!entry.get(value)) parsed.mcp_tool_loading.emplace(std::string(name), std::string(value));
+        }
+    }
     return parsed;
 }
 
@@ -1337,6 +1347,7 @@ std::string serialize_managed_settings(const ManagedSettings& settings) {
                 writer.comma();
             }
             writer.key("providers");
+            needs_comma = true;
             auto providers = writer.object();
             bool first = true;
             for (const auto& [name, effort] : settings.provider_efforts) {
@@ -1346,6 +1357,20 @@ std::string serialize_managed_settings(const ManagedSettings& settings) {
                 writer.key(name);
                 auto provider = writer.object();
                 writer.kv_str("reasoning_effort", effort);
+            }
+        }
+        if (!settings.mcp_tool_loading.empty()) {
+            if (needs_comma) {
+                writer.comma();
+            }
+            writer.key("mcp_tool_loading");
+            auto servers = writer.object();
+            bool first = true;
+            for (const auto& [name, loading] : settings.mcp_tool_loading) {
+                if (!std::exchange(first, false)) {
+                    writer.comma();
+                }
+                writer.kv_str(name, loading);
             }
         }
     }
@@ -1390,6 +1415,22 @@ void resolve_provider_efforts(AppConfig& config) {
                 provider.reasoning_effort.clear();
             }
             provider.reasoning_effort_origin = EffortOrigin::Model;
+        }
+    }
+}
+
+/// Gives each MCP server the loading settings.json saved for it, the
+/// workspace's over the user's, over the server's own `deferred`. Settings
+/// never define a server, so a name no layer configured is ignored.
+void apply_mcp_tool_loading(AppConfig& config,
+                            const ManagedSettings& user,
+                            const ManagedSettings& workspace) {
+    for (auto& server : config.mcp_servers) {
+        for (const auto* settings : {&user, &workspace}) {
+            if (const auto it = settings->mcp_tool_loading.find(server.name);
+                it != settings->mcp_tool_loading.end()) {
+                if (is_mcp_tool_loading(it->second)) server.deferred = it->second == kMcpToolsOnDemand;
+            }
         }
     }
 }
@@ -1459,6 +1500,9 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
     }
     if (!doc["context_compression"].get(value)) {
         parsed.context_compression = std::string(value);
+    }
+    if (!doc["builtin_tools"].get(value)) {
+        parsed.builtin_tools = std::string(value);
     }
     if (!doc["advisor_model"].get(value)) {
         parsed.advisor_model = std::string(value);
@@ -1868,6 +1912,9 @@ void merge_into(AppConfig& base, const AppConfig& overlay) {
     }
     if (!overlay.context_compression.empty()) {
         base.context_compression = overlay.context_compression;
+    }
+    if (!overlay.builtin_tools.empty()) {
+        base.builtin_tools = overlay.builtin_tools;
     }
     if (!overlay.advisor_model.empty()) {
         base.advisor_model = overlay.advisor_model;
@@ -2373,6 +2420,7 @@ void ConfigManager::load(std::optional<std::filesystem::path> working_dir) {
         }
     }
     resolve_provider_efforts(config_);
+    apply_mcp_tool_loading(config_, user_settings_, workspace_settings_);
 }
 
 void ConfigManager::apply_config_override(const ConfigDocument& document,
@@ -2451,6 +2499,10 @@ void ConfigManager::apply_config_override(const ConfigDocument& document,
     }
     for (const auto& [name, effort] : user.provider_efforts) user_settings_.provider_efforts[name] = effort;
     for (const auto& [name, effort] : workspace.provider_efforts) workspace_settings_.provider_efforts[name] = effort;
+    for (const auto& [name, loading] : user.mcp_tool_loading) user_settings_.mcp_tool_loading[name] = loading;
+    for (const auto& [name, loading] : workspace.mcp_tool_loading) {
+        workspace_settings_.mcp_tool_loading[name] = loading;
+    }
 }
 
 bool ConfigManager::update_settings_file(
@@ -2535,6 +2587,29 @@ bool ConfigManager::persist_provider_effort(SettingsScope scope,
         } else if (const auto it = settings.provider_efforts.find(provider);
                    it != settings.provider_efforts.end()) {
             settings.provider_efforts.erase(it);
+        }
+    });
+}
+
+bool ConfigManager::persist_mcp_tool_loading(SettingsScope scope,
+                                             std::string_view server,
+                                             std::optional<std::string> value,
+                                             std::optional<std::filesystem::path> working_dir,
+                                             std::string* error) {
+    if (server.empty()) {
+        if (error) *error = "no MCP server was named";
+        return false;
+    }
+    if (value && !is_mcp_tool_loading(*value)) {
+        if (error) *error = std::format("MCP tool loading must be \"{}\" or \"{}\"", kMcpToolsLoaded, kMcpToolsOnDemand);
+        return false;
+    }
+    return update_settings_file(scope, std::move(working_dir), error, [&](ManagedSettings& settings) {
+        if (value) {
+            settings.mcp_tool_loading.insert_or_assign(std::string(server), std::move(*value));
+        } else if (const auto it = settings.mcp_tool_loading.find(server);
+                   it != settings.mcp_tool_loading.end()) {
+            settings.mcp_tool_loading.erase(it);
         }
     });
 }

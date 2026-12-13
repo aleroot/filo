@@ -50,6 +50,7 @@ enum class ManagedSettingKey {
     PromptCacheKeepWarm,
     SessionRetentionDays,
     RevertHistoryDays,
+    BuiltinTools,
 };
 
 /// The managed `prompt_cache_notice_seconds` value that selects the lead
@@ -93,9 +94,16 @@ struct ManagedSettings {
     std::optional<std::string> prompt_cache_keep_warm;
     std::optional<std::string> session_retention_days;
     std::optional<std::string> revert_history_days;
+    /// The built-in tools offered; see AppConfig::builtin_tools.
+    std::optional<std::string> builtin_tools;
     /// One provider's own effort, by provider name. Stored the way
     /// config.json spells it: `"providers": {"<name>": {"reasoning_effort": …}}`.
     std::map<std::string, std::string, std::less<>> provider_efforts;
+    /// How one MCP server's tools reach the model, by server name:
+    /// kMcpToolsLoaded or kMcpToolsOnDemand. Stored as
+    /// `"mcp_tool_loading": {"<name>": "on_demand"}`; overrides the server's
+    /// own `deferred`.
+    std::map<std::string, std::string, std::less<>> mcp_tool_loading;
 
     [[nodiscard]] bool empty() const;
 };
@@ -108,6 +116,14 @@ inline constexpr std::string_view kInheritedEffort = "inherit";
 /// every turn, or only once /effort changed it for the session.
 inline constexpr std::string_view kUiEffortAlways = "always";
 inline constexpr std::string_view kUiEffortChanged = "changed";
+
+/// The `mcp_tool_loading` values: every tool of the server is offered with
+/// its schema, or listed by `select_tools` and offered once the model loads it.
+inline constexpr std::string_view kMcpToolsLoaded = "loaded";
+inline constexpr std::string_view kMcpToolsOnDemand = "on_demand";
+[[nodiscard]] constexpr bool is_mcp_tool_loading(std::string_view value) noexcept {
+    return value == kMcpToolsLoaded || value == kMcpToolsOnDemand;
+}
 
 /// What decides the effort a provider applies when the session names none.
 enum class EffortOrigin {
@@ -376,6 +392,10 @@ struct AppConfig {
     bool        strict_tool_schemas = false;
     bool        strict_tool_schemas_explicit = false;
     std::string context_compression;
+    // The built-in tools the conversation offers: a preset ("minimal",
+    // "basic", "advanced", "full"), "none", or a comma-separated list of
+    // tool names; empty offers them all. See core/tools/ToolSelection.hpp.
+    std::string builtin_tools;
     // The provider-side advisor the session asks for, empty for none.
     std::string advisor_model;
     // Cold prompt-cache protection; unset keeps the built-in defaults of
@@ -480,6 +500,15 @@ public:
                                  std::optional<std::string> value,
                                  std::optional<std::filesystem::path> working_dir = std::nullopt,
                                  std::string* error = nullptr);
+
+    /// Saves (or, with nullopt, clears) how one MCP server's tools reach the
+    /// model (kMcpToolsLoaded / kMcpToolsOnDemand) in the scope's
+    /// settings.json, then reloads the configuration.
+    bool persist_mcp_tool_loading(SettingsScope scope,
+                                  std::string_view server,
+                                  std::optional<std::string> value,
+                                  std::optional<std::filesystem::path> working_dir = std::nullopt,
+                                  std::string* error = nullptr);
 
     /// Saves (or, with nullopt, clears) one provider's own `reasoning_effort`
     /// in the scope's settings.json, then reloads the configuration.

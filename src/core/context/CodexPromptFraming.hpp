@@ -17,7 +17,8 @@ public:
     /// @p experimental_tools: the catalog's `experimental_supported_tools`.
     explicit CodexPromptFraming(CodexPrompt prompt, std::vector<std::string> experimental_tools = {});
 
-    [[nodiscard]] std::string runtime(std::string_view mode) const override;
+    [[nodiscard]] std::string runtime(std::string_view mode,
+                                      const core::tools::ToolSelection& tools) const override;
     [[nodiscard]] std::string workspace(const SessionContext& session_context) const override;
     [[nodiscard]] std::string steering(const SteeringLoadResult& loaded,
                                        std::string_view withheld_notice) const override;

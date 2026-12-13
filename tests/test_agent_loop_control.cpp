@@ -4827,3 +4827,100 @@ TEST_CASE("Agent runs a truncated-turn continuation from a provider that finishe
         return message.role == "assistant" && message.content.find("finished") != std::string::npos;
     }));
 }
+
+namespace {
+
+// Calls `tool_name` once, then answers; records every request.
+class OneToolCallProvider final : public core::llm::LLMProvider {
+public:
+    explicit OneToolCallProvider(std::string tool_name) : tool_name_(std::move(tool_name)) {}
+
+    [[nodiscard]] core::llm::ProviderCapabilities capabilities() const override {
+        return {.supports_tool_calls = true};
+    }
+
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        bool first = false;
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+            first = requests_.size() == 1;
+        }
+        if (!first) {
+            callback(core::llm::StreamChunk::make_content("done"));
+            callback(core::llm::StreamChunk::make_final());
+            return;
+        }
+        core::llm::ToolCall call;
+        call.index = 0;
+        call.id = "withheld-call";
+        call.type = "function";
+        call.function.name = tool_name_;
+        call.function.arguments = "{}";
+        core::llm::StreamChunk chunk;
+        chunk.tools = {std::move(call)};
+        chunk.is_final = true;
+        callback(chunk);
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    std::string tool_name_;
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+};
+
+} // namespace
+
+TEST_CASE("A tool selection withholds built-in tools from requests, prompt and execution",
+          "[agent][tools]") {
+    core::tools::ToolManager tools;
+    auto shell = std::make_shared<CountingTool>(std::string(core::tools::names::kRunTerminalCommand));
+    auto read = std::make_shared<CountingTool>(std::string(core::tools::names::kRead));
+    auto mcp = std::make_shared<CountingTool>("linear_list_issues");
+    tools.register_tool(shell);
+    tools.register_tool(read);
+    tools.register_tool(mcp);
+    auto provider = std::make_shared<OneToolCallProvider>(std::string(core::tools::names::kRead));
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+    agent->set_permission_fn([](std::string_view, std::string_view) { return true; });
+    agent->set_tool_selection(core::tools::ToolSelection::of(core::tools::ToolPreset::Minimal));
+
+    send_and_wait(agent, "Read the file.");
+    auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    const auto& first = requests.front();
+    CHECK(offers_tool(first, core::tools::names::kRunTerminalCommand));
+    CHECK(offers_tool(first, "linear_list_issues"));
+    CHECK(offers_tool(first, core::tools::names::kReadToolResult));
+    CHECK_FALSE(offers_tool(first, core::tools::names::kRead));
+    CHECK_FALSE(offers_tool(first, core::tools::names::kTask));
+    CHECK_FALSE(offers_tool(first, core::tools::names::kWriteTodos));
+    REQUIRE_FALSE(first.messages.empty());
+    CHECK(first.messages.front().content.find("`task` tool") == std::string::npos);
+    CHECK(first.messages.front().content.find("one command or script") != std::string::npos);
+    // The model named a withheld tool anyway: it never ran.
+    CHECK(read->execution_count() == 0);
+
+    // A workflow that names its tools still gets them.
+    core::agent::Agent::TurnCallbacks review;
+    review.allowed_tools = {std::string(core::tools::names::kRead)};
+    send_and_wait(agent, "Review.", std::move(review));
+    requests = provider->requests_snapshot();
+    CHECK(offers_tool(requests.back(), core::tools::names::kRead));
+
+    // Every tool again, and the prompt describes subagents again.
+    agent->set_tool_selection(core::tools::ToolSelection::all());
+    send_and_wait(agent, "Anything.");
+    requests = provider->requests_snapshot();
+    CHECK(offers_tool(requests.back(), core::tools::names::kRead));
+    CHECK(offers_tool(requests.back(), core::tools::names::kTask));
+    CHECK(requests.back().messages.front().content.find("`task` tool") != std::string::npos);
+}

@@ -115,7 +115,8 @@ bool CodexPromptFraming::same_as(const PromptFraming& other) const noexcept {
         && codex->harness_tools_ == harness_tools_;
 }
 
-std::string CodexPromptFraming::runtime(std::string_view mode) const {
+std::string CodexPromptFraming::runtime(std::string_view mode,
+                                        const core::tools::ToolSelection& /*tools*/) const {
     // The template is the whole doctrine: Filo's working rules contradict it
     // (smallest change, shortest reply), so they are not added beside it.
     std::string prompt = prompt_.instructions;

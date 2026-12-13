@@ -47,6 +47,8 @@ JsonValue settings_values(const JsonValue& settings) {
     // configuration layer its `providers` would create every name it holds.
     // ConfigManager applies them to the providers that exist instead.
     values.erase("providers");
+    // Likewise `mcp_tool_loading` names servers other layers define.
+    values.erase("mcp_tool_loading");
     return values;
 }
 
@@ -75,7 +77,8 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
                  "ui_context_usage", "ui_timestamps", "ui_spinner", "ui_reasoning", "ui_effort", "ui_theme",
                  "reasoning_effort",
                  "context_compression", "advisor_model", "steering_mode", "prompt_cache_keep_warm", "active_profile",
-                 "default_router_policy", "session_retention_days", "revert_history_days"}, string, "a string");
+                 "default_router_policy", "session_retention_days", "revert_history_days", "builtin_tools"},
+          string, "a string");
     check(root, {"tool_recovery", "strict_tool_schemas"}, boolean, "a boolean");
     check(root, {"tool_output_token_limit"}, integer, "an integer");
     const auto managed_count = [&](const JsonValue& v) {
@@ -99,6 +102,11 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
         return managed_count(v) || (v.is_string() && v.as_string() == kPromptCacheNoticeAutomatic);
     }, "an integer, a numeric settings string or \"auto\"");
     check(root, {"providers", "subagents", "tools", "tool_policies", "hooks", "router", "profiles"}, object, "an object");
+    check(root, {"mcp_tool_loading"}, [&](const JsonValue& v) {
+        return v.is_object() && std::ranges::all_of(v.members(), [&](const auto& field) {
+            return field.second.is_string() && is_mcp_tool_loading(field.second.as_string());
+        });
+    }, "an object of \"loaded\" or \"on_demand\" by MCP server name");
     if (const auto* providers = root.find("providers")) {
         for (const auto& [name, provider] : providers->members()) {
             if (!provider.is_object()) throw std::runtime_error("provider must be an object: " + name);

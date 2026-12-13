@@ -26,6 +26,7 @@
 #include "../session/SessionId.hpp"
 #include "../session/SessionStats.hpp"
 #include "../session/SessionStore.hpp"
+#include "../memory/MemoryRelevance.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../tools/AsyncUserMessages.hpp"
 #include "../tools/SleepTool.hpp"
@@ -515,6 +516,10 @@ struct HookFieldPayload {
     // The persistent MCP interface has a different identity/lifecycle contract.
     // A shared registry must not expose it as a second internal delegation API.
     if (tool_name == core::tools::names::kDelegateTask) return false;
+    if (!turn_callbacks.withheld_tools.empty()
+        && core::tools::policy::is_tool_allowed(tool_name, turn_callbacks.withheld_tools)) {
+        return false;
+    }
     if (turn_callbacks.allowed_tools.empty()) {
         return true;
     }
@@ -1101,7 +1106,9 @@ AutoGraphOrchestrator::Hooks Agent::make_auto_graph_hooks(
   };
   if (!provider->capabilities().supports_tool_calls ||
       (!allowed_tools.empty() && !core::tools::policy::is_tool_allowed(
-          SubagentOrchestrator::kTaskToolName, allowed_tools)))
+          SubagentOrchestrator::kTaskToolName, allowed_tools)) ||
+      // A turn without an allow-list offers what the user selected.
+      (allowed_tools.empty() && !tool_selection().offers(SubagentOrchestrator::kTaskToolName)))
     return hooks;
   auto memory_system = memory_system_;
   // Implementation workstreams inherit the user's selected mode; they are only
@@ -1762,11 +1769,18 @@ void Agent::refresh_stable_prompt_prefix_unlocked() {
     // hands over the conversation it owns.
     auto memory_projection = memory_system_->semantic_prompt_projection(
         session_context_,
-        std::span<const core::llm::Message>(history_));
+        core::memory::PromptProjection{
+            .relevance_query = core::memory::conversation_relevance_query(history_),
+            .tools = {
+                .memory = tool_selection_.offers(core::tools::names::kMemory),
+                .conversation = tool_selection_.offers(core::tools::names::kConversation),
+            },
+        });
     stable_prompt_plan_ =
         core::context::ContextBuilder(session_context_)
             .with_mode(to_string(current_mode_))
             .with_framing(prompt_framing_)
+            .with_tool_selection(tool_selection_)
             .with_memory_prompt(std::move(memory_projection.block))
             .include_project_context(session_context_.include_project_context)
             .include_project_facts(false)
@@ -3179,6 +3193,9 @@ void Agent::send_message(core::llm::Message user_message,
 
     clear_stop_request();  // Reset cancellation flag for new turn
     turn_failed_.store(false, std::memory_order_release);  // Reset outcome for new turn
+    if (turn_callbacks.allowed_tools.empty()) {
+        turn_callbacks.withheld_tools = tool_selection().withheld();
+    }
     if (turn_callbacks.cancellation_requested && turn_callbacks.cancellation_requested()) {
         request_stop();
         finish_turn();
@@ -5605,6 +5622,23 @@ core::context::ContextWindowSnapshot Agent::context_window_snapshot() const {
 std::string Agent::get_active_model_name() const {
     std::lock_guard lock(history_mutex_);
     return active_model_;
+}
+
+void Agent::set_tool_selection(core::tools::ToolSelection selection) {
+    std::lock_guard lock(history_mutex_);
+    if (selection == tool_selection_) return;
+    tool_selection_ = std::move(selection);
+    // The prompt names tools (subagents, memory, the shell rule).
+    stable_prompt_prefix_dirty_ = true;
+}
+
+void Agent::apply_tool_setting(const core::config::AppConfig& app_config) {
+    set_tool_selection(core::tools::ToolSelection::from_setting(app_config.builtin_tools));
+}
+
+core::tools::ToolSelection Agent::tool_selection() const {
+    std::lock_guard lock(history_mutex_);
+    return tool_selection_;
 }
 
 void Agent::set_effort_level(std::string effort) {
