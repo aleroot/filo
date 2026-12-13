@@ -28,7 +28,7 @@ bool is_refresh_notification(const ftxui::Event& event);
 struct ThreadTabShortcut {
     enum class Kind { Previous, Next, Number };
     Kind kind;
-    std::size_t number = 0; // One-based, as displayed in the banner.
+    std::size_t number = 0; // One-based tab position in the banner.
 };
 
 std::optional<ThreadTabShortcut> thread_tab_shortcut(const ftxui::Event& event);

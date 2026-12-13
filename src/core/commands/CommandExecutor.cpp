@@ -1517,7 +1517,7 @@ public:
             "  ↑/↓      Navigate input history (previous/next prompt)\n"
             "  Ctrl+N   Start a new thread (saves the current conversation)\n"
             "  Shift+←/→  Switch to the previous or next thread (wraps around)\n"
-            "  Ctrl+1–9   Jump to a numbered thread on enhanced-keyboard terminals\n"
+            "  Ctrl+1–9   Jump to the Nth thread tab on enhanced-keyboard terminals\n"
             "  Ctrl+H/J Open the thread browser on enhanced-keyboard terminals\n"
             "  Ctrl+S   Browse folders to add, change or remove workspace directories.\n"
             "  Ctrl+P   Open the model picker on the active model; Ctrl+P again\n"

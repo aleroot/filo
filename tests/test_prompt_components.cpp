@@ -407,8 +407,8 @@ TEST_CASE("thread tabs spin while working and flag unseen finished work",
     // Every running tab, the visible one included, spins the tool-row circle
     // in lockstep.
     const auto frame_1 = render_tabs(tabs, true, 1);
-    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("1 ◔ main"));
-    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("2 ◔ busy"));
+    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("◔ main"));
+    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("◔ busy"));
     CHECK_THAT(render_tabs(tabs, true, 2),
                Catch::Matchers::ContainsSubstring("◑ busy"));
     CHECK_THAT(render_tabs(tabs, false, 2),
@@ -416,9 +416,9 @@ TEST_CASE("thread tabs spin while working and flag unseen finished work",
     // Finished work nobody has looked at settles on a filled dot.
     CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("● done"));
     CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("● broke"));
-    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("5 quiet "));
+    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring(" quiet "));
     // A pending question outranks the running signal.
-    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("6 ? asks"));
+    CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("? asks"));
     // A turn that only waits for its forks holds a still circle.
     CHECK_THAT(frame_1, Catch::Matchers::ContainsSubstring("◌ forks"));
     CHECK_THAT(render_tabs(tabs, true, 2),
