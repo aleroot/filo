@@ -20,6 +20,7 @@
 #include "core/utils/StringUtils.hpp"
 #include <algorithm>
 #include <array>
+#include <ranges>
 #include <cctype>
 #include <limits>
 #include <format>
@@ -29,6 +30,17 @@
 #include <utility>
 
 namespace core::config {
+
+/// The tool names a comma-separated settings list holds, trimmed, in order,
+/// without empties. Shared by the disabled-tool list's parse and validation.
+static std::vector<std::string> split_tool_names(std::string_view value) {
+    std::vector<std::string> names;
+    for (auto part : std::views::split(value, ',')) {
+        auto name = core::utils::str::trim_ascii_view(std::string_view(part.begin(), part.end()));
+        if (!name.empty()) names.emplace_back(name);
+    }
+    return names;
+}
 
 namespace {
 
@@ -285,7 +297,8 @@ void apply_managed_setting_value(ManagedSettingKey key,
 } // namespace
 
 bool ManagedSettings::empty() const {
-    return provider_efforts.empty() && mcp_tool_loading.empty() && std::ranges::none_of(
+    return provider_efforts.empty() && mcp_tool_loading.empty() && mcp_tool_disabled.empty()
+        && std::ranges::none_of(
         kManagedSettingDescriptors,
         [this](const ManagedSettingDescriptor& descriptor) {
             return (this->*(descriptor.slot)).has_value();
@@ -1315,6 +1328,12 @@ ManagedSettings parse_managed_settings_json(simdjson::padded_string json) {
             if (!entry.get(value)) parsed.mcp_tool_loading.emplace(std::string(name), std::string(value));
         }
     }
+    simdjson::dom::object disabled;
+    if (!doc["mcp_tool_disabled"].get(disabled)) {
+        for (const auto [name, entry] : disabled) {
+            if (!entry.get(value)) parsed.mcp_tool_disabled.emplace(std::string(name), std::string(value));
+        }
+    }
     return parsed;
 }
 
@@ -1359,20 +1378,24 @@ std::string serialize_managed_settings(const ManagedSettings& settings) {
                 writer.kv_str("reasoning_effort", effort);
             }
         }
-        if (!settings.mcp_tool_loading.empty()) {
+        const auto append_map = [&](std::string_view key, const auto& entries) {
+            if (entries.empty()) return;
             if (needs_comma) {
                 writer.comma();
             }
-            writer.key("mcp_tool_loading");
-            auto servers = writer.object();
+            writer.key(key);
+            needs_comma = true;
+            auto object = writer.object();
             bool first = true;
-            for (const auto& [name, loading] : settings.mcp_tool_loading) {
+            for (const auto& [name, value] : entries) {
                 if (!std::exchange(first, false)) {
                     writer.comma();
                 }
-                writer.kv_str(name, loading);
+                writer.kv_str(name, value);
             }
-        }
+        };
+        append_map("mcp_tool_loading", settings.mcp_tool_loading);
+        append_map("mcp_tool_disabled", settings.mcp_tool_disabled);
     }
 
     std::string output = std::move(writer).take();
@@ -1419,10 +1442,10 @@ void resolve_provider_efforts(AppConfig& config) {
     }
 }
 
-/// Gives each MCP server the loading settings.json saved for it, the
-/// workspace's over the user's, over the server's own `deferred`. Settings
-/// never define a server, so a name no layer configured is ignored.
-void apply_mcp_tool_loading(AppConfig& config,
+/// Gives each MCP server the loading and disabled-tool lists settings.json
+/// saved for it, the workspace's over the user's, over the server's own
+/// `deferred`. Settings never define a server, so an unknown name is ignored.
+void apply_mcp_tool_settings(AppConfig& config,
                             const ManagedSettings& user,
                             const ManagedSettings& workspace) {
     for (auto& server : config.mcp_servers) {
@@ -1430,6 +1453,12 @@ void apply_mcp_tool_loading(AppConfig& config,
             if (const auto it = settings->mcp_tool_loading.find(server.name);
                 it != settings->mcp_tool_loading.end()) {
                 if (is_mcp_tool_loading(it->second)) server.deferred = it->second == kMcpToolsOnDemand;
+            }
+        }
+        for (const auto* settings : {&user, &workspace}) {
+            if (const auto it = settings->mcp_tool_disabled.find(server.name);
+                it != settings->mcp_tool_disabled.end()) {
+                server.disabled_tools = split_tool_names(it->second);
             }
         }
     }
@@ -2420,7 +2449,7 @@ void ConfigManager::load(std::optional<std::filesystem::path> working_dir) {
         }
     }
     resolve_provider_efforts(config_);
-    apply_mcp_tool_loading(config_, user_settings_, workspace_settings_);
+    apply_mcp_tool_settings(config_, user_settings_, workspace_settings_);
 }
 
 void ConfigManager::apply_config_override(const ConfigDocument& document,
@@ -2502,6 +2531,10 @@ void ConfigManager::apply_config_override(const ConfigDocument& document,
     for (const auto& [name, loading] : user.mcp_tool_loading) user_settings_.mcp_tool_loading[name] = loading;
     for (const auto& [name, loading] : workspace.mcp_tool_loading) {
         workspace_settings_.mcp_tool_loading[name] = loading;
+    }
+    for (const auto& [name, off] : user.mcp_tool_disabled) user_settings_.mcp_tool_disabled[name] = off;
+    for (const auto& [name, off] : workspace.mcp_tool_disabled) {
+        workspace_settings_.mcp_tool_disabled[name] = off;
     }
 }
 
@@ -2587,6 +2620,36 @@ bool ConfigManager::persist_provider_effort(SettingsScope scope,
         } else if (const auto it = settings.provider_efforts.find(provider);
                    it != settings.provider_efforts.end()) {
             settings.provider_efforts.erase(it);
+        }
+    });
+}
+
+bool ConfigManager::persist_mcp_tool_disabled(SettingsScope scope,
+                                              std::string_view server,
+                                              std::optional<std::string> value,
+                                              std::optional<std::filesystem::path> working_dir,
+                                              std::string* error) {
+    if (server.empty()) {
+        if (error) *error = "no MCP server was named";
+        return false;
+    }
+    // An empty list is a valid explicit "nothing disabled", which lets a
+    // workspace mask a user list; nullopt instead inherits the lower layer.
+    std::optional<std::string> canonical;
+    if (value) {
+        std::string joined;
+        for (const auto& name : split_tool_names(*value)) {
+            if (!joined.empty()) joined += ',';
+            joined += name;
+        }
+        canonical = std::move(joined);
+    }
+    return update_settings_file(scope, std::move(working_dir), error, [&](ManagedSettings& settings) {
+        if (canonical) {
+            settings.mcp_tool_disabled.insert_or_assign(std::string(server), std::move(*canonical));
+        } else if (const auto it = settings.mcp_tool_disabled.find(server);
+                   it != settings.mcp_tool_disabled.end()) {
+            settings.mcp_tool_disabled.erase(it);
         }
     });
 }

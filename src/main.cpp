@@ -28,6 +28,7 @@
 #include "core/policy/PolicyFamily.hpp"
 #include "core/tools/SkillRegistry.hpp"
 #include "core/tools/ToolManager.hpp"
+#include "core/tools/ToolSelection.hpp"
 #include "core/workspace/FileAccessScope.hpp"
 #include "core/version/Version.hpp"
 #include "tui/MainApp.hpp"
@@ -108,6 +109,7 @@ static int run_filo(int argc, char** argv) {
     std::string startup_model;
     std::string startup_effort;
     std::string startup_advisor;
+    std::string startup_tools;
     std::string sandbox_mode = "off";
     std::vector<std::string> policy_options;
     std::optional<std::string> requested_sandbox_mode;
@@ -226,6 +228,17 @@ static int run_filo(int argc, char** argv) {
         "Provider-side advisor for this process only: MODEL (or 'off'). The "
         "provider runs the advisor inside the turn, on its own credential and "
         "billing. Same as /advisor; does not change saved defaults.");
+    auto* tools_opt = app.add_option(
+        "--tools",
+        startup_tools,
+        "Built-in tools for this process only: a preset (minimal, basic, advanced, full), "
+        "'none', or a comma-separated list of tool names (e.g. 'shell' or 'shell,read'). "
+        "Overrides the saved /settings Tools choice; does not change saved defaults.")
+        ->check([](const std::string& value) -> std::string {
+            if (core::tools::ToolSelection::parse(value)) return {};
+            return std::format("unknown tool selection '{}' (use a preset: minimal, basic, "
+                               "advanced, full; 'none'; or tool names)", value);
+        });
     auto* sandbox_opt = app.add_option(
         "--sandbox",
         requested_sandbox_mode,
@@ -828,6 +841,7 @@ static int run_filo(int argc, char** argv) {
         if (advisor_opt->count() > 0) {
             opts.startup_advisor = startup_advisor;
         }
+        if (tools_opt->count() > 0) opts.startup_tools = startup_tools;
         opts.steering = startup_steering_policy;
         return exec::acp::run(opts);
     }
@@ -865,6 +879,9 @@ static int run_filo(int argc, char** argv) {
         }
         if (advisor_opt->count() > 0) {
             opts.startup_advisor = startup_advisor;
+        }
+        if (tools_opt->count() > 0) {
+            opts.startup_tools = startup_tools;
         }
         if (resume_opt->count() > 0) {
             opts.resume_session = resume_session;
@@ -929,6 +946,9 @@ static int run_filo(int argc, char** argv) {
         }
         if (advisor_opt->count() > 0) {
             run_opts.startup_advisor = startup_advisor;
+        }
+        if (tools_opt->count() > 0) {
+            run_opts.startup_tools = startup_tools;
         }
         const auto run_result = tui::run(run_opts);
 

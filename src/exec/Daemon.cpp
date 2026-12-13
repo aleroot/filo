@@ -1595,6 +1595,7 @@ void handle_api_chat(
         workspace_leases);
     agent->set_execution_journal(std::make_shared<core::session::ExecutionJournal>());
     agent->set_active_provider_name(config.default_provider);
+    agent->apply_tool_setting(config);
 
     std::string final_response;
     agent->send_message(

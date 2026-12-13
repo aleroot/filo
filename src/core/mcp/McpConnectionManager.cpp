@@ -35,7 +35,7 @@ using ToolList = std::vector<ToolPtr>;
 constexpr std::string_view kMcpToolDescriptionPrefix = "[MCP:";
 
 [[nodiscard]] bool is_mcp_tool(const core::tools::ToolManager& tool_manager, const std::string& name) {
-    const auto definition = tool_manager.get_tool_definition(name);
+    const auto definition = tool_manager.registered_definition(name);
     return definition && definition->description.starts_with(kMcpToolDescriptionPrefix);
 }
 
@@ -208,6 +208,9 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
     std::unordered_map<std::string, std::size_t> tool_owner;
     // set_deferred() choices of the current round, by server name.
     std::unordered_map<std::string, bool> deferred_overrides;
+    // Tools the user switched off, by server name: seeded from the round's
+    // configuration, then moved by set_tool_enabled().
+    std::unordered_map<std::string, std::vector<std::string>> disabled_tools;
     std::shared_ptr<McpSamplingBridge> sampling_bridge;
 
     std::mutex listener_mutex;
@@ -268,6 +271,7 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
         servers.clear();
         tool_owner.clear();
         deferred_overrides.clear();
+        disabled_tools.clear();
         auto retired = release_held_locked([&](const ServerEntry& server) {
             return manager != tool_manager
                 || !std::ranges::contains(round_statuses, server.name,
@@ -328,6 +332,11 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
                 continue;
             }
             tool_manager->register_tool(tool, registration);
+            if (const auto off = disabled_tools.find(name);
+                off != disabled_tools.end()
+                && std::ranges::contains(off->second, tool_name)) {
+                tool_manager->set_enabled({tool_name}, false);
+            }
             tool_owner.insert_or_assign(tool_name, index);
             if (!std::ranges::contains(entry.tool_names, tool_name)) {
                 entry.tool_names.push_back(std::move(tool_name));
@@ -497,6 +506,11 @@ void McpConnectionManager::connect_all_async(const core::config::AppConfig& conf
         std::lock_guard lock(state_->mutex);
         retired = state_->begin_round_locked(std::move(statuses), &tool_manager);
         connect_round = state_->round;
+        for (const auto& server : servers) {
+            if (!server.disabled_tools.empty()) {
+                state_->disabled_tools[server.name] = server.disabled_tools;
+            }
+        }
 
         auto& bridge = state_->sampling_bridge;
         if (!sampling_provider) {
@@ -613,6 +627,26 @@ void McpConnectionManager::set_deferred(std::string_view name, bool deferred) {
     if (!state_->tool_manager) return;
     for (const auto& server : state_->servers) {
         if (server.name == name) state_->tool_manager->set_deferred(server.tool_names, deferred);
+    }
+}
+
+void McpConnectionManager::set_tool_enabled(std::string_view server, std::string_view tool, bool enabled) {
+    std::lock_guard lock(state_->mutex);
+    auto& off = state_->disabled_tools[std::string(server)];
+    if (enabled) {
+        std::erase(off, std::string(tool));
+    } else if (!std::ranges::contains(off, tool)) {
+        off.emplace_back(tool);
+    }
+    if (!state_->tool_manager) return;
+    // A reconnecting server's tools are still registered under `held` until it
+    // settles; the flag must reach them too, not only the current round's.
+    for (const auto* group : {&state_->servers, &state_->held}) {
+        for (const auto& entry : *group) {
+            if (entry.name == server && std::ranges::contains(entry.tool_names, tool)) {
+                state_->tool_manager->set_enabled({std::string(tool)}, enabled);
+            }
+        }
     }
 }
 

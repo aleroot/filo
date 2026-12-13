@@ -23,8 +23,10 @@ inline constexpr std::string_view kToolsSettingsCategory = "Tools";
 /// One configured MCP server, as the Tools page lists it.
 struct McpServerToolFacts {
     std::string name;
-    /// Tools the server registered; nullopt while it is not connected.
-    std::optional<std::size_t> tool_count;
+    /// The tools the server registered, in its own order; empty while it is
+    /// not connected.
+    std::vector<std::string> tools;
+    bool connected = false;
 };
 
 /// One row of the Tools page.
@@ -32,11 +34,14 @@ struct ToolSettingsRow {
     enum class Kind {
         Preset,     ///< The preset scale of the built-in tools.
         Tool,       ///< One built-in tool, on or off.
-        McpServer,  ///< One MCP server, loaded or on demand.
+        McpServer,  ///< One MCP server, loaded or on demand; Enter opens its tools.
+        McpTool,    ///< One tool of the opened MCP server, on or off.
     };
     Kind kind = Kind::Preset;
-    /// The tool or server name; empty for the preset row.
+    /// The tool or server name; empty for the preset row. For an McpTool row
+    /// this is the tool name; `server` names the server it belongs to.
     std::string name;
+    std::string server;
     std::string label;
     std::string value;
     std::string description;
@@ -79,6 +84,11 @@ public:
                                        std::string_view server,
                                        const std::optional<std::string>& value,
                                        std::string* error) = 0;
+    /// Sets, or with nullopt clears, one server's `mcp_tool_disabled` list.
+    virtual bool save_mcp_tool_disabled(core::config::SettingsScope scope,
+                                        std::string_view server,
+                                        const std::optional<std::string>& value,
+                                        std::string* error) = 0;
 };
 
 /// The store backed by the loaded configuration. `workspace` names the
@@ -101,6 +111,10 @@ public:
                                std::string_view server,
                                const std::optional<std::string>& value,
                                std::string* error) override;
+    bool save_mcp_tool_disabled(core::config::SettingsScope scope,
+                                std::string_view server,
+                                const std::optional<std::string>& value,
+                                std::string* error) override;
 
 private:
     core::config::ConfigManager& config_;
@@ -110,14 +124,16 @@ private:
 };
 
 /// The drilled-in Tools page of /settings: a preset scale for the built-in
-/// tools, a switch per built-in tool, and how each MCP server's tools reach
-/// the model. UI thread only.
+/// tools, a switch per built-in tool, and a row per MCP server. Enter on a
+/// server opens its tools, each with a switch; Esc returns to the list.
+/// UI thread only.
 class ToolSettingsPage {
 public:
     struct Action {
         enum class Kind {
             Save,    ///< Store `value` (nullopt: clear the scope's own) for `row`.
             Back,    ///< Return to the category overview.
+            Up,      ///< Returned from a server's tools to the tool list.
             Notice,  ///< Nothing to do but tell the user `message`.
         };
         Kind kind;
@@ -142,6 +158,9 @@ public:
     /// The category's line in the /settings overview: "23 tools · Basic ·
     /// 6 offered", and how many of its choices the scope sets.
     [[nodiscard]] std::string overview(core::config::SettingsScope scope);
+    /// The note above the rows: what the page chooses, or which server's
+    /// tools are open.
+    [[nodiscard]] std::string note(core::config::SettingsScope scope);
 
     /// Nullopt for keys the page does not use (the host handles those, Tab
     /// for instance).
@@ -154,10 +173,14 @@ public:
 private:
     [[nodiscard]] core::tools::ToolSelection current_selection() const;
     [[nodiscard]] std::optional<Action> step_preset(const ToolSettingsRow& row, int direction);
+    [[nodiscard]] std::vector<ToolSettingsRow> server_tool_rows(
+        std::string_view server, core::config::SettingsScope scope);
 
     ToolSettingsStore& store_;
     std::function<std::string(const core::config::AppConfig& before)> on_saved_;
     std::optional<std::vector<McpServerToolFacts>> servers_;
+    /// The server whose tools are open, if any.
+    std::optional<std::string> server_;
     std::map<core::config::SettingsScope, std::vector<ToolSettingsRow>> views_;
     /// The last hand-made selection, kept while the user tries presets.
     std::optional<core::tools::ToolSelection> last_custom_;

@@ -104,6 +104,10 @@ struct ManagedSettings {
     /// `"mcp_tool_loading": {"<name>": "on_demand"}`; overrides the server's
     /// own `deferred`.
     std::map<std::string, std::string, std::less<>> mcp_tool_loading;
+    /// The tools switched off per MCP server, by server name, as a
+    /// comma-separated list. Stored as `"mcp_tool_disabled": {"<name>": "a,b"}`.
+    /// A server's workspace list replaces its user list.
+    std::map<std::string, std::string, std::less<>> mcp_tool_disabled;
 
     [[nodiscard]] bool empty() const;
 };
@@ -196,6 +200,10 @@ struct McpServerConfig {
     // The server's tools are listed by select_tools and offered to the model
     // only once it loads them (core/tools/SelectTools.hpp).
     bool deferred = false;
+    /// The server's tools the user switched off (/settings → Tools). Applied
+    /// from settings.json `mcp_tool_disabled`; not part of the persisted
+    /// server configuration.
+    std::vector<std::string> disabled_tools;
     /// Runtime context; not part of the persisted server configuration.
     std::shared_ptr<const ConfigSource> config_source = {};
 };
@@ -509,6 +517,14 @@ public:
                                   std::optional<std::string> value,
                                   std::optional<std::filesystem::path> working_dir = std::nullopt,
                                   std::string* error = nullptr);
+
+    /// Saves (or, with nullopt, clears) the comma-separated list of switched
+    /// off tools of one MCP server in the scope's settings.json, then reloads.
+    bool persist_mcp_tool_disabled(SettingsScope scope,
+                                   std::string_view server,
+                                   std::optional<std::string> value,
+                                   std::optional<std::filesystem::path> working_dir = std::nullopt,
+                                   std::string* error = nullptr);
 
     /// Saves (or, with nullopt, clears) one provider's own `reasoning_effort`
     /// in the scope's settings.json, then reloads the configuration.

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <ranges>
 #include <utility>
 
 namespace tui {
@@ -26,6 +27,21 @@ using core::tools::ToolSelection;
 
 [[nodiscard]] std::string server_loading_label(bool deferred) {
     return deferred ? "On demand" : "Loaded";
+}
+
+[[nodiscard]] std::string join_names(const std::vector<std::string>& names) {
+    std::string joined;
+    for (const auto& name : names) {
+        if (!joined.empty()) joined += ',';
+        joined += name;
+    }
+    return joined;
+}
+
+[[nodiscard]] const core::config::McpServerConfig* find_server(
+    const core::config::AppConfig& config, std::string_view name) {
+    const auto it = std::ranges::find(config.mcp_servers, name, &core::config::McpServerConfig::name);
+    return it == config.mcp_servers.end() ? nullptr : &*it;
 }
 
 } // namespace
@@ -87,15 +103,18 @@ std::vector<ToolSettingsRow> tool_settings_rows(
     }
 
     for (const auto& server : servers) {
-        const auto configured = std::ranges::find(config.mcp_servers, server.name,
-                                                  &core::config::McpServerConfig::name);
-        const bool deferred = configured != config.mcp_servers.end() && configured->deferred;
-        std::string description = server.tool_count
-            ? std::format("{} tool{}. ", *server.tool_count, *server.tool_count == 1 ? "" : "s")
-            : std::string("Not connected. ");
+        const auto* configured = find_server(config, server.name);
+        const bool deferred = configured && configured->deferred;
+        const std::size_t off = configured ? configured->disabled_tools.size() : 0;
+        std::string description = server.connected
+            ? std::format("{} tool{}", server.tools.size(), server.tools.size() == 1 ? "" : "s")
+            : std::string("Not connected");
+        if (off > 0) description += std::format(", {} off", off);
+        description += ". ";
         description += deferred
             ? "Listed by select_tools: the model loads the ones it needs."
             : "Every schema is sent with each request.";
+        description += " Enter opens its tools.";
         rows.push_back(ToolSettingsRow{
             .kind = ToolSettingsRow::Kind::McpServer,
             .name = server.name,
@@ -150,6 +169,13 @@ bool ConfigToolSettingsStore::save_mcp_tool_loading(core::config::SettingsScope 
     return config_.persist_mcp_tool_loading(scope, server, value, workspace_(), error);
 }
 
+bool ConfigToolSettingsStore::save_mcp_tool_disabled(core::config::SettingsScope scope,
+                                                     std::string_view server,
+                                                     const std::optional<std::string>& value,
+                                                     std::string* error) {
+    return config_.persist_mcp_tool_disabled(scope, server, value, workspace_(), error);
+}
+
 ToolSettingsPage::ToolSettingsPage(
     ToolSettingsStore& store,
     std::function<std::string(const core::config::AppConfig& before)> on_saved)
@@ -158,17 +184,46 @@ ToolSettingsPage::ToolSettingsPage(
 void ToolSettingsPage::open() {
     cursor_.reset();
     servers_.reset();
+    server_.reset();
     views_.clear();
+}
+
+std::vector<ToolSettingsRow> ToolSettingsPage::server_tool_rows(
+    std::string_view server, core::config::SettingsScope scope) {
+    std::vector<ToolSettingsRow> rows;
+    const auto facts = std::ranges::find(*servers_, server, &McpServerToolFacts::name);
+    if (facts == servers_->end()) return rows;
+    const auto config = store_.config();
+    const auto* configured = find_server(config, server);
+    const auto& disabled = configured ? configured->disabled_tools : std::vector<std::string>{};
+    const bool own = store_.scoped(scope).mcp_tool_disabled.contains(std::string(server));
+    for (const auto& tool : facts->tools) {
+        const bool on = !std::ranges::contains(disabled, tool);
+        rows.push_back(ToolSettingsRow{
+            .kind = ToolSettingsRow::Kind::McpTool,
+            .name = tool,
+            .server = std::string(server),
+            .label = tool,
+            .value = on ? "On" : "Off",
+            .description = on ? "Offered to the model."
+                              : "Switched off: offered to no one, and every call is refused.",
+            .inherited = !own,
+            .on = on,
+        });
+    }
+    return rows;
 }
 
 const std::vector<ToolSettingsRow>& ToolSettingsPage::rows(core::config::SettingsScope scope) {
     if (const auto it = views_.find(scope); it != views_.end()) return it->second;
     if (!servers_) servers_ = store_.servers();
     auto& view = views_[scope];
-    view = tool_settings_rows(
-        store_.config(), store_.scoped(scope),
-        [this](std::string_view name) { return store_.available(name); },
-        *servers_, last_custom_);
+    view = server_
+        ? server_tool_rows(*server_, scope)
+        : tool_settings_rows(
+              store_.config(), store_.scoped(scope),
+              [this](std::string_view name) { return store_.available(name); },
+              *servers_, last_custom_);
     cursor_.clamp(view.size());
     return view;
 }
@@ -182,7 +237,8 @@ std::vector<SettingsPanelRow> ToolSettingsPage::panel_rows(core::config::Setting
             .description = row.description,
             // Tool switches follow the preset row: saying it on every one of
             // them would be noise.
-            .inherited = row.inherited && row.kind != ToolSettingsRow::Kind::Tool,
+            .inherited = row.inherited && row.kind != ToolSettingsRow::Kind::Tool
+                && row.kind != ToolSettingsRow::Kind::McpTool,
         });
     }
     return panel;
@@ -200,7 +256,7 @@ std::string ToolSettingsPage::overview(core::config::SettingsScope scope) {
         if (row.kind == ToolSettingsRow::Kind::Tool) {
             ++tools;
             if (row.on) ++offered;
-        } else if (!row.inherited) {
+        } else if (!row.inherited && row.kind != ToolSettingsRow::Kind::McpTool) {
             ++set_in_scope;
         }
     }
@@ -208,6 +264,19 @@ std::string ToolSettingsPage::overview(core::config::SettingsScope scope) {
                                core::tools::tool_selection_label(current_selection()), offered);
     if (set_in_scope > 0) summary += std::format(" \u00b7 {} set in this scope", set_in_scope);
     return summary;
+}
+
+std::string ToolSettingsPage::note(core::config::SettingsScope scope) {
+    if (server_) {
+        const auto& list = rows(scope);
+        return std::format(
+            "MCP {} \u00b7 {} tool{}. Left/Right switches a tool; Backspace resets the server's "
+            "list; Esc returns to the tool list.",
+            *server_, list.size(), list.size() == 1 ? "" : "s");
+    }
+    return "Presets choose among Filo's built-in tools; MCP and skill tools stay. An MCP server "
+           "loaded on demand is listed by select_tools, and the model loads the tools it needs. "
+           "Enter on a server opens its tools.";
 }
 
 std::optional<ToolSettingsPage::Action>
@@ -234,11 +303,27 @@ ToolSettingsPage::step_preset(const ToolSettingsRow& row, int direction) {
 std::optional<ToolSettingsPage::Action>
 ToolSettingsPage::handle(const ftxui::Event& event, core::config::SettingsScope scope) {
     using ftxui::Event;
-    if (event == Event::Escape) return Action{.kind = Action::Kind::Back};
+    if (event == Event::Escape) {
+        if (server_) {
+            server_.reset();
+            cursor_.reset();
+            views_.clear();
+            return Action{.kind = Action::Kind::Up};
+        }
+        return Action{.kind = Action::Kind::Back};
+    }
     const auto& list = rows(scope);
     if (list.empty()) return std::nullopt;
     if (cursor_.handle(event, list.size())) return Action{.kind = Action::Kind::Notice};
     const auto row = list[static_cast<std::size_t>(cursor_.selected())];
+
+    // Enter on a server opens its tools; Left/Right/Space still switch loading.
+    if (row.kind == ToolSettingsRow::Kind::McpServer && event == Event::Return) {
+        server_ = row.name;
+        cursor_.reset();
+        views_.clear();
+        return Action{.kind = Action::Kind::Up};
+    }
 
     const bool step = event == Event::ArrowLeft || event == Event::ArrowRight
         || event == Event::Return || event == Event::Character(' ');
@@ -258,6 +343,23 @@ ToolSettingsPage::handle(const ftxui::Event& event, core::config::SettingsScope 
                     .value = std::string(row.on ? core::config::kMcpToolsLoaded
                                                 : core::config::kMcpToolsOnDemand),
                 };
+            case ToolSettingsRow::Kind::McpTool: {
+                const auto config = store_.config();
+                const auto* configured = find_server(config, row.server);
+                auto disabled = configured ? configured->disabled_tools : std::vector<std::string>{};
+                if (row.on) {
+                    disabled.push_back(row.name);
+                } else {
+                    std::erase(disabled, row.name);
+                }
+                // An explicit list (empty when none) so the edited scope masks
+                // a lower layer's disables; only Backspace inherits.
+                return Action{
+                    .kind = Action::Kind::Save,
+                    .row = row,
+                    .value = join_names(disabled),
+                };
+            }
         }
     }
     if (event == Event::Backspace || event == Event::Delete) {
@@ -277,15 +379,33 @@ std::string ToolSettingsPage::save(core::config::SettingsScope scope, const Acti
     const auto& row = action.row;
     const auto before = store_.config();
     std::string error;
-    const bool server = row.kind == ToolSettingsRow::Kind::McpServer;
-    const bool saved = server
-        ? store_.save_mcp_tool_loading(scope, row.name, action.value, &error)
-        : store_.save_builtin_tools(scope, action.value, &error);
+    bool saved = false;
+    switch (row.kind) {
+        case ToolSettingsRow::Kind::McpServer:
+            saved = store_.save_mcp_tool_loading(scope, row.name, action.value, &error);
+            break;
+        case ToolSettingsRow::Kind::McpTool:
+            saved = store_.save_mcp_tool_disabled(scope, row.server, action.value, &error);
+            break;
+        default:
+            saved = store_.save_builtin_tools(scope, action.value, &error);
+            break;
+    }
     if (!saved) return settings_save_failed(scope, error);
     views_.clear();
 
     const auto shown = action.value.transform([&](const std::string& value) {
-        if (server) return server_loading_label(value == core::config::kMcpToolsOnDemand);
+        if (row.kind == ToolSettingsRow::Kind::McpServer) {
+            return server_loading_label(value == core::config::kMcpToolsOnDemand);
+        }
+        if (row.kind == ToolSettingsRow::Kind::McpTool) {
+            // Read the refreshed effective list: a lower layer may still
+            // disable the tool after this scope's entry was cleared.
+            const auto config = store_.config();
+            const auto* configured = find_server(config, row.server);
+            const bool off = configured && std::ranges::contains(configured->disabled_tools, row.name);
+            return std::string(off ? "Off" : "On");
+        }
         const auto selection = ToolSelection::from_setting(value);
         if (row.kind == ToolSettingsRow::Kind::Tool) {
             return std::string(selection.offers(row.name) ? "On" : "Off");

@@ -29,6 +29,8 @@ struct RunOptions {
     std::optional<std::string> startup_effort;
     /// Parsed --advisor selection; unset keeps the default (no advisor).
     std::optional<std::string> startup_advisor;
+    /// --tools selection for this process only; unset keeps the saved choice.
+    std::optional<std::string> startup_tools;
     core::context::SteeringPolicy steering_policy;
 
     // When present and empty, resume the most recent session.

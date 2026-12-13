@@ -113,3 +113,31 @@ TEST_CASE("ToolManager reports how a tool was registered", "[select-tools][tool-
     CHECK(deferred("lazy"));
     CHECK(manager.get_tool_definition("lazy")->deferred);
 }
+
+#include "TestSessionContext.hpp"
+
+TEST_CASE("A disabled tool keeps its name but is offered to no one and refuses calls",
+          "[select-tools][tools]") {
+    ToolManager manager;
+    manager.register_tool(std::make_shared<StubTool>("linear_search"));
+    manager.register_tool(std::make_shared<StubTool>("linear_create"));
+    const auto context = test_support::make_workspace_session_context();
+
+    CHECK(manager.has_tool("linear_search"));
+    CHECK(manager.get_all_tools().size() == 2);
+
+    manager.set_enabled({"linear_search"}, false);
+    // The name is still owned (a reconnect cannot hand it to another server),
+    // but no request offers it and no definition resolves.
+    CHECK(manager.has_tool("linear_search"));
+    CHECK_FALSE(manager.get_tool_definition("linear_search").has_value());
+    const auto offered = manager.get_all_tools();
+    REQUIRE(offered.size() == 1);
+    CHECK(offered[0].function.name == "linear_create");
+    CHECK(manager.execute_tool("linear_search", "{}", context).find("disabled") != std::string::npos);
+    CHECK(manager.execute_tool("linear_create", "{}", context) == "{}");
+
+    manager.set_enabled({"linear_search"}, true);
+    CHECK(manager.get_all_tools().size() == 2);
+    CHECK(manager.execute_tool("linear_search", "{}", context) == "{}");
+}

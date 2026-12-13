@@ -90,6 +90,15 @@ public:
         }
     }
 
+    // Thread-safe: a disabled tool keeps its name but is offered to no one
+    // and refuses every call (/settings → Tools, per MCP tool).
+    void set_enabled(const std::vector<std::string>& names, bool enabled) {
+        std::lock_guard lock(mutex_);
+        for (const auto& name : names) {
+            if (const auto it = tools_.find(name); it != tools_.end()) it->second.enabled = enabled;
+        }
+    }
+
     // Thread-safe batch remove for efficiency when pruning many tools at once.
     void unregister_tools(const std::vector<std::string>& names) {
         std::lock_guard lock(mutex_);
@@ -105,6 +114,7 @@ public:
         std::vector<core::llm::Tool> tools;
         tools.reserve(tools_.size());
         for (const auto& [name, registered] : tools_) {
+            if (!registered.enabled) continue;
             core::llm::Tool entry;
             entry.type = "function";
             entry.function = definition_of(registered);
@@ -150,12 +160,22 @@ public:
         return static_cast<bool>(find_tool_unlocked(name));
     }
 
+    // The definition a name is registered under, enabled or not. Ownership
+    // checks (an MCP server reclaiming its tool on reconnect) must see a
+    // disabled tool, which get_tool_definition deliberately hides.
+    [[nodiscard]] std::optional<ToolDefinition> registered_definition(std::string_view name) const {
+        std::lock_guard lock(mutex_);
+        const auto* registered = find_tool_unlocked(name);
+        if (!registered) return std::nullopt;
+        return definition_of(*registered);
+    }
+
     [[nodiscard]] std::optional<ToolDefinition>
     get_tool_definition(const std::string& name,
         core::context::SessionTransport transport = core::context::SessionTransport::unspecified) const {
         std::lock_guard lock(mutex_);
         const auto* registered = find_tool_unlocked(name);
-        if (!registered) return std::nullopt;
+        if (!registered || !registered->enabled) return std::nullopt;
         auto definition = definition_of(*registered);
         if (!tool_allows_transport(definition, transport)) return std::nullopt;
         return definition;
@@ -207,6 +227,7 @@ private:
         std::shared_ptr<Tool> tool;
         std::string title;
         bool deferred = false;
+        bool enabled = true;
     };
 
     [[nodiscard]] static ToolDefinition definition_of(const RegisteredTool& registered) {

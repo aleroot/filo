@@ -33,6 +33,9 @@ struct RunOptions {
     /// Parsed --advisor selection, applied as if the user ran /advisor before
     /// the first turn. Unset keeps the default (no advisor).
     std::optional<std::string> startup_advisor;
+    /// --tools selection for this process only, over the saved /settings Tools
+    /// choice until the user changes tools here. Unset keeps the saved choice.
+    std::optional<std::string> startup_tools;
     /// Explicit process sandbox mode; supplied by the application composition root.
     core::landrun::LandrunMode landrun_mode{core::landrun::LandrunMode::off};
     core::landrun::LandrunPolicyEnvironment landrun_environment;

@@ -113,6 +113,8 @@ struct HostOptions {
     std::optional<std::string> startup_effort;
     /// The provider-side advisor this session consults; unset means none.
     std::optional<std::string> startup_advisor;
+    /// --tools selection for this process only; unset keeps the saved choice.
+    std::optional<std::string> startup_tools;
     core::context::SteeringPolicy steering{};
 };
 

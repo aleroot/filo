@@ -418,3 +418,41 @@ TEST_CASE("A throwing change listener neither blocks settling nor later rounds",
     }
     CHECK(eventually([&] { return calls.load() >= 2; }));
 }
+
+TEST_CASE("A disabled MCP tool keeps its ownership across a reconnect and is still retired",
+          "[mcp][connections][tools]") {
+    FakeMcpServer server("kept_tool", 5s);
+    server.release();
+    core::tools::ToolManager tools;
+    auto& connections = McpConnectionManager::get_instance();
+    const Disconnect disconnect;
+
+    auto kept = http_server("kept", server);
+    kept.disabled_tools = {"kept_tool"};
+    connections.connect_all(config_of({kept}), tools);
+    // Registered and owned, but offered to no one.
+    REQUIRE(tools.has_tool("kept_tool"));
+    CHECK(tools.registered_definition("kept_tool").has_value());
+    CHECK_FALSE(tools.get_tool_definition("kept_tool").has_value());
+    CHECK(tools.get_all_tools().empty());
+
+    // A reconnect must reclaim the disabled tool, not mistake it for a
+    // non-MCP tool shadowing the name.
+    server.hold();
+    connections.connect_all_async(config_of({kept}), tools);
+    CHECK_FALSE(connections.wait_until_settled(50ms));
+    CHECK(tools.has_tool("kept_tool"));
+    server.release();
+    REQUIRE(connections.wait_until_settled(5s));
+    CHECK(state_of(connections, 0) == McpServerState::connected);
+    CHECK(connections.registered_tool_names() == std::vector<std::string>{"kept/kept_tool"});
+    CHECK(tools.has_tool("kept_tool"));
+    CHECK_FALSE(tools.get_tool_definition("kept_tool").has_value());
+
+    // Retiring the server unregisters the disabled tool too.
+    FakeMcpServer other("other_tool", 0ms);
+    other.release();
+    connections.connect_all(config_of({http_server("other", other)}), tools);
+    CHECK_FALSE(tools.has_tool("kept_tool"));
+    CHECK(tools.has_tool("other_tool"));
+}

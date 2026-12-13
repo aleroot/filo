@@ -3,18 +3,21 @@
 
 #include "TestEnvironment.hpp"
 #include "core/config/ConfigManager.hpp"
+#include "core/context/CodexPromptFraming.hpp"
 #include "core/context/PromptFraming.hpp"
 #include "core/context/WorkingRules.hpp"
 #include "core/memory/MemoryStore.hpp"
 #include "core/tools/ToolNames.hpp"
 #include "core/tools/ToolSelection.hpp"
 #include "core/utils/InterprocessFile.hpp"
+#include "core/utils/StringUtils.hpp"
 #include "core/utils/Uuid.hpp"
 #include "tui/ToolSettingsPage.hpp"
 
 #include <ftxui/component/event.hpp>
 
 #include <filesystem>
+#include <ranges>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -111,6 +114,26 @@ public:
         }
         for (auto& configured : app.mcp_servers) {
             if (configured.name == server) configured.deferred = value == core::config::kMcpToolsOnDemand;
+        }
+        return true;
+    }
+    bool save_mcp_tool_disabled(SettingsScope, std::string_view server,
+                                const std::optional<std::string>& value, std::string*) override {
+        if (value) {
+            user.mcp_tool_disabled[std::string(server)] = *value;
+        } else {
+            user.mcp_tool_disabled.erase(std::string(server));
+        }
+        for (auto& configured : app.mcp_servers) {
+            if (configured.name != server) continue;
+            configured.disabled_tools.clear();
+            if (value) {
+                for (auto part : std::views::split(*value, ',')) {
+                    auto name = core::utils::str::trim_ascii_view(
+                        std::string_view(part.begin(), part.end()));
+                    if (!name.empty()) configured.disabled_tools.emplace_back(name);
+                }
+            }
         }
         return true;
     }
@@ -236,7 +259,7 @@ TEST_CASE("The Tools page lists a preset scale, the available tools and MCP serv
           "[tui][tools]") {
     FakeStore store;
     store.app.mcp_servers.push_back({.name = "docs", .transport = "stdio", .command = "docs"});
-    store.listed.push_back({.name = "docs", .tool_count = 12});
+    store.listed.push_back({.name = "docs", .tools = std::vector<std::string>(12, "t"), .connected = true});
     tui::ToolSettingsPage page(store, nullptr);
     page.open();
 
@@ -256,7 +279,7 @@ TEST_CASE("The Tools page steps presets, keeps a hand-made selection, and switch
           "[tui][tools]") {
     FakeStore store;
     store.app.mcp_servers.push_back({.name = "docs", .transport = "stdio", .command = "docs"});
-    store.listed.push_back({.name = "docs"});
+    store.listed.push_back({.name = "docs", .tools = {"a", "b"}, .connected = true});
     tui::ToolSettingsPage page(store, nullptr);
     page.open();
 
@@ -302,4 +325,120 @@ TEST_CASE("The Tools page steps presets, keeps a hand-made selection, and switch
     const auto again = page.handle(Event::Backspace, SettingsScope::User);
     REQUIRE(again.has_value());
     CHECK(again->kind == tui::ToolSettingsPage::Action::Kind::Notice);
+}
+
+TEST_CASE("Enter on an MCP server opens its tools, and a switch saves the disabled list",
+          "[tui][tools]") {
+    FakeStore store;
+    store.app.mcp_servers.push_back({.name = "docs", .transport = "stdio", .command = "docs"});
+    store.listed.push_back({.name = "docs", .tools = {"search", "archive"}, .connected = true});
+    tui::ToolSettingsPage page(store, nullptr);
+    page.open();
+
+    // Walk to the server row (preset + 23 built-ins, then the server).
+    const auto last = page.rows(SettingsScope::User).size();
+    for (std::size_t i = 0; i + 1 < last; ++i) {
+        REQUIRE(page.handle(Event::ArrowDown, SettingsScope::User).has_value());
+    }
+    CHECK(page.rows(SettingsScope::User).back().kind == tui::ToolSettingsRow::Kind::McpServer);
+
+    // Enter drills in; the rows are now the server's tools.
+    const auto drill = page.handle(Event::Return, SettingsScope::User);
+    REQUIRE(drill.has_value());
+    CHECK(drill->kind == tui::ToolSettingsPage::Action::Kind::Up);
+    const auto& tools = page.rows(SettingsScope::User);
+    REQUIRE(tools.size() == 2);
+    CHECK(tools[0].kind == tui::ToolSettingsRow::Kind::McpTool);
+    CHECK(tools[0].name == "search");
+    CHECK(tools[0].value == "On");
+
+    // Switching the first tool off saves it as the server's disabled list.
+    CHECK_THAT(save(page, Event::ArrowRight), ContainsSubstring("search -> Off"));
+    CHECK(store.user.mcp_tool_disabled.at("docs") == "search");
+    CHECK(page.rows(SettingsScope::User)[0].value == "Off");
+
+    // Esc returns to the tool list, where the server row reports one off.
+    const auto up = page.handle(Event::Escape, SettingsScope::User);
+    REQUIRE(up.has_value());
+    CHECK(up->kind == tui::ToolSettingsPage::Action::Kind::Up);
+    CHECK_THAT(page.rows(SettingsScope::User).back().description, ContainsSubstring("1 off"));
+
+    // Backspace on a tool row resets the whole server list. Walk back to the
+    // server row and drill in again.
+    const auto count = page.rows(SettingsScope::User).size();
+    for (std::size_t i = 0; i + 1 < count; ++i) {
+        REQUIRE(page.handle(Event::ArrowDown, SettingsScope::User).has_value());
+    }
+    REQUIRE(page.handle(Event::Return, SettingsScope::User).has_value());  // drill in again
+    save(page, Event::Backspace);
+    CHECK(store.user.mcp_tool_disabled.empty());
+    CHECK(page.rows(SettingsScope::User)[0].value == "On");
+}
+
+TEST_CASE("settings.json saves each MCP server's disabled tools, workspace over user",
+          "[config][tools]") {
+    ConfigFixture fx;
+    write(fx.base / "config.json", R"({"mcp_servers":[
+        {"name":"docs","transport":"stdio","command":"docs-mcp"}]})");
+    fx.load();
+    std::string error;
+    REQUIRE(fx.manager.persist_mcp_tool_disabled(
+        SettingsScope::User, "docs", std::string("archive,delete"), fx.project, &error));
+    CHECK(read(fx.base / "settings.json")
+          == "{\"mcp_tool_disabled\":{\"docs\":\"archive,delete\"}}\n");
+    const auto disabled = [&] {
+        for (const auto& server : fx.manager.get_config().mcp_servers) {
+            if (server.name == "docs") return server.disabled_tools;
+        }
+        return std::vector<std::string>{};
+    };
+    CHECK(disabled() == std::vector<std::string>{"archive", "delete"});
+
+    // The workspace list replaces the user's.
+    REQUIRE(fx.manager.persist_mcp_tool_disabled(
+        SettingsScope::Workspace, "docs", std::string("archive"), fx.project, &error));
+    CHECK(disabled() == std::vector<std::string>{"archive"});
+
+    // An explicit empty list masks the user's; nullopt inherits it again.
+    REQUIRE(fx.manager.persist_mcp_tool_disabled(
+        SettingsScope::Workspace, "docs", std::string(" , "), fx.project, &error));
+    CHECK(disabled().empty());
+    REQUIRE(fx.manager.persist_mcp_tool_disabled(SettingsScope::Workspace, "docs", std::nullopt, fx.project, &error));
+    CHECK(disabled() == std::vector<std::string>{"archive", "delete"});
+    REQUIRE(fx.manager.persist_mcp_tool_disabled(SettingsScope::User, "docs", std::nullopt, fx.project, &error));
+    CHECK(disabled().empty());
+    CHECK_FALSE(fs::exists(fx.base / "settings.json"));
+}
+
+TEST_CASE("The Codex prompt names only the search tools the conversation offers",
+          "[context][tools]") {
+    core::context::CodexPrompt prompt;
+    prompt.instructions =
+        "You are Codex.\n\n- When you search for text or files, use `rg` and `find`.\n- Edit carefully.";
+    const core::context::CodexPromptFraming framing(prompt);
+
+    const auto full = framing.runtime("BUILD", ToolSelection::all());
+    CHECK_THAT(full, ContainsSubstring("`grep_search`"));
+    CHECK_THAT(full, ContainsSubstring("`file_search`"));
+
+    const auto minimal = framing.runtime("BUILD", ToolSelection::of(ToolPreset::Minimal));
+    CHECK_THAT(minimal, !ContainsSubstring("`grep_search`"));
+    CHECK_THAT(minimal, !ContainsSubstring("`file_search`"));
+    CHECK_THAT(minimal, ContainsSubstring("use the shell"));
+
+    const auto only_grep = framing.runtime(
+        "BUILD", ToolSelection::of(ToolPreset::Minimal).setting("grep_search", true));
+    CHECK_THAT(only_grep, ContainsSubstring("`grep_search`"));
+    CHECK_THAT(only_grep, !ContainsSubstring("`file_search`"));
+}
+
+TEST_CASE("The --tools flag accepts presets, none and tool lists, and refuses nonsense",
+          "[tools][cli]") {
+    CHECK(ToolSelection::parse("minimal") == ToolSelection::of(ToolPreset::Minimal));
+    CHECK(ToolSelection::parse("shell") == ToolSelection::of(ToolPreset::Minimal));
+    CHECK(ToolSelection::parse("shell,read")
+          == ToolSelection::of(ToolPreset::Minimal).setting("read", true));
+    CHECK(ToolSelection::parse("none") == ToolSelection::only({}));
+    CHECK_FALSE(ToolSelection::parse("everything").has_value());
+    CHECK_FALSE(ToolSelection::parse("").has_value());
 }

@@ -36,6 +36,8 @@ std::string ToolManager::execute_tool(
         const auto* registered = find_tool_unlocked(name);
         if (!registered)
             return "{\"error\": \"Tool not found: " + name + "\"}";
+        if (!registered->enabled)
+            return "{\"error\": \"Tool is disabled in /settings (Tools).\"}";
         tool = registered->tool;
         definition = tool->execution_definition();
     }

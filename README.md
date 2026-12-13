@@ -661,6 +661,7 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Revert History | `revert_history_days` | `1`, `7` (default), `30`, `0` (keep with the conversation), or any number of days |
 | Tools · Built-in | `builtin_tools` | `full` (default), `advanced`, `basic`, `minimal`, `none`, or a comma-separated list of tool names |
 | Tools · one MCP server | `mcp_tool_loading.<name>` | `loaded` (every schema in each request), `on_demand` (listed by `select_tools`); overrides the server's `deferred` |
+| Tools · MCP server's off tools | `mcp_tool_disabled.<name>` | a comma-separated list of that server's tools to withhold from every conversation |
 
 `--steering` on the command line overrides the saved `steering_mode` for that run only.
 
@@ -714,7 +715,12 @@ script instead of one tool call per step (see Philipp Schmid's
 A weaker model mostly translates each tool call into a command and gains
 little. `/settings` → **Tools** (also `/settings tools`) lets you try it: a
 preset scale for Filo's built-in tools, a switch per tool, and a row per MCP
-server.
+server. Enter on a server opens its own tools, each with a switch; Esc returns
+to the list.
+
+For a single run, `--tools` overrides the saved choice without changing it:
+`filo --tools minimal -p "…"`, `--tools shell,read`, or `--tools none`. It works
+in the TUI, `-p` and ACP, and lasts until you change tools in `/settings`.
 
 | Preset | Built-in tools offered |
 |---|---|
@@ -726,13 +732,21 @@ server.
 Switching a tool by hand makes a Custom selection; the scale keeps it one step
 to the left of Minimal while you try presets. Presets never remove MCP or skill
 tools, `read_tool_result` (which pages output a tool saved) or `select_tools`.
-The prompt follows the selection: without `task` it does not describe
-subagents, without `memory` it asks for no memory capture, and without the
-dedicated tools the working rules ask the model to combine steps into one
-command or script. Workflows that pick their own tools (`/review`, memory
-upkeep, subagent profiles) are not affected. A change applies to every open
-conversation from its next request; `filo -p` and ACP sessions read the setting
-when they start.
+The prompt follows the selection on every framing, Filo's own and the Codex
+template: without `task` it does not describe subagents, without `memory` it
+asks for no memory capture, without the dedicated search tools it sends searches
+to the shell, and without the dedicated tools the working rules ask the model to
+combine steps into one command or script. Workflows that pick their own tools
+(`/review`, memory upkeep, subagent profiles) are not affected by the built-in
+presets. A change applies to every open conversation from its next request;
+`filo -p`, ACP and the daemon's `/api/chat` read the setting when they start.
+
+Switching an MCP tool off is different from a preset: it removes that one tool
+from the whole process, so no conversation, subagent or external MCP client is
+offered it and every call to it is refused, until you switch it back on. The
+choice is saved per server as `mcp_tool_disabled` in `settings.json` (the
+workspace list replaces the user's); a tool the server no longer has is simply
+inert.
 
 ### Deferred MCP tools
 
@@ -749,7 +763,8 @@ call that loaded it). This works with every provider.
 
 The **Tools** page of `/settings` switches a server between Loaded and On demand
 without reconnecting it, and saves the choice as `mcp_tool_loading` in
-`settings.json`, over the server's own `deferred`.
+`settings.json`, over the server's own `deferred`. Enter on the server opens its
+tools so you can switch individual ones off (`mcp_tool_disabled`).
 
 Changing the tools a request offers normally invalidates the provider's prompt
 cache. On Kimi Code models whose catalog sets `supports_dynamic_tools`, Filo

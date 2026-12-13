@@ -1244,6 +1244,9 @@ open_session(const OpenRequest& request, const HostOptions& host) {
     }
     if (host.startup_effort.has_value()) agent->set_effort_level(*host.startup_effort);
     agent->apply_tool_setting(core::config::ConfigManager::get_instance().get_config());
+    if (host.startup_tools.has_value()) {
+        agent->set_tool_selection(core::tools::ToolSelection::from_setting(*host.startup_tools));
+    }
     if (!request.additional_directories.empty()) {
         agent->grant_workspace_paths(request.additional_directories);
     }

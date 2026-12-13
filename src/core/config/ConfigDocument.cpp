@@ -47,8 +47,10 @@ JsonValue settings_values(const JsonValue& settings) {
     // configuration layer its `providers` would create every name it holds.
     // ConfigManager applies them to the providers that exist instead.
     values.erase("providers");
-    // Likewise `mcp_tool_loading` names servers other layers define.
+    // Likewise `mcp_tool_loading` and `mcp_tool_disabled` name servers other
+    // layers define.
     values.erase("mcp_tool_loading");
+    values.erase("mcp_tool_disabled");
     return values;
 }
 
@@ -107,6 +109,11 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
             return field.second.is_string() && is_mcp_tool_loading(field.second.as_string());
         });
     }, "an object of \"loaded\" or \"on_demand\" by MCP server name");
+    check(root, {"mcp_tool_disabled"}, [&](const JsonValue& v) {
+        return v.is_object() && std::ranges::all_of(v.members(), [&](const auto& field) {
+            return field.second.is_string();
+        });
+    }, "an object of comma-separated tool names by MCP server name");
     if (const auto* providers = root.find("providers")) {
         for (const auto& [name, provider] : providers->members()) {
             if (!provider.is_object()) throw std::runtime_error("provider must be an object: " + name);

@@ -107,6 +107,11 @@ public:
     // still connecting registers its tools this way once it settles.
     void set_deferred(std::string_view name, bool deferred);
 
+    // Offer (@p enabled) or withhold one tool of server @p name from every
+    // conversation, from the next request on. Lasts until the next
+    // connect_all_async(), whose configuration then decides.
+    void set_tool_enabled(std::string_view server, std::string_view tool, bool enabled);
+
     // Servers whose handshake has completed in the latest round.
     [[nodiscard]] int connected_count() const noexcept;
 

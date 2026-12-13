@@ -688,6 +688,10 @@ RunResult run(RunOptions opts) {
 
     auto& config_manager     = core::config::ConfigManager::get_instance();
     auto config              = config_manager.get_config();
+    // --tools overrides the saved choice for this process only, until the
+    // user changes tools in /settings (a newer, equally explicit instruction).
+    std::optional<std::string> session_tools_override = opts.startup_tools;
+    if (session_tools_override.has_value()) config.builtin_tools = *session_tools_override;
     // Read by the prompt cache watch from worker and timer threads; `config`
     // itself stays UI-thread state.
     std::atomic<core::agent::PromptCacheGuardSettings> prompt_cache_settings{
@@ -3948,6 +3952,7 @@ RunResult run(RunOptions opts) {
 
     reload_mcp_live = [&]() -> std::string {
         config = config_manager.get_config();
+        if (session_tools_override.has_value()) config.builtin_tools = *session_tools_override;
         core::mcp::McpConnectionManager::get_instance().connect_all_async(
             config,
             tool_manager,
@@ -3965,6 +3970,7 @@ RunResult run(RunOptions opts) {
     apply_active_profile_live = [&]() -> std::string {
         const auto loaded = config_manager.get_config();
         config = loaded;
+        if (session_tools_override.has_value()) config.builtin_tools = *session_tools_override;
 
         core::llm::ProviderDescriptorSet next_registered_providers;
         std::unordered_map<std::string, std::string> next_provider_models;
@@ -6020,29 +6026,47 @@ RunResult run(RunOptions opts) {
             for (const auto& status : core::mcp::McpConnectionManager::get_instance().server_statuses()) {
                 servers.push_back(McpServerToolFacts{
                     .name = status.name,
-                    .tool_count = status.state == core::mcp::McpServerState::connected
-                        ? std::optional(status.tools.size())
-                        : std::nullopt,
+                    .tools = status.tools,
+                    .connected = status.state == core::mcp::McpServerState::connected,
                 });
             }
             return servers;
         });
+    auto apply_selection_to_conversations = [&](const core::config::AppConfig& cfg) {
+        agent->apply_tool_setting(cfg);
+        for (const auto& runtime : thread_runtimes.snapshot()) {
+            runtime->agent()->apply_tool_setting(cfg);
+        }
+    };
     ToolSettingsPage tool_settings_page(
         tool_settings_store, [&](const core::config::AppConfig& before) {
             const auto& after = config_manager.get_config();
-            config.builtin_tools = after.builtin_tools;
-            agent->apply_tool_setting(after);
-            for (const auto& runtime : thread_runtimes.snapshot()) {
-                runtime->agent()->apply_tool_setting(after);
+            // A save that did not change the built-in choice leaves --tools in
+            // force; one that did is the user's newer instruction.
+            if (!session_tools_override.has_value() || before.builtin_tools != after.builtin_tools) {
+                session_tools_override.reset();
+                config.builtin_tools = after.builtin_tools;
+                apply_selection_to_conversations(after);
             }
+            auto& mcp = core::mcp::McpConnectionManager::get_instance();
             for (const auto& server : after.mcp_servers) {
                 const auto was = std::ranges::find(before.mcp_servers, server.name,
                                                    &core::config::McpServerConfig::name);
-                if (was != before.mcp_servers.end() && was->deferred == server.deferred) continue;
-                core::mcp::McpConnectionManager::get_instance().set_deferred(server.name, server.deferred);
                 const auto mine = std::ranges::find(config.mcp_servers, server.name,
                                                     &core::config::McpServerConfig::name);
-                if (mine != config.mcp_servers.end()) mine->deferred = server.deferred;
+                if (was == before.mcp_servers.end() || was->deferred != server.deferred) {
+                    mcp.set_deferred(server.name, server.deferred);
+                    if (mine != config.mcp_servers.end()) mine->deferred = server.deferred;
+                }
+                const auto off_before = was == before.mcp_servers.end()
+                    ? std::vector<std::string>{} : was->disabled_tools;
+                if (mine != config.mcp_servers.end()) mine->disabled_tools = server.disabled_tools;
+                for (const auto& tool : server.disabled_tools) {
+                    if (!std::ranges::contains(off_before, tool)) mcp.set_tool_enabled(server.name, tool, false);
+                }
+                for (const auto& tool : off_before) {
+                    if (!std::ranges::contains(server.disabled_tools, tool)) mcp.set_tool_enabled(server.name, tool, true);
+                }
             }
             return std::string("applies from each conversation's next request");
         });
@@ -12645,9 +12669,13 @@ RunResult run(RunOptions opts) {
                     tool_settings_page.panel_rows(settings_panel_scope),
                     tool_settings_page.selected(),
                     settings_panel_status,
-                    "Presets choose among Filo's built-in tools; MCP and skill tools stay. "
-                    "An MCP server loaded on demand is listed by select_tools, and the model "
-                    "loads the tools it needs.",
+                    session_tools_override
+                        ? std::format("This process runs --tools {}. The rows below show the "
+                                      "saved choice and apply once you change tools here. {}",
+                                      core::tools::tool_selection_label(
+                                          core::tools::ToolSelection::from_setting(*session_tools_override)),
+                                      tool_settings_page.note(settings_panel_scope))
+                        : tool_settings_page.note(settings_panel_scope),
                     scrolling_page_rows);
             } else if (settings_panel_open_category.has_value()) {
                 std::vector<SettingsPanelRow> settings_rows;

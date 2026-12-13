@@ -88,6 +88,43 @@ namespace {
     return block;
 }
 
+/// The template's search rule names `rg`, which Filo does not ship;
+/// codex_prompt_for replaces it with Filo's search tools. When the user has
+/// switched those off (/settings → Tools), the rule must name what the
+/// conversation actually offers: the remaining search tool, or the shell.
+void adapt_search_rule(std::string& instructions, const core::tools::ToolSelection& tools) {
+    constexpr std::string_view kStart = "- When you search for text or files";
+    const auto start = instructions.find(kStart);
+    if (start == std::string::npos || (start > 0 && instructions[start - 1] != '\n')) return;
+    const auto end = instructions.find('\n', start);
+    const auto length = (end == std::string::npos ? instructions.size() : end) - start;
+    const bool grep = tools.offers(core::tools::names::kGrepSearch);
+    const bool files = tools.offers(core::tools::names::kFileSearch);
+    const bool shell = tools.offers(core::tools::names::kRunTerminalCommand);
+    std::string line;
+    if (grep && files) {
+        line = "- When you search for text or files, you reach first for the `grep_search` tool "
+               "for text and the `file_search` tool for file names; they are faster than shell "
+               "commands like `grep` or `find` and need no shell escaping.";
+    } else if (grep) {
+        line = "- When you search for text, you reach first for the `grep_search` tool; it is "
+               "faster than shell `grep` and needs no shell escaping.";
+        line += shell ? " Find files by name with the shell (`find` or `ls`)."
+                      : " Find files by name with the file tools offered.";
+    } else if (files) {
+        line = "- When you search for files by name, you reach first for the `file_search` tool.";
+        line += shell ? " Search file contents with the shell (`grep`)."
+                      : " Search file contents with the tools offered.";
+    } else if (shell) {
+        line = "- When you search for text or files, use the shell (`grep`, `find`, or `rg` when "
+               "it is installed); no dedicated search tool is offered.";
+    } else {
+        line = "- When you search for text or files, no dedicated search tool is offered; locate "
+               "them with the tools available.";
+    }
+    instructions.replace(start, length, line);
+}
+
 } // namespace
 
 CodexPromptFraming::CodexPromptFraming(CodexPrompt prompt,
@@ -116,10 +153,11 @@ bool CodexPromptFraming::same_as(const PromptFraming& other) const noexcept {
 }
 
 std::string CodexPromptFraming::runtime(std::string_view mode,
-                                        const core::tools::ToolSelection& /*tools*/) const {
+                                        const core::tools::ToolSelection& tools) const {
     // The template is the whole doctrine: Filo's working rules contradict it
     // (smallest change, shortest reply), so they are not added beside it.
     std::string prompt = prompt_.instructions;
+    adapt_search_rule(prompt, tools);
     prompt += "\n\n";
     prompt += permissions_instructions();
     if (!prompt_.collaboration.empty()) {
