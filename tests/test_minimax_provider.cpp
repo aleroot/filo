@@ -27,6 +27,8 @@
 #include "core/budget/TokenAccounting.hpp"
 #include "core/llm/providers/MiniMaxProvider.hpp"
 #include "core/llm/providers/MiniMaxRequestBudget.hpp"
+#include "core/llm/HttpLLMProvider.hpp"
+#include "core/auth/ApiKeyCredentialSource.hpp"
 #include "core/commands/SkillTurnResolver.hpp"
 #include "core/auth/ApiKeyPromptStrategy.hpp"
 #include "core/auth/MiniMaxClientIdentity.hpp"
@@ -268,6 +270,70 @@ TEST_CASE("MiniMax M4 works at 400k and opts into 1M like MiniMax Code", "[minim
     REQUIRE(wide.models.size() == 1);
     CHECK(wide.models.front().context_window == kMiniMaxContextWindow);
     auto registry = ModelRegistry::instance().lookup("MiniMax-M4");
+    REQUIRE(registry);
+    CHECK(registry->provider == "minimax");
+}
+
+TEST_CASE("MiniMax DeepSeek-Flash thinks at the server default and takes no video", "[minimax][deepseek-flash]") {
+    // The delivered catalog's second model: forced_on, effort options low..max
+    // plus `default`, default_effort default, 400k working window, text and
+    // image modalities only.
+    for (const bool subscription : {true, false}) {
+        CAPTURE(subscription);
+        MiniMaxProtocol protocol(subscription);
+        for (const auto effort : {"", "auto", "default"}) {
+            CAPTURE(effort);
+            auto req = request("deepseek-flash"); req.effort = effort;
+            protocol.prepare_request(req);
+            CHECK(req.model == "DeepSeek-Flash");
+            const auto payload = protocol.serialize(req);
+            valid_json(payload);
+            CHECK_THAT(payload, ContainsSubstring(R"("thinking":{"type":"adaptive"})"));
+            CHECK_THAT(payload, !ContainsSubstring("output_config"));
+        }
+        for (const auto effort : {"low", "medium", "high", "xhigh", "max"}) {
+            auto req = request("DeepSeek-Flash"); req.effort = effort;
+            protocol.prepare_request(req);
+            CHECK_THAT(protocol.serialize(req), ContainsSubstring("\"effort\":\"" + std::string(effort) + "\""));
+        }
+        // Disabling returns 400 ("requires adaptive thinking"): never send it.
+        auto off = request("DeepSeek-Flash"); off.effort = "off";
+        protocol.prepare_request(off);
+        const auto payload = protocol.serialize(off);
+        CHECK_THAT(payload, ContainsSubstring(R"("thinking":{"type":"adaptive"})"));
+        CHECK_THAT(payload, ContainsSubstring(R"("effort":"low")"));
+    }
+    const auto info = minimax_model_info("DeepSeek-Flash");
+    REQUIRE(info);
+    CHECK(info->context_window == kMiniMaxM4ContextWindow);
+    CHECK(info->max_context_window == kMiniMaxContextWindow);
+    CHECK(info->max_output_tokens == kMiniMaxOutputLimit);
+    CHECK(info->supports(ModelCapability::Vision));
+    CHECK_FALSE(info->supports(ModelCapability::VideoInput));
+    CHECK_FALSE(info->reasoning.catalog_default_effort.has_value());
+    CHECK(is_minimax_plan_model("deepseek-flash"));
+    CHECK_FALSE(is_minimax_weekly_only_model("DeepSeek-Flash"));
+    CHECK(minimax_working_context_window("DeepSeek-Flash") == 400000);
+    CHECK(minimax_working_context_window("DeepSeek-Flash", 1000000) == 1000000);
+    CHECK(minimax_working_context_window("DeepSeek-Flash", 300000) == 400000);
+    // A video part becomes a note, never a video block.
+    MiniMaxProtocol plan(true);
+    auto video = request("DeepSeek-Flash");
+    video.messages.back().content_parts = {
+        ContentPart::make_video_url("https://example.test/clip.mp4")};
+    plan.prepare_request(video);
+    const auto payload = plan.serialize(video);
+    valid_json(payload);
+    CHECK_THAT(payload, !ContainsSubstring(R"("type":"video")"));
+    // The plan catalog keeps it in the delivered order and drops retired names.
+    const auto result = plan.model_catalog("minimax-m-plan")->parse_models_response(
+        R"({"data":[{"id":"MiniMax-M4"},{"id":"DeepSeek-Flash"},{"id":"MiniMax-M3.1-Flash"},{"id":"MiniMax-M2.7"}]})");
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 3);
+    CHECK(result.models[1].canonical_id == "DeepSeek-Flash");
+    CHECK(result.models[1].context_window == kMiniMaxM4ContextWindow);
+    CHECK(result.models[1].provider == "minimax-m-plan");
+    const auto registry = ModelRegistry::instance().lookup("DeepSeek-Flash");
     REQUIRE(registry);
     CHECK(registry->provider == "minimax");
 }
@@ -650,11 +716,12 @@ TEST_CASE("MiniMax retries plan rate limits on a seconds-scale schedule", "[mini
     CHECK(policy.max_retries == 10);
     CHECK(policy.initial_backoff == std::chrono::seconds(5));
     CHECK(policy.maximum_backoff == std::chrono::seconds(30));
+    CHECK(policy.max_elapsed == std::chrono::seconds(300));
     CHECK(policy.retry_only_before_output);
     CHECK(MiniMaxProtocol(true).clone()->stream_retry_policy() == policy);
     const auto timeouts = MiniMaxProtocol(true).stream_timeouts();
     CHECK(timeouts.response_start == std::chrono::seconds(600));
-    CHECK(timeouts.inactivity == std::chrono::seconds(600));
+    CHECK(timeouts.inactivity == std::chrono::seconds(3600));
     CHECK(timeouts.max_lifetime == std::chrono::milliseconds::zero());
     CHECK(MiniMaxProtocol(true).stream_over_http1());
     CHECK_FALSE(AnthropicProtocol{}.stream_over_http1());
@@ -763,6 +830,29 @@ TEST_CASE("MiniMax sends inline video as a video block and omits other formats",
     CHECK_THAT(payload, ContainsSubstring(R"("type":"video","source":{"type":"base64","media_type":"video/mp4","data":"AAAA"})"));
     CHECK_THAT(payload, ContainsSubstring("Video omitted"));
     CHECK_THAT(payload, !ContainsSubstring("video/webm"));
+}
+
+TEST_CASE("MiniMax video input passes provider validation only for video models", "[minimax][vision]") {
+    // The wire sends video for the M-family models, so the provider's
+    // capability gate must admit it; DeepSeek-Flash takes text and images only.
+    const auto creds = core::auth::ApiKeyCredentialSource::as_bearer("fixture-key");
+    for (const auto model : {"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"}) {
+        CAPTURE(model);
+        HttpLLMProvider provider(std::string(kMiniMaxBaseUrl), creds, model,
+                                 std::make_unique<MiniMaxProtocol>(true));
+        auto req = request(model);
+        req.messages.back().content_parts = {
+            ContentPart::make_video_url("https://example.test/clip.mp4")};
+        CHECK(provider.validate_request(req).empty());
+    }
+    HttpLLMProvider provider(std::string(kMiniMaxBaseUrl), creds, "DeepSeek-Flash",
+                             std::make_unique<MiniMaxProtocol>(true));
+    auto req = request("DeepSeek-Flash");
+    req.messages.back().content_parts = {
+        ContentPart::make_video_url("https://example.test/clip.mp4")};
+    const auto errors = provider.validate_request(req);
+    REQUIRE_FALSE(errors.empty());
+    CHECK_THAT(errors.front(), ContainsSubstring("video"));
 }
 
 TEST_CASE("MiniMax rejects a finished stream that never reported stop_reason", "[minimax][sse]") {

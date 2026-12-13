@@ -80,8 +80,9 @@ std::string_view timeout_user_message(StreamTimeoutKind kind) noexcept {
     return {};
 }
 
-RetryController::RetryController(RetryPolicy policy) noexcept
-    : policy_(policy) {
+RetryController::RetryController(RetryPolicy policy, TimePoint started_at) noexcept
+    : policy_(policy)
+    , started_at_(started_at) {
     policy_.max_retries = std::max(0, policy_.max_retries);
     policy_.jitter_ratio = std::clamp(policy_.jitter_ratio, 0.0, 1.0);
     policy_.initial_backoff = std::max(
@@ -97,7 +98,8 @@ RetryController::RetryController(RetryPolicy policy) noexcept
 std::optional<RetrySchedule> RetryController::schedule(
     bool classified_retryable,
     StreamOutputState output,
-    std::chrono::seconds server_delay) {
+    std::chrono::seconds server_delay,
+    TimePoint now) {
     // Thinking-only output is retractable: the attempt reset drops it, so a
     // replay cannot duplicate anything the caller kept. Visible output cannot
     // be taken back, so it stays terminal under the generic policy.
@@ -109,16 +111,26 @@ std::optional<RetrySchedule> RetryController::schedule(
         return std::nullopt;
     }
 
-    ++retries_completed_;
+    const int retry_number = retries_completed_ + 1;
+    const auto delay = calculate_delay(server_delay, retry_number);
+    // The budget covers the wait as well: the reference aborts a backoff at
+    // its deadline, so a retry that would start an attempt past the budget
+    // is refused here instead.
+    if (policy_.max_elapsed.count() > 0
+        && now - started_at_ + delay >= policy_.max_elapsed) {
+        return std::nullopt;
+    }
+
+    retries_completed_ = retry_number;
     return RetrySchedule{
-        .attempt = retries_completed_,
+        .attempt = retry_number,
         .max_retries = policy_.max_retries,
-        .delay = calculate_delay(server_delay),
+        .delay = delay,
     };
 }
 
 std::chrono::milliseconds RetryController::calculate_delay(
-    std::chrono::seconds server_delay) const {
+    std::chrono::seconds server_delay, int retry_number) const {
     std::chrono::milliseconds delay;
     if (server_delay.count() > 0) {
         delay = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -126,7 +138,7 @@ std::chrono::milliseconds RetryController::calculate_delay(
             + policy_.server_delay_padding;
     } else {
         delay = policy_.initial_backoff;
-        for (int retry = 1; retry < retries_completed_; ++retry) {
+        for (int retry = 1; retry < retry_number; ++retry) {
             if (delay >= policy_.maximum_backoff / 2) {
                 delay = policy_.maximum_backoff;
                 break;

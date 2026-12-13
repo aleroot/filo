@@ -42,13 +42,16 @@ public:
     transport::RetryPolicy stream_retry_policy() const noexcept override;
     /// The shared 120s/240s budgets cut off a max-effort thinking stream and
     /// then report it as a missing `message_stop`. MiniMax Code bounds only
-    /// the wait for headers and the silence between bytes, never a stream's
-    /// total length (`llm-stream-timeout.ts`): a 128k-token reply can outlast
-    /// the shared 15-minute lifetime, and cutting it discards the whole turn.
+    /// the wait for the first event and the silence between events, never a
+    /// stream's total length (`llm-stream-timeout.ts`): a 128k-token reply can
+    /// outlast the shared 15-minute lifetime, and cutting it discards the
+    /// whole turn. Its idle bound is one hour (LLM_STREAM_IDLE_TIMEOUT_MS);
+    /// a tighter one cuts and replays a stream that already billed its
+    /// thinking. The start wait stays generous for a loaded plan gateway.
     transport::StreamTimeoutPolicy stream_timeouts() const noexcept override {
         return {
             .response_start = std::chrono::seconds(600),
-            .inactivity = std::chrono::seconds(600),
+            .inactivity = std::chrono::seconds(3600),
             .max_lifetime = std::chrono::milliseconds::zero(),
         };
     }

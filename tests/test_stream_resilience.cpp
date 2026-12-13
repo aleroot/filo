@@ -103,6 +103,47 @@ TEST_CASE("RetryController centralizes retry safety and exponential backoff",
     CHECK_FALSE(retries.schedule(true, StreamOutputState::None).has_value());
 }
 
+TEST_CASE("RetryController stops retrying once the elapsed budget is spent",
+          "[http][resilience][retry]") {
+    const RetryController::TimePoint started{};
+    RetryController retries(RetryPolicy{
+        .max_retries = 10,
+        .initial_backoff = 5s,
+        .maximum_backoff = 30s,
+        .minimum_delay = 0ms,
+        .server_delay_padding = 100ms,
+        .jitter_ratio = 0.0,
+        .max_elapsed = 300s,
+    }, started);
+
+    // Slow failing attempts spend the budget even though the backoff alone
+    // would fit inside it (MiniMax Code's maxRetryElapsedMs).
+    const auto first = retries.schedule(true, StreamOutputState::None, {}, started + 60s);
+    REQUIRE(first.has_value());
+    CHECK(first->attempt == 1);
+    // The wait counts too: a 10 s backoff at 295 s would start the attempt
+    // past the 300 s budget, so it is refused; at 289 s it still fits.
+    CHECK_FALSE(retries.schedule(true, StreamOutputState::None, {}, started + 295s).has_value());
+    const auto second = retries.schedule(true, StreamOutputState::None, {}, started + 289s);
+    REQUIRE(second.has_value());
+    CHECK(second->attempt == 2);
+    CHECK_FALSE(retries.schedule(true, StreamOutputState::None, {}, started + 299s).has_value());
+    CHECK_FALSE(retries.schedule(true, StreamOutputState::None, {}, started + 900s).has_value());
+
+    // Zero keeps the generic policy bounded by count alone.
+    RetryController unlimited(RetryPolicy{
+        .max_retries = 2,
+        .initial_backoff = 500ms,
+        .maximum_backoff = 30s,
+        .minimum_delay = 0ms,
+        .server_delay_padding = 100ms,
+        .jitter_ratio = 0.0,
+    }, started);
+    CHECK(unlimited.schedule(true, StreamOutputState::None, {}, started + 3600s).has_value());
+    CHECK(unlimited.schedule(true, StreamOutputState::None, {}, started + 7200s).has_value());
+    CHECK_FALSE(unlimited.schedule(true, StreamOutputState::None, {}, started + 7200s).has_value());
+}
+
 TEST_CASE("RetryController replays a stream cut during the thinking phase",
           "[http][resilience][retry]") {
     RetryController retries(RetryPolicy{

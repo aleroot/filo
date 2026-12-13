@@ -14,6 +14,10 @@ inline constexpr std::string_view kMiniMaxDefaultModel = "MiniMax-M3.1-Flash";
 /// quota only.
 inline constexpr std::string_view kMiniMaxM4Model = "MiniMax-M4";
 inline constexpr std::string_view kMiniMaxPlanDefaultModel = kMiniMaxM4Model;
+/// The delivered catalog's second model (`model_order` M4, DeepSeek-Flash,
+/// Flash, M3): a Flash-class model that thinks at the server's default effort
+/// and takes text and images only.
+inline constexpr std::string_view kMiniMaxDeepSeekFlashModel = "DeepSeek-Flash";
 // Documented context ceiling for every curated model. Discovery keeps the
 // tighter of this and any API-reported `max_input_tokens`.
 inline constexpr int kMiniMaxContextWindow = 1000000;
@@ -22,8 +26,9 @@ inline constexpr int kMiniMaxContextWindow = 1000000;
 // input above 512k tokens is billed at twice the rate. Flash's list price is
 // flat, so its working default stays at the ceiling.
 inline constexpr int kMiniMaxConservativeContextWindow = 512000;
-// M4's working window in MiniMax Code's delivered catalog (`limit.context`,
-// with `context_window_options` [400000, 1000000]).
+// The 400k working window MiniMax Code's delivered catalog gives M4 and
+// DeepSeek-Flash (`limit.context`, with `context_window_options`
+// [400000, 1000000]).
 inline constexpr int kMiniMaxM4ContextWindow = 400000;
 // MiniMax Code's `limit.output` for every curated model, near the documented
 // recommendation of 131072. The Messages reference allows up to 262144 for M4
@@ -43,8 +48,9 @@ inline constexpr std::size_t kMiniMaxRequestBodyLimit = 64 * 1024 * 1024;
 /// Code offers (400000, 512000) and the 1M ceiling. 0 means model default.
 [[nodiscard]] bool is_minimax_context_window_choice(int configured) noexcept;
 /// Working context for admission and compaction. `configured` 0 keeps the
-/// model default (M4 at 400k, M3 at 512k, Flash at 1M). An explicit choice
-/// replaces that default and is still capped at the 1M ceiling.
+/// model default (M4 and DeepSeek-Flash at 400k, M3 at 512k, Flash at 1M).
+/// An explicit choice replaces that default and is still capped at the 1M
+/// ceiling.
 [[nodiscard]] int minimax_working_context_window(std::string_view model,
                                                  int configured = 0) noexcept;
 

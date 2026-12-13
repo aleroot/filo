@@ -99,6 +99,13 @@ struct RetryPolicy {
     // not a transient limit: sleeping on it stalled every session for the
     // whole window, so the request fails at once with the provider's error.
     std::chrono::milliseconds max_server_delay = std::chrono::seconds(60);
+    // The wall-clock budget of the whole retry sequence, measured from the
+    // controller's construction. It covers the backoff waits too: a retry
+    // whose delay would carry it past the budget does not start, and an
+    // attempt already in flight keeps its own watchdog. Zero (the generic
+    // default) leaves the sequence bounded by count and backoff alone.
+    // MiniMax Code's `maxRetryElapsedMs` bounds its retries the same way.
+    std::chrono::milliseconds max_elapsed = std::chrono::milliseconds::zero();
     bool operator==(const RetryPolicy&) const = default;
 };
 
@@ -111,12 +118,17 @@ struct RetrySchedule {
 /** Owns retry accounting and backoff calculation for one logical request. */
 class RetryController {
 public:
-    explicit RetryController(RetryPolicy policy = {}) noexcept;
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    explicit RetryController(RetryPolicy policy = {},
+                             TimePoint started_at = Clock::now()) noexcept;
 
     [[nodiscard]] std::optional<RetrySchedule> schedule(
         bool classified_retryable,
         StreamOutputState output,
-        std::chrono::seconds server_delay = {});
+        std::chrono::seconds server_delay = {},
+        TimePoint now = Clock::now());
 
     [[nodiscard]] int retries_completed() const noexcept {
         return retries_completed_;
@@ -130,9 +142,10 @@ public:
 
 private:
     [[nodiscard]] std::chrono::milliseconds calculate_delay(
-        std::chrono::seconds server_delay) const;
+        std::chrono::seconds server_delay, int retry_number) const;
 
     RetryPolicy policy_;
+    TimePoint started_at_;
     int retries_completed_ = 0;
 };
 

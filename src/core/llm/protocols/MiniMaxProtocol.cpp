@@ -228,16 +228,18 @@ std::string MiniMaxProtocol::serialize(const ChatRequest& req) const {
 }
 
 std::string MiniMaxProtocol::serialize_payload(const ChatRequest& req, bool eager_tool_input) const {
+    const auto info = minimax_model_info(req.model);
+    if (!info) throw std::invalid_argument("Unknown MiniMax model policy.");
     AnthropicSerializationOptions options;
     // MiniMax Code streams tool arguments as generated (pi-ai
     // `supportsEagerToolInputStreaming`, on for MiniMax).
     options.eager_tool_input = eager_tool_input;
     options.image_urls = true;
-    options.videos = true;
+    // DeepSeek-Flash takes text and images only; the serializer turns a video
+    // part into a note instead of a block.
+    options.videos = info->supports(ModelCapability::VideoInput);
     options.max_inline_video_bytes = kMiniMaxVideoMaxBytes;
     options.extra_fields = [&](std::string& payload, const ChatRequest& request) {
-        const auto info = minimax_model_info(request.model);
-        if (!info) throw std::invalid_argument("Unknown MiniMax model policy.");
         if (info->wire.thinking_always_on) {
             const auto configured = core::utils::str::to_lower_ascii_copy(
                 core::utils::str::trim_ascii_copy(request.effort));
@@ -321,12 +323,15 @@ void MiniMaxProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& r
 transport::RetryPolicy MiniMaxProtocol::stream_retry_policy() const noexcept {
     // Plan rate limits (2062), cluster load (2064) and 529 overloads recover on
     // the provider's clock: a 1 s base spends the whole budget inside the
-    // window that refused the request. MiniMax Code 0.8 waits 5 s doubling to
-    // 30 s, ten times (DEFAULT_LLM_RETRY_POLICY in llm-retry.ts).
+    // window that refused the request. MiniMax Code 0.8.5 waits 5 s doubling
+    // to 30 s, ten times, and gives the whole retry sequence five minutes of
+    // wall clock (DEFAULT_LLM_RETRY_POLICY in llm-retry.ts): slow failing
+    // attempts must not stretch the sequence without end.
     transport::RetryPolicy policy;
     policy.max_retries = 10;
     policy.initial_backoff = std::chrono::seconds(5);
     policy.maximum_backoff = std::chrono::seconds(30);
+    policy.max_elapsed = std::chrono::seconds(300);
     return policy;
 }
 ReasoningCapabilities MiniMaxProtocol::reasoning_capabilities(std::string_view model) const noexcept {

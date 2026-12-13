@@ -25,7 +25,8 @@ ModelCatalogResult MiniMaxModelCatalogProvider::parse_models_response(std::strin
             curated->provider = provider_;
             // The API's reported input limit, when present, is a hard ceiling.
             // An explicit provider `context_window` replaces the model working
-            // default; otherwise M3 stays at 512k and Flash at 1M.
+            // default; otherwise M4 and DeepSeek-Flash stay at 400k, M3 at
+            // 512k and Flash at 1M.
             const int ceiling = remote.context_window > 0
                 ? std::min(kMiniMaxContextWindow, remote.context_window)
                 : kMiniMaxContextWindow;
