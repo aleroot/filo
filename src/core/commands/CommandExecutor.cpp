@@ -2071,7 +2071,7 @@ public:
     std::string get_name() const override { return "/workspace"; }
     std::vector<std::string> get_aliases() const override { return {"/dir", "/dirs"}; }
     std::string get_description() const override {
-        return "Show workspace roots and steering status, or add/change a working directory";
+        return "Show workspace roots and steering status, or add/change/remove a working directory";
     }
     bool accepts_arguments() const override { return true; }
 
@@ -2093,6 +2093,7 @@ public:
                 "   /workspace                 Show current workspace roots and steering status\n"
                 "   /workspace add [path]      Grant this session access to another directory\n"
                 "   /workspace change [path]   Switch the primary working directory\n"
+                "   /workspace remove [path]   Drop an added directory (files stay on disk)\n"
                 "   /workspace steering [opt]  Inspect, switch mode, load, or unload steering files\n"
                 "   Omit the path to browse for a folder instead of typing one.\n");
         };
@@ -2106,7 +2107,10 @@ public:
             return;
         }
 
-        const std::string action = to_lower_ascii(tokens.front());
+        const std::string action = [&] {
+            const auto word = to_lower_ascii(tokens.front());
+            return word == "rm" ? std::string("remove") : word;
+        }();
         if (action == "steering" || action == "agents" || action == "steer") {
             SteeringCommand::execute_args(ctx, trailing_arguments(trailing_arguments(ctx.text)));
             return;
@@ -2115,7 +2119,7 @@ public:
             emit_info_lines(ctx, describe_workspace(ctx), "No workspace information is available.");
             return;
         }
-        if (action != "add" && action != "change") {
+        if (action != "add" && action != "change" && action != "remove") {
             usage();
             return;
         }
@@ -2134,6 +2138,17 @@ public:
 
         std::filesystem::path requested = expand_user_path(tokens[1]);
 
+        if (action == "remove") {
+            if (!ctx.remove_workspace_directory_fn) {
+                ctx.append_history_fn(
+                    "\n✗  Removing a workspace directory is not available in this session.\n");
+                return;
+            }
+            const auto result = ctx.remove_workspace_directory_fn(requested.string());
+            ctx.append_history_fn(std::format(
+                "\n{}\n", result.ok ? "✓  " + result.message : "✗  " + result.message));
+            return;
+        }
         if (action == "add") {
             if (!ctx.agent) {
                 ctx.append_history_fn("\n✗  No agent available to extend the workspace.\n");

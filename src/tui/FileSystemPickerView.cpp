@@ -25,12 +25,12 @@ constexpr int kDetailWidth = 26;
 /// the selection reaches the very edge.
 constexpr int kScrollMargin = 3;
 
-/// Teaches the Tab accelerator on the focused row only. Showing it on every
+/// Teaches the Space accelerator on the focused row only. Showing it on every
 /// folder would be pure noise: it carries no information that distinguishes
 /// one row from another.
 [[nodiscard]] std::string choose_marker(const FileSystemRow& row, bool focused, bool actions) {
     return focused && row.selectable && row.navigable
-        ? std::string(actions ? "   ⇥ actions" : "   ⇥ use")
+        ? std::string(actions ? "   space: actions" : "   space: use")
         : std::string{};
 }
 
@@ -144,12 +144,12 @@ constexpr int kScrollMargin = 3;
         return "Tab complete   Enter go   Esc back ";
     }
     if (state.request.opens_actions) {
-        return "Enter open   Tab actions   Esc cancel ";
+        return "Enter open   Space actions   Esc cancel ";
     }
-    // Naming Enter and Tab separately is what teaches the drill-down model:
-    // Enter goes deeper, Tab commits the folder under the cursor.
+    // Naming Enter and Space separately is what teaches the drill-down model:
+    // Enter goes deeper, Space commits the folder under the cursor.
     return state.request.target == FileSystemPickerTarget::Directory
-        ? "Enter open   Tab use   Esc cancel "
+        ? "Enter open   Space use   Esc cancel "
         : "Enter open/select   Esc cancel ";
 }
 

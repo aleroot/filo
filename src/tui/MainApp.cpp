@@ -6354,15 +6354,32 @@ RunResult run(RunOptions opts) {
         wake_ui();
     };
 
+    // Drops an added folder from the session; the primary can only be changed.
+    auto remove_workspace_directory = [&](std::string_view requested_path)
+        -> core::commands::CommandOperationResult {
+        if (!agent) {
+            return {.ok = false, .message = "No agent available to change the workspace."};
+        }
+        const auto resolved = agent->workspace_snapshot().resolve_path(
+            std::filesystem::path(requested_path));
+        if (!agent->remove_workspace_directory(resolved)) {
+            return {.ok = false,
+                    .message = std::format(
+                        "'{}' is not an added folder. Only added folders can be removed; "
+                        "the primary folder can only be changed.",
+                        resolved.string())};
+        }
+        reload_steering(agent->session_context_snapshot().steering_policy);
+        refresh_mention_index();
+        return {.ok = true,
+                .message = std::format("Removed '{}' from this workspace. Its files stay on disk.",
+                                       resolved.string())};
+    };
+
     auto apply_workspace_folder = [&](std::string_view action, const std::filesystem::path& chosen) {
         if (action == "remove") {
-            if (agent->remove_workspace_directory(chosen)) {
-                reload_steering(agent->session_context_snapshot().steering_policy);
-                refresh_mention_index();
-                append_history(std::format("\n✓  Removed '{}' from this workspace.\n", chosen.string()));
-            } else {
-                append_history("\n✗  Only additional workspace folders can be removed.\n");
-            }
+            const auto result = remove_workspace_directory(chosen.string());
+            append_history(std::format("\n{}  {}\n", result.ok ? "✓" : "✗", result.message));
             return;
         }
         if (action == "change") {
@@ -6394,6 +6411,34 @@ RunResult run(RunOptions opts) {
     auto open_workspace_directory_picker = [&](std::string_view action) -> bool {
         if (!agent) {
             return false;
+        }
+        if (action == "remove") {
+            // Removing needs no browsing: the candidates are exactly the added folders.
+            const auto workspace = agent->workspace_snapshot();
+            auto options = workspace_removal_options(workspace);
+            if (options.empty()) {
+                append_history("\nℹ  No added folders to remove. The primary folder can only be changed.\n");
+                return true;
+            }
+            CommandOptionPickerState menu{
+                .active = true,
+                .command_name = "/workspace",
+                .title = "REMOVE WORKSPACE FOLDER",
+                .current_value = core::utils::path::abbreviate_user_path(workspace.primary()),
+                .help_text = "Files stay on disk. Esc closes this panel.",
+                .options = std::move(options),
+                .on_select = [&](std::string_view folder) -> std::string {
+                    apply_workspace_folder("remove", std::filesystem::path(folder));
+                    return {};
+                },
+            };
+            {
+                std::lock_guard lock(ui_mutex);
+                file_picker_state.active = false;
+                command_option_picker_state = std::move(menu);
+            }
+            wake_ui();
+            return true;
         }
         auto request = workspace_folder_picker(agent->workspace_snapshot(), action);
         auto select_folder = [&, action = std::string(action)](const std::filesystem::path& folder) {
@@ -6612,6 +6657,13 @@ RunResult run(RunOptions opts) {
                 {.value = "manage", .label = "Manage folders (Ctrl+S)",
                  .description = "Browse folders to add, change or remove."},
             };
+            if (const auto added = agent ? agent->workspace_snapshot().additional_directories().size() : 0;
+                added > 0) {
+                next.options.insert(next.options.begin() + 2, {
+                    .value = "remove", .label = "Remove directory",
+                    .description = std::format("Drop one of the {} added folder{} from this session.",
+                                               added, added == 1 ? "" : "s")});
+            }
             next.on_select = [&](std::string_view value) -> std::string {
                 if (value == "steering") {
                     if (open_steering_picker) {
@@ -9759,6 +9811,7 @@ RunResult run(RunOptions opts) {
             .open_document_fn = open_document_command,
             .revert_turn_files_fn = revert_latest_turn_files,
             .change_workspace_root_fn = change_workspace_root,
+            .remove_workspace_directory_fn = remove_workspace_directory,
             .steering_policy_fn = [&]() {
                 return agent ? agent->session_context_snapshot().steering_policy : core::context::SteeringPolicy{};
             },

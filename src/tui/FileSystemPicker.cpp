@@ -125,8 +125,21 @@ void append_synthetic_rows(const std::filesystem::path& directory,
         const bool duplicate = std::ranges::any_of(rows, [&](const FileSystemRow& row) {
             return row.role == FileSystemRowRole::QuickRoot && row.path == target;
         });
+        if (duplicate) {
+            continue;
+        }
         std::error_code ec;
-        if (duplicate || !std::filesystem::is_directory(target, ec) || ec) {
+        if (!std::filesystem::is_directory(target, ec) || ec) {
+            if (root.keep_when_missing && root.selectable
+                && request.target == FileSystemPickerTarget::Directory) {
+                rows.push_back(FileSystemRow{
+                    .role = FileSystemRowRole::QuickRoot,
+                    .label = root.label + " (missing)",
+                    .detail = abbreviate_user_path(target),
+                    .path = target,
+                    .selectable = true,
+                });
+            }
             continue;
         }
         rows.push_back(FileSystemRow{
@@ -310,8 +323,8 @@ void leave_path_entry_mode(FileSystemPickerState& state) {
     return result;
 }
 
-/// Tab on the focused row: take it as the answer without opening it. Silently
-/// inert on `..` and navigation-only quick roots.
+/// Space or Tab on the focused row: take it as the answer without opening it.
+/// Silently inert on `..` and navigation-only quick roots.
 [[nodiscard]] FileSystemPickerEventResult choose_focused_row(FileSystemPickerState& state) {
     const FileSystemRow* row = focused_file_system_row(state);
     if (row == nullptr || !row->selectable) {
@@ -774,7 +787,10 @@ FileSystemPickerEventResult handle_file_system_picker_event(
                                                  : "Hiding hidden entries.";
         return result;
     }
-    if (event == ftxui::Event::Tab) {
+    // Space chooses, as in ranger, nnn and yazi; Tab stays as an alias. While a
+    // filter is being typed Space belongs to it, so names with spaces match.
+    if (event == ftxui::Event::Tab
+        || (event == ftxui::Event::Character(' ') && state.filter.empty())) {
         return choose_focused_row(state);
     }
     if (is_ctrl_letter_event(event, 'e')) {

@@ -651,7 +651,13 @@ TEST_CASE("Workspace folder picker offers actions for the selected directory",
     auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(80),
                                        ftxui::Dimension::Fixed(24));
     ftxui::Render(screen, tui::render_file_system_picker_panel(state));
-    CHECK(screen.ToString().find("Tab actions") != std::string::npos);
+    CHECK(screen.ToString().find("Space actions") != std::string::npos);
+    // While a filter is typed, Space extends it instead of choosing.
+    CHECK(tui::handle_file_system_picker_event(state, ftxui::Event::Character(' ')).action
+          == FileSystemPickerAction::None);
+    CHECK(state.filter == "beta ");
+    state.filter = "beta";
+    tui::refresh_file_system_picker_filter(state);
     const auto result = tui::handle_file_system_picker_event(state, ftxui::Event::Tab);
     REQUIRE(result.action == FileSystemPickerAction::Confirm);
     CHECK(result.path == workspace.resolve_path(extra));
@@ -687,4 +693,51 @@ TEST_CASE("Explicit workspace actions use the same browser without a second menu
         CHECK(result.action == (action == "change" ? FileSystemPickerAction::Confirm
                                                   : FileSystemPickerAction::None));
     }
+}
+
+TEST_CASE("Space chooses the focused folder when no filter is typed",
+          "[tui][file_system_picker][workspace]") {
+    const TempTree tree;
+    core::workspace::SessionWorkspace workspace({
+        .primary = tree.root() / "alpha", .additional = {tree.root() / "beta"}, .enforce = true});
+    FileSystemPickerState state;
+    tui::open_file_system_picker(state, tui::workspace_folder_picker(workspace));
+    REQUIRE(state.selected == index_of(state, "Added · beta"));
+    const auto result = tui::handle_file_system_picker_event(state, ftxui::Event::Character(' '));
+    REQUIRE(result.action == FileSystemPickerAction::Confirm);
+    CHECK(result.path == workspace.resolve_path(tree.root() / "beta"));
+}
+
+TEST_CASE("An added folder deleted from disk can still be removed",
+          "[tui][file_system_picker][workspace]") {
+    const TempTree tree;
+    const auto gone = tree.root() / "gone";
+    std::filesystem::create_directories(gone);
+    core::workspace::SessionWorkspace workspace({
+        .primary = tree.root() / "alpha", .enforce = true});
+    REQUIRE(workspace.add_additional_paths({gone}) == 1);
+    std::filesystem::remove_all(gone);
+
+    FileSystemPickerState state;
+    tui::open_file_system_picker(state, tui::workspace_folder_picker(workspace));
+    const int row = index_of(state, "Added · gone (missing)");
+    REQUIRE(row >= 0);
+    CHECK_FALSE(state.visible[static_cast<std::size_t>(row)].navigable);
+    state.selected = row;
+    const auto result = tui::handle_file_system_picker_event(state, ftxui::Event::Return);
+    REQUIRE(result.action == FileSystemPickerAction::Confirm);
+    const auto actions = tui::workspace_folder_actions(workspace, result.path);
+    REQUIRE(actions.size() == 1);
+    CHECK(actions.front().value == "remove");
+
+    // The explicit change browser has nothing to do with a deleted folder.
+    FileSystemPickerState change;
+    tui::open_file_system_picker(change, tui::workspace_folder_picker(workspace, "change"));
+    CHECK(index_of(change, "Added · gone (missing)") < 0);
+
+    const auto options = tui::workspace_removal_options(workspace);
+    REQUIRE(options.size() == 1);
+    CHECK(options.front().description == "The folder no longer exists.");
+    CHECK(workspace.remove_additional_directory(options.front().value));
+    CHECK(tui::workspace_removal_options(workspace).empty());
 }

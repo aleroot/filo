@@ -750,6 +750,29 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
             Catch::Matchers::ContainsSubstring("not available in this session"));
     }
 
+    SECTION("/workspace remove delegates to the host, and without a path opens its list") {
+        std::string removed;
+        ctx.remove_workspace_directory_fn = [&](std::string_view path) {
+            removed = std::string(path);
+            return core::commands::CommandOperationResult{.ok = true, .message = "Removed it."};
+        };
+        std::string picker_action;
+        ctx.open_directory_picker_fn = [&](std::string_view action) {
+            picker_action = std::string(action);
+            return true;
+        };
+
+        *mock_history = "";
+        ctx.text = "/workspace rm /tmp/extra";
+        REQUIRE(executor.try_execute(ctx.text, ctx) == true);
+        CHECK(removed == "/tmp/extra");
+        CHECK_THAT(*mock_history, Catch::Matchers::ContainsSubstring("Removed it."));
+
+        ctx.text = "/workspace remove";
+        REQUIRE(executor.try_execute(ctx.text, ctx) == true);
+        CHECK(picker_action == "remove");
+    }
+
     SECTION("/workspace rejects unknown actions and malformed arguments") {
         *mock_history = "";
         ctx.text = "/workspace bogus";

@@ -50,7 +50,10 @@ enum class FileSystemPickerTarget : std::uint8_t {
 struct FileSystemQuickRoot {
     std::string label;
     std::filesystem::path path;
-    bool selectable = false;  ///< Allow Tab to choose this shortcut directly.
+    bool selectable = false;  ///< Allow Space/Tab to choose this shortcut directly.
+    /// Keep a selectable shortcut listed (chosen, never opened) after its
+    /// folder disappears, so a grant on a deleted folder can still be acted on.
+    bool keep_when_missing = false;
 };
 
 /// Configuration of one browsing session. Everything here is fixed for the
@@ -91,12 +94,13 @@ struct FileSystemRow {
     std::string label = {};              ///< Primary text (directories keep a `/`).
     std::string detail = {};             ///< Trailing hint: size, target path, …
     std::filesystem::path path = {};     ///< Absolute target.
-    bool selectable = false;             ///< This row's path is a valid answer (Tab).
+    bool selectable = false;             ///< This row's path is a valid answer (Space/Tab).
     bool navigable = false;              ///< Enter/→ descends into this row.
 
     /// True when Enter is unambiguous because the row cannot be opened. A row
     /// that is selectable *and* navigable (a folder in a folder picker) opens
-    /// on Enter and is chosen with Tab, so browsing never commits by accident.
+    /// on Enter and is chosen with Space or Tab, so browsing never commits by
+    /// accident.
     [[nodiscard]] bool confirms_on_enter() const noexcept {
         return selectable && !navigable;
     }
