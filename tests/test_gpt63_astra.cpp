@@ -66,6 +66,10 @@ TEST_CASE("GPT-6.3 Astra has a curated card matching codex-rs and the API page",
     const auto alias = ModelRegistry::instance().lookup("gpt-6.3");
     REQUIRE(alias != nullptr);
     CHECK(alias->canonical_id == "gpt-6.3-astra");
+    // codex-rs models.json gpt-6.3-astra experimental_supported_tools.
+    CHECK(info->experimental_supported_tools == std::vector<std::string>{
+        "request_user_input_async", "send_message_to_user_async", "clock",
+        "literature_search_query", "multi_agent_v2_in_code_mode"});
 
     // The 6.2 cards do not offer the mode.
     const auto sol = ModelRegistry::instance().lookup("gpt-6.2-sol");
@@ -77,7 +81,7 @@ TEST_CASE("GPT-6.3 Astra has a curated card matching codex-rs and the API page",
 TEST_CASE("GPT-6.3 Astra is priced and identified for the ChatGPT backend",
           "[gpt63][pricing]") {
     // codex-rs gates gpt-6.3-astra on minimal_client_version 0.177.0.
-    CHECK(core::auth::codex_cli::kClientVersion == "0.177.2");
+    CHECK(core::auth::codex_cli::kClientVersion == "0.177.4");
 
     const auto credits = codex_standard_credit_rates("gpt-6.3-astra");
     REQUIRE(credits.has_value());

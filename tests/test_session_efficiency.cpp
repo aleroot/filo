@@ -106,8 +106,10 @@ TEST_CASE("SessionEfficiencyController rotates local sessions on high context pr
     REQUIRE(decision.context_utilization > 0.72);
 }
 
-TEST_CASE("SessionEfficiencyController is less eager when prompt caching is available",
+TEST_CASE("SessionEfficiencyController never rotates when prompt caching is available",
           "[session][efficiency]") {
+    // Observed on gpt-6.3-astra: a rotation at half the window replaced the
+    // conversation with a short note while 98% of the prompt was cached.
     core::session::SessionEfficiencyController controller;
 
     for (int i = 0; i < 4; ++i) {
@@ -122,9 +124,9 @@ TEST_CASE("SessionEfficiencyController is less eager when prompt caching is avai
     }
     for (int i = 0; i < 6; ++i) {
         controller.record_turn({
-            .prompt_tokens = 24'000,
+            .prompt_tokens = 60'000,
             .completion_tokens = 700,
-            .estimated_history_tokens = static_cast<std::size_t>(42'000 + i * 2'000),
+            .estimated_history_tokens = static_cast<std::size_t>(180'000 + i * 2'000),
             .max_context_tokens = 200'000,
             .provider_is_local = false,
             .provider_supports_prompt_caching = true,
@@ -132,6 +134,8 @@ TEST_CASE("SessionEfficiencyController is less eager when prompt caching is avai
     }
 
     const auto decision = controller.current_decision();
+    CHECK(decision.waste_factor > 10.0);
+    CHECK(decision.context_utilization > 0.9);
     REQUIRE(decision.action == core::session::SessionEfficiencyDecision::Action::None);
 }
 
@@ -223,6 +227,28 @@ TEST_CASE("Session handoff builder captures recent files and commands", "[sessio
     REQUIRE_THAT(summary, Catch::Matchers::ContainsSubstring("ctest --output-on-failure"));
     REQUIRE_THAT(summary, Catch::Matchers::ContainsSubstring("All tests passed"));
     REQUIRE_THAT(summary, Catch::Matchers::ContainsSubstring("mock / mock-model"));
+}
+
+TEST_CASE("Session handoff does not nest an earlier handoff in its summary", "[session][handoff]") {
+    core::session::SessionData first;
+    first.mode = "BUILD";
+    first.context_summary = "Port the cache layer.";
+    first.messages = {{.role = "user", .content = "Port the cache layer."}};
+
+    core::session::SessionData second = first;
+    second.context_summary = core::session::build_handoff_summary(first);
+    core::session::SessionData third = first;
+    third.context_summary = core::session::build_handoff_summary(second);
+
+    const std::string summary = core::session::build_handoff_summary(third);
+    const auto count = [&](std::string_view needle) {
+        std::size_t n = 0;
+        for (auto at = summary.find(needle); at != std::string::npos; at = summary.find(needle, at + 1)) ++n;
+        return n;
+    };
+    CHECK(count("Continue the previous") == 1);
+    CHECK(count("Saved summary:") == 1);
+    REQUIRE_THAT(summary, Catch::Matchers::ContainsSubstring("Port the cache layer."));
 }
 
 TEST_CASE("Session handoff builder captures apply_patch file targets", "[session][handoff]") {

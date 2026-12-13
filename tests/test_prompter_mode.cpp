@@ -83,7 +83,9 @@ public:
 
         const int call = calls_.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (call <= 10) {
-            set_last_usage(call <= 4 ? 4'000 : 26'000, call <= 4 ? 400 : 800);
+            // The rotation reads the history size the provider reports (calibrated),
+            // so the grown prompt reports a heavy history.
+            set_last_usage(call <= 4 ? 4'000 : 60'000, call <= 4 ? 400 : 800);
 
             core::llm::ToolCall tool_call;
             tool_call.index = 0;

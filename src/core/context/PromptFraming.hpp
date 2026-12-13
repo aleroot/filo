@@ -4,6 +4,7 @@
 #include "../tools/ToolSelection.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,17 @@ public:
     /// whose effect reaches the model mid-turn (a reply to a question, a wait
     /// that new input ends) only when it describes mid-turn messages.
     [[nodiscard]] virtual std::vector<std::string> harness_tools() const { return {}; }
+    /// Codex's standalone web search (`web.run`, CodexWebRun.hpp), when the
+    /// model was trained on it and the endpoint serves it: it stands in for
+    /// `web_search` wherever that is offered. nullopt keeps `web_search`.
+    struct StandaloneWebSearch {
+        /// The model may send `literature_search_query`.
+        bool literature_search = false;
+        friend bool operator==(const StandaloneWebSearch&, const StandaloneWebSearch&) = default;
+    };
+    [[nodiscard]] virtual std::optional<StandaloneWebSearch> standalone_web_search() const {
+        return std::nullopt;
+    }
     /// Whether @p other writes every layer the way this framing does, so a
     /// prompt built with either is the same.
     [[nodiscard]] virtual bool same_as(const PromptFraming& other) const noexcept = 0;

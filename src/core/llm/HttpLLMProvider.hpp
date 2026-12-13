@@ -149,6 +149,7 @@ public:
     [[nodiscard]] bool replays(
         const ContinuationItem& item, std::string_view model) const noexcept override;
     [[nodiscard]] std::optional<int> auto_compaction_limit(std::string_view model) const noexcept override;
+    void prepare_model_metadata(std::string_view model) const override;
 
     /**
      * @brief Get API-first model information with registry fallback.

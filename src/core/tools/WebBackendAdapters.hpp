@@ -4,6 +4,7 @@
 #include "../llm/CatalogToolMode.hpp"
 #include "../llm/MiniMaxEndpoints.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -27,6 +28,26 @@ namespace core::tools::web {
     std::string_view body, int limit, bool streaming);
 [[nodiscard]] std::expected<SearchResponse, std::string> parse_openai_codex_search_response(
     std::string_view body, int limit);
+
+// Codex's standalone `web.run` (codex-rs ext/web-search): the model's
+// commands go to {Codex base}/alpha/search verbatim and the service's text
+// answer comes back as the tool result.
+struct CodexWebRunRequest {
+    /// The call's arguments: a JSON object of SearchCommands.
+    std::string commands_json;
+    /// The conversation tail (history.rs recent_input) as a JSON array of
+    /// Responses message items; empty omits `input`.
+    std::string input_json;
+    /// codex-rs: the model's truncation_policy token budget.
+    std::int64_t max_output_tokens = 10'000;
+};
+[[nodiscard]] std::string codex_web_run_request_json(const CodexWebRunRequest& request,
+                                                     std::string_view model,
+                                                     std::string_view session_id);
+[[nodiscard]] std::expected<std::string, std::string> parse_codex_web_run_response(
+    std::string_view body);
+[[nodiscard]] std::expected<std::string, std::string> codex_web_run(
+    const CodexWebRunRequest& request, const ToolInvocationContext& context);
 [[nodiscard]] std::shared_ptr<IWebSearchBackend> make_grok_web_search_backend();
 struct DashScopeWebSearchOptions {
     std::string model = {}; // Empty selects qwen3.8-flash; explicit models can opt Coding Plan in.

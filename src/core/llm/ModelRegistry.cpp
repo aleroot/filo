@@ -697,6 +697,13 @@ constexpr int32_t kGpt62LongContextThreshold = 272'000;
     info.capabilities |= static_cast<uint32_t>(ModelCapability::AudioInput);
     info.reasoning.effort = info.reasoning.effort | ReasoningCapability::PersistentEffort;
     info.reasoning.supported_efforts.emplace_back(kPersistentEffort);
+    // The row's own list (codex-rs models.json). Filo does not act on
+    // `literature_search_query` (CodexPromptFraming) or on
+    // `multi_agent_v2_in_code_mode`, which codex-rs core reads nowhere; a
+    // script already reaches `task`.
+    info.experimental_supported_tools = {"request_user_input_async", "send_message_to_user_async",
+                                         "clock", "literature_search_query",
+                                         "multi_agent_v2_in_code_mode"};
     return info;
 }
 

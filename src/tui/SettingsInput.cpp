@@ -82,7 +82,7 @@ std::string describe_auto_compact_setting(std::string_view value) {
     if (!canonical) return std::string(value);
     if (*canonical == "auto") {
         return std::format(
-            "Default ({:.0f}% of window)",
+            "Default ({:.0f}% of window, or the provider's limit)",
             core::context::CompactionTriggerPolicy::kDefaultContextUsageRatio * 100.0);
     }
     if (*canonical == "0") return "Disabled";

@@ -659,6 +659,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/McpHttpToolCall.cpp
     src/core/tools/QwenSubscriptionWebSearchBackend.cpp
     src/core/tools/OpenAIWebSearchBackend.cpp
+    src/core/tools/CodexWebRun.cpp
     src/core/tools/GrokWebSearchBackend.cpp
     src/core/tools/ZaiWebBackend.cpp
     src/core/tools/WebAccess.cpp
@@ -996,6 +997,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_openai_stream_encoder.cpp
     tests/test_openai_responses_protocol.cpp
     tests/test_gpt63_astra.cpp
+    tests/test_codex_web_run.cpp
     tests/test_exec_tool.cpp
     tests/test_command_sessions.cpp
     tests/test_sse_utils.cpp

@@ -851,6 +851,36 @@ TEST_CASE("Compaction keeps the provider's own checkpoint beside the portable su
     requests = provider->requests();
     CHECK_FALSE(requests.back().native_compaction);
     CHECK(checkpoints_in(requests.back().messages) == 1);
+    // The checkpoint replaces Filo's summary: sending both would repeat the
+    // condensed conversation on every request (codex-rs sends the checkpoint
+    // and the retained user messages only).
+    std::string system_text;
+    for (const auto& layer : requests.back().prompt_plan.layers()) system_text += layer.content;
+    for (const auto& message : requests.back().messages) {
+        if (message.role == "system") system_text += message.content;
+    }
+    CHECK(system_text.find("Summary of earlier conversation context") == std::string::npos);
+}
+
+TEST_CASE("Without a checkpoint the compacted conversation carries Filo's summary",
+          "[agent][compaction][native-checkpoint]") {
+    auto provider = std::make_shared<CheckpointingProvider>(false);
+    auto agent = test_support::make_prompt_cache_agent(provider);
+    test_support::send_prompt_and_wait(agent, "hello");
+    std::promise<bool> finished;
+    auto compacted = finished.get_future();
+    agent->compact_history_then({}, [&finished](bool applied) { finished.set_value(applied); });
+    REQUIRE(compacted.wait_for(5s) == std::future_status::ready);
+    REQUIRE(compacted.get());
+
+    test_support::send_prompt_and_wait(agent, "next");
+    const auto requests = provider->requests();
+    std::string system_text;
+    for (const auto& layer : requests.back().prompt_plan.layers()) system_text += layer.content;
+    for (const auto& message : requests.back().messages) {
+        if (message.role == "system") system_text += message.content;
+    }
+    CHECK(system_text.find("Summary of earlier conversation context") != std::string::npos);
 }
 
 TEST_CASE("Keeping the cache warm replays the last request beside the conversation",

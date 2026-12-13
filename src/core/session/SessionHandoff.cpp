@@ -34,6 +34,30 @@ struct HandoffSignals {
     return out;
 }
 
+constexpr std::string_view kHandoffOpener = "Continue the previous ";
+constexpr std::string_view kHandoffOpenerEnd = "unless something is ambiguous.";
+constexpr std::string_view kSavedSummaryLabel = "Saved summary: ";
+
+/// @p summary without the preamble an earlier handoff wrapped it in, so a
+/// summary carried across several rotations is not nested inside itself.
+[[nodiscard]] std::string strip_handoff_preamble(std::string_view summary) {
+    std::string text = core::utils::str::trim_ascii_copy(summary);
+    for (;;) {
+        if (text.starts_with(kHandoffOpener)) {
+            const auto end = text.find(kHandoffOpenerEnd);
+            if (end == std::string::npos) break;
+            text = core::utils::str::trim_ascii_copy(
+                std::string_view(text).substr(end + kHandoffOpenerEnd.size()));
+        } else if (text.starts_with(kSavedSummaryLabel)) {
+            text = core::utils::str::trim_ascii_copy(
+                std::string_view(text).substr(kSavedSummaryLabel.size()));
+        } else {
+            break;
+        }
+    }
+    return text;
+}
+
 void append_unique_limited(std::vector<std::string>& values,
                            std::string value,
                            std::size_t max_items = 6,
@@ -235,8 +259,10 @@ std::string build_handoff_summary(const SessionData& data) {
     sentences.push_back(
         "Keep working on the active task without asking the user to restate context unless something is ambiguous.");
 
-    if (const auto summary = core::utils::str::trim_ascii_copy(data.context_summary); !summary.empty()) {
-        sentences.push_back(std::format("Saved summary: {}.", clamp_line(summary, 420)));
+    if (const auto summary = strip_handoff_preamble(data.context_summary); !summary.empty()) {
+        std::string line = std::format("{}{}", kSavedSummaryLabel, clamp_line(summary, 420));
+        if (!line.ends_with('.')) line += '.';
+        sentences.push_back(std::move(line));
     }
 
     if (data.goal.has_value() && !data.goal->objective.empty()

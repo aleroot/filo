@@ -875,6 +875,12 @@ private:
                                                 const ToolCallScope& scope);
     /// One consultation of the advisor Filo hosts for this turn: the
     /// conversation as it stands, briefed to the advisor's model.
+    /// What a tool @p call made in @p scope runs with.
+    [[nodiscard]] core::tools::ToolInvocationContext invocation_context(
+        const core::llm::ToolCall& call, const ToolCallScope& scope) const;
+    /// Codex's web.run (CodexWebRun.hpp), with the conversation tail it sends.
+    [[nodiscard]] std::string run_web_run(const core::llm::ToolCall& call,
+                                          const ToolCallScope& scope);
     [[nodiscard]] std::string consult_advisor(const core::llm::ToolCall& call,
                                               const ToolCallScope& scope);
     /// AUTO's observation of a finished call, direct or nested in a script,
@@ -913,6 +919,9 @@ private:
     // Freeze provider selection (and the conversation generation) into the turn
     // state so a live model switch applies to the next user turn, not halfway
     // through a tool-use/result exchange. Caller must hold history_mutex_.
+    /// Has the turn's provider load its live card for the turn's model, so
+    /// the prompt framed at turn start reads it (LLMProvider::prepare_model_metadata).
+    void prepare_turn_model_metadata(const TurnCallbacks& turn_callbacks);
     void capture_turn_provider_snapshot_unlocked(
         TurnState& turn_state, const TurnCallbacks& turn_callbacks);
 
@@ -1026,6 +1035,13 @@ private:
     /// Rarely changing conversation state (the compaction summary): part of
     /// the prompt prefix every wire can cache.
     [[nodiscard]] std::string build_session_state_prompt() const;
+    /// The summary block a request to @p provider and @p model carries.
+    [[nodiscard]] std::string build_session_state_prompt(
+        const std::shared_ptr<core::llm::LLMProvider>& provider, std::string_view model) const;
+    /// Whether the history carries a provider checkpoint (native compaction)
+    /// that @p provider and @p model read back in place of the summary.
+    [[nodiscard]] bool native_checkpoint_replayed_unlocked(
+        const std::shared_ptr<core::llm::LLMProvider>& provider, std::string_view model) const;
     /// Live task state (goal, DAG, todos), rendered for the prompt.
     [[nodiscard]] std::string build_task_state_prompt() const;
     /// The task state the conversation's prompt carries: the live state when

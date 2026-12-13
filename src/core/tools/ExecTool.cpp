@@ -1031,6 +1031,10 @@ bool is_tool_script_result(std::string_view tool_name) noexcept {
     return tool_name == names::kExec || tool_name == names::kWait;
 }
 
+std::string codex_token_truncated(std::string_view text, std::size_t budget_bytes) {
+    return text.size() <= budget_bytes ? std::string(text) : token_truncated(text, budget_bytes);
+}
+
 std::size_t tool_script_history_bytes() noexcept {
     // codex-rs models.json truncation_policy (every code-mode model) ×
     // output-truncation with_serialization_allowance (1.2).

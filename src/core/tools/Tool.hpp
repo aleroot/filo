@@ -151,6 +151,10 @@ struct ToolDefinition {
     std::string description = {};  ///< Prose description shown to the LLM to guide tool selection
     std::vector<ToolParameter> parameters = {};  ///< Ordered list of accepted parameters
     std::string input_schema = {}; ///< Optional raw JSON Schema object overriding parameter-derived inputSchema
+    /// Send @c input_schema byte for byte, never canonicalized, and never
+    /// strict: for a tool whose endpoint accepts only its own declaration
+    /// (the ChatGPT backend reserves Codex's `web.run`).
+    bool verbatim_input_schema = false;
     std::string output_schema = {}; ///< Optional raw JSON Schema object for successful structuredContent
     ToolAnnotations annotations = {};            ///< Behavioral hints for MCP clients (all default to @c false)
     /// Internal trust marker. It is never populated from remote MCP metadata;

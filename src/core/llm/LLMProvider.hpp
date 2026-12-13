@@ -240,6 +240,11 @@ public:
         return true;
     }
 
+    /// Loads what the endpoint publishes about @p model (its live catalog),
+    /// waiting as the first request for it would. A turn calls it before it
+    /// frames its prompt, so the first turn reads the same card as the rest.
+    virtual void prepare_model_metadata([[maybe_unused]] std::string_view model) const {}
+
     /// Optional provider catalog limit for automatic compaction of this model.
     [[nodiscard]] virtual std::optional<int> auto_compaction_limit(
         [[maybe_unused]] std::string_view model) const noexcept { return std::nullopt; }

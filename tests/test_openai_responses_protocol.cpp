@@ -7,6 +7,7 @@
 #include "core/llm/protocols/GrokProtocol.hpp"
 #include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/tools/AsyncUserMessages.hpp"
+#include "core/tools/CodexWebRun.hpp"
 #include "core/tools/SleepTool.hpp"
 #include "core/llm/CodexUsageClient.hpp"
 #include "core/llm/LLMProvider.hpp"
@@ -806,11 +807,11 @@ TEST_CASE("CodexResponsesProtocol - builds Responses websocket request",
     REQUIRE(headers.at("session_id") == "thread-123");
     REQUIRE(headers.at("session-id") == "thread-123");
     REQUIRE(headers.at("thread-id") == "thread-123");
-    REQUIRE(headers.at("version") == "0.177.2");
+    REQUIRE(headers.at("version") == "0.177.4");
     // codex-rs get_codex_user_agent: the originator and version, then the
     // platform the client runs on.
     const auto& agent = headers.at("User-Agent");
-    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.177.2 ("));
+    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.177.4 ("));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
                             core::utils::client_platform().architecture));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
@@ -3266,6 +3267,39 @@ TEST_CASE("A script model reads the time and waits through Codex's clock namespa
     const auto declared = (*input.begin())["tools"];
     CHECK(std::string_view(declared.at(0)["name"]) == "functions");
     CHECK(std::string_view(declared.at(1)["name"]) == "clock");
+}
+
+TEST_CASE("A script model searches through Codex's web namespace",
+          "[openai][responses][serializer][exec][web-run]") {
+    OpenAIResponsesProtocol protocol;
+    ChatRequest req = code_mode_request();
+    const auto web_run = core::tools::web_run_definition("gpt-6.3-astra", false);
+    req.tools.push_back(Tool{.function = web_run});
+    // The backend accepts web.run only as configured: the schema goes out
+    // byte for byte, in codex-rs JsonSchema key order (type first).
+    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(
+        R"("name":"run","description":")"));
+    CHECK_THAT(protocol.serialize(req), Catch::Matchers::ContainsSubstring(
+        std::string(R"("strict":false,"parameters":)") + web_run.input_schema + "}"));
+    CHECK(web_run.input_schema.starts_with(R"({"type":"object","properties":{"click":{"type":"array",)"));
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(simdjson::padded_string(protocol.serialize(req))).get(doc) == simdjson::SUCCESS);
+    simdjson::dom::array tools;
+    REQUIRE(doc["tools"].get(tools) == simdjson::SUCCESS);
+    // codex-rs ext/web-search tool.rs: `run` in the `web` namespace.
+    CHECK(tool_names(tools) == std::vector<std::string>{"custom/exec", "function/wait", "namespace/web"});
+    const auto web = tools.at(2);
+    CHECK(std::string_view(web["description"]) == "Tools in the web namespace.");
+    CHECK(std::string_view(web["tools"].at(0)["name"]) == "run");
+    CHECK_FALSE(bool(web["tools"].at(0)["strict"]));
+
+    const auto parsed = protocol.parse_event(
+        R"({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_w",)"
+        R"("namespace":"web","name":"run","arguments":"{\"search_query\":[{\"q\":\"x\"}]}"}})");
+    REQUIRE(parsed.chunks.size() == 1);
+    REQUIRE(parsed.chunks[0].tools.size() == 1);
+    CHECK(parsed.chunks[0].tools[0].function.name == "web_run");
 }
 #endif
 

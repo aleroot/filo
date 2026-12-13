@@ -27,6 +27,8 @@ inline constexpr std::string_view kPython = "python";
 inline constexpr std::string_view kActivateSkill = "activate_skill";
 inline constexpr std::string_view kWebSearch = "web_search";
 inline constexpr std::string_view kFetchUrl = "fetch_url";
+// Codex's standalone web search, `web.run` on the wire (CodexWebRun.hpp).
+inline constexpr std::string_view kWebRun = "web_run";
 inline constexpr std::string_view kMemory = "memory";
 inline constexpr std::string_view kWriteTodos = "write_todos";
 inline constexpr std::string_view kReadToolResult = "read_tool_result";
@@ -69,6 +71,7 @@ inline constexpr std::string_view kReviewTitle = "Review";
 inline constexpr std::string_view kAdvisorTitle = "Advisor";
 inline constexpr std::string_view kSleepTitle = "Sleep";
 inline constexpr std::string_view kSelectToolsTitle = "Load Tools";
+inline constexpr std::string_view kWebRunTitle = "Web";
 
 [[nodiscard]] constexpr std::string_view
 agent_tool_title(std::string_view tool_name) noexcept {
@@ -79,6 +82,7 @@ agent_tool_title(std::string_view tool_name) noexcept {
     if (tool_name == kAdvisor) return kAdvisorTitle;
     if (tool_name == kSleep) return kSleepTitle;
     if (tool_name == kSelectTools) return kSelectToolsTitle;
+    if (tool_name == kWebRun) return kWebRunTitle;
     return {};
 }
 
@@ -95,7 +99,7 @@ inline constexpr std::array<std::string_view, 9> kExploreAllowedTools{
 };
 
 [[nodiscard]] constexpr bool is_web_access_tool(std::string_view tool_name) noexcept {
-    return tool_name == kWebSearch || tool_name == kFetchUrl;
+    return tool_name == kWebSearch || tool_name == kFetchUrl || tool_name == kWebRun;
 }
 
 [[nodiscard]] constexpr bool is_read_tool(std::string_view tool_name) noexcept {

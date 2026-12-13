@@ -397,12 +397,30 @@ bool HttpLLMProvider::replays(const ContinuationItem& item, std::string_view mod
 std::optional<int> HttpLLMProvider::auto_compaction_limit(std::string_view model) const noexcept {
     try {
         const auto info = provider_model_info(normalize_metadata_model(model, protocol_.get()));
-        if (info && info->auto_compact_token_limit)
-            return *info->auto_compact_token_limit;
+        std::optional<int> catalog;
+        if (info && info->auto_compact_token_limit) catalog = *info->auto_compact_token_limit;
+        // codex-rs ModelInfo::auto_compact_token_limit: a wire that compacts
+        // server-side keeps the conversation to 90% of the window, under any
+        // smaller catalog limit.
+        if (protocol_ && protocol_->supports_native_compaction()) {
+            if (const int window = max_context_size_for(model); window > 0) {
+                const int share = static_cast<int>(static_cast<std::int64_t>(window) * 9 / 10);
+                return catalog ? std::min(*catalog, share) : share;
+            }
+        }
+        return catalog;
     } catch (...) {
         // Catalog lookup is advisory; preserve the configured fallback.
     }
     return std::nullopt;
+}
+
+void HttpLLMProvider::prepare_model_metadata(std::string_view model) const {
+    try {
+        ensure_model_metadata(normalize_metadata_model(model, protocol_.get()));
+    } catch (...) {
+        // Advisory: the request path asks again and reports its own failure.
+    }
 }
 
 std::optional<ModelInfo> HttpLLMProvider::get_model_info() const {

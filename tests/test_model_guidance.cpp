@@ -169,6 +169,12 @@ TEST_CASE("A code-mode model reads Codex's instructions instead of Filo's doctri
     CHECK(core::context::codex_prompt_for("gpt-4o", "BUILD", {}, {}, {}, false)
               .instructions.empty());
 
+    // Offline, GPT-6.3 reads its own (shorter) template, not GPT-6.2's.
+    const auto astra = core::context::codex_prompt_for("gpt-6.3-astra", "BUILD", {}, {}, {}, true);
+    CHECK_THAT(astra.instructions, Catch::Matchers::ContainsSubstring(
+        "Avoid using contrastive framing"));
+    CHECK(astra.instructions.size() < bundled.instructions.size());
+
     // Filo ships no `rg`: the template's search line names Filo's tools.
     CHECK_THAT(bundled.instructions, !Catch::Matchers::ContainsSubstring("`rg`"));
     CHECK_THAT(bundled.instructions, Catch::Matchers::ContainsSubstring(

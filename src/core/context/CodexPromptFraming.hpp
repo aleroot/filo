@@ -15,7 +15,11 @@ namespace core::context {
 class CodexPromptFraming final : public PromptFraming {
 public:
     /// @p experimental_tools: the catalog's `experimental_supported_tools`.
-    explicit CodexPromptFraming(CodexPrompt prompt, std::vector<std::string> experimental_tools = {});
+    /// @p standalone_web_search: the endpoint serves Codex's `web.run` to
+    /// this model (a Responses Lite model on the ChatGPT backend).
+    explicit CodexPromptFraming(CodexPrompt prompt,
+                                std::vector<std::string> experimental_tools = {},
+                                bool standalone_web_search = false);
 
     [[nodiscard]] std::string runtime(std::string_view mode,
                                       const core::tools::ToolSelection& tools) const override;
@@ -33,11 +37,16 @@ public:
     [[nodiscard]] std::vector<std::string> harness_tools() const override {
         return harness_tools_;
     }
+    /// codex-rs spec_plan.rs standalone_web_search_enabled.
+    [[nodiscard]] std::optional<StandaloneWebSearch> standalone_web_search() const override {
+        return web_search_;
+    }
     [[nodiscard]] bool same_as(const PromptFraming& other) const noexcept override;
 
 private:
     CodexPrompt prompt_;
     std::vector<std::string> harness_tools_;
+    std::optional<StandaloneWebSearch> web_search_;
 };
 
 } // namespace core::context

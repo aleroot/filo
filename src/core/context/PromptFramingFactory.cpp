@@ -27,8 +27,12 @@ std::shared_ptr<const PromptFraming> prompt_framing_for(std::string_view model,
     auto experimental_tools = catalog_card && !catalog_card->experimental_supported_tools.empty()
         ? catalog_card->experimental_supported_tools
         : registered ? registered->experimental_supported_tools : std::vector<std::string>{};
-    return std::make_shared<const CodexPromptFraming>(std::move(codex),
-                                                      std::move(experimental_tools));
+    // codex-rs spec_plan.rs standalone_web_search_enabled: a Responses Lite
+    // model on an endpoint that searches. Only the ChatGPT backend's catalog
+    // marks a card Responses Lite (CodexModelCatalogProvider).
+    const bool standalone_web_search = catalog_card && catalog_card->wire_protocol == "responses_lite";
+    return std::make_shared<const CodexPromptFraming>(
+        std::move(codex), std::move(experimental_tools), standalone_web_search);
 }
 
 } // namespace core::context

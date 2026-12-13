@@ -7,6 +7,7 @@
 #include "core/tools/ToolManager.hpp"
 #include "core/tools/WebFetchTool.hpp"
 #include "core/tools/WebSearchTool.hpp"
+#include "core/tools/CodexWebRun.hpp"
 #include "core/utils/JsonWriter.hpp"
 #include "core/workspace/Workspace.hpp"
 #include "TestSessionContext.hpp"
@@ -523,9 +524,21 @@ TEST_CASE("MCP tools/list omits web_search because no provider can serve it", "[
         std::string_view name;
         REQUIRE(tool["name"].get(name) == simdjson::SUCCESS);
         REQUIRE(name != "web_search");
+        // Codex's web.run is served by the agent for a ChatGPT sign-in only.
+        REQUIRE(name != "web_run");
         advertises_fetch_url = advertises_fetch_url || name == "fetch_url";
     }
     REQUIRE(advertises_fetch_url);
+
+    const auto call = disp().dispatch(
+        R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"web_run","arguments":{}},"id":3})");
+    CHECK_THAT(call, ContainsSubstring("error"));
+    CHECK_THAT(call, !ContainsSubstring("alpha/search"));
+    const auto definition = core::tools::web_run_definition("gpt-6.3-astra", false);
+    CHECK_FALSE(core::tools::tool_allows_transport(
+        definition, core::context::SessionTransport::mcp_stdio));
+    CHECK_FALSE(core::tools::tool_allows_transport(
+        definition, core::context::SessionTransport::mcp_http));
 }
 
 TEST_CASE("MCP delete_file exposes one optional recursive boolean", "[mcp][schema]") {

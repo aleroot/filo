@@ -50,6 +50,26 @@ TEST_CASE("Context compaction respects a provider catalog limit", "[context][win
     CHECK_FALSE(disabled.should_compact);
 }
 
+TEST_CASE("A provider limit replaces the default share but only caps a configured one",
+          "[context][window]") {
+    // codex-rs ModelInfo::auto_compact_token_limit: 90% of a 272k window.
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 272'000;
+    provider->compact_limit = 244'800;
+    const auto by_default = core::context::ContextWindowTracker::compaction_decision(
+        {message_with_chars(4 * 210'000)}, provider, "model", {});
+    CHECK(by_default.effective_token_threshold == 244'800);
+    CHECK_FALSE(by_default.should_compact);
+
+    using core::context::CompactionTriggerPolicy;
+    const auto share = core::context::ContextWindowTracker::compaction_decision(
+        {message_with_chars(4 * 210'000)}, provider, "model",
+        CompactionTriggerPolicy::from_setting(CompactionTriggerPolicy::kDefaultFixedTokenThreshold,
+                                              false, 60));
+    CHECK(share.effective_token_threshold == 163'200);
+    CHECK(share.should_compact);
+}
+
 TEST_CASE("ContextWindowTracker estimates live history snapshots", "[context][window]") {
     std::vector<core::llm::Message> history{
         message_with_chars(400),

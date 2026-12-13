@@ -12,7 +12,9 @@ namespace core::agent {
 
 struct HistoryCompactionPolicy {
     std::size_t summary_input_tokens = 24'000;
-    std::size_t retained_user_tokens = 20'000;
+    /// Newest user messages kept verbatim (codex-rs compact_remote_v2.rs
+    /// RETAINED_MESSAGE_TOKEN_BUDGET).
+    std::size_t retained_user_tokens = 64'000;
     std::size_t retained_head_user_tokens = 2'000;
     std::size_t execution_checkpoint_tokens = 8'000;
     /// Files whose current text follows the summary (see CompactionFiles),

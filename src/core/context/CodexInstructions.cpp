@@ -1,5 +1,7 @@
 #include "CodexInstructions.hpp"
 
+#include "../utils/StringUtils.hpp"
+
 #include <string>
 
 namespace core::context {
@@ -48,10 +50,13 @@ CodexPrompt codex_prompt_for(std::string_view model_id,
                              std::string_view catalog_collaboration_default,
                              std::string_view catalog_collaboration_plan,
                              bool code_mode_only) {
-    (void)model_id;
     std::string instructions(catalog_instructions);
     if (instructions.empty() && code_mode_only) {
-        instructions.assign(kBundledCodexInstructions);
+        // GPT-6.3 has its own, shorter template; every other code-mode
+        // model shares GPT-6.2's.
+        const std::string id = core::utils::str::to_lower_ascii_copy(model_id);
+        instructions.assign(id.find("gpt-6.3") != std::string::npos ? kBundledCodexInstructionsGpt63
+                                                                     : kBundledCodexInstructions);
     }
     if (instructions.empty()) return {};
     use_filo_search_tools(instructions);

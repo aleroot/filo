@@ -35,7 +35,7 @@ TEST_CASE("A settings text entry types, erases and submits", "[tui][settings]") 
 
 TEST_CASE("Auto-compaction values read as shares, token counts or the default",
           "[tui][settings][auto-compact]") {
-    CHECK(tui::describe_auto_compact_setting("auto") == "Default (75% of window)");
+    CHECK(tui::describe_auto_compact_setting("auto") == "Default (75% of window, or the provider's limit)");
     CHECK(tui::describe_auto_compact_setting("0") == "Disabled");
     CHECK(tui::describe_auto_compact_setting("40%") == "40% of window");
     CHECK(tui::describe_auto_compact_setting("400000") == "400k tokens");

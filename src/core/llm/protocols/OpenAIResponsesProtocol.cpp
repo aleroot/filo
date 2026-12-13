@@ -100,15 +100,21 @@ struct CodexToolName {
 };
 constexpr std::string_view kRequestUserInput = "request_user_input";
 constexpr std::string_view kClockNamespace = "clock";
+constexpr std::string_view kWebNamespace = "web";
 constexpr std::array kCodexToolNames{
     CodexToolName{core::tools::names::kAskUserQuestion, {}, kRequestUserInput},
     CodexToolName{core::tools::names::kGetCurrentTime, kClockNamespace, "curr_time"},
     CodexToolName{core::tools::names::kSleep, kClockNamespace, "sleep"},
+    // codex-rs ext/web-search tool.rs: `run` in the `web` namespace.
+    CodexToolName{core::tools::names::kWebRun, kWebNamespace, "run"},
 };
 
 /// The description of a namespace the wire declares (codex-rs ToolSpec::Namespace).
 [[nodiscard]] std::string_view codex_namespace_description(std::string_view ns) noexcept {
-    return ns == kClockNamespace ? "Tools for reading and waiting on time." : std::string_view{};
+    if (ns == kClockNamespace) return "Tools for reading and waiting on time.";
+    // codex-rs tools/src/responses_api.rs default_namespace_description.
+    if (ns == kWebNamespace) return "Tools in the web namespace.";
+    return {};
 }
 
 [[nodiscard]] const CodexToolName* codex_tool_by_filo_name(std::string_view name) noexcept {
@@ -229,6 +235,12 @@ void append_function_tool(
     payload += core::utils::escape_json_string(def.name);
     payload += R"(","description":")";
     payload += core::utils::escape_json_string(def.description);
+    if (def.verbatim_input_schema) {
+        payload += R"(","strict":false,"parameters":)";
+        payload += def.input_schema;
+        payload += "}";
+        return;
+    }
     // Strict mode compiles the schema into a decoding grammar, which is the
     // only place an out-of-shape argument can be prevented rather than
     // rejected. A contract that does not survive the projection stays on the

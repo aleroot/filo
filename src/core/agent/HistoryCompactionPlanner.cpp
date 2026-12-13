@@ -281,9 +281,11 @@ HistoryCompactionPolicy HistoryCompactionPlanner::policy_for_context_window(
 
     const auto context = static_cast<std::size_t>(max_context_tokens);
     policy.summary_input_tokens = std::max<std::size_t>(512, (context * 2) / 3);
+    // codex-rs RETAINED_MESSAGE_TOKEN_BUDGET (64k) on a 272k window; a
+    // smaller window keeps a quarter of itself.
     policy.retained_user_tokens = std::min<std::size_t>(
         policy.retained_user_tokens,
-        std::max<std::size_t>(512, context / 10));
+        std::max<std::size_t>(512, context / 4));
     policy.retained_head_user_tokens = std::min<std::size_t>(
         policy.retained_head_user_tokens,
         std::max<std::size_t>(64, policy.retained_user_tokens / 10));

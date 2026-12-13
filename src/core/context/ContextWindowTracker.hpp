@@ -24,6 +24,16 @@ struct CompactionTriggerPolicy {
     int configured_token_threshold = kDefaultFixedTokenThreshold;
     double context_usage_ratio = kDefaultContextUsageRatio;
     bool use_model_aware_default_threshold = true;
+    /// No share was configured: a provider's own limit for the model
+    /// (LLMProvider::auto_compaction_limit) replaces the default share
+    /// instead of only capping it.
+    bool default_share = true;
+
+    /// Nothing was configured: the model-aware default share applies.
+    [[nodiscard]] constexpr bool is_default() const noexcept {
+        return default_share && use_model_aware_default_threshold
+            && configured_token_threshold == kDefaultFixedTokenThreshold;
+    }
 
     /// The policy an `auto_compact_threshold` setting describes: @p percent
     /// (1-100) is a share of the model's window, else @p tokens is a fixed
@@ -36,6 +46,7 @@ struct CompactionTriggerPolicy {
                 .configured_token_threshold = kDefaultFixedTokenThreshold,
                 .context_usage_ratio = static_cast<double>(percent) / 100.0,
                 .use_model_aware_default_threshold = true,
+                .default_share = false,
             };
         }
         return {

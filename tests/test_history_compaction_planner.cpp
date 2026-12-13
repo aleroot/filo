@@ -127,9 +127,17 @@ TEST_CASE("HistoryCompactionPlanner scales retained state for small context wind
         core::agent::HistoryCompactionPlanner::policy_for_context_window(8'000);
 
     CHECK(policy.summary_input_tokens == 5'333);
-    CHECK(policy.retained_user_tokens == 800);
-    CHECK(policy.retained_head_user_tokens == 80);
+    CHECK(policy.retained_user_tokens == 2'000);
+    CHECK(policy.retained_head_user_tokens == 200);
     CHECK(policy.execution_checkpoint_tokens == 400);
+}
+
+TEST_CASE("HistoryCompactionPlanner keeps Codex's user-message budget on a 272k window",
+          "[agent][compaction][planner]") {
+    // codex-rs compact_remote_v2.rs RETAINED_MESSAGE_TOKEN_BUDGET.
+    const auto policy =
+        core::agent::HistoryCompactionPlanner::policy_for_context_window(272'000);
+    CHECK(policy.retained_user_tokens == 64'000);
 }
 
 TEST_CASE("HistoryCompactionPlanner bounds summarizer input while preserving endpoints",

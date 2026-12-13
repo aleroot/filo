@@ -31,6 +31,8 @@ namespace core::tools::web {
 namespace {
 
 constexpr int kSearchTimeoutMs = 60000;
+// codex-rs: Codex backend requests wait as long as its stream idle timeout.
+constexpr int kCodexTimeoutMs = 300000;
 constexpr std::size_t kMaxDomainFilters = 100;
 
 [[nodiscard]] std::string normalized_base_url(std::string_view base_url) {
@@ -457,6 +459,52 @@ void parse_results(SearchResponse& response,
     return {};
 }
 
+/// POSTs @p payload to @p url with the endpoint's headers, refreshing the
+/// sign-in once when it is rejected. Returns the response body, or why the
+/// call failed, named @p what. @p json_reply asks for one JSON document.
+[[nodiscard]] std::expected<std::string, std::string> post_openai(
+    const core::llm::ProviderMetadata& metadata,
+    const ToolInvocationContext& context,
+    std::string_view model,
+    const std::string& url,
+    const std::string& payload,
+    bool json_reply,
+    int timeout_ms,
+    std::string_view what) {
+    auto auth = metadata.credential_source->get_auth();
+    std::string body;
+    const auto perform = [&] {
+        body.clear();
+        auto headers = openai_headers(auth, metadata, context, model);
+        if (json_reply) headers["Accept"] = "application/json";
+        return cpr::Post(
+            cpr::Url{url},
+            headers,
+            cpr::Body{payload},
+            cpr::Timeout{timeout_ms},
+            cpr::WriteCallback{[&](std::string_view bytes, intptr_t) {
+                constexpr std::size_t max_bytes = 16 * 1024 * 1024;
+                if (bytes.size() > max_bytes - body.size()) return false;
+                body.append(bytes);
+                return true;
+            }});
+    };
+    auto response = perform();
+    if (response.status_code == 401 && metadata.credential_source->refresh_on_auth_failure()) {
+        auth = metadata.credential_source->get_auth();
+        response = perform();
+    }
+    if (response.error.code != cpr::ErrorCode::OK) {
+        return std::unexpected(std::format("{} request failed: {}", what, response.error.message));
+    }
+    if (response.status_code < 200 || response.status_code >= 300) {
+        // codex-rs ext/web-search MAX_SEARCH_ERROR_BYTES.
+        return std::unexpected(std::format("{} failed with HTTP {}: {}",
+                                           what, response.status_code, body.substr(0, 1024)));
+    }
+    return body;
+}
+
 class OpenAIWebSearchBackend final : public IWebSearchBackend {
 public:
     [[nodiscard]] std::string_view name() const noexcept override {
@@ -503,49 +551,18 @@ public:
 
         const bool codex = is_codex_backend(metadata->base_url);
         const bool standalone = codex && responses_lite_model(model);
-        auto auth = metadata->credential_source->get_auth();
-        std::string body;
-        const auto perform = [&] {
-            body.clear();
-            auto headers = openai_headers(auth, *metadata, context, model);
-            // alpha/search returns one JSON document. The Codex responses
-            // headers otherwise ask for an event stream.
-            if (standalone) headers["Accept"] = "application/json";
-            return cpr::Post(
-                cpr::Url{standalone ? codex_search_url(metadata->base_url)
-                                    : responses_url(metadata->base_url)},
-                headers,
-                cpr::Body{search_payload(
-                    request, model, codex, request_id_for(context),
-                    endpoint_web_search_tool_type(*metadata, model))},
-                cpr::Timeout{codex ? 300000 : kSearchTimeoutMs},
-                cpr::WriteCallback{[&](std::string_view bytes, intptr_t) {
-                    constexpr std::size_t max_bytes = 16 * 1024 * 1024;
-                    if (bytes.size() > max_bytes - body.size()) return false;
-                    body.append(bytes);
-                    return true;
-                }});
-        };
-        auto response = perform();
-        if (response.status_code == 401
-            && metadata->credential_source->refresh_on_auth_failure()) {
-            auth = metadata->credential_source->get_auth();
-            response = perform();
-        }
-
-        if (response.error.code != cpr::ErrorCode::OK) {
-            return std::unexpected(
-                "OpenAI web search request failed: " + response.error.message);
-        }
-
-        if (response.status_code < 200 || response.status_code >= 300) {
-            return std::unexpected(std::format(
-                "OpenAI web search failed with HTTP {}: {}",
-                response.status_code, body.substr(0, 1000)));
-        }
+        // alpha/search returns one JSON document; the Codex responses headers
+        // otherwise ask for an event stream.
+        const auto body = post_openai(
+            *metadata, context, model,
+            standalone ? codex_search_url(metadata->base_url) : responses_url(metadata->base_url),
+            search_payload(request, model, codex, request_id_for(context),
+                           endpoint_web_search_tool_type(*metadata, model)),
+            standalone, codex ? kCodexTimeoutMs : kSearchTimeoutMs, "OpenAI web search");
+        if (!body) return std::unexpected(body.error());
         return standalone
-            ? parse_openai_codex_search_response(body, request.limit)
-            : parse_openai_web_search_response(body, request.limit, codex);
+            ? parse_openai_codex_search_response(*body, request.limit)
+            : parse_openai_web_search_response(*body, request.limit, codex);
     }
 };
 
@@ -644,6 +661,69 @@ std::expected<SearchResponse, std::string> parse_openai_codex_search_response(
 
 std::shared_ptr<IWebSearchBackend> make_openai_web_search_backend() {
     return std::make_shared<OpenAIWebSearchBackend>();
+}
+
+std::string codex_web_run_request_json(const CodexWebRunRequest& request,
+                                       std::string_view model,
+                                       std::string_view session_id) {
+    // codex-rs codex-api SearchRequest as ext/web-search/src/tool.rs fills it:
+    // the model's commands verbatim, the conversation tail, the extension's
+    // settings (live access, direct caller) and the model's output budget.
+    core::utils::JsonWriter writer(1024 + request.commands_json.size() + request.input_json.size());
+    {
+        auto _root = writer.object();
+        writer.kv_str("id", session_id.empty() ? "filo" : session_id).comma()
+              .kv_str("model", model).comma();
+        if (!request.input_json.empty()) writer.kv_raw("input", request.input_json).comma();
+        writer.kv_raw("commands", request.commands_json).comma().key("settings");
+        {
+            auto _settings = writer.object();
+            writer.key("allowed_callers");
+            {
+                auto _callers = writer.array();
+                writer.str("direct");
+            }
+            writer.comma().kv_bool("external_web_access", true);
+        }
+        writer.comma().kv_num("max_output_tokens", request.max_output_tokens);
+    }
+    return std::move(writer).take();
+}
+
+std::expected<std::string, std::string> parse_codex_web_run_response(std::string_view body) {
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc) != simdjson::SUCCESS) {
+        return std::unexpected("web.run response was not valid JSON.");
+    }
+    if (const auto error = read_error_message(doc); !error.empty()) return std::unexpected(error);
+    std::string_view output;
+    if (doc["output"].get(output) != simdjson::SUCCESS) {
+        return std::unexpected("web.run response carried no output.");
+    }
+    return std::string(output);
+}
+
+std::expected<std::string, std::string> codex_web_run(const CodexWebRunRequest& request,
+                                                      const ToolInvocationContext& context) {
+    if (context.policy) {
+        return std::unexpected("Network policy: web.run cannot be constrained by a network policy.");
+    }
+    const auto metadata = detail::metadata_for(context);
+    if (!metadata.has_value() || !metadata->credential_source
+        || !is_codex_backend(metadata->base_url) || !metadata->client_identity_source) {
+        return std::unexpected("web.run needs the active ChatGPT (Codex) sign-in.");
+    }
+    const std::string model = !context.model_name.empty() ? context.model_name : metadata->default_model;
+    if (model.empty()) return std::unexpected("web.run requires an active model.");
+
+    const auto body = post_openai(
+        *metadata, context, model, codex_search_url(metadata->base_url),
+        codex_web_run_request_json(request, model, request_id_for(context)),
+        true, kCodexTimeoutMs, "web.run");
+    if (!body) return std::unexpected(body.error());
+    return parse_codex_web_run_response(*body);
 }
 
 } // namespace core::tools::web

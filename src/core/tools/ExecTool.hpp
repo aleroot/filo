@@ -92,6 +92,10 @@ inline constexpr std::uint64_t kDefaultExecYieldMs = 10'000;
 /// the user, and the wait that their messages end.
 [[nodiscard]] bool is_direct_only_tool(std::string_view tool_name) noexcept;
 
+/// @p text cut to @p budget_bytes the way codex-rs truncate_text cuts to a
+/// token budget: head and tail kept, the tokens cut between them counted.
+[[nodiscard]] std::string codex_token_truncated(std::string_view text, std::size_t budget_bytes);
+
 /// Codex's `view_image` (codex-rs core/src/tools/handlers/view_image_spec.rs):
 /// a script loads an image file as a data URL, then shows it with `image()`.
 /// Each call reads the file with `read`.

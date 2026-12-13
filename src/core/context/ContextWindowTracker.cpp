@@ -157,7 +157,7 @@ CompactionDecision ContextWindowTracker::compaction_decision(
         effective_compaction_threshold(policy, max_context_tokens);
     if (effective_threshold > 0 && provider) {
         if (const auto limit = provider->auto_compaction_limit(model); limit && *limit > 0) {
-            effective_threshold = std::min(effective_threshold, *limit);
+            effective_threshold = policy.is_default() ? *limit : std::min(effective_threshold, *limit);
         }
     }
 

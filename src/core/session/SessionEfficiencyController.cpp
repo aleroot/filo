@@ -52,10 +52,13 @@ SessionEfficiencyDecision SessionEfficiencyController::current_decision() const 
         decision.waste_factor = current / baseline;
     }
 
-    // Provider-native prompt caching can absorb some growth, so be slightly
-    // less aggressive when the active backend already optimizes stable prefixes.
-    const double waste_rotate_threshold =
-        latest.provider_supports_prompt_caching ? 6.5 : 4.5;
+    // With prompt caching a grown prompt is read back at the cache price, so
+    // rotating saves little and trades the conversation for a short note; the
+    // context window stays auto-compaction's job, which keeps far more.
+    if (latest.provider_supports_prompt_caching) {
+        return decision;
+    }
+    const double waste_rotate_threshold = 4.5;
     const double local_waste_rotate_threshold = 4.0;
     const double context_rotate_threshold =
         latest.provider_is_local ? 0.72 : 0.78;

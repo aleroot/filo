@@ -128,11 +128,22 @@ void adapt_search_rule(std::string& instructions, const core::tools::ToolSelecti
 } // namespace
 
 CodexPromptFraming::CodexPromptFraming(CodexPrompt prompt,
-                                       std::vector<std::string> experimental_tools)
+                                       std::vector<std::string> experimental_tools,
+                                       bool standalone_web_search)
     : prompt_(std::move(prompt)) {
     const auto lists = [&](std::string_view name) {
         return std::ranges::find(experimental_tools, name) != experimental_tools.end();
     };
+    if (standalone_web_search) {
+        // codex-rs ext/web-search extension.rs lets the catalog's
+        // `literature_search_query` add that command. Observed 2026-12-13:
+        // the ChatGPT backend rejects every gpt-6.3-astra request whose
+        // web.run declares it ("Function 'web.run' is reserved for use by
+        // this model and must match the configured schema"), though the
+        // live catalog lists it; without it the declaration is accepted.
+        // So the command stays undeclared until the backend takes it.
+        web_search_ = StandaloneWebSearch{.literature_search = false};
+    }
     // `send_user_message_async` is the older catalog name of
     // `request_user_input_async`.
     if (lists(core::tools::names::kRequestUserInputAsync) || lists("send_user_message_async")) {
@@ -149,7 +160,8 @@ bool CodexPromptFraming::same_as(const PromptFraming& other) const noexcept {
     return codex != nullptr
         && codex->prompt_.instructions == prompt_.instructions
         && codex->prompt_.collaboration == prompt_.collaboration
-        && codex->harness_tools_ == harness_tools_;
+        && codex->harness_tools_ == harness_tools_
+        && codex->web_search_ == web_search_;
 }
 
 std::string CodexPromptFraming::runtime(std::string_view mode,
