@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <string>
 
 namespace core::context {
 
@@ -28,8 +29,21 @@ constexpr std::array kDedicatedTools{
     core::tools::names::kApplyPatch, core::tools::names::kPython,
 };
 
-/// The tool rule for a conversation that withholds some of kDedicatedTools:
-/// the shared rule would name tools the model does not have.
+// The tool rule's shared opening and closing, used by both the full rule and
+// the tailored one so the two cannot drift.
+constexpr std::string_view kBatchCalls =
+    "Batch independent tool calls in one block; sequence only real dependencies. ";
+constexpr std::string_view kSearchFirst =
+    "search before reading; read the smallest range that answers the question.";
+constexpr std::string_view kPreferDedicated =
+    "Prefer dedicated tools over shell (read, grep_search, apply_patch, python); ";
+
+/// The full tool rule, composed once from the shared fragments.
+const std::string kToolEfficiencyFull =
+    std::string(kBatchCalls) + std::string(kPreferDedicated) + std::string(kSearchFirst);
+
+/// The tool rule for a conversation that withholds some of kDedicatedTools or
+/// the shell: the shared rule would name a capability the model does not have.
 [[nodiscard]] std::string tool_efficiency_text(const core::tools::ToolSelection& tools) {
     namespace names = core::tools::names;
     std::string offered;
@@ -38,17 +52,18 @@ constexpr std::array kDedicatedTools{
         if (!offered.empty()) offered += ", ";
         offered += name;
     }
-    std::string text = "Batch independent tool calls in one block; sequence only real dependencies. ";
+    const bool shell = tools.offers(names::kRunTerminalCommand);
+    std::string middle;
     if (!offered.empty()) {
-        text += "Prefer dedicated tools over shell (" + offered + "); ";
-    } else if (tools.offers(names::kRunTerminalCommand)) {
+        middle = std::string("Prefer dedicated tools") + (shell ? " over shell" : "")
+            + " (" + offered + "); ";
+    } else if (shell) {
         // A shell alone pays off when one command does the work of several
         // tool calls.
-        text += "Work through the shell, and combine related steps (a search and its "
-                "follow-up, several edits) into one command or script; ";
+        middle = "Work through the shell, and combine related steps (a search and its "
+                 "follow-up, several edits) into one command or script; ";
     }
-    text += "search before reading; read the smallest range that answers the question.";
-    return text;
+    return std::string(kBatchCalls) + middle + std::string(kSearchFirst);
 }
 
 } // namespace
@@ -72,10 +87,7 @@ std::string_view working_rule_text(WorkingRule rule) noexcept {
                    "did not check, say so. Failures and skipped steps go in the first "
                    "sentence; never present a workaround as a fix.";
         case WorkingRule::ToolEfficiency:
-            return "Batch independent tool calls in one block; sequence only real "
-                   "dependencies. Prefer dedicated tools over shell (read, grep_search, "
-                   "apply_patch, python); search before reading; read the smallest range that "
-                   "answers the question.";
+            return kToolEfficiencyFull;
         case WorkingRule::MinimalChanges:
             return "Make the smallest correct change, in the file's existing style. No "
                    "drive-by refactors, speculative comments, or defensive code for states "
@@ -94,15 +106,16 @@ std::string_view working_rule_text(WorkingRule rule) noexcept {
 
 std::string render_working_rules(std::span<const WorkingRuleOverride> overrides,
                                  const core::tools::ToolSelection& tools) {
-    const bool every_dedicated_tool = std::ranges::all_of(
-        kDedicatedTools, [&](std::string_view name) { return tools.offers(name); });
+    const bool full_rule_applies = tools.offers(core::tools::names::kRunTerminalCommand)
+        && std::ranges::all_of(kDedicatedTools,
+                               [&](std::string_view name) { return tools.offers(name); });
     std::string block = "\n\n[Working rules]";
     for (const auto rule : kRules) {
         const auto restated = std::ranges::find(overrides, rule, &WorkingRuleOverride::rule);
         block += "\n- ";
         if (restated != overrides.end()) {
             block += restated->text;
-        } else if (rule == WorkingRule::ToolEfficiency && !every_dedicated_tool) {
+        } else if (rule == WorkingRule::ToolEfficiency && !full_rule_applies) {
             block += tool_efficiency_text(tools);
         } else {
             block += working_rule_text(rule);

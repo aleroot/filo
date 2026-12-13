@@ -708,15 +708,10 @@ open at once.
 
 ### Choosing tools
 
-A capable model often does as well with a shell alone as with a toolbox, and
-spends fewer turns and tokens: it chains searches and edits into one command or
-script instead of one tool call per step (see Philipp Schmid's
-[“I deleted 90% of my harness”](https://www.youtube.com/watch?v=AnUH-wLTizU)).
-A weaker model mostly translates each tool call into a command and gains
-little. `/settings` → **Tools** (also `/settings tools`) lets you try it: a
-preset scale for Filo's built-in tools, a switch per tool, and a row per MCP
-server. Enter on a server opens its own tools, each with a switch; Esc returns
-to the list.
+`/settings` → **Tools** (also `/settings tools`) chooses which tools the model
+is offered: a preset scale for Filo's built-in tools, a switch per tool, and a
+row per MCP server. Enter on a server opens its own tools, each with a switch;
+Esc returns to the list.
 
 For a single run, `--tools` overrides the saved choice without changing it:
 `filo --tools minimal -p "…"`, `--tools shell,read`, or `--tools none`. It works

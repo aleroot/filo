@@ -49,6 +49,10 @@ constexpr std::array<BuiltinToolInfo, 24> kCatalog{{
 constexpr std::size_t kMinimalCount = 1;
 constexpr std::size_t kBasicCount = 6;
 constexpr std::size_t kAdvancedCount = 16;
+// A preset is a prefix of the catalog; a shrinking or misordered catalog must
+// fail here, not read past the array in catalog_prefix().
+static_assert(kMinimalCount <= kBasicCount && kBasicCount <= kAdvancedCount
+              && kAdvancedCount <= kCatalog.size());
 
 /// The tool @p name is, as the catalog spells it.
 [[nodiscard]] const BuiltinToolInfo* find_tool(std::string_view name) noexcept {

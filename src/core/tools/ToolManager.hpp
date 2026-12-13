@@ -30,6 +30,9 @@ namespace core::tools {
 struct ToolRegistration {
     /// Listed by `select_tools` and offered once selected (SelectTools.hpp).
     bool deferred = false;
+    /// Offered to the model and callable. A disabled tool keeps its name but
+    /// is hidden from requests and refuses calls (/settings → Tools).
+    bool enabled = true;
 };
 
 class ToolManager {
@@ -73,7 +76,8 @@ public:
     void register_tool(std::shared_ptr<Tool> tool, ToolRegistration registration = {}) {
         auto def = tool->get_definition();
         std::lock_guard lock(mutex_);
-        tools_[def.name] = {std::move(tool), std::move(def.title), registration.deferred};
+        tools_[def.name] = {std::move(tool), std::move(def.title), registration.deferred,
+                            registration.enabled};
     }
 
     // Thread-safe remove: useful for replacing dynamic tool sets (e.g. MCP).

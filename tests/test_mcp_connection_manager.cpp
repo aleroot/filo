@@ -423,6 +423,7 @@ TEST_CASE("A disabled MCP tool keeps its ownership across a reconnect and is sti
           "[mcp][connections][tools]") {
     FakeMcpServer server("kept_tool", 5s);
     server.release();
+    FakeMcpServer other("other_tool", 0ms);
     core::tools::ToolManager tools;
     auto& connections = McpConnectionManager::get_instance();
     const Disconnect disconnect;
@@ -450,7 +451,6 @@ TEST_CASE("A disabled MCP tool keeps its ownership across a reconnect and is sti
     CHECK_FALSE(tools.get_tool_definition("kept_tool").has_value());
 
     // Retiring the server unregisters the disabled tool too.
-    FakeMcpServer other("other_tool", 0ms);
     other.release();
     connections.connect_all(config_of({http_server("other", other)}), tools);
     CHECK_FALSE(tools.has_tool("kept_tool"));

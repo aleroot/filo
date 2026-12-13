@@ -322,6 +322,7 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
         if (const auto override = deferred_overrides.find(name); override != deferred_overrides.end()) {
             registration.deferred = override->second;
         }
+        const auto off = disabled_tools.find(name);
         for (const auto& tool : attempt.tools) {
             auto tool_name = tool->get_definition().name;
             if (const auto owner = tool_owner.find(tool_name); owner != tool_owner.end()) {
@@ -331,12 +332,11 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
                 shadowed.push_back(std::move(tool_name));
                 continue;
             }
+            // Publish the disabled flag with the registration, so no request
+            // can offer the tool between registering and disabling it.
+            registration.enabled = off == disabled_tools.end()
+                || !std::ranges::contains(off->second, tool_name);
             tool_manager->register_tool(tool, registration);
-            if (const auto off = disabled_tools.find(name);
-                off != disabled_tools.end()
-                && std::ranges::contains(off->second, tool_name)) {
-                tool_manager->set_enabled({tool_name}, false);
-            }
             tool_owner.insert_or_assign(tool_name, index);
             if (!std::ranges::contains(entry.tool_names, tool_name)) {
                 entry.tool_names.push_back(std::move(tool_name));
@@ -625,8 +625,11 @@ void McpConnectionManager::set_deferred(std::string_view name, bool deferred) {
     std::lock_guard lock(state_->mutex);
     state_->deferred_overrides.insert_or_assign(std::string(name), deferred);
     if (!state_->tool_manager) return;
-    for (const auto& server : state_->servers) {
-        if (server.name == name) state_->tool_manager->set_deferred(server.tool_names, deferred);
+    // A reconnecting server's tools are still registered under `held`.
+    for (const auto* group : {&state_->servers, &state_->held}) {
+        for (const auto& server : *group) {
+            if (server.name == name) state_->tool_manager->set_deferred(server.tool_names, deferred);
+        }
     }
 }
 

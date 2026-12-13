@@ -226,6 +226,12 @@ TEST_CASE("The prompt speaks only of the tools the conversation offers", "[conte
     const auto basic = framing.runtime("BUILD", ToolSelection::of(ToolPreset::Basic));
     CHECK_THAT(basic, ContainsSubstring("Prefer dedicated tools over shell (read, apply_patch);"));
     CHECK_THAT(basic, !ContainsSubstring("`task`"));
+
+    // Every dedicated tool kept but the shell switched off: the rule must not
+    // say "over shell", naming a capability the conversation does not have.
+    const auto no_shell = framing.runtime("BUILD", ToolSelection::all().setting("run_terminal_command", false));
+    CHECK_THAT(no_shell, ContainsSubstring("Prefer dedicated tools (read, grep_search, apply_patch, python);"));
+    CHECK_THAT(no_shell, !ContainsSubstring("over shell"));
 }
 
 TEST_CASE("The memory block points only at the memory tools the conversation offers",
