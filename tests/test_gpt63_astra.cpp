@@ -11,6 +11,8 @@
 #include "core/llm/protocols/CodexPersistentMode.hpp"
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
 
+#include <cpr/cpr.h>
+
 #include <chrono>
 #include <regex>
 
@@ -322,4 +324,41 @@ TEST_CASE("A persistent turn budget renews after its refresh interval",
           == R"({"type":"message","role":"developer","content":[{"type":"input_text","text":"<developer_instructions>Use the budget.</developer_instructions>\n\nThe task deadline is 2026-12-12 14:00:00 UTC."}]})");
     CHECK(codex_persistent::turn_budget_renewal_item(budget, deadline)
           == R"({"type":"message","role":"developer","content":[{"type":"input_text","text":"<developer_instructions>The task deadline is 2026-12-12 14:00:00 UTC. This replaces the previous task deadline.</developer_instructions>"}]})");
+}
+
+TEST_CASE("The Codex backend asks the server to omit stream fields Filo never reads",
+          "[gpt63][codex][headers]") {
+    CodexResponsesProtocol protocol;
+    ChatRequest req;
+    req.model = "gpt-6.3-astra";
+    req.session_id = "session";
+    req.messages = {Message{.role = "user", .content = "Go on."}};
+
+    cpr::Header http;
+    protocol.prepare_headers(http, req, "https://chatgpt.com/backend-api/codex");
+    CHECK(http["x-codex-exclude"] == "tools,usage.attribution");
+    CHECK(http["x-codex-exclude-stream-fields"]
+          == "delta.sequence_number,reasoning.added.encrypted_content");
+
+    // The WebSocket handshake carries the same exclusions.
+    cpr::Header ws;
+    protocol.prepare_websocket_headers(ws, req, "https://chatgpt.com/backend-api/codex");
+    CHECK(ws["x-codex-exclude"] == "tools,usage.attribution");
+    CHECK(ws["x-codex-exclude-stream-fields"]
+          == "delta.sequence_number,reasoning.added.encrypted_content");
+
+    // An explicit exclusion already on the request wins, for either header.
+    cpr::Header preset;
+    preset["x-codex-exclude"] = "tools";
+    preset["x-codex-exclude-stream-fields"] = "delta.sequence_number";
+    protocol.prepare_headers(preset, req, "https://chatgpt.com/backend-api/codex");
+    CHECK(preset["x-codex-exclude"] == "tools");
+    CHECK(preset["x-codex-exclude-stream-fields"] == "delta.sequence_number");
+
+    // These are Codex-backend headers: the public API wire does not send them.
+    OfficialOpenAIResponsesProtocol public_api(true);
+    cpr::Header public_headers;
+    public_api.prepare_headers(public_headers, req, "https://api.openai.com/v1");
+    CHECK(public_headers.find("x-codex-exclude") == public_headers.end());
+    CHECK(public_headers.find("x-codex-exclude-stream-fields") == public_headers.end());
 }

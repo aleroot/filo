@@ -2928,6 +2928,15 @@ void CodexResponsesProtocol::prepare_headers(cpr::Header& headers,
     } else {
         headers.erase("x-codex-turn-state");
     }
+    // codex-rs build_responses_headers / with_default_stream_exclusions: ask
+    // the backend to leave out stream fields Filo never reads — the echoed
+    // tool definitions and usage attribution, delta sequence numbers, and the
+    // incremental reasoning ciphertext (only the finished item's is replayed).
+    // A pure bandwidth saving; an older server ignores what it does not know.
+    // Explicit provider values win, as codex-rs's or_insert does.
+    headers.try_emplace("x-codex-exclude", "tools,usage.attribution");
+    headers.try_emplace("x-codex-exclude-stream-fields",
+                        "delta.sequence_number,reasoning.added.encrypted_content");
 }
 
 std::string CodexResponsesProtocol::build_websocket_url(
