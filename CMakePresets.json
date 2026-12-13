@@ -61,7 +61,8 @@
         "rhs": "Darwin"
       },
       "cacheVariables": {
-        "CMAKE_XCODE_GENERATE_SCHEME": "ON"
+        "CMAKE_XCODE_GENERATE_SCHEME": "ON",
+        "CMAKE_MAKE_PROGRAM": "${sourceDir}/cmake/filo-xcodebuild"
       }
     },
     {
@@ -94,14 +95,12 @@
     {
       "name": "xcode-debug",
       "configurePreset": "xcode-debug",
-      "configuration": "Debug",
-      "jobs": 2
+      "configuration": "Debug"
     },
     {
       "name": "xcode-release",
       "configurePreset": "xcode-release",
-      "configuration": "Release",
-      "jobs": 2
+      "configuration": "Release"
     }
   ],
   "testPresets": [

@@ -87,6 +87,14 @@ cmake --build --preset xcode-debug --target run_integration_tests
 ./build/Darwin/xcode-debug/Debug/filo
 ```
 
+The macOS build presets run `xcodebuild` at utility priority with one
+job per three physical cores, rounded down and limited to 1–6 jobs. An
+18-core Mac uses six jobs. Run `cmake --preset xcode-debug` or
+`cmake --preset xcode-release` once to update an existing build directory.
+Pass `--parallel N` to `cmake --build` or set `CMAKE_BUILD_PARALLEL_LEVEL=N`
+to choose a job count and run at normal priority. Builds launched inside
+Xcode keep their own settings.
+
 </details>
 
 <details>
