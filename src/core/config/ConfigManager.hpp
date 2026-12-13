@@ -86,7 +86,8 @@ struct ManagedSettings {
     std::optional<std::string> reasoning_effort;
     std::optional<std::string> auto_compact_threshold;
     std::optional<std::string> context_compression;
-    /// The provider-side advisor the session asks for, empty for none.
+    /// The advisor the session asks for ("model" or "provider/model"),
+    /// empty for none.
     std::optional<std::string> advisor_model;
     std::optional<std::string> steering_mode;
     std::optional<std::string> prompt_cache_guard_tokens;
@@ -404,7 +405,8 @@ struct AppConfig {
     // "basic", "advanced", "full"), "none", or a comma-separated list of
     // tool names; empty offers them all. See core/tools/ToolSelection.hpp.
     std::string builtin_tools;
-    // The provider-side advisor the session asks for, empty for none.
+    // The advisor the session asks for ("model" or "provider/model"),
+    // empty for none.
     std::string advisor_model;
     // Cold prompt-cache protection; unset keeps the built-in defaults of
     // core::agent::PromptCacheGuardSettings. Zero turns each part off.

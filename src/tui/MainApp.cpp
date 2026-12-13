@@ -86,6 +86,7 @@
 #include "core/llm/ProviderCredentialStatus.hpp"
 #include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/llm/ProviderManager.hpp"
+#include "core/llm/advisor/AdvisorService.hpp"
 #include "core/llm/ProviderFactory.hpp"
 #include "core/llm/providers/RouterProvider.hpp"
 #include "core/config/ConfigManager.hpp"
@@ -806,8 +807,8 @@ RunResult run(RunOptions opts) {
     std::string active_provider_name;
     std::string active_model_name;
     std::string session_effort_value = opts.startup_effort.value_or(std::string{}); // empty => auto/provider default
-    // The provider-side advisor this session asks for, named the way the
-    // provider names it. Empty => no advisor. The saved setting is the
+    // The advisor this session asks for: a model, or "provider/model".
+    // Empty => no advisor. The saved setting is the
     // default; --advisor overrides it for this process only.
     std::string session_advisor_value = opts.startup_advisor.value_or(
         config_manager.get_config().advisor_model);
@@ -4880,16 +4881,35 @@ RunResult run(RunOptions opts) {
         return {provider, model};
     };
 
-    // The provider's advisor capability, when its wire has one. Null means
-    // the provider cannot run a second model inside a turn.
-    auto advisor_capability = [&](std::string_view provider_name)
-        -> std::shared_ptr<const core::llm::IAdvisorSupport> {
+    // The session's provider by name; null when the session has not opened it.
+    auto session_provider = [&](std::string_view provider_name)
+        -> std::shared_ptr<core::llm::LLMProvider> {
         try {
-            return provider_manager.get_provider(std::string(provider_name))
-                ->advisor_support();
+            return provider_manager.get_provider(std::string(provider_name));
         } catch (...) {
             return {};
         }
+    };
+
+    // What @p selection would run as on the session's current model: hosted by
+    // the provider, hosted by Filo, or refused.
+    auto advisor_plan_for = [&](std::string_view selection) -> core::llm::AdvisorPlan {
+        const auto [provider_name, model] = active_model_target();
+        const auto provider = session_provider(provider_name);
+        if (!provider) {
+            return {.refusal = std::format("Provider '{}' is not open.", provider_name)};
+        }
+        return core::llm::advisor::AdvisorHostChain::standard().resolve(
+            {.provider = *provider, .provider_name = provider_name, .model = model}, selection);
+    };
+
+    auto describe_advisor_host = [](const core::llm::AdvisorBinding& binding) -> std::string {
+        if (binding.host == core::llm::AdvisorHost::Provider) {
+            return std::format("{}, run by the provider inside the turn, on its own "
+                               "credential and billing", binding.label());
+        }
+        return std::format("{}, run by Filo: the model consults it as a tool, and its "
+                           "advice is readable", binding.label());
     };
 
     auto active_effort_target = [&]() {
@@ -5002,55 +5022,51 @@ RunResult run(RunOptions opts) {
     };
 
     // The advisor the session asks for, the one this conversation declares,
-    // and the ones the provider accepts for the model the session runs on.
+    // and who runs it on the model the session runs on.
     auto describe_advisor = [&]() -> std::string {
         const auto [provider, model] = active_model_target();
-        const auto support = advisor_capability(provider);
-        if (!support) {
-            return std::format(
-                "Advisor: none\n"
-                "        Provider '{}' cannot run an advisor.",
-                provider);
-        }
-        std::string accepted;
-        for (const auto& choice : support->advisor_choices(model)) {
-            if (!accepted.empty()) accepted += ", ";
-            accepted += choice;
-        }
-        if (accepted.empty()) accepted = "none";
         std::string running = "none";
         if (agent) {
-            const auto in_use = agent->advisor_in_use();
-            if (in_use) running = *in_use;
+            if (const auto in_use = agent->advisor_in_use()) running = describe_advisor_host(*in_use);
+        }
+        std::string native = "none";
+        if (const auto instance = session_provider(provider)) {
+            if (const auto support = instance->advisor_support()) {
+                std::string accepted;
+                for (const auto& choice : support->advisor_choices(model)) {
+                    core::utils::str::append_separated(accepted, choice, ", ");
+                }
+                if (!accepted.empty()) native = std::move(accepted);
+            }
+        }
+        std::string next = "none";
+        if (!session_advisor_value.empty()) {
+            const auto plan = advisor_plan_for(session_advisor_value);
+            next = plan.binding ? describe_advisor_host(*plan.binding) : plan.refusal;
         }
         return std::format(
             "Advisor: {}\n"
+            "        Next turn: {}\n"
             "        Running in this conversation: {}\n"
             "        Active provider: {}\n"
             "        Active model: {}\n"
-            "        Accepted advisors: {}\n"
-            "        The provider runs the advisor inside the turn, on its own "
-            "credential and billing.",
+            "        Advisors the provider runs itself: {}\n"
+            "        Any other model can advise too, run by Filo: "
+            "/advisor <model> or /advisor <provider>/<model>.",
             session_advisor_value.empty() ? "none" : session_advisor_value,
+            next,
             running,
             provider,
             model.empty() ? "<provider default>" : model,
-            accepted);
+            native);
     };
 
     auto switch_advisor = [&](std::string_view requested) -> std::string {
-        const auto trimmed = trim_ascii(requested);
-        if (trimmed.empty()) {
-            return "Usage: /advisor <model>|off";
+        const auto selection = core::llm::parse_advisor_selection(requested);
+        if (trim_ascii(requested).empty()) {
+            return "Usage: /advisor <model>|<provider>/<model>|off";
         }
-        const auto [provider, model] = active_model_target();
-        const auto support = advisor_capability(provider);
-        if (!support) {
-            return std::format("Provider '{}' cannot run an advisor.", provider);
-        }
-
-        const std::string lowered = to_lower_ascii(trimmed);
-        if (lowered == "off" || lowered == "none") {
+        if (!selection) {
             session_advisor_value.clear();
             std::string error;
             if (!config_manager.persist_managed_setting(
@@ -5065,32 +5081,31 @@ RunResult run(RunOptions opts) {
             return "Advisor cleared.";
         }
 
-        // The advisor is saved whatever the current model accepts: it starts
-        // as soon as a model that accepts it runs, the way Claude Code's
-        // saved advisor does.
-        session_advisor_value = lowered;
+        // The advisor is saved whatever the current model can do with it: it
+        // starts as soon as a model that can consult it runs, the way Claude
+        // Code's saved advisor does.
+        session_advisor_value = *selection;
         std::string error;
         if (!config_manager.persist_managed_setting(
                 core::config::SettingsScope::User,
                 core::config::ManagedSettingKey::AdvisorModel,
-                lowered,
+                *selection,
                 std::nullopt,
                 &error)) {
             return std::format("Advisor set to {} for this session. "
-                               "Could not save it: {}", lowered, error);
+                               "Could not save it: {}", *selection, error);
         }
 
-        const core::llm::AdvisorSpec spec{.model = lowered};
-        if (!support->supports(model, spec)) {
-            const auto reason = support->unsupported_reason(model, spec);
+        const auto [provider, model] = active_model_target();
+        const auto plan = advisor_plan_for(*selection);
+        if (!plan.binding) {
             return std::format(
                 "Advisor set to {}. It does not run on {} yet: {}",
-                lowered,
+                *selection,
                 model.empty() ? std::string("the current model") : model,
-                reason.empty() ? "the provider does not accept that pairing."
-                                : reason);
+                plan.refusal.empty() ? std::string("no host can run it.") : plan.refusal);
         }
-        return std::format("Advisor set to {}.", lowered);
+        return std::format("Advisor set to {}: {}.", *selection, describe_advisor_host(*plan.binding));
     };
 
     auto apply_model_selector = [&](std::string_view requested,
@@ -6507,28 +6522,56 @@ RunResult run(RunOptions opts) {
             };
             menu.on_select = switch_compression;
         } else if (command_name == "/advisor") {
-            // The provider owns the list: it knows which advisors it accepts
-            // for the model this session runs.
+            // The advisors the provider runs itself first: they share the
+            // turn and its prompt cache. Then every configured provider's
+            // model, which Filo runs.
             const auto [provider, model] = active_model_target();
-            const auto support = advisor_capability(provider);
-            if (!support) {
-                return std::nullopt;
-            }
             menu.title = "ADVISOR";
             menu.current_value = session_advisor_value.empty()
                 ? std::string("off")
                 : session_advisor_value;
             menu.help_text =
-                "The provider runs the advisor inside the turn. Esc closes this panel.";
+                "The model consults its advisor at its decision points. "
+                "Type /advisor <provider>/<model> for one not listed. Esc closes this panel.";
             menu.options = {
                 {.value = "off", .label = "No advisor",
                  .description = "Run every turn on the main model alone."},
             };
-            for (const auto& choice : support->advisor_choices(model)) {
+            const auto listed = [&](std::string_view value) {
+                return std::ranges::any_of(menu.options, [&](const auto& option) {
+                    return option.value == value;
+                });
+            };
+            if (const auto instance = session_provider(provider)) {
+                if (const auto support = instance->advisor_support()) {
+                    for (const auto& choice : support->advisor_choices(model)) {
+                        menu.options.push_back({
+                            .value = choice,
+                            .label = choice,
+                            .description = "Run by the provider inside the turn.",
+                        });
+                    }
+                }
+            }
+            std::vector<std::pair<std::string, std::string>> configured;
+            for (const auto& [name, settings] : config_manager.get_config().providers) {
+                if (!settings.model.empty()) configured.emplace_back(name, settings.model);
+            }
+            std::ranges::sort(configured);
+            for (const auto& [name, configured_model] : configured) {
+                auto value = std::format("{}/{}", name, configured_model);
+                if (listed(value)) continue;
                 menu.options.push_back({
-                    .value = choice,
-                    .label = choice,
-                    .description = "Consult this model at the provider's decision points.",
+                    .value = value,
+                    .label = std::format("{} · {}", name, configured_model),
+                    .description = "Run by Filo; its advice is readable.",
+                });
+            }
+            if (!session_advisor_value.empty() && !listed(session_advisor_value)) {
+                menu.options.push_back({
+                    .value = session_advisor_value,
+                    .label = session_advisor_value,
+                    .description = "The advisor this session asks for.",
                 });
             }
             menu.on_select = switch_advisor;
@@ -8504,7 +8547,7 @@ RunResult run(RunOptions opts) {
                     if (message.finalized) {
                         return;
                     }
-                    // The advisor is a provider-side tool: it shows up with the
+                    // A provider-hosted advisor is a server tool: it shows up with the
                     // other tools of the turn.
                     const std::string id = "advisor:" + event.advisor_model;
                     auto* tool = find_tool_activity(message, id);

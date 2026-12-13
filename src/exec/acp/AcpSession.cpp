@@ -369,7 +369,7 @@ std::vector<CommandSpec> AgentSession::commands() {
         {"mode", "Set the agent mode (auto, build, debug, plan, execute)"},
         {"model", "Set the model, as a model id or provider/model"},
         {"effort", "Set reasoning effort (auto, off, low, medium, high, xhigh, max, ultra, persistent)"},
-        {"advisor", "Set the provider-side advisor model (or off)"},
+        {"advisor", "Set the advisor model: [provider/]model (or off)"},
         {"compact", "Summarise the conversation so far"},
     };
 }

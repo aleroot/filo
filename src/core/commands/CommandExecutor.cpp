@@ -1492,7 +1492,7 @@ public:
             "  /model [selector]   Open model picker or switch manual/router/provider/model target\n"
             "  /profile [name]     Show/list/switch named configuration profiles\n"
             "  /effort [level]     Open/show/set model effort (auto|low|medium|high|max)\n"
-            "  /advisor [model]    Open/show/set the provider-side advisor model\n"
+            "  /advisor [model]    Open/show/set the advisor model ([provider/]model|off)\n"
             "  /settings           Open the settings panel for user/workspace preferences\n"
             "  /workspace [action] Show workspace roots, or add/change a working directory\n"
             "  /yolo [on|off]      Toggle or set auto-approval for sensitive tools\n"
@@ -1780,7 +1780,7 @@ class AdvisorCommand : public Command {
 public:
     std::string get_name() const override { return "/advisor"; }
     std::string get_description() const override {
-        return "Show or set the provider-side advisor model";
+        return "Show or set the advisor the model consults";
     }
     bool accepts_arguments() const override { return true; }
 
@@ -1795,7 +1795,7 @@ public:
             }
             const std::string body = ctx.advisor_status_fn
                 ? ctx.advisor_status_fn()
-                : "Use /advisor <model> or /advisor off.";
+                : "Use /advisor <model>, /advisor <provider>/<model> or /advisor off.";
             emit_info_lines(ctx, body, "No advisor information is available.");
             return;
         }

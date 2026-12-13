@@ -718,3 +718,26 @@ TEST_CASE("The advisor's blocks are replayed verbatim", "[advisor][anthropic][ss
     CHECK(payload.find("\"type\":\"advisor_tool_result\"") != std::string::npos);
     CHECK(payload.find("Use a channel-based pattern.") != std::string::npos);
 }
+
+TEST_CASE("A paused advisor turn is reported as a pending server tool",
+          "[advisor][anthropic][sse]") {
+    ClaudeProtocol protocol;
+    (void)protocol.parse_event(
+        "event: message_delta\n"
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"}}\n");
+    const auto paused = protocol.parse_event(
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n");
+    REQUIRE(paused.done);
+    CHECK(paused.server_tool_pending);
+
+    protocol.reset_state();
+    (void)protocol.parse_event(
+        "event: message_delta\n"
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n");
+    const auto ended = protocol.parse_event(
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n");
+    REQUIRE(ended.done);
+    CHECK_FALSE(ended.server_tool_pending);
+}

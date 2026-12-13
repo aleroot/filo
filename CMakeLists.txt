@@ -389,7 +389,10 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/QwenSubscriptionProtocol.cpp
     src/core/llm/protocols/AnthropicProtocol.cpp
     src/core/llm/protocols/AnthropicAdvisor.cpp
+    src/core/llm/advisor/AdvisorBriefing.cpp
+    src/core/llm/advisor/AdvisorHosts.cpp
     src/core/llm/advisor/AdvisorService.cpp
+    src/core/llm/advisor/ConversationAdvisor.cpp
     src/core/llm/protocols/ClaudeProtocol.cpp
     src/core/llm/protocols/ClaudeMessageThreads.cpp
     src/core/llm/continuation/ThreadLedger.cpp
@@ -408,6 +411,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/OllamaProtocol.cpp
     src/core/llm/protocols/SseUtils.cpp
     src/core/llm/ProviderFactory.cpp
+    src/core/llm/SideRequest.cpp
     src/core/llm/PromptCacheProfile.cpp
     src/core/llm/PromptCacheCalibration.cpp
     src/core/llm/routing/PolicyConfig.cpp
@@ -635,6 +639,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/ReadToolResultTool.cpp
     src/core/tools/SelectTools.cpp
     src/core/tools/ToolSelection.cpp
+    src/core/tools/AdvisorTool.cpp
     src/core/tools/ReviewTool.cpp
     src/core/tools/ExecTool.cpp
     src/core/tools/ToolResultMedia.cpp
@@ -1006,6 +1011,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_claude_provider.cpp
     tests/test_anthropic_advisor.cpp
     tests/test_agent_advisor.cpp
+    tests/test_hosted_advisor.cpp
     tests/test_message_threads.cpp
     tests/test_mistral_provider.cpp
     tests/test_mimo_provider.cpp

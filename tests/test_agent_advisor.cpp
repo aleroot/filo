@@ -64,6 +64,9 @@ public:
         return true;
     }
 
+    /// The provider finishes a consultation when the turn is sent again.
+    [[nodiscard]] bool can_pause_turn() const noexcept override { return true; }
+
 private:
     std::vector<std::string> accepted_;
     bool absorbs_changes_ = true;
@@ -226,7 +229,7 @@ TEST_CASE("A conversation changes its advisor when the wire can absorb it",
                   "hello", first);
 
     REQUIRE(agent.advisor_in_use().has_value());
-    CHECK(*agent.advisor_in_use() == "fable");
+    CHECK(agent.advisor_in_use()->model == "fable");
 
     // Another advisor in the same conversation takes effect on the next turn:
     // the advisor is a tool declaration, and this wire can absorb the change.
@@ -239,7 +242,7 @@ TEST_CASE("A conversation changes its advisor when the wire can absorb it",
     REQUIRE(advisors.size() >= 2);
     CHECK(advisors.front() == "fable");
     CHECK(advisors.back() == "opus");
-    CHECK(*agent.advisor_in_use() == "opus");
+    CHECK(agent.advisor_in_use()->model == "opus");
 }
 
 TEST_CASE("A conversation keeps its advisor when the wire cannot absorb a change",
@@ -261,7 +264,7 @@ TEST_CASE("A conversation keeps its advisor when the wire cannot absorb a change
     send_and_wait(std::shared_ptr<core::agent::Agent>(&agent, [](auto*) {}),
                   "hello", first);
     REQUIRE(agent.advisor_in_use().has_value());
-    CHECK(*agent.advisor_in_use() == "fable");
+    CHECK(agent.advisor_in_use()->model == "fable");
 
     // The wire cannot absorb the change, so the conversation keeps the
     // advisor it declared.
@@ -274,7 +277,7 @@ TEST_CASE("A conversation keeps its advisor when the wire cannot absorb a change
     REQUIRE(advisors.size() >= 2);
     CHECK(advisors.front() == "fable");
     CHECK(advisors.back() == "fable");
-    CHECK(*agent.advisor_in_use() == "fable");
+    CHECK(agent.advisor_in_use()->model == "fable");
 }
 
 TEST_CASE("A turn without an advisor declares none", "[agent][advisor][regression]") {
@@ -298,7 +301,7 @@ TEST_CASE("A turn without an advisor declares none", "[agent][advisor][regressio
     CHECK_FALSE(agent.advisor_in_use().has_value());
 }
 
-TEST_CASE("An advisor the provider refuses is not declared", "[agent][advisor]") {
+TEST_CASE("An advisor the provider does not pair runs in Filo instead", "[agent][advisor]") {
     auto& tool_manager = core::tools::ToolManager::get_instance();
     auto provider = std::make_shared<AdvisorCapturingProvider>(
         std::make_shared<FakeAdvisorSupport>(std::vector<std::string>{"fable"}));
@@ -315,10 +318,15 @@ TEST_CASE("An advisor the provider refuses is not declared", "[agent][advisor]")
     send_and_wait(std::shared_ptr<core::agent::Agent>(&agent, [](auto*) {}),
                   "hello", callbacks);
 
+    // The provider is not asked to run it...
     const auto advisors = provider->declared_advisors();
     REQUIRE(!advisors.empty());
     CHECK(advisors.front().empty());
-    CHECK_FALSE(agent.advisor_in_use().has_value());
+    // ...Filo runs it, as a tool the executor calls.
+    const auto in_use = agent.advisor_in_use();
+    REQUIRE(in_use.has_value());
+    CHECK(in_use->host == core::llm::AdvisorHost::Filo);
+    CHECK(in_use->model == "opus");
 }
 
 TEST_CASE("A refused advisor is not asked again", "[agent][advisor][refusal]") {
@@ -400,4 +408,71 @@ TEST_CASE("A cleared conversation asks for the advisor again", "[agent][advisor]
     const auto advisors = provider->declared_advisors();
     REQUIRE(advisors.size() >= 2);
     CHECK(advisors.back() == "fable");
+}
+
+namespace {
+
+/// Pauses its first answer with the advisor still pending, then answers.
+class PausingAdvisorProvider final : public LLMProvider {
+public:
+    explicit PausingAdvisorProvider(std::shared_ptr<const IAdvisorSupport> support)
+        : support_(std::move(support)) {}
+
+    [[nodiscard]] std::shared_ptr<const IAdvisorSupport> advisor_support() const override {
+        return support_;
+    }
+
+    void stream_response(const ChatRequest& request,
+                         std::function<void(const StreamChunk&)> callback) override {
+        std::size_t served = 0;
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+            served = requests_.size();
+        }
+        if (served == 1) {
+            auto paused = StreamChunk::make_final("paused-by-any-wire");
+            paused.server_tool_pending = true;
+            callback(paused);
+            return;
+        }
+        callback(StreamChunk::make_content("ok"));
+        callback(StreamChunk::make_final());
+    }
+
+    [[nodiscard]] std::vector<ChatRequest> requests() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    std::shared_ptr<const IAdvisorSupport> support_;
+    mutable std::mutex mutex_;
+    std::vector<ChatRequest> requests_;
+};
+
+} // namespace
+
+TEST_CASE("A turn paused on a pending server tool is sent again",
+          "[agent][advisor][pause]") {
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto provider = std::make_shared<PausingAdvisorProvider>(
+        std::make_shared<FakeAdvisorSupport>(std::vector<std::string>{"fable"}));
+    core::agent::Agent agent(
+        provider, tool_manager,
+        test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+            .primary = std::filesystem::temp_directory_path(),
+            .enforce = true,
+            .version = 1,
+        }));
+
+    core::agent::Agent::TurnCallbacks callbacks;
+    callbacks.advisor_override = "fable";
+    send_and_wait(std::shared_ptr<core::agent::Agent>(&agent, [](auto*) {}),
+                  "hello", callbacks);
+
+    // The wire's own stop reason means nothing to the agent; the flag does.
+    const auto requests = provider->requests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests.back().advisor.has_value());
 }

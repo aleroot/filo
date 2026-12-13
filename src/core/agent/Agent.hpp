@@ -8,6 +8,7 @@
 #include "SessionUpdate.hpp"
 #include "../hooks/HookManager.hpp"
 #include "../llm/Advisor.hpp"
+#include "../llm/advisor/ConversationAdvisor.hpp"
 #include "../llm/ProviderManager.hpp"
 #include "../memory/MemoryPolicy.hpp"
 #include "../power/SleepInhibitor.hpp"
@@ -169,12 +170,14 @@ public:
         bool allow_tool_calls = true;
         // Raised only for an accepted final answer, after completion hooks pass.
         std::function<void(const std::string&)> on_final_response = {};
-        /// The advisor model this turn should consult, as the provider names it
-        /// (empty = none). The agent validates the pairing against the provider
-        /// and keeps the advisor a conversation started with.
+        /// The advisor this turn should consult: a model ("opus") or a model on
+        /// a named provider ("openai/gpt-6.2-sol"); empty = none. The agent
+        /// lets the provider host it when the provider can, hosts it itself
+        /// otherwise, and keeps the advisor a conversation started with.
         std::string advisor_override{};
-        /// A provider-side advisor reported progress. The event is
+        /// A provider-hosted advisor reported progress. The event is
         /// provider-neutral: it says what happened, not who happened to do it.
+        /// An advisor Filo hosts is a tool call, reported like any other.
         std::function<void(const core::llm::AdvisorEvent&)> on_advisor_event = {};
         std::function<bool()> cancellation_requested = {};
     };
@@ -504,9 +507,9 @@ public:
     void apply_tool_setting(const core::config::AppConfig& app_config);
     [[nodiscard]] core::tools::ToolSelection tool_selection() const;
 
-    /// The advisor this conversation runs, once one has been declared.
-    /// Empty before the first turn that asks for one.
-    [[nodiscard]] std::optional<std::string> advisor_in_use() const;
+    /// The advisor this conversation runs and who hosts it, once one has
+    /// been declared. Empty before the first turn that asks for one.
+    [[nodiscard]] std::optional<core::llm::AdvisorBinding> advisor_in_use() const;
 
     /// Execute one repository-owned verification recipe outside the normal
     /// conversation loop. Used by the goal engine so it shares AUTO's trusted
@@ -758,9 +761,12 @@ private:
         std::uint64_t tracked_workspace_version = 0;
         // How many times this turn resumed a paused server-side advisor call.
         int advisor_resumes = 0;
-        // The advisor this turn declares. A delegated worker inherits it and
-        // checks the pairing against its own model.
-        std::string advisor_model = {};
+        // The advisor this turn runs. A delegated worker inherits it and
+        // resolves it again against its own model.
+        std::optional<core::llm::AdvisorBinding> advisor = {};
+        // Consultations of an advisor Filo hosts, this turn. Tool calls run
+        // in parallel, so the count is atomic.
+        std::atomic<int> advisor_consultations{0};
         // Why the turn runs without the advisor the session asked for.
         std::string advisor_refusal = {};
         // Keeps the computer awake while the turn works; owned by the turn's
@@ -867,6 +873,10 @@ private:
                                             const ToolCallScope& scope);
     [[nodiscard]] std::string execute_tool_call(const core::llm::ToolCall& call,
                                                 const ToolCallScope& scope);
+    /// One consultation of the advisor Filo hosts for this turn: the
+    /// conversation as it stands, briefed to the advisor's model.
+    [[nodiscard]] std::string consult_advisor(const core::llm::ToolCall& call,
+                                              const ToolCallScope& scope);
     /// AUTO's observation of a finished call, direct or nested in a script,
     /// and the prompt refresh after a memory write. Reads the raw result.
     void note_tool_result(const core::llm::ToolCall& call,
@@ -907,8 +917,7 @@ private:
         TurnState& turn_state, const TurnCallbacks& turn_callbacks);
 
     /// Resolves the advisor for this turn and keeps the conversation's
-    /// declaration in step with it. The provider owns the capability; this
-    /// only decides what to declare.
+    /// declaration in step with it (ConversationAdvisor).
     void resolve_turn_advisor(
         TurnState& turn_state,
         const TurnCallbacks& turn_callbacks,
@@ -935,13 +944,6 @@ private:
         core::llm::ChatRequest& request,
         std::size_t history_size,
         const std::shared_ptr<core::llm::LLMProvider>& provider);
-
-    /// The advisor this turn declares. A turn declares one advisor for all of
-    /// its steps: the request's tool list must not change under a turn.
-    core::llm::AdvisorPlan advisor_plan_for_turn(
-        TurnState& turn_state,
-        const TurnCallbacks& turn_callbacks,
-        std::span<const core::llm::Message> conversation);
 
     [[nodiscard]] AutoGraphOrchestrator::Hooks make_auto_graph_hooks(
         std::shared_ptr<core::llm::LLMProvider> provider,
@@ -1134,19 +1136,9 @@ private:
     const std::shared_ptr<core::changes::TurnChangeTracker> inherited_change_tracker_;
     std::vector<core::llm::Message> history_;
     mutable std::mutex history_mutex_;
-    // The advisor this conversation declares in its requests. The advisor is
-    // a tool declaration, and editing it edits the request the provider's
-    // signed reasoning is bound to, so a change needs the provider's word
-    // that it can absorb one.
-    mutable std::mutex advisor_mutex_;
-    std::optional<std::string> advisor_declared_;
-    // True when the provider refused to run the conversation's advisor. The
-    // conversation goes on without one, and does not ask again until it is
-    // cleared or compacted.
-    bool advisor_refused_ = false;
-    // The last advisor refusal the user was told about, so a repeated turn
-    // does not repeat the notice.
-    std::string advisor_refusal_reported_;
+    // The advisor this conversation declares in its requests, and who runs
+    // it (core/llm/advisor/ConversationAdvisor.hpp).
+    core::llm::advisor::ConversationAdvisor advisor_;
     std::uint64_t history_revision_ = 0;
     std::uint64_t conversation_generation_ = 0;
     bool compaction_in_progress_ = false;

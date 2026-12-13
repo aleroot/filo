@@ -636,7 +636,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
     if (options.startup_tools.has_value()) {
         agent->set_tool_selection(core::tools::ToolSelection::from_setting(*options.startup_tools));
     }
-    // The provider-side advisor this process asked for.
+    // The advisor this process asked for.
     const auto startup_advisor = options.startup_advisor.has_value()
         ? core::llm::parse_advisor_selection(*options.startup_advisor)
         : std::optional<std::string>{};

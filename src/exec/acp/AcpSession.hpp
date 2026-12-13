@@ -111,7 +111,8 @@ struct HostOptions {
     std::optional<std::string> startup_model;
     /// Agent effort value: "" is auto, "none" is off, otherwise a level.
     std::optional<std::string> startup_effort;
-    /// The provider-side advisor this session consults; unset means none.
+    /// The advisor this session consults ("model" or "provider/model");
+    /// unset means none.
     std::optional<std::string> startup_advisor;
     /// --tools selection for this process only; unset keeps the saved choice.
     std::optional<std::string> startup_tools;

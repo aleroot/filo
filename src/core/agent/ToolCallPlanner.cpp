@@ -135,6 +135,9 @@ PlannedToolCall plan_tool_call(const core::llm::ToolCall& call,
         accesses = no_tool_access();
     } else if (name == SubagentOrchestrator::kTaskToolName) {
         accesses = delegated_tool_access();
+    } else if (name == kAdvisor) {
+        // Reads the conversation, never the workspace.
+        accesses = no_tool_access();
     } else if (name == kReview) {
         // Reads the checkout and edits nothing: it runs beside other reads,
         // and still waits for anything that may write what it reviews.

@@ -517,6 +517,11 @@ struct StreamChunk {
     bool is_final = false;         // True if this is the last chunk
     bool is_error = false;         // True if this chunk represents an API/HTTP error
     bool incomplete_tool_call = false; // True if the stream ended mid-tool_use block
+    // The provider ended the turn while a tool it runs itself (an advisor
+    // consultation) was still pending; sending the same turn again lets it
+    // finish. Each wire maps its own signal here (Anthropic: stop_reason
+    // "pause_turn"), so the agent never reads a vendor's stop reason.
+    bool server_tool_pending = false;
     // Why the provider left the turn open, if it did. The agent continues
     // the turn from what arrived instead of ending it.
     OpenTurn open_turn = OpenTurn::None;
@@ -776,7 +781,7 @@ struct ChatRequest {
     /// The live catalog's replacement for the guidance a model hears after a
     /// content filter blocked its answer. Unset: the wire's own text.
     std::optional<std::string> catalog_content_filter_guidance = {};
-    /// A provider-side advisor: the provider runs a second model inside this
+    /// A provider-hosted advisor: the provider runs a second model inside this
     /// turn, on its own credential. Only the provider's wire knows how to
     /// declare one, so the request carries the specification and the
     /// provider's adapter renders it.

@@ -58,7 +58,7 @@ TEST_CASE("A selection never withholds tools the catalog does not list", "[tool_
     CHECK(minimal.offers("Shell"));
     CHECK_FALSE(minimal.offers("askuserquestion"));
     const auto withheld = minimal.withheld();
-    CHECK(std::ranges::find(withheld, "AskUserQuestion") != withheld.end());
+    CHECK(std::ranges::find(withheld, std::string("AskUserQuestion")) != withheld.end());
     CHECK(ToolSelection::all().withheld().empty());
 }
 

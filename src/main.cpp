@@ -225,9 +225,10 @@ static int run_filo(int argc, char** argv) {
     auto* advisor_opt = app.add_option(
         "--advisor",
         startup_advisor,
-        "Provider-side advisor for this process only: MODEL (or 'off'). The "
-        "provider runs the advisor inside the turn, on its own credential and "
-        "billing. Same as /advisor; does not change saved defaults.");
+        "Advisor for this process only: MODEL or PROVIDER/MODEL (or 'off'). A "
+        "provider that runs advisors itself runs it inside the turn; Filo runs "
+        "any other as a tool the model consults. Same as /advisor; does not "
+        "change saved defaults.");
     auto* tools_opt = app.add_option(
         "--tools",
         startup_tools,

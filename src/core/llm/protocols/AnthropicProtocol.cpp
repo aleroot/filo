@@ -986,6 +986,8 @@ ParseResult AnthropicProtocol::parse_event(std::string_view raw_event) {
         result.done              = true;
         result.stop_reason       = last_stop_reason_;
         result.incomplete_tool_call = r.incomplete_tool_call;
+        // A server tool (the advisor) is still running: the turn resumes.
+        result.server_tool_pending = last_stop_reason_ == "pause_turn";
     }
 
     return result;

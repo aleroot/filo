@@ -3,8 +3,7 @@
 #include "Prompt.hpp"
 
 #include "../agent/Agent.hpp"
-#include "../llm/ProviderFactory.hpp"
-#include "../llm/ProviderManager.hpp"
+#include "../llm/SideRequest.hpp"
 #include "../llm/routing/ModelChainHealth.hpp"
 #include "../utils/StringUtils.hpp"
 
@@ -13,21 +12,6 @@
 #include <utility>
 
 namespace core::review {
-namespace {
-
-// The review's own instance of the conversation's provider. A provider
-// instance carries one request's state (its cancel flag, the response in
-// flight, a WebSocket); a review turn that went quiet keeps running while the
-// conversation's next request starts, so the two must not share it. A
-// provider that cannot fork serves its requests one at a time anyway.
-[[nodiscard]] std::shared_ptr<core::llm::LLMProvider>
-own_instance(std::shared_ptr<core::llm::LLMProvider> provider) {
-    if (!provider) return provider;
-    if (auto fork = provider->fork_for_parallel_request()) return fork;
-    return provider;
-}
-
-} // namespace
 
 core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
                                         std::string_view session_provider,
@@ -76,31 +60,16 @@ std::expected<Reviewer, std::string> acquire_reviewer(const core::agent::Agent& 
     };
     reviewer.label = reviewer_label(reviewer.selection, session_provider,
                                     session_agent.get_active_model_name());
-    if (reviewer.selection.provider == session_provider) {
-        reviewer.provider = own_instance(session_agent.get_provider());
-        return reviewer;
+    // The review's own instance: a review turn that went quiet keeps running
+    // while the conversation's next request starts, so the two must not
+    // share one.
+    auto provider = core::llm::side_request_provider(
+        reviewer.selection.provider, session_agent.get_provider(), session_provider);
+    if (!provider) {
+        return std::unexpected(std::format("Review provider '{}' is not available.",
+                                           reviewer.selection.provider));
     }
-
-    // A different provider gets its own instance, so the review's requests
-    // never share a connection or turn state with the conversation's.
-    const std::string& name = reviewer.selection.provider;
-    try {
-        auto shared = core::llm::ProviderManager::get_instance().get_provider(name);
-        if (shared) {
-            reviewer.provider = shared->fork_for_parallel_request();
-            if (!reviewer.provider) reviewer.provider = std::move(shared);
-        }
-    } catch (const std::exception&) {
-    }
-    if (!reviewer.provider) {
-        const auto& config = core::config::ConfigManager::get_instance().get_config();
-        if (const auto it = config.providers.find(name); it != config.providers.end()) {
-            reviewer.provider = core::llm::ProviderFactory::create_provider(name, it->second);
-        }
-    }
-    if (!reviewer.provider) {
-        return std::unexpected(std::format("Review provider '{}' is not available.", name));
-    }
+    reviewer.provider = std::move(*provider);
     return reviewer;
 }
 
@@ -122,7 +91,7 @@ std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& 
 
 Reviewer conversation_reviewer(const core::agent::Agent& session_agent) {
     return Reviewer{
-        .provider = own_instance(session_agent.get_provider()),
+        .provider = core::llm::parallel_instance(session_agent.get_provider()),
         .selection = ReviewerSelection{
             .provider = session_agent.get_active_provider_name(),
             .model = session_agent.get_active_model_name(),

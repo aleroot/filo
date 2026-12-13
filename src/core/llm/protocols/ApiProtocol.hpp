@@ -284,6 +284,8 @@ struct ParseResult {
     std::string stream_error_message = {};       ///< Provider error message for stream_error.
     std::string stop_reason = {};                ///< Provider terminal reason, when reported.
     bool incomplete_tool_call = false;      ///< True when a stream ended mid-tool-use block.
+    /// See StreamChunk::server_tool_pending.
+    bool server_tool_pending = false;
     /// Why the provider left the turn open, if it did. Not an error: a
     /// caller that continues turns continues this one.
     OpenTurn open_turn = OpenTurn::None;

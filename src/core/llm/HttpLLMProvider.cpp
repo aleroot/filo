@@ -1157,6 +1157,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                                             parsed.stop_reason, parsed.incomplete_tool_call,
                                             parsed.open_turn, parsed.open_turn_guidance,
                                             parsed.open_turn_guidance_item);
+                                        terminal_chunk->server_tool_pending = parsed.server_tool_pending;
                                     }
                                 } else {
                                     for (const auto& chunk : parsed.chunks) {
@@ -1497,9 +1498,11 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
 
                     if (result.done) {
                         done_signalled = true;
-                        callback(StreamChunk::make_final(result.stop_reason, result.incomplete_tool_call,
-                                                         result.open_turn, result.open_turn_guidance,
-                                                         result.open_turn_guidance_item));
+                        auto final_chunk = StreamChunk::make_final(
+                            result.stop_reason, result.incomplete_tool_call, result.open_turn,
+                            result.open_turn_guidance, result.open_turn_guidance_item);
+                        final_chunk.server_tool_pending = result.server_tool_pending;
+                        callback(final_chunk);
                     }
                 };
 

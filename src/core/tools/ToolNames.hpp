@@ -34,6 +34,8 @@ inline constexpr std::string_view kConversation = "conversation";
 inline constexpr std::string_view kTask = "task";
 inline constexpr std::string_view kDelegateTask = "delegate_task";
 inline constexpr std::string_view kReview = "review";
+// Consults the advisor Filo hosts for the conversation (AdvisorTool.hpp).
+inline constexpr std::string_view kAdvisor = "advisor";
 inline constexpr std::string_view kExec = "exec";
 // Shows a file in the interactive host's document pane (OpenDocumentTool).
 inline constexpr std::string_view kOpenDocument = "open_document";
@@ -64,6 +66,7 @@ inline constexpr std::string_view kWriteTodosTitle = "Plan";
 inline constexpr std::string_view kReadToolResultTitle = "Read Tool Result";
 inline constexpr std::string_view kTaskTitle = "Subagent";
 inline constexpr std::string_view kReviewTitle = "Review";
+inline constexpr std::string_view kAdvisorTitle = "Advisor";
 inline constexpr std::string_view kSleepTitle = "Sleep";
 inline constexpr std::string_view kSelectToolsTitle = "Load Tools";
 
@@ -73,6 +76,7 @@ agent_tool_title(std::string_view tool_name) noexcept {
     if (tool_name == kReadToolResult) return kReadToolResultTitle;
     if (tool_name == kTask) return kTaskTitle;
     if (tool_name == kReview) return kReviewTitle;
+    if (tool_name == kAdvisor) return kAdvisorTitle;
     if (tool_name == kSleep) return kSleepTitle;
     if (tool_name == kSelectTools) return kSelectToolsTitle;
     return {};

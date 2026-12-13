@@ -1,6 +1,6 @@
 #include "../tools/shell/ShellSessions.hpp"
 #include "Agent.hpp"
-#include "../llm/advisor/AdvisorService.hpp"
+#include "../llm/advisor/AdvisorHosts.hpp"
 #include "../changes/TurnRecovery.hpp"
 #include "AgentCapabilities.hpp"
 #include "../budget/BudgetTracker.hpp"
@@ -30,6 +30,7 @@
 #include "../tools/ToolNames.hpp"
 #include "../tools/AsyncUserMessages.hpp"
 #include "../tools/SleepTool.hpp"
+#include "../tools/AdvisorTool.hpp"
 #include "../tools/ReviewTool.hpp"
 #include "../tools/ToolArgumentUtils.hpp"
 #include "../tools/ToolPolicy.hpp"
@@ -336,14 +337,15 @@ void keep_prefix(std::string& text, std::size_t bytes) {
 }
 
 [[nodiscard]] std::string empty_response_detail(std::string_view stop_reason,
-                                                bool incomplete_tool_call) {
+                                                bool incomplete_tool_call,
+                                                bool server_tool_pending) {
     if (incomplete_tool_call) {
         return " The stream ended before the provider completed a tool call, so no tool was executed.";
     }
     if (stop_reason == "tool_use") {
         return " The provider reported tool_use, but Filo did not receive a complete tool call.";
     }
-    if (stop_reason == "pause_turn") {
+    if (server_tool_pending) {
         return " The provider paused a server-tool turn before producing client-visible output.";
     }
     if (stop_reason == "refusal") {
@@ -357,6 +359,7 @@ void keep_prefix(std::string& text, std::size_t bytes) {
 
 [[nodiscard]] std::string empty_response_notice(std::string_view stop_reason,
                                                 bool incomplete_tool_call,
+                                                bool server_tool_pending,
                                                 std::string_view provider_name) {
     const std::string reason = stop_reason.empty()
         ? std::string("unknown")
@@ -365,7 +368,7 @@ void keep_prefix(std::string& text, std::size_t bytes) {
         std::format("\n[{} ended this turn with no visible text or tool calls (stop_reason={}).",
                     provider_notice_subject(provider_name),
                     reason);
-    notice += empty_response_detail(stop_reason, incomplete_tool_call);
+    notice += empty_response_detail(stop_reason, incomplete_tool_call, server_tool_pending);
     notice += "]";
     return notice;
 }
@@ -516,6 +519,10 @@ struct HookFieldPayload {
     // The persistent MCP interface has a different identity/lifecycle contract.
     // A shared registry must not expose it as a second internal delegation API.
     if (tool_name == core::tools::names::kDelegateTask) return false;
+    // The advisor is the session's choice (/advisor), not a tool a profile or
+    // the tool selection offers: like a provider-hosted advisor, it reaches
+    // every turn that runs one, a delegated worker's included.
+    if (tool_name == core::tools::names::kAdvisor) return true;
     if (!turn_callbacks.withheld_tools.empty()
         && core::tools::policy::is_tool_allowed(tool_name, turn_callbacks.withheld_tools)) {
         return false;
@@ -1844,92 +1851,18 @@ void Agent::resolve_turn_advisor(
     TurnState& turn_state,
     const TurnCallbacks& turn_callbacks,
     std::span<const core::llm::Message> conversation) {
-    const auto plan = advisor_plan_for_turn(turn_state, turn_callbacks, conversation);
-    turn_state.advisor_model = plan.spec ? plan.spec->model : std::string{};
+    if (!turn_state.provider) return;
+    const auto plan = advisor_.plan_turn(
+        {.provider = *turn_state.provider,
+         .provider_name = turn_state.provider_name,
+         .model = turn_state.model},
+        turn_callbacks.advisor_override, conversation);
+    turn_state.advisor = plan.binding;
     turn_state.advisor_refusal = plan.refusal;
 }
 
-core::llm::AdvisorPlan Agent::advisor_plan_for_turn(
-    TurnState& turn_state,
-    const TurnCallbacks& turn_callbacks,
-    std::span<const core::llm::Message> conversation) {
-    core::llm::AdvisorPlan plan;
-    if (!turn_state.provider) return plan;
-
-    std::lock_guard lock(advisor_mutex_);
-
-    // The provider declined to run the advisor for this conversation. It is
-    // not asked again: the request goes without it, and the user has already
-    // been told why.
-    if (advisor_refused_) {
-        plan.refusal = "The provider refused to run the advisor for this "
-                       "conversation. It stays off until the conversation is "
-                       "cleared or compacted.";
-        return plan;
-    }
-
-    const auto support = turn_state.provider->advisor_support();
-    if (!support) return plan;
-
-    // What the session asks for. An advisor the provider does not accept for
-    // the model this turn runs on is not declared; the session keeps asking
-    // for it, so it starts as soon as a compatible model runs.
-    const auto requested = core::llm::advisor::resolve(
-        *turn_state.provider, turn_state.model, turn_callbacks.advisor_override);
-    std::optional<std::string> desired;
-    std::string note;
-    if (requested.has_advisor()) {
-        desired = requested.spec->model;
-    } else if (!turn_callbacks.advisor_override.empty()) {
-        note = requested.refusal;
-    }
-
-    // Changing the advisor edits the request's tool list. A provider that
-    // binds its reasoning to the request prefix invalidates that reasoning
-    // when the tools change, so the provider decides whether the change can
-    // be absorbed.
-    if (desired != advisor_declared_) {
-        const bool changing = desired.has_value() || advisor_declared_.has_value();
-        if (changing && !support->absorbs_advisor_changes(
-                           turn_state.model, conversation)) {
-            // The change cannot be absorbed: the conversation keeps the
-            // advisor it declared.
-            note = advisor_declared_
-                ? std::format(
-                    "This conversation keeps {} as its advisor. "
-                    "Start a new conversation to change it.",
-                    *advisor_declared_)
-                : "This conversation cannot change its advisor yet.";
-            if (advisor_declared_) {
-                plan.spec = core::llm::AdvisorSpec{.model = *advisor_declared_};
-            }
-            plan.refusal = note;
-            return plan;
-        }
-        advisor_declared_ = desired;
-    }
-
-    if (!advisor_declared_) {
-        plan.refusal = note;
-        return plan;
-    }
-
-    const core::llm::AdvisorSpec spec{.model = *advisor_declared_};
-    if (!support->supports(turn_state.model, spec)) {
-        // The model this turn runs on does not accept the conversation's
-        // advisor. It is not declared, and the session keeps asking for it.
-        plan.refusal = std::format(
-            "{} does not accept {} as an advisor.",
-            turn_state.model, *advisor_declared_);
-        return plan;
-    }
-    plan.spec = spec;
-    return plan;
-}
-
-std::optional<std::string> Agent::advisor_in_use() const {
-    std::lock_guard lock(advisor_mutex_);
-    return advisor_declared_;
+std::optional<core::llm::AdvisorBinding> Agent::advisor_in_use() const {
+    return advisor_.in_use();
 }
 
 void Agent::clear_history() {
@@ -1951,12 +1884,7 @@ void Agent::clear_history() {
         provider = provider_;
         // A cleared history is a new conversation: the advisor it pinned is
         // released with it.
-        {
-            std::lock_guard lock(advisor_mutex_);
-            advisor_declared_.reset();
-            advisor_refused_ = false;
-            advisor_refusal_reported_.clear();
-        }
+        advisor_.reset();
         ensure_system_prompt();
         refresh_context_window_snapshot_unlocked();
     }
@@ -2044,12 +1972,7 @@ void Agent::apply_compaction_unlocked(
     // The compacted conversation starts a new one for the advisor: the
     // request's tool list can change again, and a refused advisor may be
     // asked for once more.
-    {
-        std::lock_guard lock(advisor_mutex_);
-        advisor_declared_.reset();
-        advisor_refused_ = false;
-        advisor_refusal_reported_.clear();
-    }
+    advisor_.reset();
     ensure_system_prompt();
     history_.insert(
         history_.end(),
@@ -2731,6 +2654,7 @@ std::optional<core::tools::ToolDefinition> Agent::resolve_tool_definition(
         return core::tools::select_tools_definition(tools);
     }
     if (tool_name == names::kReview) return core::tools::review_tool_definition();
+    if (tool_name == names::kAdvisor) return core::llm::advisor::FiloAdvisorHost::tool_definition();
     if (tool_name == names::kRequestUserInputAsync) {
         return core::tools::request_user_input_async_definition();
     }
@@ -2811,9 +2735,11 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
             // into the same tracker instead of one that is thrown away with it.
             .change_tracker = scope.turn_state->change_tracker,
             .effort = scope.effort,
-            // The worker inherits the advisor and checks the pairing against
+            // The worker inherits the advisor and resolves it again against
             // its own model.
-            .advisor = scope.turn_state->advisor_model,
+            .advisor = scope.turn_state->advisor
+                ? scope.turn_state->advisor->selection()
+                : std::string{},
             .parent_history = std::move(parent_history),
             .parent_context_summary = std::move(parent_summary),
         };
@@ -2850,6 +2776,7 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
     if (name == names::kReview) {
         return core::tools::execute_review_tool(*this, arguments, scope.cancelled);
     }
+    if (name == names::kAdvisor) return consult_advisor(call, scope);
     return skill_manager_.execute_tool(
         name,
         arguments,
@@ -2863,6 +2790,38 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
             .session_stats = session_stats_registry_,
             .change_tracker = scope.turn_state->change_tracker,
         });
+}
+
+std::string Agent::consult_advisor(const core::llm::ToolCall& call, const ToolCallScope& scope) {
+    core::tools::AdvisorConsultationContext context{
+        .binding = scope.turn_state->advisor,
+        .consultations = &scope.turn_state->advisor_consultations,
+        .executor_provider = scope.provider,
+        .executor_provider_name = scope.provider_name,
+        .conversation = scope.parent_history,
+        .summary = scope.parent_summary,
+        .prompt_plan = scope.request ? &scope.request->prompt_plan : nullptr,
+        .call_id = call.id,
+        .session_id = scope.session_context.session_id,
+        .turn_id = scope.turn_state->transport_turn_id,
+        .cancelled = scope.cancelled,
+        .session_stats = session_stats_registry_,
+        .budget_tracker = budget_tracker_,
+    };
+    {
+        std::lock_guard lock(history_mutex_);
+        // A call from a script decides to consult only while it runs, so it
+        // reads the conversation then.
+        if (!context.conversation) {
+            context.conversation = std::make_shared<const std::vector<core::llm::Message>>(history_);
+            context.summary = context_summary_;
+        }
+        context.conversation_scope = conversation_scope_.empty()
+            ? scope.session_context.session_id
+            : conversation_scope_;
+        context.prompt_cache_key = prompt_cache_key_;
+    }
+    return core::tools::execute_advisor_tool(call.function.arguments, context);
 }
 
 void Agent::note_tool_result(const core::llm::ToolCall& call,
@@ -3553,6 +3512,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     std::string task_state_prompt;
     std::vector<std::string> request_memory_entry_ids;
     std::size_t request_history_size = 0;
+    std::optional<core::llm::AdvisorBinding> advisor;
     std::string advisor_refusal;
     bool stale_turn = false;
     {
@@ -3601,10 +3561,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             // The advisor this turn declares. A turn declares one advisor for
             // all of its steps: the request's tool list must not change under
             // a turn, not even between the steps of one tool exchange.
-            if (!turn_state->advisor_model.empty()) {
-                request.advisor = core::llm::AdvisorSpec{
-                    .model = turn_state->advisor_model};
-            }
+            advisor = turn_state->advisor;
             advisor_refusal = turn_state->advisor_refusal;
             mode_snapshot = std::string(to_string(step->mode));
             session_state_prompt = build_session_state_prompt();
@@ -3660,15 +3617,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     // The advisor a turn asked for and did not get: say so once, in the
     // conversation that asked. A delegated worker stays quiet.
     if (!advisor_refusal.empty() && step_session_context.delegation_depth == 0) {
-        bool report = false;
-        {
-            std::lock_guard lock(advisor_mutex_);
-            if (advisor_refusal_reported_ != advisor_refusal) {
-                advisor_refusal_reported_ = advisor_refusal;
-                report = true;
-            }
-        }
-        if (report) {
+        if (advisor_.first_report_of(advisor_refusal)) {
             const auto status = std::format("\n[Advisor: {}]\n", advisor_refusal);
             if (turn_callbacks.on_status_log) {
                 turn_callbacks.on_status_log(status);
@@ -3717,6 +3666,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     }
     if (provider->capabilities().supports_tool_calls) {
         request.tools = skill_manager_.get_all_tools(session_context_snapshot().transport);
+        // The turn's advisor, in the shape its host runs it. A tool it adds
+        // goes through the turn's tool filter like every other.
+        advisor_.declare(request, advisor);
         std::erase_if(request.tools, [&](const core::llm::Tool& tool) {
             return !tool_is_allowed_for_turn(tool.function.name, turn_callbacks)
                 || (turn_state->memory_disabled_for_turn
@@ -4034,11 +3986,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             // A refusal is the provider declining to run the advisor at all.
             // The conversation keeps going without one.
             if (chunk.advisor_event->state == core::llm::AdvisorCallState::Refused) {
-                std::lock_guard lock(self->advisor_mutex_);
-                // The provider will not run this advisor. The conversation
-                // goes on without one, and does not ask again.
-                self->advisor_refused_ = true;
-                self->advisor_declared_.reset();
+                self->advisor_.provider_refused();
             }
             if (turn_callbacks.on_advisor_event) {
                 turn_callbacks.on_advisor_event(*chunk.advisor_event);
@@ -4233,7 +4181,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             ? turn_state->provider->advisor_support()
             : nullptr;
         if (!chunk.is_error
-            && chunk.stop_reason == "pause_turn"
+            && chunk.server_tool_pending
             && shared_request->advisor.has_value()
             && advisor_support
             && advisor_support->can_pause_turn()
@@ -4406,7 +4354,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             && core::utils::str::trim_ascii_view(asst_msg.content).empty()
             && !should_recover_truncated_turn(chunk.stop_reason, chunk.incomplete_tool_call)
             && chunk.stop_reason != "refusal"
-            && chunk.stop_reason != "pause_turn"
+            && !chunk.server_tool_pending
             && chunk.open_turn == core::llm::OpenTurn::None
             && turn_state->empty_stop_retry_count < kMaxEmptyStopRetryLimit
             && !self->is_stop_requested()) {
@@ -4435,6 +4383,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 asst_msg.content = empty_response_notice(
                     chunk.stop_reason,
                     chunk.incomplete_tool_call,
+                    chunk.server_tool_pending,
                     provider_name_snapshot);
                 text_callback(asst_msg.content);
             } else if (const std::string notice = truncation_notice(
@@ -4871,9 +4820,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             std::string parent_mode_for_task;
             std::shared_ptr<const std::vector<core::llm::Message>> parent_history_for_task;
             std::string parent_summary_for_task;
+            // A worker forks the conversation and an advisor reads it, both
+            // as it stood before this batch.
             const bool step_delegates = std::ranges::any_of(
                 *tool_calls_accum, [](const core::llm::ToolCall& call) {
-                    return call.function.name == SubagentOrchestrator::kTaskToolName;
+                    return call.function.name == SubagentOrchestrator::kTaskToolName
+                        || call.function.name == core::tools::names::kAdvisor;
                 });
             {
                 std::lock_guard lock(self->history_mutex_);
