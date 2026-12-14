@@ -3,6 +3,7 @@
 #include <string>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -24,6 +25,13 @@ void open_browser(std::string_view url) {
     }
     if (pid == 0) {
         if (fork() == 0) {
+            // Whatever the opener prints would land in the middle of the TUI.
+            if (const int null_fd = open("/dev/null", O_RDWR); null_fd >= 0) {
+                dup2(null_fd, STDIN_FILENO);
+                dup2(null_fd, STDOUT_FILENO);
+                dup2(null_fd, STDERR_FILENO);
+                if (null_fd > STDERR_FILENO) close(null_fd);
+            }
 #if defined(__linux__)
             execlp("xdg-open", "xdg-open", url_string.c_str(), nullptr);
             execlp("open", "open", url_string.c_str(), nullptr);

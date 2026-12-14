@@ -23,6 +23,9 @@ struct DocumentImage {
     int source_height = 0;
     /// "PNG" or "BMP".
     std::string kind;
+    /// The file itself, for a terminal that draws pictures (TerminalImages);
+    /// empty when larger than kMaxTerminalImageBytes.
+    std::string file_bytes;
 
     /// Kept pixels: premultiplied RGBA, row by row.
     int width = 0;
@@ -41,6 +44,8 @@ struct DocumentImage {
 
 /// Files larger than this are not decoded.
 inline constexpr std::size_t kMaxDocumentImageBytes = 64 * 1024 * 1024;
+/// Files larger than this are not kept to hand to the terminal whole.
+inline constexpr std::size_t kMaxTerminalImageBytes = 16 * 1024 * 1024;
 
 /// Whether @p header (the file's first bytes) starts like a picture the
 /// reader decodes.

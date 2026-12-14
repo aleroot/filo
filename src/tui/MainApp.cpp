@@ -162,6 +162,7 @@
 #include "tui/SettingsInput.hpp"
 #include "tui/SubagentSettingsPage.hpp"
 #include "tui/ToolSettingsPage.hpp"
+#include "tui/TerminalImages.hpp"
 #include "tui/TerminalTheme.hpp"
 #include <atomic>
 #include <cstdint>
@@ -1109,6 +1110,12 @@ RunResult run(RunOptions opts) {
     SelectionClipboardCopier selection_clipboard_copier;
     SelectionDragTracker selection_drag;
     auto screen = App::Fullscreen();
+    set_terminal_image_protocol(detect_terminal_image_protocol(
+        [](const char* name) -> std::optional<std::string> {
+            const char* value = std::getenv(name);
+            return value == nullptr ? std::nullopt : std::optional<std::string>(value);
+        },
+        Terminal::ColorSupport() == Terminal::Color::TrueColor));
     // Enable mouse tracking for scrolling and focus.
     screen.TrackMouse(true);
     // By default FTXUI exits the main loop on Ctrl+C even when the component
@@ -1182,21 +1189,21 @@ RunResult run(RunOptions opts) {
     editor::ExternalEditorController external_editor({
         .wake_ui = [&wake_ui]() { wake_ui(); },
         .with_terminal =
-            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(body)(); },
+            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(lending_terminal(body))(); },
     });
     // Owns the whole diff-comparer lifecycle: backend selection, session id,
     // worker thread and cancellation.
     viewer::ExternalDiffViewerController diff_comparer({
         .wake_ui = [&wake_ui]() { wake_ui(); },
         .with_terminal =
-            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(body)(); },
+            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(lending_terminal(body))(); },
     });
     // A note edited in the same configured editor. Its own controller, so the
     // result goes to the note and never into the composer.
     editor::ExternalEditorController notes_editor({
         .wake_ui = [&wake_ui]() { wake_ui(); },
         .with_terminal =
-            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(body)(); },
+            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(lending_terminal(body))(); },
     });
     // The note being edited (none: a new one) and the hash of the text the
     // editor started from, so an edit never overwrites a change made meanwhile.
@@ -1497,7 +1504,7 @@ RunResult run(RunOptions opts) {
                 .child_policy(compiler.build(agent->workspace_snapshot(), mode));
         },
         .with_restored_terminal = [&screen](std::function<void()> task) {
-            auto closure = screen.WithRestoredIO(std::move(task));
+            auto closure = screen.WithRestoredIO(lending_terminal(std::move(task)));
             closure();
         },
         .copy_to_clipboard = core::commands::copy_text_to_clipboard,
@@ -9015,7 +9022,7 @@ RunResult run(RunOptions opts) {
                     login_error = e.what();
                 }
             };
-            auto closure = screen.WithRestoredIO(run_login);
+            auto closure = screen.WithRestoredIO(lending_terminal(run_login));
             closure();
             if (login_error.empty()) {
                 const std::string reload_message = reload_mcp_live();
@@ -9109,7 +9116,7 @@ RunResult run(RunOptions opts) {
             }
         };
 
-        auto closure = screen.WithRestoredIO(run_login);
+        auto closure = screen.WithRestoredIO(lending_terminal(run_login));
         closure();
 
         if (!error.empty()) {
@@ -10418,7 +10425,7 @@ RunResult run(RunOptions opts) {
             .open_rewind_picker_fn = open_rewind_menu,
             .suspend_tui_fn   = [&](std::function<void()> task) {
                 // Suspends the TUI loop and restores standard I/O for the duration of the task.
-                auto closure = screen.WithRestoredIO(task);
+                auto closure = screen.WithRestoredIO(lending_terminal(task));
                 closure();
             },
             .latest_assistant_output_fn = latest_completed_assistant_output,
@@ -10768,6 +10775,9 @@ RunResult run(RunOptions opts) {
         // first, but never one that starts a selection (claiming a press
         // cancels it), so every press FTXUI can select from is seen here.
         selection_drag.observe(event);
+        // FTXUI suspends Filo on Ctrl+Z; the shell it returns to may draw
+        // over the pictures the terminal was showing.
+        if (event == Event::CtrlZ) forget_terminal_images();
         reset_double_escape_on_non_escape(double_escape_state, event);
         if (event == Event::Special("\x1B[200~")) {
             bracketed_paste_open = true;
@@ -11049,7 +11059,8 @@ RunResult run(RunOptions opts) {
         if (document_pane.open && !modal_owns_screen()) {
             const auto action = handle_document_pane_event(document_pane, event);
             document_pane_open.store(document_pane.open, std::memory_order_relaxed);
-            if (action.kind == DocumentPaneAction::Kind::open_url) {
+            if (action.kind == DocumentPaneAction::Kind::open_url
+                || action.kind == DocumentPaneAction::Kind::open_file) {
                 core::auth::open_browser(action.url);
             }
             if (action.kind == DocumentPaneAction::Kind::copy) {
@@ -11294,7 +11305,7 @@ RunResult run(RunOptions opts) {
                         login_error = "Unknown authentication error.";
                     }
                 };
-                screen.WithRestoredIO(authenticate)();
+                screen.WithRestoredIO(lending_terminal(authenticate))();
             }
 
             if (!authentication_recovery_accepted) {
@@ -14064,7 +14075,7 @@ RunResult run(RunOptions opts) {
                                  .align = PopoverAlign::end},
                 &agents_visualizer_popover_box);
         }
-        return app_window;
+        return with_terminal_images(std::move(app_window));
     }));
 
     std::jthread animation_thread([&](std::stop_token stop_token) {
@@ -14104,6 +14115,9 @@ RunResult run(RunOptions opts) {
     });
 
     screen.Loop(fault_barrier.guard_events(renderer));
+    if (const auto release = release_terminal_images(); !release.empty()) {
+        std::cout << release << std::flush;
+    }
 
     // Force-dismiss any interactive blockers before the idle barriers, or a
     // waiting worker would block shutdown forever (permission slot queue,

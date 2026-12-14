@@ -1,5 +1,7 @@
 #include "DocumentImage.hpp"
 
+#include "TerminalImages.hpp"
+
 #include <ftxui/dom/node.hpp>
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/screen.hpp>
@@ -352,6 +354,11 @@ public:
     }
 
     void Render(ftxui::Screen& screen) override {
+        draw_picture(screen, box_, image_, [&] { draw_blocks(screen); });
+    }
+
+private:
+    void draw_blocks(ftxui::Screen& screen) {
         const auto& image = *image_;
         const int columns = box_.x_max - box_.x_min + 1;
         const int rows = box_.y_max - box_.y_min + 1;
@@ -388,7 +395,6 @@ public:
         }
     }
 
-private:
     /// The pixel over a checkerboard, which shows through where it is clear.
     [[nodiscard]] static Color color_at(const DocumentImage::Scaled& scaled, int x, int y) {
         const auto* p = scaled.rgba.data() + (static_cast<std::size_t>(y) * scaled.width + x) * 4;
@@ -426,6 +432,7 @@ std::optional<DocumentImage> decode_document_image(std::string_view bytes) {
     }
 
     DocumentImage image{.source_width = width, .source_height = height, .kind = std::string(kind)};
+    if (bytes.size() <= kMaxTerminalImageBytes) image.file_bytes = std::string(bytes);
     const int longest = std::max(width, height);
     if (longest > DocumentImage::kMaxSide) {
         image.width = std::max(1, static_cast<int>(

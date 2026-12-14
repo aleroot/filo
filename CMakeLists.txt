@@ -271,6 +271,7 @@ set(FILO_CORE_SOURCES
     src/tui/DocumentImage.cpp
     src/tui/DocumentReader.cpp
     src/tui/DocumentPane.cpp
+    src/tui/TerminalImages.cpp
     src/tui/MainApp.cpp
     src/tui/MemoryMenu.cpp
     src/tui/ModelPickerRows.cpp
@@ -1096,6 +1097,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_mcp_servers_panel.cpp
     tests/test_agents_visualizer_panel.cpp
     tests/test_document_reader.cpp
+    tests/test_terminal_images.cpp
     tests/test_open_document_tool.cpp
     tests/test_fork.cpp
     tests/test_thread_forker.cpp

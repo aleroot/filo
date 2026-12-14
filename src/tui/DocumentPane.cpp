@@ -1,6 +1,7 @@
 #include "DocumentPane.hpp"
 
 #include "KeyInput.hpp"
+#include "TerminalImages.hpp"
 #include "TextLayout.hpp"
 #include "TuiTheme.hpp"
 
@@ -212,6 +213,14 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
         } else {
             return {.kind = Kind::copy, .text = tab->content};
         }
+    } else if (event == Event::Character('o')) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(tab->path, ec)) {
+            state.notice = "There is no file to open";
+        } else {
+            return {.kind = Kind::open_file,
+                    .url = std::filesystem::absolute(tab->path, ec).string()};
+        }
     } else if (event == Event::Character('x')) {
         state.reader.close_selected();
         state.find = {};
@@ -267,9 +276,14 @@ DocumentPaneAction handle_key(DocumentPaneState& state, const Event& event) {
         });
     }
     // Most useful first: a narrow pane cuts the tail.
-    std::string hints = "F6 focus pane · Esc hide";
+    const auto* tab = state.reader.selected();
+    const bool picture = tab != nullptr && tab->image;
+    std::string hints = picture && terminal_image_protocol() == TerminalImageProtocol::none
+        ? "F6 then o: full size · Esc hide"
+        : "F6 focus pane · Esc hide";
     if (state.focused) {
-        hints = "↑↓ read · / find · c copy · Tab link · Esc hide · F6 back to prompt";
+        hints = picture ? "o open full size · Esc hide · F6 back to prompt"
+                        : "↑↓ read · / find · c copy · Tab link · Esc hide · o open · F6 back to prompt";
         if (state.reader.tabs().size() > 1) hints += " · ←/→ tab";
         hints += " · x close tab";
     }

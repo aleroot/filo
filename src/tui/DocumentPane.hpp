@@ -69,6 +69,9 @@ struct DocumentPaneAction {
         handled,
         /// Handled; open @c url in the browser.
         open_url,
+        /// Handled; open the file at @c url in the app the system opens it
+        /// with (Preview for a picture, at its full size).
+        open_file,
         /// Handled; put @c text on the clipboard.
         copy,
         /// A press or drag over the document's text: the pane took the
@@ -85,7 +88,8 @@ struct DocumentPaneAction {
 /// Keys while the pane is focused, and the mouse over it:
 /// ↑/↓ j/k PgUp/PgDn Space Home/End scroll · ←/→ or [ ] tab · Tab/Shift+Tab
 /// link · Enter open link · / find, n/N next/previous match · c copy the
-/// whole document · x close tab · drag over the text to select and copy part
+/// whole document · o open the file in the app the system opens it with ·
+/// x close tab · drag over the text to select and copy part
 /// of it · Esc lets go of the selected link, then the find matches, then
 /// hides the pane (as q does) · F6 back to the prompt with the pane still shown. F6
 /// from the prompt focuses the pane, opening it again when it was hidden with
