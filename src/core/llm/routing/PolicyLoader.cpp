@@ -684,6 +684,15 @@ bool parse_router_config(simdjson::dom::object router_obj,
                 return false;
             }
         }
+
+        simdjson::dom::element prefer_quota_el;
+        if (router_obj["prefer_remaining_quota"].get(prefer_quota_el) == simdjson::SUCCESS) {
+            if (!parse_value(prefer_quota_el, out.prefer_remaining_quota, error)) {
+                error = std::format("router.prefer_remaining_quota: {}", error);
+                return false;
+            }
+            out.has_prefer_remaining_quota_override = true;
+        }
     }
 
     {
@@ -841,6 +850,10 @@ void merge_router_config(RouterConfig& base, const RouterConfig& overlay) {
     if (overlay.has_failover_overrides) {
         base.failover = overlay.failover;
         base.has_failover_overrides = true;
+    }
+    if (overlay.has_prefer_remaining_quota_override) {
+        base.prefer_remaining_quota = overlay.prefer_remaining_quota;
+        base.has_prefer_remaining_quota_override = true;
     }
     if (overlay.has_auto_classifier_overrides) {
         base.auto_classifier = overlay.auto_classifier;

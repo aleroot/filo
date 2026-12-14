@@ -1314,3 +1314,155 @@ TEST_CASE("RouterProvider: a classifier named only by its provider asks that pro
     CHECK(router.last_route_summary().find("rp_clslocal_qwen/qwen2.5-coder-7b-instruct: fast")
           != std::string::npos);
 }
+
+// ─── Quota-aware ordering (prefer_remaining_quota) ───────────────────────────
+
+namespace {
+
+/// A subscription window @p used_fraction spent, resetting @p resets_in
+/// from now.
+core::llm::protocols::RateLimitInfo window_quota(float used_fraction,
+                                                 std::chrono::seconds resets_in) {
+    const auto resets = std::chrono::system_clock::now() + resets_in;
+    return make_rate_limit(0, 0, 0, 0,
+                           {{.label = "5h",
+                             .utilization = used_fraction,
+                             .resets_at = std::chrono::duration_cast<std::chrono::seconds>(
+                                              resets.time_since_epoch())
+                                              .count()}});
+}
+
+} // namespace
+
+TEST_CASE("RouterProvider: prefer_remaining_quota tries the fullest provider first",
+          "[router_provider][quota]") {
+    auto spent = std::make_shared<MockProvider>(0, true, "spent-ok");
+    auto full  = std::make_shared<MockProvider>(0, true, "full-ok");
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "prefer_remaining_quota": true,
+        "policies": { "p": { "strategy": "fallback",
+            "defaults": [
+                { "provider": "rp_quota1_spent", "model": "m", "retries": 0 },
+                { "provider": "rp_quota1_full",  "model": "m", "retries": 0 }
+            ]
+        }}
+    })", {{"rp_quota1_spent", spent}, {"rp_quota1_full", full}});
+
+    // Prime the shared health registry the way observed headers would.
+    auto health = std::make_shared<ProviderHealthRegistry>();
+    const auto now = ProviderHealthRegistry::Clock::now();
+    health->observe_rate_limit("rp_quota1_spent", window_quota(0.95f, std::chrono::hours(100)), now);
+    health->observe_rate_limit("rp_quota1_full", window_quota(0.10f, std::chrono::hours(100)), now);
+    RouterProvider router(ProviderManager::get_instance(), f.engine, f.default_models, false, health);
+
+    REQUIRE(collect(router) == "full-ok");
+    CHECK(full->call_count() == 1);
+    CHECK(spent->call_count() == 0);
+}
+
+TEST_CASE("RouterProvider: without prefer_remaining_quota the policy order stands",
+          "[router_provider][quota]") {
+    auto spent = std::make_shared<MockProvider>(0, true, "spent-ok");
+    auto full  = std::make_shared<MockProvider>(0, true, "full-ok");
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "strategy": "fallback",
+            "defaults": [
+                { "provider": "rp_quota2_spent", "model": "m", "retries": 0 },
+                { "provider": "rp_quota2_full",  "model": "m", "retries": 0 }
+            ]
+        }}
+    })", {{"rp_quota2_spent", spent}, {"rp_quota2_full", full}});
+
+    auto health = std::make_shared<ProviderHealthRegistry>();
+    const auto now = ProviderHealthRegistry::Clock::now();
+    health->observe_rate_limit("rp_quota2_spent", window_quota(0.95f, std::chrono::hours(100)), now);
+    health->observe_rate_limit("rp_quota2_full", window_quota(0.10f, std::chrono::hours(100)), now);
+    RouterProvider router(ProviderManager::get_instance(), f.engine, f.default_models, false, health);
+
+    REQUIRE(collect(router) == "spent-ok");
+    CHECK(spent->call_count() == 1);
+    CHECK(full->call_count() == 0);
+}
+
+TEST_CASE("RouterProvider: quota order follows the latest observed headers",
+          "[router_provider][quota]") {
+    // Each mock reports its own remaining quota on every success.
+    auto spent = std::make_shared<MockProvider>(0, true, "spent-ok", true, false,
+                                                window_quota(0.95f, std::chrono::hours(100)));
+    auto full  = std::make_shared<MockProvider>(0, true, "full-ok", true, false,
+                                                window_quota(0.10f, std::chrono::hours(100)));
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "prefer_remaining_quota": true,
+        "policies": { "p": { "strategy": "fallback",
+            "defaults": [
+                { "provider": "rp_quota3_full",  "model": "m", "retries": 0 },
+                { "provider": "rp_quota3_spent", "model": "m", "retries": 0 }
+            ]
+        }}
+    })", {{"rp_quota3_spent", spent}, {"rp_quota3_full", full}});
+    auto health = std::make_shared<ProviderHealthRegistry>();
+    // The spent provider reported once; the full one never did, so it goes
+    // after it despite the policy order: unknown quota may be money.
+    health->observe_success("rp_quota3_spent", window_quota(0.95f, std::chrono::hours(100)));
+    RouterProvider router(ProviderManager::get_instance(), f.engine, f.default_models, false, health);
+    REQUIRE(collect(router) == "spent-ok");
+
+    // Once the full provider reports (here: primed as its headers would),
+    // it drains first.
+    health->observe_success("rp_quota3_full", window_quota(0.10f, std::chrono::hours(100)));
+    REQUIRE(collect(router) == "full-ok");
+    CHECK(spent->call_count() == 1);
+    CHECK(full->call_count() == 1);
+}
+
+TEST_CASE("RouterProvider: a spend deadline orders by quota and keeps expiring leftovers first",
+          "[router_provider][quota]") {
+    auto weekly = std::make_shared<MockProvider>(0, true, "weekly-ok");
+    auto expiring = std::make_shared<MockProvider>(0, true, "expiring-ok");
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "strategy": "fallback",
+            "defaults": [
+                { "provider": "rp_quota4_weekly",   "model": "m", "retries": 0 },
+                { "provider": "rp_quota4_expiring", "model": "m", "retries": 0 }
+            ]
+        }}
+    })", {{"rp_quota4_weekly", weekly}, {"rp_quota4_expiring", expiring}});
+    auto health = std::make_shared<ProviderHealthRegistry>();
+    const auto now = ProviderHealthRegistry::Clock::now();
+    // More left on the weekly window, but the other one's leftover is lost
+    // at its reset, which comes before the deadline.
+    health->observe_rate_limit("rp_quota4_weekly", window_quota(0.10f, std::chrono::hours(100)), now);
+    health->observe_rate_limit("rp_quota4_expiring", window_quota(0.60f, std::chrono::hours(2)), now);
+    core::llm::routing::set_quota_spend_deadline(now + std::chrono::hours(6));
+    RouterProvider router(ProviderManager::get_instance(), f.engine, f.default_models, false, health);
+    const auto first = collect(router);
+    core::llm::routing::set_quota_spend_deadline(std::nullopt);
+    CHECK(first == "expiring-ok");
+
+    // Without the deadline (and the opt-in), the policy order stands.
+    REQUIRE(collect(router) == "weekly-ok");
+}
+
+TEST_CASE("RouterProvider: a spend deadline waits for a reset only when it comes before it",
+          "[router_provider][quota]") {
+    auto only = std::make_shared<MockProvider>(0, true, "only-ok");
+    RouterFixture f(R"({
+        "enabled": true, "default_policy": "p",
+        "policies": { "p": { "strategy": "fallback",
+            "defaults": [ { "provider": "rp_quota5_only", "model": "m", "retries": 0 } ]
+        }}
+    })", {{"rp_quota5_only", only}});
+    auto health = std::make_shared<ProviderHealthRegistry>();
+    const auto now = ProviderHealthRegistry::Clock::now();
+    health->observe_rate_limit("rp_quota5_only", make_rate_limit(0, 0, 0, 0, {}, true, 3600), now);
+    core::llm::routing::set_quota_spend_deadline(now + std::chrono::minutes(30));
+    RouterProvider router(ProviderManager::get_instance(), f.engine, f.default_models, false, health);
+    const auto text = collect(router);
+    core::llm::routing::set_quota_spend_deadline(std::nullopt);
+    CHECK(text.find("after the work deadline") != std::string::npos);
+    CHECK(only->call_count() == 0);
+}

@@ -1214,6 +1214,40 @@ TEST_CASE("merge_router_config preserves failover when overlay omits it", "[rout
     CHECK(base2.failover.max_wait_seconds == 600);
 }
 
+TEST_CASE("Router policy loader parses prefer_remaining_quota", "[routing][config]") {
+    const auto config = parse_router_from_json(R"({
+        "enabled": true,
+        "default_policy": "p",
+        "policies": { "p": { "defaults": [{ "provider": "x" }] } },
+        "prefer_remaining_quota": true
+    })");
+    CHECK(config.prefer_remaining_quota);
+    CHECK(config.has_prefer_remaining_quota_override);
+
+    const auto defaults = parse_router_from_json(R"({
+        "enabled": false,
+        "policies": { "p": { "defaults": [{ "provider": "x" }] } }
+    })");
+    CHECK_FALSE(defaults.prefer_remaining_quota); // opt-in
+    CHECK_FALSE(defaults.has_prefer_remaining_quota_override);
+}
+
+TEST_CASE("merge_router_config preserves prefer_remaining_quota when overlay omits it", "[routing][config]") {
+    auto base = parse_router_from_json(R"({
+        "enabled": true,
+        "policies": { "p": { "defaults": [{ "provider": "x" }] } },
+        "prefer_remaining_quota": true
+    })");
+    auto overlay = parse_router_from_json(R"({ "enabled": false })");
+    merge_router_config(base, overlay);
+    CHECK(base.prefer_remaining_quota);
+
+    // An explicit value overrides, in either direction.
+    auto overlay2 = parse_router_from_json(R"({ "prefer_remaining_quota": false })");
+    merge_router_config(base, overlay2);
+    CHECK_FALSE(base.prefer_remaining_quota);
+}
+
 // ─── Classifier model ─────────────────────────────────────────────────────────
 
 namespace {

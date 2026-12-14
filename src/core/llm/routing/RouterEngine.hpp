@@ -38,6 +38,8 @@ public:
     [[nodiscard]] std::string active_policy() const;
     [[nodiscard]] std::optional<RouterGuardrails> guardrails() const;
     [[nodiscard]] RouterFailover failover_config() const;
+    /// Opt-in quota-aware chain order (router.prefer_remaining_quota).
+    [[nodiscard]] bool prefer_remaining_quota() const;
     [[nodiscard]] std::optional<ModelClassifierConfig> model_classifier() const;
     /// True when a request under the active policy may reach the smart
     /// strategy, the only one that reads a tier.

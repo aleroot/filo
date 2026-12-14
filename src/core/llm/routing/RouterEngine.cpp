@@ -81,6 +81,11 @@ RouterFailover RouterEngine::failover_config() const {
     return config_.failover;
 }
 
+bool RouterEngine::prefer_remaining_quota() const {
+    std::shared_lock lock(rwmutex_);
+    return config_.prefer_remaining_quota;
+}
+
 std::optional<ModelClassifierConfig> RouterEngine::model_classifier() const {
     std::shared_lock lock(rwmutex_);
     return config_.classifier;

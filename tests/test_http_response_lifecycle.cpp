@@ -424,6 +424,29 @@ TEST_CASE("ClaudeProtocol::on_response - parses 5h and 7d utilization windows", 
     REQUIRE(info.max_window_utilization() == Catch::Approx(0.63f).epsilon(0.001f));
 }
 
+TEST_CASE("RateLimitInfo::quota_standing - the tightest subscription window", "[lifecycle][rate_limit]") {
+    RateLimitInfo none;
+    CHECK_FALSE(none.quota_standing().has_value());
+
+    // Per-minute limits are rate limits, not quota.
+    RateLimitInfo requests;
+    requests.requests_limit = 100;
+    requests.requests_remaining = 40;
+    CHECK_FALSE(requests.quota_standing().has_value());
+
+    RateLimitInfo windows = requests;
+    windows.usage_windows.push_back({.label = "5h", .utilization = 0.8f, .resets_at = 111});
+    windows.usage_windows.push_back({.label = "7d", .utilization = 0.3f, .resets_at = 222});
+    REQUIRE(windows.quota_standing().has_value());
+    CHECK(windows.quota_standing()->remaining == Catch::Approx(0.2f).epsilon(0.001f));
+    CHECK(windows.quota_standing()->resets_at == 111);
+
+    // Over the limit is clamped to nothing left.
+    RateLimitInfo over;
+    over.usage_windows.push_back({.label = "5h", .utilization = 1.4f, .resets_at = 0});
+    CHECK(over.quota_standing()->remaining == Catch::Approx(0.0f));
+}
+
 TEST_CASE("ClaudeProtocol::on_response - only 7d window present when 5h absent", "[lifecycle][anthropic]") {
     ClaudeProtocol protocol;
     const cpr::Header headers = make_headers({

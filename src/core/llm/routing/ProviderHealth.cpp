@@ -81,6 +81,7 @@ void ProviderHealthRegistry::observe_rate_limit(
     Clock::time_point now) {
     std::lock_guard lock(mutex_);
     auto& snap = entry_locked(std::string{provider});
+    if (!info.usage_windows.empty()) snap.quota_windows = info.usage_windows;
 
     const auto deadline = rate_limit_cooldown_deadline(info, now);
     if (deadline.has_value()) {
@@ -129,10 +130,13 @@ void ProviderHealthRegistry::observe_failure(std::string_view provider,
                               snap.consecutive_failures);
 }
 
-void ProviderHealthRegistry::observe_success(std::string_view provider) {
+void ProviderHealthRegistry::observe_success(std::string_view provider,
+                                             const protocols::RateLimitInfo& info) {
     std::lock_guard lock(mutex_);
     auto& snap = entry_locked(std::string{provider});
+    auto windows = info.usage_windows.empty() ? std::move(snap.quota_windows) : info.usage_windows;
     snap = ProviderHealthSnapshot{};
+    snap.quota_windows = std::move(windows);
 }
 
 ProviderHealthSnapshot ProviderHealthRegistry::snapshot(
@@ -168,6 +172,65 @@ ProviderHealthRegistry::soonest_rate_limit_reset(
 void ProviderHealthRegistry::reset() {
     std::lock_guard lock(mutex_);
     entries_.clear();
+}
+
+namespace {
+
+std::mutex quota_deadline_mutex;
+std::optional<std::chrono::system_clock::time_point> quota_deadline;
+
+} // namespace
+
+void set_quota_spend_deadline(std::optional<std::chrono::system_clock::time_point> deadline) {
+    std::lock_guard lock(quota_deadline_mutex);
+    quota_deadline = deadline;
+}
+
+std::optional<std::chrono::system_clock::time_point> quota_spend_deadline() {
+    std::lock_guard lock(quota_deadline_mutex);
+    return quota_deadline;
+}
+
+void order_by_remaining_quota(std::vector<RouteDecision>& chain,
+                              const ProviderHealthRegistry& health,
+                              std::chrono::system_clock::time_point now) {
+    const auto horizon = quota_spend_deadline().value_or(now + kDefaultQuotaHorizon);
+    // 0: expiring before the horizon, 1: known, 2: unknown; then most left.
+    struct Rank {
+        int group = 2;
+        float remaining = 0.0f;
+    };
+    const auto rank_of = [&](const RouteDecision& decision) {
+        // Windows that already reset are full again until the provider says
+        // otherwise; the tightest one left binds.
+        const auto quota = health.snapshot(decision.provider).quota_at(now);
+        if (!quota) return Rank{};
+        if (quota->resets_at > 0 && unix_to_time_point(quota->resets_at) <= horizon && quota->remaining > 0.0f) {
+            return Rank{.group = 0, .remaining = quota->remaining};
+        }
+        return Rank{.group = 1, .remaining = quota->remaining};
+    };
+    const auto before = [](const Rank& a, const Rank& b) {
+        return a.group != b.group ? a.group < b.group : a.remaining > b.remaining;
+    };
+
+    for (std::size_t begin = 0; begin < chain.size();) {
+        if (chain[begin].strategy != Strategy::Fallback) {
+            ++begin;
+            continue;
+        }
+        auto end = begin + 1;
+        while (end < chain.size() && chain[end].strategy == Strategy::Fallback
+               && chain[end].rule == chain[begin].rule) {
+            ++end;
+        }
+        std::vector<std::pair<Rank, RouteDecision>> run;
+        run.reserve(end - begin);
+        for (auto i = begin; i < end; ++i) run.emplace_back(rank_of(chain[i]), std::move(chain[i]));
+        std::ranges::stable_sort(run, [&](const auto& a, const auto& b) { return before(a.first, b.first); });
+        for (auto i = begin; i < end; ++i) chain[i] = std::move(run[i - begin].second);
+        begin = end;
+    }
 }
 
 } // namespace core::llm::routing

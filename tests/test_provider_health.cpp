@@ -1,3 +1,4 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/llm/routing/ProviderHealth.hpp"
@@ -11,6 +12,8 @@ using namespace std::chrono_literals;
 using core::llm::routing::CooldownKind;
 using core::llm::routing::ProviderHealthRegistry;
 using core::llm::routing::rate_limit_cooldown_deadline;
+using core::llm::routing::RouteDecision;
+using core::llm::routing::order_by_remaining_quota;
 using Clock = ProviderHealthRegistry::Clock;
 
 namespace {
@@ -136,7 +139,7 @@ TEST_CASE("ProviderHealthRegistry cooldown lifecycle", "[provider_health]") {
         registry.observe_failure("p", now);
         registry.observe_failure("p", now);
 
-        registry.observe_success("p");
+        registry.observe_success("p", {});
 
         const auto snap = registry.snapshot("p");
         CHECK(snap.kind == CooldownKind::None);
@@ -232,7 +235,7 @@ TEST_CASE("ProviderHealthRegistry concurrent access", "[provider_health]") {
                 registry.observe_rate_limit("p" + std::to_string(t % 2),
                                             limited_info(i % 7 + 1), Clock::now());
                 registry.observe_failure("p" + std::to_string((t + 1) % 2), Clock::now());
-                registry.observe_success("s" + std::to_string(t));
+                registry.observe_success("s" + std::to_string(t), {});
                 (void)registry.snapshot("p0");
                 (void)registry.soonest_rate_limit_reset(Clock::now());
             }
@@ -242,4 +245,130 @@ TEST_CASE("ProviderHealthRegistry concurrent access", "[provider_health]") {
 
     // No crash/deadlock; state remains queryable.
     CHECK(registry.snapshot("s0").available(Clock::now()));
+}
+
+// ─── Quota memory and ordering ───────────────────────────────────────────────
+
+namespace {
+
+core::llm::protocols::RateLimitInfo window_info(float used, Clock::time_point resets) {
+    core::llm::protocols::RateLimitInfo info;
+    info.usage_windows.push_back(
+        {.label = "5h",
+         .utilization = used,
+         .resets_at = std::chrono::duration_cast<std::chrono::seconds>(resets.time_since_epoch()).count()});
+    return info;
+}
+
+std::vector<RouteDecision> chain_of(std::initializer_list<std::string> providers) {
+    std::vector<RouteDecision> chain;
+    for (const auto& provider : providers) {
+        chain.push_back(RouteDecision{.rule = "r", .provider = provider});
+    }
+    return chain;
+}
+
+std::vector<std::string> providers_of(const std::vector<RouteDecision>& chain) {
+    std::vector<std::string> out;
+    for (const auto& decision : chain) out.push_back(decision.provider);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("ProviderHealthRegistry keeps the last known quota", "[provider_health][quota]") {
+    ProviderHealthRegistry registry;
+    const auto now = at_seconds(1'000'000);
+    CHECK_FALSE(registry.snapshot("p").quota_at(now).has_value());
+
+    registry.observe_success("p", window_info(0.7f, now + 1h));
+    REQUIRE(registry.snapshot("p").quota_at(now).has_value());
+    CHECK(registry.snapshot("p").quota_at(now)->remaining == Catch::Approx(0.3f));
+
+    // A rate-limited report with a window updates it.
+    auto limited = window_info(1.0f, now + 1h);
+    limited.is_rate_limited = true;
+    registry.observe_rate_limit("p", limited, now);
+    CHECK(registry.snapshot("p").quota_at(now)->remaining == Catch::Approx(0.0f));
+
+    // A response without quota data keeps the last standing: a spent
+    // provider must not look full again.
+    registry.observe_success("p", {});
+    REQUIRE(registry.snapshot("p").quota_at(now).has_value());
+    CHECK(registry.snapshot("p").quota_at(now)->remaining == Catch::Approx(0.0f));
+    core::llm::protocols::RateLimitInfo per_minute;
+    per_minute.requests_limit = 100;
+    per_minute.requests_remaining = 99;
+    registry.observe_rate_limit("p", per_minute, now);
+    CHECK(registry.snapshot("p").quota_at(now)->remaining == Catch::Approx(0.0f));
+
+    // Once the spent window resets, the next tightest one binds.
+    auto two = window_info(0.9f, now + 1h);
+    two.usage_windows.push_back({.label = "7d", .utilization = 0.8f,
+                                 .resets_at = std::chrono::duration_cast<std::chrono::seconds>(
+                                                  (now + 100h).time_since_epoch()).count()});
+    registry.observe_success("p", two);
+    CHECK(registry.snapshot("p").quota_at(now)->remaining == Catch::Approx(0.1f));
+    CHECK(registry.snapshot("p").quota_at(now + 2h)->remaining == Catch::Approx(0.2f));
+}
+
+TEST_CASE("order_by_remaining_quota drains the fullest first, unknown last", "[provider_health][quota]") {
+    ProviderHealthRegistry registry;
+    const auto now = at_seconds(1'000'000);
+    registry.observe_success("spent", window_info(0.95f, now + 100h));
+    registry.observe_success("full", window_info(0.10f, now + 100h));
+
+    auto chain = chain_of({"api-key", "spent", "full"});
+    order_by_remaining_quota(chain, registry, now);
+    CHECK(providers_of(chain) == std::vector<std::string>{"full", "spent", "api-key"});
+
+    // Ties keep policy order.
+    registry.observe_success("also-full", window_info(0.10f, now + 100h));
+    auto tied = chain_of({"full", "also-full"});
+    order_by_remaining_quota(tied, registry, now);
+    CHECK(providers_of(tied) == std::vector<std::string>{"full", "also-full"});
+    auto tied_reversed = chain_of({"also-full", "full"});
+    order_by_remaining_quota(tied_reversed, registry, now);
+    CHECK(providers_of(tied_reversed) == std::vector<std::string>{"also-full", "full"});
+}
+
+TEST_CASE("order_by_remaining_quota spends expiring leftovers first", "[provider_health][quota]") {
+    ProviderHealthRegistry registry;
+    const auto now = at_seconds(1'000'000);
+    registry.observe_success("weekly", window_info(0.10f, now + 100h));
+    registry.observe_success("session", window_info(0.60f, now + 2h));
+    registry.observe_success("reset", window_info(0.99f, now - 1min));
+
+    // The session window resets within the default horizon: its 40% is lost
+    // if not spent. A window that already reset counts as full.
+    auto chain = chain_of({"weekly", "reset", "session"});
+    order_by_remaining_quota(chain, registry, now);
+    CHECK(providers_of(chain) == std::vector<std::string>{"session", "reset", "weekly"});
+
+    // A spend deadline is the horizon: a reset after it is not expiring.
+    core::llm::routing::set_quota_spend_deadline(now + 1h);
+    auto with_deadline = chain_of({"weekly", "reset", "session"});
+    order_by_remaining_quota(with_deadline, registry, now);
+    core::llm::routing::set_quota_spend_deadline(std::nullopt);
+    CHECK(providers_of(with_deadline) == std::vector<std::string>{"reset", "weekly", "session"});
+}
+
+TEST_CASE("order_by_remaining_quota keeps the router's own choices", "[provider_health][quota]") {
+    ProviderHealthRegistry registry;
+    const auto now = at_seconds(1'000'000);
+    registry.observe_success("picked", window_info(0.95f, now + 100h));
+    registry.observe_success("low", window_info(0.90f, now + 100h));
+    registry.observe_success("high", window_info(0.10f, now + 100h));
+    registry.observe_success("default-full", window_info(0.0f, now + 100h));
+
+    std::vector<RouteDecision> chain{
+        {.rule = "r", .provider = "picked", .strategy = core::llm::routing::Strategy::Smart},
+        {.rule = "r", .provider = "low"},
+        {.rule = "r", .provider = "high"},
+        {.rule = "defaults", .provider = "default-full"},
+    };
+    order_by_remaining_quota(chain, registry, now);
+    // The strategy's pick stays first, and the defaults stay last: only the
+    // rule's fallback run is reordered.
+    CHECK(providers_of(chain) == std::vector<std::string>{"picked", "high", "low", "default-full"});
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../protocols/ApiProtocol.hpp"
+#include "PolicyConfig.hpp"
 
 #include <chrono>
 #include <mutex>
@@ -8,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace core::llm::routing {
 
@@ -36,6 +38,26 @@ struct ProviderHealthSnapshot {
     std::chrono::system_clock::time_point cooldown_until{};
     std::string reason;
     int consecutive_failures = 0;
+    /// The subscription windows the provider last reported; empty when it
+    /// never reported any. A response without windows keeps the last ones.
+    std::vector<protocols::UsageWindow> quota_windows;
+
+    /// What is left of the quota at @p now, as RateLimitInfo::quota_standing
+    /// reads it, except that a window whose reset has passed counts as full:
+    /// the tightest window that has not reset binds. Nullopt when unknown.
+    [[nodiscard]] std::optional<protocols::RateLimitInfo::QuotaStanding> quota_at(
+        std::chrono::system_clock::time_point now) const {
+        protocols::RateLimitInfo info;
+        info.usage_windows = quota_windows;
+        const auto unix_now = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+        for (auto& window : info.usage_windows) {
+            if (window.resets_at > 0 && window.resets_at <= unix_now) {
+                window.utilization = 0.0f;
+                window.resets_at = 0;
+            }
+        }
+        return info.quota_standing();
+    }
 
     [[nodiscard]] bool available(
         std::chrono::system_clock::time_point now) const noexcept {
@@ -107,8 +129,9 @@ public:
     /// Records one retryable generic failure (circuit breaker accounting).
     void observe_failure(std::string_view provider, Clock::time_point now);
 
-    /// Records a successful request: clears cooldowns and failure counts.
-    void observe_success(std::string_view provider);
+    /// Records a successful request: clears cooldowns and failure counts,
+    /// and remembers the quota fraction its headers report.
+    void observe_success(std::string_view provider, const protocols::RateLimitInfo& info);
 
     [[nodiscard]] ProviderHealthSnapshot snapshot(std::string_view provider) const;
 
@@ -135,5 +158,29 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<std::string, ProviderHealthSnapshot> entries_;
 };
+
+/// How far ahead a quota reset makes a leftover "expiring" when no spend
+/// deadline is set.
+inline constexpr std::chrono::hours kDefaultQuotaHorizon{5};
+
+/// The time unattended work spends quota until (work mode's end time), or
+/// nullopt. Process-wide: every router reads it. While it is set, routers
+/// order by quota and wait for resets that come before it.
+void set_quota_spend_deadline(std::optional<std::chrono::system_clock::time_point> deadline);
+[[nodiscard]] std::optional<std::chrono::system_clock::time_point> quota_spend_deadline();
+
+/// Reorders a fallback chain by subscription quota (router.prefer_remaining_quota,
+/// or a spend deadline): first the providers whose leftover expires before
+/// the horizon (their tightest window resets by then, so what is not spent
+/// is lost), then the ones with the most left. A provider that never
+/// reported quota (an API key, a local model) goes after every one that did.
+/// The router's own choices stand: an entry picked by a strategy other than
+/// fallback never moves, and entries move only among a contiguous run of
+/// fallback entries of the same rule, so policy defaults stay last. Stable,
+/// so policy order breaks ties. The horizon is the spend deadline, else
+/// @p now + kDefaultQuotaHorizon.
+void order_by_remaining_quota(std::vector<RouteDecision>& chain,
+                              const ProviderHealthRegistry& health,
+                              std::chrono::system_clock::time_point now);
 
 } // namespace core::llm::routing

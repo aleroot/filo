@@ -881,7 +881,7 @@ TEST_CASE("A reviewer out of quota is skipped by the next review until it resets
     CHECK_THAT(second.fallback_reason, ContainsSubstring(
         "review-quota-test-exhausted is rate limited (retry after 3600s); skipped until it resumes in"));
     CHECK(second.files_reviewed == 2);
-    core::llm::routing::model_chain_health().observe_success("review-quota-test-exhausted");
+    core::llm::routing::model_chain_health().observe_success("review-quota-test-exhausted", {});
 }
 
 TEST_CASE("avoid_conversation reviews an OpenAI conversation with another provider first",

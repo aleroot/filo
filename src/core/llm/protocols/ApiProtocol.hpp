@@ -216,6 +216,28 @@ struct RateLimitInfo {
         return best;
     }
 
+    /// What is left of a subscription quota: the fraction of the tightest
+    /// window, and when that window resets (unix seconds, 0 = unknown).
+    struct QuotaStanding {
+        float remaining = 1.0f;
+        int64_t resets_at = 0;
+    };
+
+    /// The standing of the tightest subscription window; nullopt when the
+    /// provider reports none. Per-minute request and token limits are rate
+    /// limits, not quota: they refill within a minute and say nothing about
+    /// what a subscription has left, so they do not count.
+    [[nodiscard]] std::optional<QuotaStanding> quota_standing() const noexcept {
+        std::optional<QuotaStanding> tightest;
+        for (const auto& window : usage_windows) {
+            const float remaining = std::clamp(1.0f - window.utilization, 0.0f, 1.0f);
+            if (!tightest || remaining < tightest->remaining) {
+                tightest = QuotaStanding{.remaining = remaining, .resets_at = window.resets_at};
+            }
+        }
+        return tightest;
+    }
+
     [[nodiscard]] bool has_data() const noexcept {
         return requests_limit > 0
             || tokens_limit > 0

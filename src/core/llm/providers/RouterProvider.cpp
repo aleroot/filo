@@ -273,6 +273,13 @@ void RouterProvider::stream_response(
                 chain, it->second, request.transport_turn_id, request_started_at);
         }
     }
+    // Opt-in "spend the leftovers" order (or a spend deadline: work mode's
+    // end time) owns the fallback runs of the chain, even over cache affinity:
+    // the user asked to spend the expiring and fullest quotas first.
+    const auto spend_deadline = core::llm::routing::quota_spend_deadline();
+    if (router_engine_->prefer_remaining_quota() || spend_deadline) {
+        core::llm::routing::order_by_remaining_quota(chain, *health_, std::chrono::system_clock::now());
+    }
 
     // Iterate through the chain.  For each candidate, attempt up to (retries+1) calls.
     // We only fall back to the next candidate if no model output has been streamed yet
@@ -433,11 +440,11 @@ void RouterProvider::stream_response(
                         }
 
                         if (inner_chunk.is_final) {
-                            health_->observe_success(dec.provider);
-
                             const auto usage = tp->get_last_usage();
                             set_last_usage(usage);
-                            set_last_rate_limit_info(tp->get_last_rate_limit_info());
+                            const auto info = tp->get_last_rate_limit_info();
+                            set_last_rate_limit_info(info);
+                            health_->observe_success(dec.provider, info);
 
                             if (router_engine_) {
                                 using std::chrono::duration_cast;
@@ -555,15 +562,27 @@ void RouterProvider::stream_response(
     // Wait-for-reset policy: park the turn until the soonest provider
     // rate-limit reset, then re-route.  Only scheduled resets are waited
     // for — a chain that simply failed has nothing to wait for.
-    if (failover.wait_on_exhaustion) {
+    // A spend deadline (work mode's end time) waits too, but never past it:
+    // nobody is there to retry, and work stops then anyway.
+    if (failover.wait_on_exhaustion || spend_deadline) {
         const auto now_sys = core::llm::routing::ProviderHealthRegistry::Clock::now();
         std::string reset_provider;
         const auto soonest = health_->soonest_rate_limit_reset(now_sys, &reset_provider);
         if (soonest.has_value()) {
             const auto target =
                 *soonest + std::chrono::seconds(failover.reset_margin_seconds);
+            if (spend_deadline && target >= *spend_deadline) {
+                callback(StreamChunk::make_error(std::format(
+                    "\n[Router error: all candidates failed.{}{} The next reset, on '{}' in {}, "
+                    "comes after the work deadline. Last error: {}]",
+                    guardrail_note, cooldown_note, reset_provider,
+                    core::llm::routing::format_wait_duration(
+                        std::chrono::duration_cast<std::chrono::seconds>(target - now_sys)),
+                    last_error)));
+                return;
+            }
 
-            if (failover.max_wait_seconds > 0) {
+            if (failover.wait_on_exhaustion && failover.max_wait_seconds > 0) {
                 const auto waited = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - wait_started_at);
                 const auto budget_left =

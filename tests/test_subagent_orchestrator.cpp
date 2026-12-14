@@ -1384,5 +1384,5 @@ TEST_CASE("A worker provider out of quota is passed over by later tasks until it
     CHECK_THAT(second, Catch::Matchers::ContainsSubstring(
         "test-quota-worker-provider is rate limited (retry after 3600s); skipped until it resumes in"));
     CHECK(parent_provider->requests_snapshot().size() == 2);
-    core::llm::routing::model_chain_health().observe_success("test-quota-worker-provider");
+    core::llm::routing::model_chain_health().observe_success("test-quota-worker-provider", {});
 }

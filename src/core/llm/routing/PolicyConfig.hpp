@@ -134,6 +134,15 @@ struct RouterConfig {
     // policy when an overlay omits the section.
     bool has_failover_overrides = false;
 
+    // Opt-in "spend the leftovers" order: candidates whose provider reports
+    // more quota remaining are tried first (order_by_remaining_quota), so
+    // unattended work drains the fullest subscriptions before the nearly-spent
+    // ones. Providers that report no limits keep their policy order.
+    bool prefer_remaining_quota = false;
+    // True when this config instance explicitly set prefer_remaining_quota,
+    // for the same overlay-merge reason as has_failover_overrides.
+    bool has_prefer_remaining_quota_override = false;
+
     // Auto-classifier configuration shared across all policies.
     // The Smart strategy uses this to choose the right tier per request.
     AutoClassifierConfig auto_classifier;
