@@ -562,6 +562,9 @@ auto current_time_str() -> std::string;
 
 std::string summarize_tool_arguments(std::string_view tool_name, std::string_view tool_args);
 std::string format_tool_description(std::string_view tool_name, std::string_view tool_args);
+/// The files a patch touches, deduplicated in patch order: "a.cpp, b.hpp +2 more",
+/// or "patch" when it names none. The `*** Begin Patch` envelope line is never a target.
+std::string patch_targets_summary(std::string_view patch);
 void apply_tool_result(ToolActivity& tool, std::string_view result_payload);
 
 // Tool result summary (for backward compat in tests)

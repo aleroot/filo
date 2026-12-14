@@ -10,6 +10,7 @@
 #include "core/changes/ConversationChanges.hpp"
 #include "core/agent/TruncatedToolOutput.hpp"
 #include "core/changes/PatchExport.hpp"
+#include "core/tools/PatchTargets.hpp"
 #include "core/tools/ToolDiffUtils.hpp"
 #include "core/tools/ToolNames.hpp"
 #include "core/tools/ToolManager.hpp"
@@ -415,47 +416,6 @@ std::string tool_description_line(std::string_view text) {
 
 bool has_output_truncation_marker(std::string_view output) {
     return output.find("[OUTPUT TRUNCATED AT") != std::string_view::npos;
-}
-
-std::string extract_patch_preview(std::string_view patch) {
-    const auto patch_text = core::utils::str::trim_ascii_copy(patch);
-    if (patch_text.empty()) {
-        return "patch";
-    }
-    const std::string_view patch_view{patch_text};
-    
-    constexpr std::array prefixes = {
-        std::string_view{"*** Update File: "},
-        std::string_view{"*** Add File: "},
-        std::string_view{"*** Delete File: "},
-        std::string_view{"*** Move to: "},
-        std::string_view{"--- "},
-        std::string_view{"+++ "}
-    };
-    
-    std::size_t start = 0;
-    while (start < patch_view.size()) {
-        const std::size_t end = patch_view.find('\n', start);
-        const std::string_view line = patch_view.substr(
-            start, end == std::string_view::npos ? std::string_view::npos : end - start);
-        
-        for (const auto prefix : prefixes) {
-            if (line.starts_with(prefix)) {
-                return tool_description_line(line.substr(prefix.size()));
-            }
-        }
-        
-        if (!core::utils::str::trim_ascii_copy(line).empty()) {
-            return tool_description_line(line);
-        }
-        
-        if (end == std::string_view::npos) {
-            break;
-        }
-        start = end + 1;
-    }
-    
-    return "patch";
 }
 
 // ============================================================================
@@ -4034,7 +3994,7 @@ std::string summarize_tool_arguments(std::string_view tool_name, std::string_vie
 
     if (tool_name == core::tools::names::kApplyPatch) {
         if (const auto patch = core::utils::json::first_string_field(object, {"patch"})) {
-            return extract_patch_preview(*patch);
+            return tool_description_line(patch_targets_summary(*patch));
         }
     }
 
@@ -4089,6 +4049,24 @@ std::string summarize_tool_arguments(std::string_view tool_name, std::string_vie
 
 std::string format_tool_description(std::string_view tool_name, std::string_view tool_args) {
     return summarize_tool_arguments(tool_name, tool_args);
+}
+
+std::string patch_targets_summary(std::string_view patch) {
+    constexpr std::size_t kMaxNamedFiles = 3;
+    std::vector<std::string> paths;
+    for (auto& path : core::tools::patch_target_paths(patch)) {
+        if (std::ranges::find(paths, path) == paths.end()) paths.push_back(std::move(path));
+    }
+    if (paths.empty()) return "patch";
+    std::string out;
+    for (std::size_t i = 0; i < paths.size() && i < kMaxNamedFiles; ++i) {
+        if (i > 0) out += ", ";
+        out += paths[i];
+    }
+    if (paths.size() > kMaxNamedFiles) {
+        out += std::format(" +{} more", paths.size() - kMaxNamedFiles);
+    }
+    return out;
 }
 
 // ============================================================================

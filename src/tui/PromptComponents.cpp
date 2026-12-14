@@ -87,42 +87,6 @@ std::string humanize_key(std::string_view key) {
     return out;
 }
 
-std::string extract_patch_target(std::string_view patch) {
-    constexpr std::array prefixes{
-        std::string_view{"*** Update File: "},
-        std::string_view{"*** Add File: "},
-        std::string_view{"*** Delete File: "},
-        std::string_view{"*** Move to: "},
-        std::string_view{"--- "},
-        std::string_view{"+++ "}
-    };
-
-    std::size_t start = 0;
-    while (start < patch.size()) {
-        const std::size_t end = patch.find('\n', start);
-        const std::string_view line = patch.substr(
-            start,
-            end == std::string_view::npos ? std::string_view::npos : end - start);
-
-        const std::string trimmed = core::utils::str::trim_ascii_copy(line);
-        if (!trimmed.empty()) {
-            for (const auto prefix : prefixes) {
-                if (line.starts_with(prefix)) {
-                    return truncate_preview(line.substr(prefix.size()), 120);
-                }
-            }
-            return truncate_preview(trimmed, 120);
-        }
-
-        if (end == std::string_view::npos) {
-            break;
-        }
-        start = end + 1;
-    }
-
-    return "patch";
-}
-
 struct PermissionField {
     std::string label;
     std::string value;
@@ -193,7 +157,7 @@ std::vector<PermissionField> describe_permission_arguments(std::string_view tool
             add_field(fields, "Working Dir", *working_dir);
         }
         if (const auto patch = core::utils::json::first_string_field(object, {"patch"})) {
-            add_field(fields, "Patch", extract_patch_target(*patch));
+            add_field(fields, "Patch", truncate_preview(patch_targets_summary(*patch), 120));
             add_field(fields, "Patch Size", std::format("{} chars", patch->size()));
         }
     } else if (core::tools::names::is_replace_tool(tool_name)) {

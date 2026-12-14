@@ -448,8 +448,19 @@ TEST_CASE("summarize_tool_arguments — read", "[tui][conversation][args]") {
 TEST_CASE("summarize_tool_arguments — apply_patch", "[tui][conversation][args]") {
     const auto result = summarize_tool_arguments(
         "apply_patch",
-        R"({"patch":"--- src/main.cpp\n+++ src/main.cpp\n@@ -1,1 +1,1 @@\n-old\n+new"})");
-    REQUIRE_FALSE(result.empty());
+        R"({"patch":"--- a/src/main.cpp\n+++ b/src/main.cpp\n@@ -1,1 +1,1 @@\n-old\n+new"})");
+    CHECK(result == "src/main.cpp");
+
+    // The envelope's first line is not a target: name the files it touches.
+    CHECK(summarize_tool_arguments(
+              "apply_patch",
+              R"({"patch":"*** Begin Patch\n*** Update File: Lampo/Localizable.xcstrings\n@@\n+x\n*** End Patch\n"})")
+          == "Lampo/Localizable.xcstrings");
+    CHECK(summarize_tool_arguments(
+              "apply_patch",
+              R"({"patch":"*** Begin Patch\n*** Update File: a.cpp\n@@\n+x\n*** Add File: b.cpp\n+y\n*** Delete File: c.cpp\n*** Update File: a.cpp\n@@\n+z\n*** Add File: d.cpp\n+w\n*** End Patch"})")
+          == "a.cpp, b.cpp, c.cpp +1 more");
+    CHECK(summarize_tool_arguments("apply_patch", R"({"patch":"*** Begin Patch\n"})") == "patch");
 }
 
 TEST_CASE("summarize_tool_arguments — invalid JSON", "[tui][conversation][args]") {
