@@ -56,12 +56,14 @@ public:
 
     explicit ForkLedger(Lineage& lineage) noexcept : lineage_(lineage) {}
 
-    /// Why a new fork may not join @p group with follow-up @p then. Checked
-    /// before anything is created, so a refusal leaves nothing behind.
+    /// Why a new fork may not join @p group with follow-up @p then, or take
+    /// @p key (StartOrder::key) while another fork without a delivery has it.
+    /// Checked before anything is created, so a refusal leaves nothing behind.
     [[nodiscard]] std::expected<void, std::string> admit(
         std::string_view group,
         std::string_view then,
-        const DeliveryLookup& deliveries) const;
+        const DeliveryLookup& deliveries,
+        std::string_view key = {}) const;
 
     /// Records a fork admit() accepted; a non-empty @p then becomes its
     /// group's follow-up.

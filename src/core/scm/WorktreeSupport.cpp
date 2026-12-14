@@ -6,7 +6,9 @@
 #include <cctype>
 #include <cstdint>
 #include <fstream>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace core::scm::worktree {
 
@@ -62,28 +64,52 @@ std::string sanitize(std::string_view label) {
 void copy_project_config(const std::filesystem::path& repository,
                          const std::filesystem::path& worktree_root) {
     constexpr std::uintmax_t kMaxBytes = 8ULL * 1024 * 1024;
+    // The notebook is the user's documents, not configuration: a worktree
+    // reads the main checkout's (core::notes::NoteStore::for_workspace), and
+    // a growing notebook must not push the configuration past the bound.
+    constexpr std::string_view kSkipped = "notes";
     std::error_code ec;
     const auto source = repository / ".filo";
     if (!std::filesystem::is_directory(source, ec))
         return;
 
+    std::vector<std::filesystem::path> entries;
     std::uintmax_t total = 0;
-    for (std::filesystem::recursive_directory_iterator it(
+    for (std::filesystem::directory_iterator top(
              source, std::filesystem::directory_options::skip_permission_denied, ec),
          end;
-         it != end && !ec; it.increment(ec)) {
-        if (it->is_regular_file(ec))
-            total += it->file_size(ec);
+         top != end && !ec; top.increment(ec)) {
+        if (top->path().filename() == kSkipped)
+            continue;
+        entries.push_back(top->path());
+        if (top->is_regular_file(ec)) {
+            total += top->file_size(ec);
+            continue;
+        }
+        if (!top->is_directory(ec) || top->is_symlink(ec))
+            continue;
+        for (std::filesystem::recursive_directory_iterator it(
+                 top->path(), std::filesystem::directory_options::skip_permission_denied, ec),
+             inner_end;
+             it != inner_end && !ec; it.increment(ec)) {
+            if (it->is_regular_file(ec))
+                total += it->file_size(ec);
+            if (total > kMaxBytes)
+                return;
+        }
         if (total > kMaxBytes)
             return;
     }
-    if (ec)
+    if (ec || total > kMaxBytes)
         return;
-    std::filesystem::copy(source, worktree_root / ".filo",
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::overwrite_existing |
-                              std::filesystem::copy_options::skip_symlinks,
-                          ec);
+    std::filesystem::create_directories(worktree_root / ".filo", ec);
+    for (const auto& entry : entries) {
+        std::filesystem::copy(entry, worktree_root / ".filo" / entry.filename(),
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing |
+                                  std::filesystem::copy_options::skip_symlinks,
+                              ec);
+    }
 }
 
 void apply_uncommitted_changes(const std::filesystem::path& repository,

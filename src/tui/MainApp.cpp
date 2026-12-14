@@ -14,6 +14,8 @@
 #include "WorkspaceFolderPicker.hpp"
 #include "KeyInput.hpp"
 #include "MemoryMenu.hpp"
+#include "NotesPanel.hpp"
+#include "WorkActivity.hpp"
 #include "ModelCatalogWatch.hpp"
 #include "ModelPickerRows.hpp"
 #include "ModelPickerSink.hpp"
@@ -23,6 +25,7 @@
 #include "SessionPicker.hpp"
 #include "CtrlCPolicy.hpp"
 #include "ThreadForker.hpp"
+#include "core/fork/ForkMessages.hpp"
 #include "core/fork/ForkWorkspace.hpp"
 #include "ThreadRuntime.hpp"
 #include "SelectionClipboardCopier.hpp"
@@ -54,6 +57,13 @@
 #include "TuiTheme.hpp"
 #include "core/session/SessionData.hpp"
 #include "core/session/ThreadCatalog.hpp"
+#include "core/notes/Answers.hpp"
+#include "core/notes/NoteStore.hpp"
+#include "core/notes/NotesSource.hpp"
+#include "core/work/WorkSession.hpp"
+#include "core/llm/OneShotCompletion.hpp"
+#include "core/llm/routing/ProviderHealth.hpp"
+#include "core/utils/InterprocessFile.hpp"
 #include "core/commands/GoalExecutor.hpp"
 #include "core/commands/InlineCommands.hpp"
 #include "core/commands/MemoryInlineCommand.hpp"
@@ -112,6 +122,7 @@
 #include "core/tools/SearchReplaceTool.hpp"
 #include "core/tools/DeleteFileTool.hpp"
 #include "core/tools/MoveFileTool.hpp"
+#include "core/power/SleepInhibitor.hpp"
 #include "core/power/WakeHold.hpp"
 #include "core/tools/AskUserQuestionTool.hpp"
 #include "core/tools/OpenDocumentTool.hpp"
@@ -1180,6 +1191,20 @@ RunResult run(RunOptions opts) {
         .with_terminal =
             [&screen](const std::function<void()>& body) { screen.WithRestoredIO(body)(); },
     });
+    // A note edited in the same configured editor. Its own controller, so the
+    // result goes to the note and never into the composer.
+    editor::ExternalEditorController notes_editor({
+        .wake_ui = [&wake_ui]() { wake_ui(); },
+        .with_terminal =
+            [&screen](const std::function<void()>& body) { screen.WithRestoredIO(body)(); },
+    });
+    // The note being edited (none: a new one) and the hash of the text the
+    // editor started from, so an edit never overwrites a change made meanwhile.
+    struct PendingNoteEdit {
+        std::optional<std::string> id;
+        std::uint64_t hash = 0;
+    };
+    PendingNoteEdit pending_note_edit;
     // Reads and spends the account's banked usage-limit resets for the usage
     // popover, on its own workers.
     UsageResetController usage_resets({.wake_ui = [&wake_ui]() { wake_ui(); }});
@@ -1440,6 +1465,8 @@ RunResult run(RunOptions opts) {
     std::function<void(const std::filesystem::path&, std::string_view)> file_picker_on_confirm;
 
     SessionPickerState session_picker_state;
+    // The project's notebook (/note, Ctrl+Q).
+    NotesPanelState notes_panel_state;
 
     struct PromptsPickerState {
         bool active = false;
@@ -1796,6 +1823,62 @@ RunResult run(RunOptions opts) {
             },
         });
         settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::WorkParallelForks,
+            .category = "Work mode",
+            .label = "Forks at Once",
+            .description = "How many queued notes or list items work mode (/note work) keeps "
+                           "working at the same time, each a fork on its own branch. More finishes "
+                           "sooner and spends quota faster.",
+            .choices = {
+                SettingsChoice{.value = "1", .label = "1"},
+                SettingsChoice{.value = "2", .label = "2 (Default)"},
+                SettingsChoice{.value = "3", .label = "3"},
+                SettingsChoice{.value = "4", .label = "4"},
+            },
+        });
+        settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::WorkListMode,
+            .category = "Work mode",
+            .label = "Work Lists",
+            .description = "A queued note with several task boxes (the week's work items). In order: "
+                           "one fork per item, each starting from the branch of the item before, and "
+                           "the list waits when an item does not deliver. Parallel: one fork per item, "
+                           "side by side, from the checkout. Whole note: one fork does the list.",
+            .choices = {
+                SettingsChoice{.value = "in_order", .label = "Item by item, in order (Default)"},
+                SettingsChoice{.value = "parallel", .label = "Item by item, in parallel"},
+                SettingsChoice{.value = "whole",    .label = "Whole note in one fork"},
+            },
+        });
+        settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::WorkPick,
+            .category = "Work mode",
+            .label = "Pick Notes",
+            .description = "During a run with an end time (/note work until 07:30), when the queue "
+                           "is empty, let the model pick open notes nobody queued (at most 6 a run). The "
+                           "report marks what it picked and why.",
+            .choices = {
+                SettingsChoice{.value = "on",  .label = "On (Default)"},
+                SettingsChoice{.value = "off", .label = "Off: only what I queue"},
+            },
+        });
+        settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::WorkEndTime,
+            .category = "Work mode",
+            .label = "End Time",
+            .description = "When a run started from the notes panel (U) or with /note work until "
+                           "stops: forks are "
+                           "stopped and checkpointed, and a report note is written. /note work "
+                           "until <time> overrides it.",
+            .choices = {
+                SettingsChoice{.value = "06:00", .label = "06:00"},
+                SettingsChoice{.value = "07:00", .label = "07:00"},
+                SettingsChoice{.value = "07:30", .label = "07:30 (Default)"},
+                SettingsChoice{.value = "08:00", .label = "08:00"},
+                SettingsChoice{.value = "09:00", .label = "09:00"},
+            },
+        });
+        settings_definitions.push_back(SettingsDefinition{
             .key = core::config::ManagedSettingKey::SessionRetentionDays,
             .category = std::string(kStorageSettingsCategory),
             .label = "Conversation Retention",
@@ -1883,6 +1966,9 @@ RunResult run(RunOptions opts) {
              "What saved conversations occupy on disk, and how long they and their revert "
              "history are kept."},
             {"Context", "Which project steering files load into the prompt."},
+            {"Work mode",
+             "How queued notes become forks (/note work): how many at once, how a list of work "
+             "items is split, and what a run with an end time picks and when it ends."},
             {std::string(kEffortSettingsCategory),
              "The reasoning effort every provider starts from, each provider's own, and "
              "whether the footer names it."},
@@ -5720,6 +5806,14 @@ RunResult run(RunOptions opts) {
                 return settings.revert_history_days;
             case core::config::ManagedSettingKey::BuiltinTools:
                 return settings.builtin_tools;
+            case core::config::ManagedSettingKey::WorkParallelForks:
+                return settings.work_parallel_forks;
+            case core::config::ManagedSettingKey::WorkListMode:
+                return settings.work_list_mode;
+            case core::config::ManagedSettingKey::WorkPick:
+                return settings.work_pick;
+            case core::config::ManagedSettingKey::WorkEndTime:
+                return settings.work_end_time;
         }
         return std::nullopt;
     };
@@ -5804,6 +5898,16 @@ RunResult run(RunOptions opts) {
                 return effective.advisor_model;
             case core::config::ManagedSettingKey::BuiltinTools:
                 return effective.builtin_tools;
+            case core::config::ManagedSettingKey::WorkParallelForks:
+                return std::to_string(core::work::work_settings_from(effective.work_parallel_forks, {}).max_forks);
+            case core::config::ManagedSettingKey::WorkListMode:
+                return std::string(core::notes::to_string(
+                    core::notes::parse_list_mode(effective.work_list_mode).value_or(core::notes::ListMode::InOrder)));
+            case core::config::ManagedSettingKey::WorkPick:
+                return core::work::work_settings_from({}, effective.work_pick).pick ? "on" : "off";
+            case core::config::ManagedSettingKey::WorkEndTime:
+                return effective.work_end_time.empty() ? std::string(core::work::kDefaultEndTime)
+                                                        : effective.work_end_time;
         }
         return {};
     };
@@ -8321,6 +8425,560 @@ RunResult run(RunOptions opts) {
         return true;
     };
 
+    // ── Notes (/note, Ctrl+Q) ────────────────────────────────────────────
+    // The panel reads the notebook when it opens and after every action;
+    // every change goes through core::notes::NoteStore.
+
+    std::function<void(ThreadRuntime::Ptr,
+                       std::string,
+                       core::agent::Agent::TurnCallbacks)> submit_agent_turn;
+
+    // ── Work mode ────────────────────────────────────────────────────────
+    // While it is on, the notes queued in the notebook start as forks of the
+    // thread that turned it on. core::work::WorkSession runs it on a thread
+    // of its own (core::work::WorkRunner decides what starts and looks after
+    // the forks; core::notes::NotesSource turns notes into tasks); this app
+    // only answers its questions about threads (work_host) and shows it.
+    // Forks inherit the parent's approvals, so a fork with YOLO off waits for
+    // the user.
+    std::string work_mode_caller;    // Guarded by ui_mutex.
+    std::string work_mode_notebook;  // Guarded by ui_mutex.
+    std::mutex work_mode_mutex;      // Guards work_session.
+    std::shared_ptr<core::work::WorkSession> work_session;
+    std::shared_ptr<core::power::SleepInhibitor> work_awake;
+    auto current_work = [&] {
+        std::lock_guard lock(work_mode_mutex);
+        return work_session;
+    };
+    auto work_mode_on = [&] {
+        const auto session = current_work();
+        return session && session->running();
+    };
+    // What the notes panel shows of work mode. Reads the forks, so it is
+    // called without ui_mutex held.
+    struct WorkView {
+        std::map<std::string, core::work::WorkForkState> fork_states;
+        /// Threads waiting for the user or at work, and the forks the model
+        /// started: the Work view's other rows.
+        std::vector<WorkActivity> activity;
+        std::string status;
+        /// The notebook work mode works from: its caller's, which is not the
+        /// visible tab's when the user reads another project.
+        std::string notebook;
+    };
+    // Work mode's lines belong to the thread that turned it on, not to the
+    // thread on screen: by day the user reads a fork while work mode reports.
+    auto append_work_history = [&](const std::string& str) {
+        std::lock_guard lock(ui_mutex);
+        const auto caller = thread_runtimes.find(work_mode_caller);
+        auto& messages = caller ? *caller->messages() : *selected_messages;
+        if (messages.empty() || messages.back().type != MessageType::System) {
+            append_ui_message(messages, make_system_message(str));
+        } else {
+            messages.back().text += str;
+        }
+        wake_ui();
+    };
+    // What the notes panel shows of work mode: where each fork the notes name
+    // stands, whichever thread started it and whether it is open, and the
+    // status of a run. Reads the forks, so it is called without ui_mutex held.
+    auto describe_work = [&](const NotesCatalog& catalog) {
+        std::string caller;
+        std::string visible;
+        {
+            std::lock_guard lock(ui_mutex);
+            visible = session_id;
+            caller = work_mode_caller.empty() ? session_id : work_mode_caller;
+        }
+        const auto session = current_work();
+        WorkView view;
+        if (thread_forker) {
+            view.fork_states = fork_states(*thread_forker, core::notes::forks_named(catalog.notes));
+            view.activity = gather_work_activity(thread_runtimes.ordered_snapshot(),
+                                                 thread_modals.waiting_session_ids(), visible, *thread_forker);
+        }
+        if (session) {
+            view.notebook = session->location();
+        } else if (const auto runtime = thread_runtimes.find(caller)) {
+            view.notebook = core::notes::NoteStore::for_workspace(
+                                runtime->agent()->workspace_snapshot().primary())
+                                .directory()
+                                .string();
+        }
+        if (session && session->running()) {
+            view.status = core::work::status_line(session->summary(), std::chrono::system_clock::now())
+                + " · W stops it";
+        }
+        return view;
+    };
+    // The work view as the notes panel shows it: the status names the
+    // notebook work mode works from when it is not the visible tab's.
+    auto work_view_for = [&](const std::string& notebook, const NotesCatalog& catalog) {
+        auto work = describe_work(catalog);
+        if (!work.status.empty() && work.notebook != notebook) {
+            work.status += " · from " + work.notebook;
+        }
+        return work;
+    };
+    auto current_note_store = [&]() {
+        return core::notes::NoteStore::for_workspace(agent->workspace_snapshot().primary());
+    };
+    auto open_notes = [&]() -> bool {
+        const auto store = current_note_store();
+        auto catalog = load_notes_catalog(store);
+        if (!catalog) {
+            append_history(std::format("\n✗  {}\n", catalog.error()));
+            return true;
+        }
+        auto answers = core::notes::conversation_answers(agent->get_history());
+        auto work = work_view_for(store.directory().string(), *catalog);
+        {
+            std::lock_guard lock(ui_mutex);
+            notes_panel_state.list_mode = core::notes::parse_list_mode(config_manager.get_config().work_list_mode)
+                                              .value_or(core::notes::ListMode::InOrder);
+            notes_panel_state.activity = std::move(work.activity);
+            open_notes_panel(notes_panel_state, std::move(*catalog), store.directory().string(),
+                             std::move(answers));
+            notes_panel_state.fork_states = std::move(work.fork_states);
+            notes_panel_state.work_status = std::move(work.status);
+            session_picker_state.active = false;
+            command_option_picker_state.active = false;
+        }
+        wake_ui();
+        return true;
+    };
+    // A nullopt status keeps the panel's message (a refresh, not a result).
+    auto reload_notes = [&](std::optional<std::string> status) {
+        const auto store = current_note_store();
+        auto catalog = load_notes_catalog(store);
+        auto work = work_view_for(store.directory().string(), catalog ? *catalog : NotesCatalog{});
+        {
+            std::lock_guard lock(ui_mutex);
+            if (catalog) reload_notes_panel(notes_panel_state, std::move(*catalog));
+            refresh_notes_activity(notes_panel_state, std::move(work.activity));
+            if (!catalog) notes_panel_state.status_message = catalog.error();
+            else if (status) notes_panel_state.status_message = std::move(*status);
+            notes_panel_state.fork_states = std::move(work.fork_states);
+            notes_panel_state.work_status = std::move(work.status);
+        }
+        wake_ui();
+    };
+    // The Work view's rows change with every turn, not only with notes:
+    // while it is shown they are looked at again every two seconds, from the
+    // catalogue already read (no notebook read).
+    auto refresh_work_rows = [&] {
+        std::shared_ptr<const NotesCatalog> catalog;
+        std::string notebook;
+        {
+            std::lock_guard lock(ui_mutex);
+            if (!notes_panel_state.active || notes_panel_state.view != NotesView::Work) return;
+            catalog = notes_panel_state.catalog;
+            notebook = notes_panel_state.notebook;
+        }
+        auto work = work_view_for(notebook, *catalog);
+        {
+            std::lock_guard lock(ui_mutex);
+            if (!notes_panel_state.active) return;
+            notes_panel_state.fork_states = std::move(work.fork_states);
+            notes_panel_state.work_status = std::move(work.status);
+            refresh_notes_activity(notes_panel_state, std::move(work.activity));
+        }
+        wake_ui();
+    };
+    std::jthread work_rows_thread([&](std::stop_token stop) {
+        std::mutex wait_mutex;
+        std::condition_variable_any wake;
+        while (!stop.stop_requested()) {
+            std::unique_lock lock(wait_mutex);
+            if (wake.wait_for(lock, stop, std::chrono::seconds(2), [] { return false; })) break;
+            if (stop.stop_requested()) break;
+            bool shown = false;
+            {
+                std::lock_guard ui_lock(ui_mutex);
+                shown = notes_panel_state.active && notes_panel_state.view == NotesView::Work;
+            }
+            if (shown) post_ui_task(refresh_work_rows);
+        }
+    });
+    auto note_result = [&](const std::expected<core::notes::Note, std::string>& result,
+                           std::string_view verb) {
+        reload_notes(result ? std::format("{} “{}”.", verb, result->title) : result.error());
+    };
+    auto apply_note_editor_outcome = [&](const editor::EditorOutcome& outcome) {
+        if (outcome.notice.has_value() && !outcome.notice->success) {
+            reload_notes(outcome.notice->message);
+            return;
+        }
+        if (!outcome.text.has_value()) {
+            reload_notes("Nothing saved.");
+            return;
+        }
+        const auto store = current_note_store();
+        const auto text = normalize_newlines(*outcome.text);
+        if (!pending_note_edit.id) {
+            if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+                reload_notes("Nothing written, so no note was saved.");
+                return;
+            }
+            note_result(store.create({.title = {}, .body = text, .source = "typed"}), "Saved");
+            return;
+        }
+        note_result(store.replace_text(*pending_note_edit.id, text, pending_note_edit.hash), "Saved");
+    };
+    auto open_note_editor = [&](std::optional<core::notes::Note> note) {
+        std::string draft;
+        pending_note_edit = {};
+        if (note) {
+            const auto text = core::utils::read_file(note->path);
+            if (!text) {
+                reload_notes(std::format("Cannot read {}.", note->path.string()));
+                return;
+            }
+            draft = *text;
+            pending_note_edit = {.id = note->id,
+                                 .hash = core::notes::parse_note(draft, {}).content_hash};
+        }
+        if (const auto outcome = notes_editor.open(config.prompt_editor, draft)) {
+            apply_note_editor_outcome(*outcome);
+        } else {
+            wake_ui();  // Draw the overlay while the detached session runs.
+        }
+    };
+
+    // What work mode's runner asks of this app about the fork threads.
+    core::work::FunctionWorkHost work_host;
+    work_host.on_turn = [&](std::string_view fork_id) {
+        core::work::WorkHost::Turn turn;
+        const auto runtime = thread_runtimes.find(std::string(fork_id));
+        if (!runtime) return turn;
+        turn.exists = true;
+        turn.active = runtime->turn_active();
+        turn.waiting_for_user = thread_modals.waiting(fork_id);
+        const auto fork_agent = runtime->agent();
+        turn.failed = fork_agent->last_turn_failed();
+        if (turn.failed) {
+            if (const auto provider = fork_agent->get_provider()) {
+                // A usage limit says when it lifts; other failures do not.
+                turn.quota_back = core::llm::routing::rate_limit_cooldown_deadline(
+                    provider->get_last_rate_limit_info(), std::chrono::system_clock::now());
+            }
+        }
+        return turn;
+    };
+    work_host.on_send = [&](std::string_view fork_id, std::string prompt) {
+        if (const auto runtime = thread_runtimes.find(std::string(fork_id))) {
+            runtime->agent()->clear_stop_request();
+        }
+        // begin_or_queue owns the turn slot until finish_turn: on the UI
+        // thread, as every turn starts.
+        post_ui_task([&thread_runtimes, &submit_agent_turn, id = std::string(fork_id),
+                      text = std::move(prompt)] {
+            const auto runtime = thread_runtimes.find(id);
+            if (!runtime || runtime->turn_active()) return;
+            PendingAgentTurn turn{.text = text};
+            if (runtime->begin_or_queue(turn)) {
+                submit_agent_turn(runtime, std::move(turn.text), std::move(turn.callbacks));
+            }
+        });
+    };
+    work_host.on_open = [&](std::string_view fork_id) {
+        post_ui_task([&, id = std::string(fork_id)] {
+            if (thread_runtimes.find(id)) return;
+            if (const auto data = session_store->load_by_id(id)) {
+                if (const auto opened = open_thread(*data, std::nullopt, nullptr); !opened) {
+                    append_work_history(std::format("\n⚠  Work mode could not open fork {}: {}\n", id, opened.error()));
+                }
+            }
+        });
+    };
+    work_host.on_stop = [&](std::string_view fork_id) {
+        if (const auto runtime = thread_runtimes.find(std::string(fork_id))) runtime->agent()->request_stop();
+    };
+    // Every line work mode writes follows a change: an open notes panel
+    // shows it as it happens.
+    work_host.on_report = [&](std::string text) {
+        append_work_history(text);
+        post_ui_task([&] {
+            bool shown = false;
+            {
+                std::lock_guard lock(ui_mutex);
+                shown = notes_panel_state.active;
+            }
+            if (shown) reload_notes(std::nullopt);
+        });
+    };
+    work_host.on_complete = [&](std::string prompt,
+                                std::function<bool()> cancelled) -> std::expected<std::string, std::string> {
+        std::string caller;
+        {
+            std::lock_guard lock(ui_mutex);
+            caller = work_mode_caller;
+        }
+        const auto runtime = thread_runtimes.find(caller);
+        if (!runtime) return std::unexpected("the thread that turned work mode on is closed");
+        const auto caller_agent = runtime->agent();
+        return core::llm::complete_once(caller_agent->get_provider(), caller_agent->get_active_model_name(),
+                                        prompt, cancelled);
+    };
+    work_host.on_checkpoint = [](const std::filesystem::path& worktree, std::string message) {
+        return core::work::checkpoint_worktree(worktree, message);
+    };
+    // The thread that turned work mode on must still be there, on the
+    // notebook it started with: a closed thread or a changed workspace ends
+    // the run, while its forks keep working.
+    work_host.on_cannot_continue = [&]() -> std::optional<std::string> {
+        std::string caller;
+        std::string notebook;
+        {
+            std::lock_guard lock(ui_mutex);
+            caller = work_mode_caller;
+            notebook = work_mode_notebook;
+        }
+        const auto runtime = thread_runtimes.find(caller);
+        if (!runtime) return "the thread that turned it on is closed";
+        if (core::notes::NoteStore::for_workspace(runtime->agent()->workspace_snapshot().primary())
+                .directory()
+                .string()
+            != notebook) {
+            return "its thread changed workspace, so the notebook it works from moved. Turn it on again there";
+        }
+        return std::nullopt;
+    };
+    // Deliveries the parent has not heard reach it as they do for any fork.
+    work_host.on_after_pass = [&] {
+        std::string caller;
+        {
+            std::lock_guard lock(ui_mutex);
+            caller = work_mode_caller;
+        }
+        if (const auto runtime = thread_runtimes.find(caller)) thread_forker->reconcile(runtime);
+    };
+
+    auto set_work_mode = [&](core::commands::WorkModeRequest wanted) -> core::commands::CommandOperationResult {
+        const bool on = wanted.on.value_or(!work_mode_on());
+        if (!on) {
+            const auto session = current_work();
+            if (!session || !session->running()) return {.ok = true, .message = "Work mode is off."};
+            // The run writes its report as it ends; stopping waits for it.
+            session->stop();
+            wake_ui();
+            return {.ok = true, .message = "Work mode off. The forks it started keep their threads; the report "
+                                           "is in this thread."};
+        }
+        if (work_mode_on()) {
+            return {.ok = true, .message = "Work mode is already on: W (or /note work off) stops it first."};
+        }
+        if (!thread_forker) return {.ok = false, .message = "Work mode needs forks, which this session cannot start."};
+        if (current_runtime->metadata().forks.origin) {
+            return {.ok = false,
+                    .message = "Work mode starts forks, and a fork cannot start forks: turn it on from a "
+                               "main thread."};
+        }
+        const auto& config = config_manager.get_config();
+        const auto until = wanted.until != core::commands::kWorkUntilEndTime ? wanted.until
+            : config.work_end_time.empty()                                    ? std::string(core::work::kDefaultEndTime)
+                                                                              : config.work_end_time;
+        const auto settings = core::work::with_end_time(
+            core::work::work_settings_from(config.work_parallel_forks, config.work_pick), until,
+            std::chrono::system_clock::now());
+        if (!settings) return {.ok = false, .message = settings.error()};
+        const auto store = current_note_store();
+        {
+            std::lock_guard lock(ui_mutex);
+            work_mode_caller = session_id;
+            work_mode_notebook = store.directory().string();
+        }
+        if (!work_awake) work_awake = core::power::make_sleep_inhibitor();
+        auto started = core::work::WorkSession::start(
+            std::make_unique<core::notes::NotesSource>(
+                store, core::notes::parse_list_mode(config.work_list_mode).value_or(core::notes::ListMode::InOrder)),
+            *thread_forker, work_host, session_id, *settings, {.awake = work_awake});
+        if (!started) return {.ok = false, .message = started.error()};
+        std::string message = (*started)->start_text();
+        {
+            std::lock_guard lock(work_mode_mutex);
+            work_session = std::move(*started);
+        }
+        if (!is_yolo_mode_enabled()) {
+            message += " Forks ask before sensitive tools; with YOLO off (Ctrl+Y) they wait for you.";
+        }
+        return {.ok = true, .message = std::move(message)};
+    };
+    auto perform_notes_action = [&](const NotesPanelEventResult& result) {
+        using core::notes::NoteStatus;
+        const auto store = current_note_store();
+        const auto close_panel = [&] {
+            std::lock_guard lock(ui_mutex);
+            notes_panel_state.active = false;
+        };
+        switch (result.action) {
+        case NotesAction::None:
+        case NotesAction::Close:
+            break;
+        case NotesAction::Open:
+            close_panel();
+            open_document(DocumentTarget{
+                .path = result.note->path,
+                .line = result.line ? std::optional<int>(static_cast<int>(*result.line)) : std::nullopt,
+            });
+            break;
+        case NotesAction::Edit:
+            open_note_editor(result.note);
+            break;
+        case NotesAction::New:
+            open_note_editor(std::nullopt);
+            break;
+        case NotesAction::SaveAnswer: {
+            std::shared_ptr<const std::vector<core::notes::ConversationAnswer>> answers;
+            {
+                std::lock_guard lock(ui_mutex);
+                answers = notes_panel_state.answers;
+            }
+            if (result.answer_index < answers->size()) {
+                note_result(store.create(core::notes::answer_note((*answers)[result.answer_index],
+                                                                  agent->session_id())),
+                            "Saved the answer as");
+            }
+            break;
+        }
+        case NotesAction::Import:
+        case NotesAction::ImportItems: {
+            const auto mode = result.action == NotesAction::Import ? core::notes::ImportMode::Whole
+                                                                    : core::notes::ImportMode::OpenItems;
+            open_file_picker({
+                .title = mode == core::notes::ImportMode::Whole ? "IMPORT INTO NOTES" : "COLLECT OPEN ITEMS",
+                .hint = mode == core::notes::ImportMode::Whole
+                    ? "A Markdown or text document becomes a note. /note import --items <folder> reads a folder."
+                    : "The document's open items ([ ], TODO:, Idea:, …) become one note, each linked to its line.",
+                .target = FileSystemPickerTarget::File,
+                .start_directory = agent->workspace_snapshot().primary(),
+                .extensions = {".md", ".markdown", ".txt"},
+            }, [&, mode](const std::filesystem::path& path, std::string_view) {
+                note_result(current_note_store().import_document(path, mode), "Imported");
+            });
+            break;
+        }
+        case NotesAction::ToggleDone:
+            // A reopened note is to be done again: the fork that did it is
+            // history, and its delivery must not close the note again.
+            note_result(store.update(result.note->id,
+                                     result.note->status == NoteStatus::Open
+                                         ? core::notes::NoteChange{.status = NoteStatus::Done}
+                                         : core::notes::NoteChange{.status = NoteStatus::Open,
+                                                                   .fork = std::string{}}),
+                        result.note->status == NoteStatus::Open ? "Done:" : "Reopened");
+            break;
+        case NotesAction::CompleteItem:
+            if (result.line) {
+                note_result(store.complete_item(result.note->id, *result.line, result.item_text),
+                            "Checked off an item of");
+            }
+            break;
+        case NotesAction::ToggleQueued: {
+            const bool queue = !result.note->queued;
+            note_result(store.update(result.note->id, {.queued = queue}),
+                        queue ? (work_mode_on() ? "Queued; work mode starts it soon:" : "Queued (W: work mode, U: work until the end time):")
+                              : "Out of the queue:");
+            break;
+        }
+        case NotesAction::ToggleArchive: {
+            const bool archive = result.note->status != NoteStatus::Archived;
+            note_result(store.update(result.note->id,
+                                     {.status = archive ? NoteStatus::Archived : NoteStatus::Open}),
+                        archive ? "Archived" : "Restored");
+            break;
+        }
+        case NotesAction::Remove: {
+            const auto removed = store.remove(result.note->id);
+            reload_notes(removed ? std::format("Moved “{}” to .filo/notes/.trash.", result.note->title)
+                                 : removed.error());
+            break;
+        }
+        case NotesAction::Mention: {
+            std::lock_guard lock(ui_mutex);
+            insert_token_with_spacing(input_text, input_cursor_position,
+                                      std::format("@\"{}\"", result.note->path.string()));
+            notes_panel_state.active = false;
+            break;
+        }
+        case NotesAction::ToggleWork:
+            reload_notes(set_work_mode({}).message);
+            break;
+        case NotesAction::StartUntil:
+            reload_notes(set_work_mode({.on = true, .until = std::string(core::commands::kWorkUntilEndTime)}).message);
+            break;
+        case NotesAction::Reload:
+            reload_notes("Reloaded.");
+            break;
+        case NotesAction::ImportDropped: {
+            // Dropped on the Work view, the notes are queued too.
+            const auto imported = core::notes::import_documents(store, result.paths, core::notes::ImportMode::Whole,
+                                                                result.queue);
+            std::string status;
+            for (const auto& note : imported.notes) {
+                status += (status.empty() ? "Imported “" : ", “") + note.title + "”";
+            }
+            if (!imported.notes.empty()) {
+                status += !result.queue ? ". q queues it for work mode."
+                    : work_mode_on()    ? " and queued: work mode starts it soon."
+                                        : " and queued. W starts work mode.";
+            }
+            for (const auto& error : imported.errors) status += (status.empty() ? "" : " ") + error;
+            reload_notes(std::move(status));
+            if (!imported.notes.empty()) {
+                std::lock_guard lock(ui_mutex);
+                select_notes_panel_note(notes_panel_state, imported.notes.back().id);
+            }
+            break;
+        }
+        case NotesAction::OpenThread: {
+            const auto& fork = result.forks.front();
+            if (const auto runtime = thread_runtimes.find(fork)) {
+                close_panel();
+                park_current_thread();
+                show_thread(runtime);
+            } else if (const auto data = session_store->load_by_id(fork)) {
+                close_panel();
+                if (const auto error = resume_session(*data)) append_history(std::format("\n✗  {}\n", *error));
+            } else {
+                reload_notes(std::format("Fork {} no longer exists.", fork));
+            }
+            wake_ui();
+            break;
+        }
+        case NotesAction::LandForks: {
+            // A fork lands through the thread that started it, in that
+            // thread's checkout: opened in a tab of its own when it is closed
+            // (after a restart, say).
+            const auto found = thread_forker ? thread_forker->find_forks({result.forks.front()})
+                                             : std::vector<ThreadForker::FoundFork>{};
+            const auto parent = found.empty() ? std::string{} : found.front().parent_id;
+            if (parent.empty()) {
+                reload_notes("The thread that started this note's forks is gone, so they cannot land from here.");
+                break;
+            }
+            if (!thread_runtimes.find(parent)) {
+                const auto data = session_store->load_by_id(parent);
+                const auto opened = data ? open_thread(*data, std::nullopt, nullptr)
+                                         : std::expected<ThreadRuntime::Ptr, std::string>(
+                                               std::unexpected("its conversation is no longer saved"));
+                if (!opened) {
+                    reload_notes(std::format("The thread that started these forks could not open: {}", opened.error()));
+                    break;
+                }
+            }
+            const auto landed = thread_forker->land(parent, core::fork::LandOrder{.forks = result.forks});
+            if (!landed) {
+                reload_notes(landed.error());
+                break;
+            }
+            reload_notes(core::fork::landing_summary(*landed));
+            break;
+        }
+        }
+        wake_ui();
+    };
+
     auto add_mcp_server = [&](const core::config::McpServerConfig& server,
                               core::config::SettingsScope scope)
         -> core::commands::CommandOperationResult {
@@ -8829,9 +9487,6 @@ RunResult run(RunOptions opts) {
     // ── Agent turn submission ─────────────────────────────────────────────────
     // Extracted so that SkillCommand can inject an expanded prompt as a full
     // agent turn (with user message card + tool cards) via send_user_message_fn.
-    std::function<void(ThreadRuntime::Ptr,
-                       std::string,
-                       core::agent::Agent::TurnCallbacks)> submit_agent_turn;
 
     // A typed prompt as the agent reads it: @ mentions expanded, attached
     // media pinned, and absolute mentions granted to the workspace.
@@ -9621,7 +10276,8 @@ RunResult run(RunOptions opts) {
                 || remote_activity_panel_state.active
                 || prompts_picker_state.active
                 || file_picker_state.active
-                || session_picker_state.active) return;
+                || session_picker_state.active
+                || notes_panel_state.active) return;
         }
         if (input_text.empty()) return;
         std::string text = input_text;
@@ -9836,6 +10492,8 @@ RunResult run(RunOptions opts) {
                 return {.ok = true, .message = std::format("Steering policy set to {}.", pol.format())};
             },
             .open_steering_picker_fn = open_steering_picker,
+            .open_notes_panel_fn = open_notes,
+            .set_work_mode_fn = set_work_mode,
         };
 
         bind_memory_commands(ctx);
@@ -10139,6 +10797,16 @@ RunResult run(RunOptions opts) {
         if (diff_comparer.busy()) {
             if (event == Event::Escape || is_ctrl_c_event(event)) {
                 diff_comparer.cancel();
+            }
+            return true;
+        }
+        if (auto outcome = notes_editor.take_outcome()) {
+            apply_note_editor_outcome(*outcome);
+            return true;
+        }
+        if (notes_editor.busy()) {
+            if (event == Event::Escape || is_ctrl_c_event(event)) {
+                notes_editor.cancel();
             }
             return true;
         }
@@ -11178,6 +11846,18 @@ RunResult run(RunOptions opts) {
             return true;
         }
 
+        NotesPanelEventResult notes_panel_result;
+        {
+            std::lock_guard lock(ui_mutex);
+            if (notes_panel_state.active) {
+                notes_panel_result = handle_notes_panel_event(notes_panel_state, event);
+            }
+        }
+        if (notes_panel_result.handled) {
+            perform_notes_action(notes_panel_result);
+            return true;
+        }
+
         SessionPickerEventResult session_picker_result;
         SessionPickerResource session_picker_resource =
             SessionPickerResource::SavedSessions;
@@ -12118,6 +12798,12 @@ RunResult run(RunOptions opts) {
         if (is_ctrl_letter_event(event, 's')) {
             return open_workspace_directory_picker({});
         }
+        // Ctrl+Q — the project's notes. Flow control is off in raw mode, so
+        // the terminal passes it through, and no other binding claims it.
+        if (is_ctrl_letter_event(event, 'q')) {
+            if (modal_owns_screen()) return true;
+            return open_notes();
+        }
         if (is_ctrl_p_event(event)) {
             return open_model_picker();
         }
@@ -12381,6 +13067,7 @@ RunResult run(RunOptions opts) {
         std::vector<tui::LocalModelEntry> local_model_picker_entries;
         FileSystemPickerState           file_picker_snapshot;
         bool                            session_picker_active = false;
+        NotesPanelState                 notes_panel_snapshot;
         int                             session_picker_selected = 0;
         SessionPickerResource           session_picker_resource =
             SessionPickerResource::SavedSessions;
@@ -12497,6 +13184,7 @@ RunResult run(RunOptions opts) {
             local_model_picker_entries  = local_model_picker_state.entries;
             file_picker_snapshot        = file_picker_state;
             session_picker_active = session_picker_state.active;
+            if (notes_panel_state.active) notes_panel_snapshot = notes_panel_state;
             session_picker_selected = session_picker_state.selected;
             session_picker_resource = session_picker_state.resource;
             session_picker_filtered = session_picker_state.filtered;
@@ -12551,6 +13239,9 @@ RunResult run(RunOptions opts) {
         external_session_status = external_editor.status_label();
         if (external_session_status.empty()) {
             external_session_status = diff_comparer.status_label();
+        }
+        if (external_session_status.empty()) {
+            external_session_status = notes_editor.status_label();
         }
         session_picker_running_ids = thread_runtimes.running_session_ids();
 
@@ -12899,6 +13590,8 @@ RunResult run(RunOptions opts) {
                 conversation_search_query,
                 conversation_search_hits,
                 conversation_search_selected);
+        } else if (notes_panel_snapshot.active) {
+            bottom_el = render_notes_panel(notes_panel_snapshot);
         } else if (session_picker_active) {
             bottom_el = render_session_picker_panel(
                 session_picker_filtered,
@@ -13468,6 +14161,11 @@ RunResult run(RunOptions opts) {
     animation_thread.request_stop();
     animation_cv.notify_one();
     animation_thread.join();
+    // The work-mode worker captures locals declared after it: join it here,
+    // before they are destroyed.
+    if (const auto session = current_work()) session->stop();
+    work_rows_thread.request_stop();
+    work_rows_thread = {};
 
     ui_accepting_events.store(false, std::memory_order_release);
     redraw_throttle.stop();

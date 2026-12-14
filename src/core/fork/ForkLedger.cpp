@@ -22,7 +22,8 @@ bool Announcement::all_done() const noexcept {
 
 std::expected<void, std::string> ForkLedger::admit(std::string_view group,
                                                    std::string_view then,
-                                                   const DeliveryLookup& deliveries) const {
+                                                   const DeliveryLookup& deliveries,
+                                                   std::string_view key) const {
     if (lineage_.origin.has_value()) {
         return std::unexpected(
             "A fork cannot start forks of its own. Deliver what you have and let the "
@@ -38,6 +39,14 @@ std::expected<void, std::string> ForkLedger::admit(std::string_view group,
                 "Group '{}' already has a different follow-up. Omit `then`, or repeat it "
                 "exactly.",
                 group));
+        }
+    }
+    if (!key.empty()) {
+        const auto taken = std::ranges::find_if(lineage_.children, [&](const Child& child) {
+            return child.key == key && !deliveries(child.session_id).has_value();
+        });
+        if (taken != lineage_.children.end()) {
+            return std::unexpected(std::format("Fork {} already works on {}.", taken->session_id, key));
         }
     }
     const auto working = std::ranges::count_if(lineage_.children, [&](const Child& child) {

@@ -107,6 +107,8 @@ struct Child {
     /// The parent landed the fork's work in its checkout, and its worktree
     /// and branch are gone.
     bool landed = false;
+    /// StartOrder::key; empty for forks the model started.
+    std::string key = {};
 };
 
 /// Forks the parent joins together: it hears from them once all delivered.

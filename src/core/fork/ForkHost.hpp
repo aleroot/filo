@@ -36,6 +36,11 @@ struct StartOrder {
     std::string then = {};
     /// Show the fork instead of the parent once it starts.
     bool open = false;
+    /// What the fork works on, for a program that starts forks (work mode):
+    /// a name that stays the same across restarts, so the program finds the
+    /// fork again. Empty for forks the model starts. No two forks of a
+    /// thread without a delivery share one.
+    std::string key = {};
 };
 
 /// A fork that started, and everything about it the model should know.

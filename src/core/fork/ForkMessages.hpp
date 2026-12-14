@@ -3,6 +3,7 @@
 // ForkMessages — the words a fork and its parent read: the assignment that
 // opens a fork, and the report a parent receives when its forks deliver.
 
+#include "ForkHost.hpp"
 #include "ForkLedger.hpp"
 #include "ForkTypes.hpp"
 
@@ -61,6 +62,10 @@ using ChangedFiles = std::function<std::vector<std::string>(std::string_view ses
 /// The line a landed fork's transcript gets.
 [[nodiscard]] std::string landing_notice(std::string_view checkout, Landing how,
                                          std::string_view cleanup);
+
+/// One line for what @p report landed: the fork, or how many and how many
+/// files, then the refusal that stopped landing, if any.
+[[nodiscard]] std::string landing_summary(const LandReport& report);
 
 /// True when @p announcement should start the parent's follow-up turn.
 [[nodiscard]] bool starts_follow_up(const Announcement& announcement) noexcept;

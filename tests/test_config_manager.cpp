@@ -121,6 +121,14 @@ const std::optional<std::string>& managed_overlay_value(
             return settings.advisor_model;
         case core::config::ManagedSettingKey::BuiltinTools:
             return settings.builtin_tools;
+        case core::config::ManagedSettingKey::WorkParallelForks:
+            return settings.work_parallel_forks;
+        case core::config::ManagedSettingKey::WorkListMode:
+            return settings.work_list_mode;
+        case core::config::ManagedSettingKey::WorkPick:
+            return settings.work_pick;
+        case core::config::ManagedSettingKey::WorkEndTime:
+            return settings.work_end_time;
     }
     return settings.default_mode;
 }
@@ -181,6 +189,14 @@ std::string effective_managed_value(const core::config::AppConfig& config,
             return config.advisor_model;
         case core::config::ManagedSettingKey::BuiltinTools:
             return config.builtin_tools;
+        case core::config::ManagedSettingKey::WorkParallelForks:
+            return config.work_parallel_forks;
+        case core::config::ManagedSettingKey::WorkListMode:
+            return config.work_list_mode;
+        case core::config::ManagedSettingKey::WorkPick:
+            return config.work_pick;
+        case core::config::ManagedSettingKey::WorkEndTime:
+            return config.work_end_time;
     }
     return config.default_mode;
 }

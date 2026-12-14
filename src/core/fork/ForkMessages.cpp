@@ -222,4 +222,27 @@ bool starts_follow_up(const Announcement& announcement) noexcept {
         && announcement.all_done();
 }
 
+std::string landing_summary(const LandReport& report) {
+    std::size_t landed = 0;
+    std::size_t files = 0;
+    std::string refused;
+    for (const auto& fork : report.forks) {
+        if (!fork.landed) {
+            refused = std::format("“{}” did not land: {}", fork.title, fork.error);
+            break;  // landing stops at the first refusal
+        }
+        ++landed;
+        files += fork.files.size();
+    }
+    std::string line;
+    if (landed > 0) {
+        const auto& first = report.forks.front();
+        line = std::format("Landed {} ({} file{}) in {}.", landed == 1 ? std::format("“{}”", first.title)
+                                                                         : std::format("{} forks", landed),
+                           files, files == 1 ? "" : "s", first.checkout);
+    }
+    if (!refused.empty()) line += (line.empty() ? "" : " ") + refused;
+    return line;
+}
+
 } // namespace core::fork

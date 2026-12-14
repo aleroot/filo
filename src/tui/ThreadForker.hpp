@@ -76,6 +76,16 @@ public:
     [[nodiscard]] std::expected<core::fork::LandReport, std::string> land(
         std::string_view caller, const core::fork::LandOrder& order) override;
 
+    /// A fork wherever it stands, open or saved, whichever thread started it.
+    struct FoundFork {
+        std::string parent_id;
+        core::fork::ForkView view;
+    };
+    /// The forks @p ids name that exist, open or saved. Their parents' records
+    /// say whether they landed: read live from an open parent, else once from
+    /// its saved session.
+    [[nodiscard]] std::vector<FoundFork> find_forks(const std::vector<std::string>& ids);
+
     /// Tells @p parent what its forks delivered that it has not heard yet.
     /// Called when one of its forks delivers, when a turn of it ends, and
     /// when it is opened; anything it cannot take now waits for the next.
@@ -93,6 +103,8 @@ private:
     struct Facts {
         std::optional<core::fork::Delivery> delivery;
         std::vector<std::string> changed_files;
+        /// The thread that started it.
+        std::string parent_id;
     };
 
     [[nodiscard]] std::optional<core::fork::Delivery> delivery_of(std::string_view session_id);
@@ -125,6 +137,9 @@ private:
     /// A closed fork cannot deliver in this process, so they stay true until
     /// it is opened again, which drops them.
     std::unordered_map<std::string, Facts> saved_;
+    /// A fork's record in its parent's saved session, by fork id, while the
+    /// parent is not open (it cannot change then).
+    std::unordered_map<std::string, std::optional<core::fork::Child>> saved_records_;
     /// Parents inside `wait`: their forks' news goes to the wait, not to
     /// their conversation as well.
     std::unordered_set<std::string> waiting_;

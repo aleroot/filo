@@ -9,6 +9,16 @@
 
 namespace core::utils::time {
 
+/// @p when in local time, as strftime writes @p format ("%H:%M").
+[[nodiscard]] inline std::string local_text(std::chrono::system_clock::time_point when, const char* format) {
+    const auto seconds = std::chrono::system_clock::to_time_t(when);
+    std::tm local{};
+    localtime_r(&seconds, &local);
+    char buffer[64];
+    const auto written = std::strftime(buffer, sizeof buffer, format, &local);
+    return std::string(buffer, written);
+}
+
 /**
  * @brief Parse an ISO 8601 string, numeric timestamp (epoch seconds/milliseconds),
  *        or relative duration ("6s", "20ms", "2m30s") into unix epoch seconds.

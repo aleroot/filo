@@ -148,7 +148,7 @@ std::string format_unquoted_mention(std::string_view path) {
     return mention;
 }
 
-std::optional<std::string> pasted_paths_to_mentions(std::string_view pasted) {
+std::optional<std::vector<std::string>> pasted_paths(std::string_view pasted) {
     pasted = core::utils::str::trim_ascii_view(pasted);
     if (pasted.empty()) {
         return std::nullopt;
@@ -165,6 +165,15 @@ std::optional<std::string> pasted_paths_to_mentions(std::string_view pasted) {
     if (paths.empty()) {
         return std::nullopt;
     }
+    return paths;
+}
+
+std::optional<std::string> pasted_paths_to_mentions(std::string_view pasted) {
+    const auto found = pasted_paths(pasted);
+    if (!found) {
+        return std::nullopt;
+    }
+    const auto& paths = *found;
 
     std::string replacement;
     for (std::size_t i = 0; i < paths.size(); ++i) {

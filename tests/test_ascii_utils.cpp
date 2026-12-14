@@ -107,3 +107,15 @@ TEST_CASE("str::escape_xml escapes the five XML special characters",
             == "&lt;a href=&quot;x&quot;&gt;Tom &amp; &apos;Jerry&apos;&lt;/a&gt;");
     REQUIRE(core::utils::str::escape_xml("plain/path.png") == "plain/path.png");
 }
+
+TEST_CASE("str::one_line keeps to its limit, ellipsis included, on a character", "[utils][ascii]") {
+    using core::utils::str::one_line;
+    CHECK(one_line("abcd", 3) == "ab…");
+    CHECK(one_line("abc", 3) == "abc");
+    CHECK(one_line("  two\n\twords  ", 20) == "two words");
+    CHECK(one_line("one two three", 8) == "one two…");
+    CHECK(one_line("one two three", 5) == "one…");  // no space before the ellipsis
+    CHECK(one_line("perché sì", 6) == "perch…");  // é is one character
+    CHECK(one_line("perché sì", 7) == "perché…");
+    CHECK(one_line("abc", 0).empty());
+}

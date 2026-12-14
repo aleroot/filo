@@ -102,7 +102,7 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
     const auto deliveries = lookup();
     const std::string fork_id = port_.new_id();
     const std::string group = order.group.empty() ? fork_id : order.group;
-    if (auto admitted = fork::ForkLedger(metadata.forks).admit(group, order.then, deliveries);
+    if (auto admitted = fork::ForkLedger(metadata.forks).admit(group, order.then, deliveries, order.key);
         !admitted) {
         return std::unexpected(admitted.error());
     }
@@ -214,6 +214,7 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
                 .created_at = child.created_at,
                 .start_tree = start_tree,
                 .checkout = replaced.string(),
+                .key = order.key,
             },
             order.then);
     });
@@ -468,6 +469,7 @@ std::expected<fork::LandReport, std::string> ThreadForker::land(std::string_view
     fork::LandReport report{.how = order.how, .own_work = lands_itself};
     for (const auto& member : *targets) {
         auto entry = land_one(parent, member.child, order.how, lands_itself);
+        saved_records_.erase(member.child.session_id);  // its record changed
         const bool landed = entry.landed;
         report.forks.push_back(std::move(entry));
         if (!landed) break;  // nothing after a refusal is tried
@@ -641,12 +643,60 @@ const ThreadForker::Facts& ThreadForker::saved_facts(std::string_view session_id
     if (const auto it = saved_.find(id); it != saved_.end()) return it->second;
     Facts facts;
     if (const auto data = port_.load(id)) {
-        if (data->forks.origin) facts.delivery = data->forks.origin->delivery;
+        if (data->forks.origin) {
+            facts.delivery = data->forks.origin->delivery;
+            facts.parent_id = data->forks.origin->parent_id;
+        }
         facts.changed_files = fork::changed_files(data->messages);
     } else {
         facts.delivery = fork::Delivery{.outcome = fork::Outcome::abandoned};
     }
     return saved_.insert_or_assign(id, std::move(facts)).first->second;
+}
+
+std::vector<ThreadForker::FoundFork> ThreadForker::find_forks(const std::vector<std::string>& ids) {
+    std::lock_guard lock(mutex_);
+    std::vector<FoundFork> found;
+    for (const auto& id : ids) {
+        const auto runtime = threads_.find(id);
+        std::string parent_id;
+        if (runtime) {
+            const auto origin = runtime->metadata().forks.origin;
+            if (!origin) continue;
+            parent_id = origin->parent_id;
+        } else {
+            parent_id = saved_facts(id).parent_id;
+            if (parent_id.empty()) continue;  // not a fork, or gone
+        }
+        // Its record in the parent: live when the parent is open.
+        std::optional<fork::Child> child;
+        const auto record_in = [&](const std::vector<fork::Child>& children) -> std::optional<fork::Child> {
+            const auto it = std::ranges::find(children, id, &fork::Child::session_id);
+            return it == children.end() ? std::nullopt : std::optional(*it);
+        };
+        if (const auto parent = threads_.find(parent_id)) {
+            saved_records_.erase(id);  // it may change while the parent is open
+            child = record_in(parent->metadata().forks.children);
+        } else {
+            auto cached = saved_records_.find(id);
+            if (cached == saved_records_.end()) {
+                const auto parent_data = port_.load(parent_id);
+                cached = saved_records_.emplace(id, parent_data ? record_in(parent_data->forks.children)
+                                                                : std::nullopt).first;
+            }
+            child = cached->second;
+        }
+        if (!child) child = fork::Child{.session_id = id};
+        found.push_back(FoundFork{
+            .parent_id = parent_id,
+            .view = fork::ForkView{
+                .member = fork::Member{.child = std::move(*child), .delivery = delivery_of(id)},
+                .thread = runtime ? label_of(runtime) : std::string{},
+                .running = runtime && runtime->turn_active(),
+            },
+        });
+    }
+    return found;
 }
 
 fork::DeliveryLookup ThreadForker::lookup() {

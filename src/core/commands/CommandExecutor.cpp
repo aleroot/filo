@@ -21,6 +21,7 @@
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <unistd.h>
 #endif
+#include "NoteCommand.hpp"
 #include "core/auth/AuthBrowserLauncher.hpp"
 #include "core/auth/AuthLogin.hpp"
 #include "core/llm/QwenSubscription.hpp"
@@ -1508,6 +1509,7 @@ public:
             "  /goal [action]      Set a goal, or run /goal issues to fix open issues one at a time\n"
             "  /todo [action]      Manage session-backed todo items\n"
             "  /memory [action]    Manage durable memory and auto capture\n"
+            "  /note [text|action] Open the project's notes, or save text, an answer or a document\n"
             "  /mcp [action]       List or manage workspace/global MCP server overlays\n"
             "  /run [block]        Inspect and run a fenced block from the latest response\n"
             "  /changes [all]      Open the latest turn's file changes (all: every turn's)\n"
@@ -1523,6 +1525,7 @@ public:
             "  Ctrl+P   Open the model picker on the active model; Ctrl+P again\n"
             "           steps to earlier models, Ctrl+N back, Enter switches\n"
             "  Ctrl+T   Browse and reuse previous prompts\n"
+            "  Ctrl+Q   Open this project's notes (/note)\n"
             "  Ctrl+F   Search the conversation history\n"
             "  Ctrl+B   Browse the filesystem and attach a file as an @mention\n"
             "  #        Reference a past conversation by title (inlines a digest)\n"
@@ -4254,6 +4257,7 @@ CommandExecutor::CommandExecutor() {
     register_command(std::make_unique<GoalCommand>());
     register_command(std::make_unique<TodoCommand>());
     register_command(std::make_unique<MemoryCommand>());
+    register_command(make_note_command());
     register_command(std::make_unique<McpCommand>());
     register_command(std::make_unique<RunCodeBlockCommand>());
     register_command(std::make_unique<ChangesCommand>());

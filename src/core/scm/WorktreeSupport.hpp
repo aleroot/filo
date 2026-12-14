@@ -47,7 +47,8 @@ enum class Stderr {
 /// apply_uncommitted_changes (a file it already changed would fail the patch). Filo's project
 /// configuration is conventionally gitignored, so a checkout would not have
 /// it, and without it the copy finds no verification recipes. Bounded: the
-/// directory holds small configuration, not caches.
+/// directory holds small configuration, not caches. The notebook
+/// (`.filo/notes`) stays behind: a worktree reads the main checkout's.
 void copy_project_config(const std::filesystem::path& repository,
                          const std::filesystem::path& worktree_root);
 

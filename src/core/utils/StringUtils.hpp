@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -83,6 +84,48 @@ private:
 
 [[nodiscard]] inline std::string trim_ascii_copy(std::string_view value) {
     return std::string(trim_ascii_view(value));
+}
+
+/// At most @p max_chars characters of @p text on one line: runs of white
+/// space become one space, and a longer text is cut on a character boundary
+/// (UTF-8) and ends in `…`, which counts as one of the @p max_chars.
+[[nodiscard]] inline std::string one_line(std::string_view text, std::size_t max_chars) {
+    std::string out;
+    std::size_t chars = 0;
+    std::size_t last_fit = 0;  // bytes of out holding max_chars - 1 characters
+    bool space = false;
+    for (const char c : text) {
+        if (core::utils::ascii::is_space(static_cast<unsigned char>(c))) {
+            space = !out.empty();
+            continue;
+        }
+        if ((static_cast<unsigned char>(c) & 0xC0U) != 0x80U) {  // a new character
+            const std::size_t adding = space ? 2 : 1;
+            for (std::size_t i = 0; i < adding; ++i) {
+                if (chars + 1 == max_chars) last_fit = out.size();
+                if (++chars > max_chars) {
+                    out.resize(last_fit);
+                    while (!out.empty() && out.back() == ' ') out.pop_back();
+                    if (max_chars > 0) out += "…";
+                    return out;
+                }
+                if (i == 0 && space) out += ' ';
+            }
+            space = false;
+        }
+        out += c;
+    }
+    return out;
+}
+
+/// The 64-bit FNV-1a hash of @p text.
+[[nodiscard]] constexpr std::uint64_t fnv1a64(std::string_view text) noexcept {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const char c : text) {
+        hash ^= static_cast<unsigned char>(c);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
 }
 
 /// @p value without its leading characters from @p chars.

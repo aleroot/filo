@@ -279,6 +279,18 @@ TEST_CASE("The ledger refuses what it could not keep", "[fork][ledger]") {
         deliveries.deliver("2");
         CHECK(ledger.admit("new", {}, deliveries.lookup()).has_value());
     }
+    SECTION("one fork without a delivery per key") {
+        forks::Lineage lineage;
+        forks::ForkLedger ledger(lineage);
+        auto keyed = child("a", "a");
+        keyed.key = "note:week";
+        ledger.record(keyed, {});
+        CHECK(ledger.admit("b", {}, deliveries.lookup(), "note:other").has_value());
+        CHECK_THAT(ledger.admit("b", {}, deliveries.lookup(), "note:week").error(),
+                   ContainsSubstring("already works on note:week"));
+        deliveries.deliver("a", forks::Outcome::blocked);
+        CHECK(ledger.admit("b", {}, deliveries.lookup(), "note:week").has_value());
+    }
 }
 
 // ── Persistence ───────────────────────────────────────────────────────────────
@@ -299,7 +311,7 @@ TEST_CASE("A session keeps its lineage across save and load", "[fork][session]")
     data.forks.children.push_back(forks::Child{
         .session_id = "child001", .title = "frontend", .group = "invites",
         .working_dir = "/w/frontend", .branch = "filo/fork-x", .created_at = "t",
-        .announced = true, .announced_revision = 2});
+        .announced = true, .announced_revision = 2, .key = "note:week"});
     data.forks.groups.push_back(forks::Group{.name = "invites", .then = "e2e", .joined = true});
 
     data.created_at = "2026-12-10T10:00:00Z";
@@ -322,6 +334,7 @@ TEST_CASE("A session keeps its lineage across save and load", "[fork][session]")
     CHECK(forks.children[0].branch == "filo/fork-x");
     CHECK(forks.children[0].announced);
     CHECK(forks.children[0].announced_revision == 2);
+    CHECK(forks.children[0].key == "note:week");
     REQUIRE(forks.groups.size() == 1);
     CHECK(forks.groups[0].joined);
     CHECK(forks.groups[0].then == "e2e");
@@ -911,4 +924,16 @@ TEST_CASE("A fork's worktree from a base is a clean branch with no upstream", "[
 
     core::scm::remove_branch_worktree(repo, root, "filo/fork-pr-1");
     core::scm::remove_branch_worktree(repo, bare, "filo/fork-pr-2");
+}
+
+TEST_CASE("A landing reads as one line, however many forks landed", "[fork][messages][land]") {
+    forks::LandReport one{.forks = {{.fork_id = "a", .title = "Export", .checkout = "/w", .landed = true,
+                                     .files = {"x.cpp"}}}};
+    CHECK(forks::landing_summary(one) == "Landed “Export” (1 file) in /w.");
+    forks::LandReport stopped{.forks = {
+        {.fork_id = "a", .title = "One", .checkout = "/w", .landed = true, .files = {"a", "b"}},
+        {.fork_id = "b", .title = "Two", .checkout = "/w", .landed = true, .files = {"c"}},
+        {.fork_id = "c", .title = "Three", .checkout = "/w", .landed = false, .error = "it conflicts"},
+    }};
+    CHECK(forks::landing_summary(stopped) == "Landed 2 forks (3 files) in /w. “Three” did not land: it conflicts");
 }

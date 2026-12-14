@@ -6,6 +6,7 @@
 #include "core/scm/MainCheckout.hpp"
 #include "core/workspace/SessionWorkspace.hpp"
 #include "tui/ThreadForker.hpp"
+#include "tui/WorkActivity.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -509,6 +510,79 @@ TEST_CASE("A parent that was closed hears from its forks when it opens again", "
     REQUIRE(told.size() == 1);
     CHECK_THAT(told[0].content, ContainsSubstring("PR opened"));
     CHECK_THAT(told[0].content, ContainsSubstring("no longer exists"));
+}
+
+TEST_CASE("Forks are found whichever thread started them, open or saved", "[fork][forker]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("one")));
+    REQUIRE(world.forker->deliver("fork0001", done("did one")));
+
+    // Open parent and fork: live.
+    auto found = world.forker->find_forks({"fork0001", "nobody"});
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].parent_id == "parent01");
+    REQUIRE(found[0].view.member.delivery.has_value());
+    CHECK(found[0].view.member.delivery->summary == "did one");
+    CHECK_FALSE(found[0].view.member.child.landed);
+
+    // Both closed (a restart): read from their saved sessions, the landed
+    // flag from the parent's record.
+    auto lineage = parent->metadata().forks;
+    lineage.children[0].landed = true;
+    static_cast<void>(world.threads.find("fork0001")->finish_turn(true));
+    REQUIRE(world.threads.erase("fork0001"));
+    REQUIRE(world.threads.erase("parent01"));
+    {
+        std::lock_guard lock(world.mutex);
+        core::session::SessionData fork;
+        fork.session_id = "fork0001";
+        fork.forks.origin = forks::Origin{.parent_id = "parent01", .title = "one", .group = "fork0001",
+                                         .delivery = forks::Delivery{.summary = "did one", .revision = 1}};
+        world.saved["fork0001"] = fork;
+        core::session::SessionData saved_parent;
+        saved_parent.session_id = "parent01";
+        saved_parent.forks = lineage;
+        world.saved["parent01"] = saved_parent;
+    }
+    found = world.forker->find_forks({"fork0001"});
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].parent_id == "parent01");
+    CHECK(found[0].view.member.child.landed);
+    CHECK_FALSE(found[0].view.running);
+    REQUIRE(found[0].view.member.delivery.has_value());
+    CHECK(found[0].view.member.delivery->outcome == forks::Outcome::done);
+}
+
+TEST_CASE("The Work view gathers what waits, what runs and the model's forks", "[fork][forker][work]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("model fork")));
+    auto keyed = order("from a note");
+    keyed.key = "note:x";
+    REQUIRE(world.forker->start("parent01", keyed));
+    const auto other = world.add_thread("other01", {.primary = world.root / "backend"});
+    static_cast<void>(other->begin_turn());
+
+    const auto activity = tui::gather_work_activity(world.threads.ordered_snapshot(), {"fork0001"}, "parent01",
+                                                    *world.forker);
+    // The model's fork waits for an answer: it is listed once, as waiting.
+    // The keyed fork is a note's; the visible parent and the forks are not
+    // "running" rows.
+    REQUIRE(activity.size() == 2);
+    CHECK(activity[0].kind == tui::WorkActivity::Kind::Waiting);
+    CHECK(activity[0].thread_id == "fork0001");
+    CHECK(activity[1].kind == tui::WorkActivity::Kind::Running);
+    CHECK(activity[1].thread_id == "other01");
+
+    // Not waiting any more: it is the model's fork, at work.
+    const auto later = tui::gather_work_activity(world.threads.ordered_snapshot(), {}, "parent01", *world.forker);
+    const auto fork = std::ranges::find(later, std::string("fork0001"), &tui::WorkActivity::thread_id);
+    REQUIRE(fork != later.end());
+    CHECK(fork->kind == tui::WorkActivity::Kind::Fork);
+    CHECK(fork->state == core::work::WorkForkState::Working);
+    CHECK_THAT(fork->detail, ContainsSubstring("A fork of parent01"));
+    CHECK(std::ranges::find(later, std::string("fork0002"), &tui::WorkActivity::thread_id) == later.end());
 }
 
 TEST_CASE("A parent follows a fork that continues under a new id", "[fork][forker]") {

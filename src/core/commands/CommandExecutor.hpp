@@ -54,6 +54,18 @@ struct ToolRuleCallbacks {
 /**
  * @brief Context passed to every command execution containing the UI state.
  */
+/// WorkModeRequest::until for "until the end time setting".
+inline constexpr std::string_view kWorkUntilEndTime = "end";
+
+/// What `/note work` asks of work mode.
+struct WorkModeRequest {
+    /// On, off, or (unset) the other way round.
+    std::optional<bool> on = std::nullopt;
+    /// Until a time ("07:30") or for a while ("6h"); kWorkUntilEndTime means
+    /// until the end time setting. Empty: until work mode is turned off.
+    std::string until = {};
+};
+
 struct CommandContext {
     std::string text = {};
     std::function<void()> clear_input_fn = {};
@@ -194,6 +206,10 @@ struct CommandContext {
     std::function<core::context::SteeringPolicy()> steering_policy_fn = {};
     std::function<CommandOperationResult(core::context::SteeringPolicy)> set_steering_policy_fn = {};
     std::function<bool()> open_steering_picker_fn = {};
+    /// Opens the notes panel (/note, Ctrl+Q). False when there is none.
+    std::function<bool()> open_notes_panel_fn = {};
+    /// Turns work mode on or off (see WorkModeRequest).
+    std::function<CommandOperationResult(WorkModeRequest)> set_work_mode_fn = {};
 };
 
 struct CommandDescriptor {

@@ -282,6 +282,8 @@ set(FILO_CORE_SOURCES
     src/tui/ToolSettingsPage.cpp
     src/tui/KeyInput.cpp
     src/tui/SessionPicker.cpp
+    src/tui/NotesPanel.cpp
+    src/tui/WorkActivity.cpp
     src/tui/ThreadRuntime.cpp
     src/tui/ThreadForker.cpp
     src/tui/ThreadModalHost.cpp
@@ -536,6 +538,12 @@ set(FILO_CORE_SOURCES
     src/core/utils/TextRelevance.cpp
     src/core/memory/MemorySystem.cpp
     src/core/memory/ToolRecoveryMemory.cpp
+    src/core/notes/Answers.cpp
+    src/core/notes/NoteStore.cpp
+    src/core/notes/OpenItems.cpp
+    src/core/notes/NotesSource.cpp
+    src/core/work/WorkRunner.cpp
+    src/core/work/WorkSession.cpp
     src/core/power/SleepInhibitor.cpp
     src/core/power/WakeHold.cpp
     src/core/power/linux/LinuxSleepInhibitor.cpp
@@ -677,6 +685,7 @@ set(FILO_CORE_SOURCES
     src/core/commands/InlineCommands.cpp
     src/core/commands/GoalExecutor.cpp
     src/core/commands/IssueQueueExecutor.cpp
+    src/core/commands/NoteCommand.cpp
     src/core/commands/ReviewExecutor.cpp
     src/core/review/Git.cpp
     src/core/review/Plan.cpp
@@ -968,6 +977,10 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_memory_location.cpp
     tests/test_ctest_names.cpp
     tests/test_memory_relevance.cpp
+    tests/test_note_open_items.cpp
+    tests/test_note_store.cpp
+    tests/test_note_command.cpp
+    tests/test_work_runner.cpp
     tests/test_session_search.cpp
     tests/test_memory_maintenance.cpp
     tests/test_memory_system.cpp
@@ -1062,6 +1075,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_session_retention.cpp
     tests/test_thread_catalog.cpp
     tests/test_session_picker.cpp
+    tests/test_notes_panel.cpp
     tests/test_thread_runtime.cpp
     tests/test_model_selection_history.cpp
     tests/test_ctrl_c_policy.cpp
@@ -1378,6 +1392,7 @@ source_group(
         tests/test_session_retention.cpp
         tests/test_thread_catalog.cpp
         tests/test_session_picker.cpp
+        tests/test_notes_panel.cpp
         tests/test_thread_runtime.cpp
         tests/test_model_selection_history.cpp
         tests/test_ctrl_c_policy.cpp

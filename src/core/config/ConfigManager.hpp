@@ -51,6 +51,10 @@ enum class ManagedSettingKey {
     SessionRetentionDays,
     RevertHistoryDays,
     BuiltinTools,
+    WorkParallelForks,
+    WorkListMode,
+    WorkPick,
+    WorkEndTime,
 };
 
 /// The managed `prompt_cache_notice_seconds` value that selects the lead
@@ -97,6 +101,11 @@ struct ManagedSettings {
     std::optional<std::string> revert_history_days;
     /// The built-in tools offered; see AppConfig::builtin_tools.
     std::optional<std::string> builtin_tools;
+    /// Work mode (/note work); see AppConfig::work_parallel_forks.
+    std::optional<std::string> work_parallel_forks;
+    std::optional<std::string> work_list_mode;
+    std::optional<std::string> work_pick;
+    std::optional<std::string> work_end_time;
     /// One provider's own effort, by provider name. Stored the way
     /// config.json spells it: `"providers": {"<name>": {"reasoning_effort": …}}`.
     std::map<std::string, std::string, std::less<>> provider_efforts;
@@ -405,6 +414,16 @@ struct AppConfig {
     // "basic", "advanced", "full"), "none", or a comma-separated list of
     // tool names; empty offers them all. See core/tools/ToolSelection.hpp.
     std::string builtin_tools;
+    // Work mode (/note work, core::work::work_settings_from); empty keeps
+    // the default:
+    //   work_parallel_forks — forks working at once, "1".."4"
+    //   work_list_mode      — a list note: "in_order", "parallel" or "whole"
+    //   work_pick           — with an end time, pick unqueued notes: "on" or "off"
+    //   work_end_time       — when `/note work until` stops, "07:30"
+    std::string work_parallel_forks;
+    std::string work_list_mode;
+    std::string work_pick;
+    std::string work_end_time;
     // The advisor the session asks for ("model" or "provider/model"),
     // empty for none.
     std::string advisor_model;

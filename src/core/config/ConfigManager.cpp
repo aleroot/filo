@@ -88,7 +88,7 @@ struct ManagedSettingDescriptor {
     std::optional<std::string> ManagedSettings::*slot;
 };
 
-static constexpr std::array<ManagedSettingDescriptor, 26> kManagedSettingDescriptors{{
+static constexpr std::array<ManagedSettingDescriptor, 30> kManagedSettingDescriptors{{
     { ManagedSettingKey::DefaultMode, "default_mode", &ManagedSettings::default_mode },
     { ManagedSettingKey::DefaultApprovalMode,
       "default_approval_mode",
@@ -143,6 +143,10 @@ static constexpr std::array<ManagedSettingDescriptor, 26> kManagedSettingDescrip
       "revert_history_days",
       &ManagedSettings::revert_history_days },
     { ManagedSettingKey::BuiltinTools, "builtin_tools", &ManagedSettings::builtin_tools },
+    { ManagedSettingKey::WorkParallelForks, "work_parallel_forks", &ManagedSettings::work_parallel_forks },
+    { ManagedSettingKey::WorkListMode, "work_list_mode", &ManagedSettings::work_list_mode },
+    { ManagedSettingKey::WorkPick, "work_pick", &ManagedSettings::work_pick },
+    { ManagedSettingKey::WorkEndTime, "work_end_time", &ManagedSettings::work_end_time },
 }};
 
 /// settings.json stores every managed value as a string; a numeric one that
@@ -286,6 +290,18 @@ void apply_managed_setting_value(ManagedSettingKey key,
             break;
         case ManagedSettingKey::BuiltinTools:
             config.builtin_tools = value;
+            break;
+        case ManagedSettingKey::WorkParallelForks:
+            config.work_parallel_forks = value;
+            break;
+        case ManagedSettingKey::WorkListMode:
+            config.work_list_mode = value;
+            break;
+        case ManagedSettingKey::WorkPick:
+            config.work_pick = value;
+            break;
+        case ManagedSettingKey::WorkEndTime:
+            config.work_end_time = value;
             break;
         case ManagedSettingKey::SessionRetentionDays:
         case ManagedSettingKey::RevertHistoryDays:
@@ -1533,6 +1549,12 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
     if (!doc["builtin_tools"].get(value)) {
         parsed.builtin_tools = std::string(value);
     }
+    for (auto [key, field] : {std::pair{"work_parallel_forks", &AppConfig::work_parallel_forks},
+                              std::pair{"work_list_mode", &AppConfig::work_list_mode},
+                              std::pair{"work_pick", &AppConfig::work_pick},
+                              std::pair{"work_end_time", &AppConfig::work_end_time}}) {
+        if (!doc[key].get(value)) parsed.*field = std::string(value);
+    }
     if (!doc["advisor_model"].get(value)) {
         parsed.advisor_model = std::string(value);
     }
@@ -1941,6 +1963,10 @@ void merge_into(AppConfig& base, const AppConfig& overlay) {
     }
     if (!overlay.context_compression.empty()) {
         base.context_compression = overlay.context_compression;
+    }
+    for (auto field : {&AppConfig::work_parallel_forks, &AppConfig::work_list_mode, &AppConfig::work_pick,
+                       &AppConfig::work_end_time}) {
+        if (!(overlay.*field).empty()) base.*field = overlay.*field;
     }
     if (!overlay.builtin_tools.empty()) {
         base.builtin_tools = overlay.builtin_tools;
