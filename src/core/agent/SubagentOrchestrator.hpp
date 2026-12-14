@@ -136,6 +136,8 @@ public:
         /// Run without the parent's project instructions, skill catalog and
         /// memories (see DelegatedAgentRunner::Request::isolated_context).
         bool isolated = false;
+        /// The profile's `fork_turns` default (Profile::inherit_conversation).
+        bool inherit_conversation = true;
 
         [[nodiscard]] std::vector<std::string> allowed_tool_names() const;
     };
@@ -194,6 +196,9 @@ private:
         bool isolated = false;
         /// Only tools whose annotations declare them read-only.
         bool read_only_tools = false;
+        /// A new worker inherits the delegating conversation when the task
+        /// call omits `fork_turns`.
+        bool inherit_conversation = true;
 
         [[nodiscard]] core::config::ModelPreference model_preference() const;
     };

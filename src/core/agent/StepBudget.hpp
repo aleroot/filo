@@ -20,6 +20,9 @@ inline constexpr int kNoticeSteps = 3;
 /// Smaller budgets are too short to pace and hear only the handoff.
 inline constexpr int kNoticeMinSteps = 10;
 
+/// The handoff instruction a run gets when it brings none of its own.
+[[nodiscard]] std::string_view default_handoff();
+
 /// The notice for a step, counted from 1, of a run of `max_steps` (0 for
 /// none). `final_instruction` replaces the default handoff text when set.
 [[nodiscard]] std::optional<Notice> notice(int step, int max_steps,

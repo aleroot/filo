@@ -366,6 +366,8 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
                 .ledger_actor = std::move(ledger_actor),
                 .allow_efficiency_rotation = false,
                 .reserve_final_step = true,
+                .final_step_instruction = completion_check ? worker_completion::handoff_instruction()
+                                                           : std::string(),
                 .on_step_budget_event = [run_state](Agent::StepBudgetEvent event) {
                     run_state->budget_exhausted.store(true, std::memory_order_relaxed);
                     if (event == Agent::StepBudgetEvent::Exhausted) {
@@ -439,9 +441,17 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
     {
         std::lock_guard lock(run_state->streamed_mutex);
         result.streamed_text = run_state->streamed_text;
+        // A handoff written on the final step ends with its coverage line. It
+        // is read before a completion check's reply is resolved, so that
+        // "REPORT_FINAL" followed by the line still keeps the earlier report.
+        worker_completion::Handoff handoff{.report = run_state->final_text};
+        if (request.completion_check && run_state->has_final_response
+            && run_state->budget_exhausted.load(std::memory_order_acquire)) {
+            handoff = worker_completion::read_handoff(std::move(handoff.report));
+        }
         result.final_text = run_state->checked_report
-            ? worker_completion::resolve_report(*run_state->checked_report, run_state->final_text)
-            : run_state->final_text;
+            ? worker_completion::resolve_report(*run_state->checked_report, handoff.report)
+            : std::move(handoff.report);
         if (result.stop_reason == Result::StopReason::Interrupted) {
             const bool hard_limit = run_state->hard_step_limit.load(std::memory_order_acquire);
             if (agent->is_stop_requested()) {
@@ -451,6 +461,7 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
                 result.stop_reason = Result::StopReason::Failed;
             } else if (run_state->budget_exhausted.load(std::memory_order_acquire)) {
                 result.stop_reason = Result::StopReason::StepLimit;
+                result.covered = handoff.covered;
             } else if (run_state->has_final_response) {
                 result.stop_reason = Result::StopReason::Completed;
             }

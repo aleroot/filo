@@ -164,6 +164,7 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
             plan_system, options.prompt_cache.first_system_message);
         wrote_message = true;
     }
+    const auto latest_cacheable = req.latest_cacheable_message();
     for (size_t i = 0; i < req.messages.size(); ++i) {
         if (plan_owns_system && req.messages[i].role == "system") continue;
         if (wrote_message) payload += ',';
@@ -173,7 +174,7 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
              && !plan_owns_system
              && i == first_system_index)
             || (options.prompt_cache.latest_message
-                && i + 1 == req.messages.size());
+                && latest_cacheable == i);
         payload += R"({"role":")";
         payload += core::utils::escape_json_string(req.messages[i].role);
         payload += "\"";

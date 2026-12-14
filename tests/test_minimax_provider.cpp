@@ -490,6 +490,19 @@ TEST_CASE("MiniMax marks MiniMax Code's prompt-cache breakpoints", "[minimax][ca
     CHECK_FALSE(marked(doc["messages"].at(2)["content"].at(0)));
     CHECK(marked(doc["messages"].at(2)["content"].at(1)));
 
+    // A request-local notice after them is skipped: the tool results keep
+    // the marker, since the next request repeats them and not the notice.
+    req.messages.push_back({.role = "user", .content = "Step budget: 2 tool steps left"});
+    req.request_local_messages = 1;
+    payload = protocol.serialize(req);
+    padded = simdjson::padded_string(payload);
+    REQUIRE(parser.parse(padded).get_object().get(doc) == simdjson::SUCCESS);
+    CHECK(markers(payload) == 2);
+    CHECK(marked(doc["messages"].at(2)["content"].at(1)));
+    CHECK(simdjson::to_string(doc["messages"].at(3)["content"]) == R"("Step budget: 2 tool steps left")");
+    req.messages.pop_back();
+    req.request_local_messages = 0;
+
     // A trailing assistant turn is not user history and stays unmarked.
     req.messages.push_back({.role = "assistant", .content = "Prefill"});
     CHECK(markers(protocol.serialize(req)) == 1);
@@ -497,7 +510,7 @@ TEST_CASE("MiniMax marks MiniMax Code's prompt-cache breakpoints", "[minimax][ca
     // A payload that does not parse is sent as it is, without markers.
     std::string truncated = R"({"system":[{"type":"text","text":"a"}],"messages":[)";
     const std::string original = truncated;
-    add_minimax_cache_breakpoints(truncated);
+    add_minimax_cache_breakpoints(truncated, 0);
     CHECK(truncated == original);
 }
 

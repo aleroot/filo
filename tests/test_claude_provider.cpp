@@ -696,6 +696,62 @@ TEST_CASE("ClaudeSerializer - automatic prompt caching enabled for tool-capable 
         R"("cache_control":{"type":"ephemeral"})"));
 }
 
+TEST_CASE("ClaudeSerializer - a request-local tail gets a breakpoint before it",
+          "[claude][serializer][cache]") {
+    ChatRequest req = make_simple_request();
+    Tool t;
+    t.function.name = "read";
+    req.tools.push_back(t);
+    ToolCall call;
+    call.id = "toolu_1";
+    call.function = {.name = "read", .arguments = "{}"};
+    req.messages.push_back({.role = "assistant", .tool_calls = {call}});
+    req.messages.push_back({.role = "tool", .content = "file contents", .tool_call_id = "toolu_1"});
+    req.messages.push_back({.role = "user", .content = "Step budget: 2 tool steps left"});
+    constexpr std::string_view marker = R"("cache_control":{"type":"ephemeral"})";
+    const auto markers = [&](std::string_view json) {
+        std::size_t count = 0;
+        for (auto at = json.find(marker); at != std::string_view::npos; at = json.find(marker, at + 1)) ++count;
+        return count;
+    };
+
+    // Unchanged without the hint: the automatic marker and the last tool.
+    const auto plain = ClaudeSerializer::serialize(req);
+    CHECK(markers(plain) == 2);
+    CHECK_THAT(plain, Catch::Matchers::ContainsSubstring(R"("content":"file contents"})"));
+
+    // The automatic marker ends on the notice, which the next request drops;
+    // the tool result it does repeat gets its own breakpoint.
+    req.request_local_messages = 1;
+    const auto payload = ClaudeSerializer::serialize(req);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(payload).get(doc) == simdjson::SUCCESS);
+    CHECK(markers(payload) == 3);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        std::format(R"("content":"file contents",{}}})", marker)));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        R"({"role":"user","content":"Step budget: 2 tool steps left"})"));
+
+    // With the stable system prefix marked too, the request stays within
+    // Anthropic's four breakpoints.
+    req.prompt_plan.append({
+        .kind = core::context::ContextLayerKind::RuntimeInstructions,
+        .stability = core::context::PromptStability::Stable,
+        .name = "runtime",
+        .content = "stable runtime",
+    });
+    CHECK(markers(ClaudeSerializer::serialize(req)) == 4);
+    req.prompt_plan = {};
+
+    // A text message before the tail carries it as a text block.
+    req.messages.erase(req.messages.end() - 3, req.messages.end() - 1);
+    const auto text_anchor = ClaudeSerializer::serialize(req);
+    REQUIRE(parser.parse(text_anchor).get(doc) == simdjson::SUCCESS);
+    CHECK(markers(text_anchor) == 3);
+    CHECK_THAT(text_anchor, Catch::Matchers::ContainsSubstring(std::format(R"(,{}}}]}})", marker)));
+}
+
 TEST_CASE("ClaudeSerializer - a prefix sent once carries no cache breakpoint",
           "[claude][serializer][cache]") {
     // The summary of a conversation whose cache expired: a write would cost

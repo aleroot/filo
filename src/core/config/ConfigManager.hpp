@@ -320,7 +320,15 @@ struct SubagentConfig {
     std::optional<bool> isolated = {};
     /// Only tools whose annotations declare them read-only.
     std::optional<bool> read_only = {};
+    /// `fork_turns` (parse_fork_turns): whether a new worker inherits the
+    /// delegating conversation when the task call does not say.
+    std::optional<bool> inherit_conversation = {};
 };
+
+/// A `fork_turns` value, from configuration or a task call: "all" inherits
+/// the delegating conversation, "none" starts without it. Case and
+/// surrounding white space are ignored; any other value is unset.
+[[nodiscard]] std::optional<bool> parse_fork_turns(std::string_view value);
 
 struct ToolPolicyConfig {
     std::optional<std::vector<std::string>> allowed_paths;

@@ -491,6 +491,34 @@ TEST_CASE("A subagent's alternatives and avoid_conversation are parsed and layer
     fs::remove_all(sandbox);
 }
 
+TEST_CASE("A subagent's fork_turns default is parsed and layered", "[config]") {
+    const fs::path sandbox = make_temp_dir("filo_config_subagent_fork_turns");
+    const fs::path xdg_home = sandbox / "xdg";
+    const fs::path project_dir = sandbox / "project";
+    ScopedEnvVar xdg("XDG_CONFIG_HOME", xdg_home.string());
+
+    write_text(xdg_home / "filo" / "config.json", R"({
+        "subagents": {
+            "explore": { "fork_turns": "all" },
+            "general": { "fork_turns": "none" },
+            "code-review": { "fork_turns": "sometimes" }
+        }
+    })");
+    write_text(project_dir / ".filo" / "config.json", R"({
+        "subagents": { "general": { "fork_turns": "all" } }
+    })");
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.load(project_dir);
+    const auto& subagents = manager.get_config().subagents;
+    CHECK(subagents.at("explore").inherit_conversation == std::optional<bool>(true));
+    CHECK(subagents.at("general").inherit_conversation == std::optional<bool>(true));
+    // An unknown value is ignored, leaving what a lower layer said.
+    CHECK_FALSE(subagents.at("code-review").inherit_conversation.has_value());
+
+    fs::remove_all(sandbox);
+}
+
 TEST_CASE("ConfigManager applies active profile overlays with inheritance", "[config][profiles]") {
     const fs::path sandbox = make_temp_dir("filo_config_profiles_apply");
     const fs::path xdg_home = sandbox / "xdg";
@@ -974,6 +1002,7 @@ TEST_CASE("ConfigManager writes Grok-first defaults for a fresh install", "[conf
         CHECK(subagent.prompt == builtin.prompt);
         CHECK(subagent.max_steps == builtin.max_steps);
         CHECK(subagent.read_only.value_or(false) == builtin.read_only);
+        CHECK(subagent.inherit_conversation.value_or(true) == builtin.inherit_conversation);
         CHECK(subagent.use_allow_list.value_or(false) == !builtin.allowed_tools.empty());
         std::vector<std::string> configured = subagent.allowed_tools.value_or(std::vector<std::string>{});
         std::vector<std::string> built_in(builtin.allowed_tools.begin(), builtin.allowed_tools.end());

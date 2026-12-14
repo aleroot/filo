@@ -19,6 +19,7 @@
 
 #include <simdjson.h>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <cstdlib>
@@ -1345,6 +1346,45 @@ TEST_CASE("DashScopeProtocol - streaming requests carry cache anchors and metada
     CHECK(first_tool_position < last_tool_position);
     CHECK(last_tool_position < tool_cache_position);
     CHECK(tool_cache_position < messages_position);
+}
+
+TEST_CASE("DashScopeProtocol - the latest-message anchor skips request-local messages",
+          "[qwen][serializer][cache]") {
+    ChatRequest req;
+    req.model = "qwen3.8-flash";
+    req.stream = true;
+    ToolCall call;
+    call.id = "call_1";
+    call.function = {.name = "read", .arguments = "{}"};
+    req.messages = {
+        Message{.role = "system", .content = "Stable instructions"},
+        Message{.role = "user", .content = "Survey the repo"},
+        Message{.role = "assistant", .tool_calls = {call}},
+        Message{.role = "tool", .content = "file contents", .tool_call_id = "call_1"},
+        Message{.role = "user", .content = "Step budget: 2 tool steps left"},
+    };
+    Tool tool;
+    tool.function.name = "read";
+    req.tools = {tool};
+    constexpr std::string_view marker = R"(,"cache_control":{"type":"ephemeral"})";
+
+    // Without the hint the notice is the latest message and takes the anchor.
+    auto payload = DashScopeTokenPlanProtocol{}.serialize(req);
+    require_valid_json(payload);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        std::format(R"("text":"Step budget: 2 tool steps left"{})", marker)));
+
+    // The next request repeats the tool result, not the notice: the anchor
+    // goes there, so the entry it writes is read again.
+    req.request_local_messages = 1;
+    payload = DashScopeTokenPlanProtocol{}.serialize(req);
+    require_valid_json(payload);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        std::format(R"("text":"file contents"{})", marker)));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        R"({"role":"user","content":"Step budget: 2 tool steps left"})"));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        std::format(R"("text":"Stable instructions"{})", marker)));
 }
 
 TEST_CASE("DashScopeProtocol - non-streaming cache control is system-only",

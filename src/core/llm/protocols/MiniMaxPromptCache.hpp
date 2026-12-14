@@ -14,12 +14,15 @@
  * markers to the encoded request here.
  */
 
+#include <cstddef>
 #include <string>
 
 namespace core::llm::protocols {
 
 /// Adds MiniMax Code's three breakpoints to a serialized Messages request in
-/// place. A payload this cannot parse is left unchanged, uncached.
-void add_minimax_cache_breakpoints(std::string& payload);
+/// place. The message breakpoint skips the last @p request_local_messages
+/// messages (ChatRequest::request_local_messages). A payload this cannot
+/// parse is left unchanged, uncached.
+void add_minimax_cache_breakpoints(std::string& payload, std::size_t request_local_messages);
 
 } // namespace core::llm::protocols

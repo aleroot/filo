@@ -336,6 +336,15 @@ std::string AnthropicSerializer::serialize(
         }
     };
 
+    // The automatic marker caches through the request's last block. When that
+    // block is request-local (ChatRequest::request_local_messages), the next
+    // request never repeats it, so the conversation also gets an explicit
+    // breakpoint on its own latest message. Only a tool result or a text
+    // message can carry it; any other message keeps the automatic one alone.
+    const auto local_tail_anchor = options.cache_control && req.request_local_messages > 0
+        ? req.latest_cacheable_message()
+        : std::nullopt;
+
     // Messages — system messages are skipped (handled above as top-level field).
     payload += R"(,"messages":[)";
     bool first_msg = true;
@@ -364,10 +373,13 @@ std::string AnthropicSerializer::serialize(
                 first_result = false;
                 payload += R"({"type":"tool_result","tool_use_id":")";
                 payload += core::utils::escape_json_string(result.tool_call_id);
+                const bool anchor = local_tail_anchor == message_index;
                 if (result.content_parts.empty()) {
                     payload += R"(","content":")";
                     payload += core::utils::escape_json_string(result.content);
-                    payload += "\"}";
+                    payload += '"';
+                    if (anchor) append_cache_control(payload, options);
+                    payload += '}';
                 } else {
                     // Media a tool returned (an image `read` opened) rides in
                     // the result block, after the result's own text.
@@ -385,7 +397,9 @@ std::string AnthropicSerializer::serialize(
                         if (!std::exchange(first_block, false)) payload += ',';
                         append_media_block(part);
                     }
-                    payload += "]}";
+                    payload += ']';
+                    if (anchor) append_cache_control(payload, options);
+                    payload += '}';
                 }
                 ++message_index;
             }
@@ -463,6 +477,12 @@ std::string AnthropicSerializer::serialize(
                     append_media_block(part);
                 }
                 payload += "]}";
+            } else if (local_tail_anchor == message_index && !msg.content.empty()) {
+                payload += R"(","content":[{"type":"text","text":")";
+                payload += core::utils::escape_json_string(msg.content);
+                payload += '"';
+                append_cache_control(payload, options);
+                payload += "}]}";
             } else {
                 payload += R"(","content":")";
                 payload += core::utils::escape_json_string(msg.content);

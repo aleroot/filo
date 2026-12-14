@@ -347,6 +347,13 @@ bool ManagedSettings::empty() const {
     return ApiType::Unknown;
 }
 
+std::optional<bool> parse_fork_turns(std::string_view value) {
+    const std::string normalized = core::utils::str::to_lower_ascii_copy(core::utils::str::trim_ascii_view(value));
+    if (normalized == "all") return true;
+    if (normalized == "none") return false;
+    return std::nullopt;
+}
+
 namespace {
 
 void apply_api_key_fallback(std::string_view name, ProviderConfig& provider) {
@@ -676,6 +683,7 @@ SubagentConfig merge_subagent(const SubagentConfig& base, const SubagentConfig& 
     if (overlay.max_steps.has_value()) merged.max_steps = overlay.max_steps;
     if (overlay.isolated.has_value()) merged.isolated = overlay.isolated;
     if (overlay.read_only.has_value()) merged.read_only = overlay.read_only;
+    if (overlay.inherit_conversation.has_value()) merged.inherit_conversation = overlay.inherit_conversation;
     return merged;
 }
 
@@ -794,6 +802,7 @@ AppConfig make_default_config() {
         subagent.enabled = true;
         subagent.max_steps = builtin.max_steps;
         if (builtin.read_only) subagent.read_only = true;
+        if (!builtin.inherit_conversation) subagent.inherit_conversation = false;
         config.subagents[std::string(builtin.name)] = std::move(subagent);
     }
 
@@ -874,6 +883,7 @@ std::string default_config_json() {
                 "run_terminal_command"
             ],
             "max_steps": 24,
+            "fork_turns": "none",
             "enabled": true
         },
         "code-review": {
@@ -1119,6 +1129,13 @@ SubagentConfig parse_subagent(std::string_view name,
         } else {
             core::logging::warn("subagents.{}.avoid_conversation '{}' is not model, provider or none; ignored",
                                 name, value);
+        }
+    }
+    if (!subagent_obj["fork_turns"].get(value)) {
+        if (auto inherit = parse_fork_turns(value)) {
+            subagent.inherit_conversation = inherit;
+        } else {
+            core::logging::warn("subagents.{}.fork_turns '{}' is not all or none; ignored", name, value);
         }
     }
 

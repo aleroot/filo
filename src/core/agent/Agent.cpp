@@ -3886,6 +3886,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
     }
 
+    // Messages from here on are this request's alone (ChatRequest::request_local_messages).
+    const std::size_t conversation_messages = request.messages.size();
     if (turn_state->memory_disabled_for_turn) {
         request.messages.push_back(core::llm::Message{
             .role = "user",
@@ -3908,6 +3910,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             turn_callbacks.on_step_budget_event(StepBudgetEvent::Handoff);
         }
     }
+    request.request_local_messages = request.messages.size() - conversation_messages;
 
     if (turn_callbacks.on_step_begin) {
         turn_callbacks.on_step_begin();

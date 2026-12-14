@@ -58,4 +58,22 @@ inline constexpr int kMinStepsLeftForCheck = 2;
 /// reply only confirms it, else the reply, which replaces it.
 [[nodiscard]] std::string resolve_report(std::string earlier, std::string_view reply);
 
+/// The final-step instruction of a task worker whose budget ran out: the
+/// usual handoff, ending with a line that says whether the report covers the
+/// whole task (read_handoff).
+[[nodiscard]] std::string handoff_instruction();
+
+/// A handoff written on the final step.
+struct Handoff {
+    std::string report;
+    /// The worker's last line says the report covers the whole task.
+    bool covered = false;
+};
+
+/// Reads the coverage line handoff_instruction() asks for. `complete` is
+/// taken off the report, since the result's status then says it; an
+/// incomplete line stays, because it names what is missing. A report
+/// without the line is not covered.
+[[nodiscard]] Handoff read_handoff(std::string report);
+
 } // namespace core::agent::worker_completion

@@ -753,6 +753,12 @@ struct ChatRequest {
     /// cache breakpoints then send none, since a cache write costs more than
     /// plain input on Anthropic and is pure overhead for a prefix used once.
     bool cache_prefix = true;
+    /// Trailing messages only this request carries (an agent's step-budget
+    /// notice): the conversation never keeps them, so the next request
+    /// diverges right before them. Wires that place a cache breakpoint on the
+    /// latest message place it on the last message before these instead; a
+    /// cache entry that ends in one of them is never read again.
+    std::size_t request_local_messages = 0;
     bool stream_include_usage = false;      ///< Per-request stream usage request (OpenAI-compatible APIs)
     std::unordered_map<std::string, std::string> auth_properties = {}; ///< Provider auth metadata projected into the request lifecycle
     core::context::PromptPlan prompt_plan = {}; ///< Structured stable-to-dynamic system prompt.
@@ -797,6 +803,14 @@ struct ChatRequest {
     /// declare one, so the request carries the specification and the
     /// provider's adapter renders it.
     std::optional<AdvisorSpec> advisor = {};
+
+    /// The message a breakpoint on "the latest message" belongs on: the last
+    /// one before the request-local tail (request_local_messages). Empty when
+    /// the request has no message the conversation keeps.
+    [[nodiscard]] std::optional<std::size_t> latest_cacheable_message() const noexcept {
+        if (request_local_messages >= messages.size()) return std::nullopt;
+        return messages.size() - 1 - request_local_messages;
+    }
 };
 
 [[nodiscard]] inline bool message_has_image_input(const Message& msg) noexcept {

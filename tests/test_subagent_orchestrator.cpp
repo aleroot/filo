@@ -73,6 +73,7 @@ class BudgetProvider final : public core::llm::LLMProvider {
 public:
     std::vector<core::llm::ChatRequest> requests;
     bool ignore_tool_policy = false;
+    std::string handoff = "partial: found relevant files; further investigation needed";
 
     void stream_response(
         const core::llm::ChatRequest& request,
@@ -84,7 +85,7 @@ public:
         const bool final_step = !request.messages.empty()
             && request.messages.back().content.contains("final model step");
         if (request.tools.empty() || (final_step && !ignore_tool_policy)) {
-            chunk.content = "partial: found relevant files; further investigation needed";
+            chunk.content = handoff;
         } else if (std::ranges::any_of(request.messages, [](const auto& message) {
                        return message.role == "assistant" && message.content.starts_with("partial:");
                    })) {
@@ -489,10 +490,53 @@ TEST_CASE("Workers hear how many tool steps remain before the handoff",
     CHECK_THAT(last_message(8), Catch::Matchers::ContainsSubstring("Step budget: 3 tool steps left"));
     CHECK_THAT(last_message(10), Catch::Matchers::ContainsSubstring("Step budget: 1 tool step left"));
     CHECK_THAT(last_message(11), Catch::Matchers::ContainsSubstring("final model step"));
-    // Notices are request-local: the saved transcript never keeps them.
+    // Notices are request-local: the saved transcript never keeps them, and
+    // the request says so, so that cache breakpoints stop before them.
     CHECK(std::ranges::none_of(result.history, [](const auto& message) {
         return message.content.contains("Step budget");
     }));
+    CHECK(provider->requests[7].request_local_messages == 0);
+    CHECK(provider->requests[8].request_local_messages == 1);
+    CHECK(provider->requests[11].request_local_messages == 1);
+}
+
+TEST_CASE("A task worker's handoff says whether it covered the task",
+          "[agent][orchestration][budget][completion]") {
+    auto& tools = core::tools::ToolManager::get_instance();
+    tools.register_tool(std::make_shared<core::tools::ListDirectoryTool>());
+    const auto run = [&](std::string handoff, bool completion_check) {
+        auto provider = std::make_shared<BudgetProvider>();
+        provider->handoff = std::move(handoff);
+        auto result = core::agent::DelegatedAgentRunner::run({
+            .provider = provider, .tool_manager = tools,
+            .session_context = test_support::make_workspace_session_context(),
+            .max_steps = 3, .prompt = "inspect files",
+            .permission_check = [](auto, auto) { return true; },
+            .completion_check = completion_check,
+        });
+        REQUIRE(provider->requests.size() == 3);
+        return std::pair{std::move(result), provider->requests.back().messages.back().content};
+    };
+
+    const auto [covered, covered_instruction] = run("All three areas mapped.\nCOVERAGE: complete", true);
+    CHECK_THAT(covered_instruction, Catch::Matchers::ContainsSubstring("COVERAGE: complete"));
+    CHECK(covered.status() == "completed");
+    CHECK(covered.reason() == "step_limit");
+    CHECK(covered.final_text == "All three areas mapped.");
+
+    const auto [open, open_instruction] = run("Two areas mapped.\nCOVERAGE: incomplete: hooks", true);
+    CHECK(open.status() == "partial");
+    CHECK(open.reason() == "step_limit");
+    CHECK(open.final_text == "Two areas mapped.\nCOVERAGE: incomplete: hooks");
+
+    const auto [silent, silent_instruction] = run("Two areas mapped.", true);
+    CHECK(silent.status() == "partial");
+
+    // Only task workers make the contract; other bounded workers keep the plain handoff.
+    const auto [other, other_instruction] = run("Done.\nCOVERAGE: complete", false);
+    CHECK_FALSE(other_instruction.contains("COVERAGE"));
+    CHECK(other.status() == "partial");
+    CHECK(other.final_text == "Done.\nCOVERAGE: complete");
 }
 
 TEST_CASE("Interrupted resumes cannot recycle an earlier final answer as completion",
@@ -1141,7 +1185,7 @@ TEST_CASE("Subagent fork keeps the parent's requests and answers, not its tool t
     CHECK(std::ranges::none_of(forked, [](const Message& m) { return !m.tool_calls.empty(); }));
 }
 
-TEST_CASE("A new subagent starts from the parent's conversation unless fork_turns is none",
+TEST_CASE("A new subagent starts from the parent's conversation as fork_turns or its profile says",
           "[agent][orchestration][fork]") {
     auto& tool_manager = core::tools::ToolManager::get_instance();
     tool_manager.register_tool(std::make_shared<core::tools::ReadTool>());
@@ -1151,9 +1195,10 @@ TEST_CASE("A new subagent starts from the parent's conversation unless fork_turn
             {.role = "user", .content = "parent-request: fix the parser"},
             {.role = "assistant", .content = "parent-answer: trailing commas are dropped"},
         });
-    const auto first_request_of = [&](std::string_view args) {
+    const auto first_request_of = [&](std::string_view args,
+                                      const core::config::AppConfig* config = nullptr) {
         auto provider = std::make_shared<RecordingProvider>();
-        core::agent::SubagentOrchestrator orchestrator(tool_manager);
+        core::agent::SubagentOrchestrator orchestrator(tool_manager, config);
         const auto result = orchestrator.execute_task(args, provider, {
             .active_model = "gpt-4o",
             .parent_mode = "BUILD",
@@ -1174,17 +1219,34 @@ TEST_CASE("A new subagent starts from the parent's conversation unless fork_turn
     };
 
     const auto forked = first_request_of(
-        R"({"description":"scan","prompt":"find the comma handling","subagent_type":"explore"})");
+        R"({"description":"scan","prompt":"find the comma handling","subagent_type":"general"})");
     CHECK(mentions(forked, "parent-request: fix the parser"));
     CHECK(mentions(forked, "parent-answer: trailing commas are dropped"));
     CHECK(mentions(forked, "Treat it as background"));
     CHECK(mentions(forked, "find the comma handling"));
 
     const auto fresh = first_request_of(
-        R"({"description":"scan","prompt":"find the comma handling","subagent_type":"explore","fork_turns":"none"})");
+        R"({"description":"scan","prompt":"find the comma handling","subagent_type":"general","fork_turns":"none"})");
     CHECK_FALSE(mentions(fresh, "parent-request: fix the parser"));
     CHECK_FALSE(mentions(fresh, "Treat it as background"));
     CHECK(mentions(fresh, "find the comma handling"));
+
+    // @explore starts fresh unless the call or the configuration says otherwise:
+    // a split search worker must not see the whole request it was split from.
+    const auto explore = first_request_of(
+        R"({"description":"scan","prompt":"find the comma handling","subagent_type":"explore"})");
+    CHECK_FALSE(mentions(explore, "parent-request: fix the parser"));
+    CHECK(mentions(explore, "find the comma handling"));
+    CHECK(mentions(
+        first_request_of(
+            R"({"description":"scan","prompt":"find the comma handling","subagent_type":"explore","fork_turns":"all"})"),
+        "parent-request: fix the parser"));
+    core::config::AppConfig config;
+    config.subagents["explore"].inherit_conversation = true;
+    CHECK(mentions(
+        first_request_of(
+            R"({"description":"scan","prompt":"find the comma handling","subagent_type":"explore"})", &config),
+        "parent-request: fix the parser"));
 
     core::agent::SubagentOrchestrator orchestrator(tool_manager);
     const auto invalid = orchestrator.execute_task(

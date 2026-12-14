@@ -118,6 +118,9 @@ public:
         std::vector<std::string> offered_tools;
         /// The worker called a tool in this run or in an earlier one it resumed.
         bool called_tools = false;
+        /// A worker stopped by its step budget said its handoff answers the
+        /// whole task (worker_completion::read_handoff).
+        bool covered = false;
         // A cancelled/non-cooperative provider can outlive the result. Callers
         // must not resume that mutable worker until its invocation has settled.
         std::shared_future<void> settled;
@@ -132,7 +135,7 @@ public:
         [[nodiscard]] std::string_view status() const noexcept {
             switch (stop_reason) {
                 case StopReason::Completed: return "completed";
-                case StopReason::StepLimit:
+                case StopReason::StepLimit: return covered ? "completed" : "partial";
                 case StopReason::Interrupted: return "partial";
                 case StopReason::Cancelled: return "cancelled";
                 case StopReason::Failed:

@@ -205,6 +205,7 @@ std::vector<SubagentOrchestrator::Profile> SubagentOrchestrator::make_default_pr
             .max_steps = builtin.max_steps,
             .enabled = true,
             .read_only_tools = builtin.read_only,
+            .inherit_conversation = builtin.inherit_conversation,
         });
     }
     return profiles;
@@ -250,11 +251,12 @@ core::llm::Tool SubagentOrchestrator::task_tool_definition(
             .name = "fork_turns",
             .type = "string",
             .description =
-                "Parent history a new subagent inherits. `all` (default) gives it this "
-                "conversation's user messages and your answers, so the prompt only needs the "
-                "task itself; `none` starts it with just the prompt. Ignored on resume.",
+                "Parent history a new subagent inherits. `all` gives it this conversation's "
+                "user messages and your answers, so the prompt only needs the task itself; "
+                "`none` starts it with just the prompt. Omit to use the profile's default "
+                "(`all` unless the profile says otherwise). Ignored on resume.",
             .required = false,
-            .schema = R"({"type":"string","enum":["all","none"],"description":"Parent history a new subagent inherits. `all` (default) gives it this conversation's user messages and your answers, so the prompt only needs the task itself; `none` starts it with just the prompt. Ignored on resume."})",
+            .schema = R"({"type":"string","enum":["all","none"],"description":"Parent history a new subagent inherits. `all` gives it this conversation's user messages and your answers, so the prompt only needs the task itself; `none` starts it with just the prompt. Omit to use the profile's default (`all` unless the profile says otherwise). Ignored on resume."})",
         },
         {
             .name = "max_steps",
@@ -300,15 +302,12 @@ std::string SubagentOrchestrator::execute_task(
     if (obj["prompt"].get(value) == simdjson::SUCCESS) prompt = std::string(value);
     if (obj["subagent_type"].get(value) == simdjson::SUCCESS) subagent_type = std::string(value);
     if (obj["task_id"].get(value) == simdjson::SUCCESS) task_id = core::utils::str::trim_ascii_copy(value);
-    bool fork_parent = true;
-    if (obj["fork_turns"].get(value) == simdjson::SUCCESS) {
-        const std::string fork_turns =
-            core::utils::str::to_lower_ascii_copy(core::utils::str::trim_ascii_copy(value));
-        if (fork_turns == "none") {
-            fork_parent = false;
-        } else if (!fork_turns.empty() && fork_turns != "all") {
-            return render_error_json("fork_turns must be `all` or `none`.");
-        }
+    // Unset: the profile decides (ExecutionPlan::inherit_conversation).
+    std::optional<bool> fork_parent;
+    if (obj["fork_turns"].get(value) == simdjson::SUCCESS
+        && !core::utils::str::trim_ascii_view(value).empty()) {
+        fork_parent = core::config::parse_fork_turns(value);
+        if (!fork_parent) return render_error_json("fork_turns must be `all` or `none`.");
     }
 
     const auto max_steps = DelegationBudget::parse(obj);
@@ -437,7 +436,7 @@ std::string SubagentOrchestrator::execute_task(
                 .context_summary = session->context_summary,
                 .mode = delegated_mode_name(context.parent_mode, plan->read_only),
             };
-        } else if (fork_parent && !plan->isolated) {
+        } else if (fork_parent.value_or(plan->inherit_conversation) && !plan->isolated) {
             auto forked = context.parent_history
                 ? core::fork::inherit(*context.parent_history, core::fork::Inheritance::answers)
                 : std::vector<core::llm::Message>{};
@@ -827,6 +826,7 @@ SubagentOrchestrator::build_execution_plan(const ExecutionRequest& request) cons
         .max_steps = max_steps,
         .supplemental_tools = std::move(supplemental),
         .isolated = profile->isolated,
+        .inherit_conversation = profile->inherit_conversation,
     };
 }
 
@@ -918,6 +918,9 @@ void SubagentOrchestrator::apply_config_overrides(
         if (config_profile.read_only.has_value()) {
             it->read_only_tools = *config_profile.read_only;
         }
+        if (config_profile.inherit_conversation.has_value()) {
+            it->inherit_conversation = *config_profile.inherit_conversation;
+        }
     }
 
     std::erase_if(profiles, [](const Profile& profile) {
@@ -956,7 +959,7 @@ std::string SubagentOrchestrator::build_task_description(
                 : std::string_view(profile.model_override);
             const std::string fallbacks = core::config::describe_fallbacks(profile.model_preference());
             description += std::format(
-                "- {}: {} [provider: {}; model: {}{}{}; model steps: {}{}{}{}]\n",
+                "- {}: {} [provider: {}; model: {}{}{}; model steps: {}{}{}{}{}]\n",
                 profile.name,
                 profile.description,
                 provider,
@@ -968,7 +971,10 @@ std::string SubagentOrchestrator::build_task_description(
                 profile.max_steps,
                 profile.read_only_tools ? "; read-only, shell limited to commands that change nothing" : "",
                 profile.allow_task_tool ? "; may delegate to subagents" : "",
-                profile.isolated ? "; fresh context without project instructions or memory" : "");
+                profile.isolated ? "; fresh context without project instructions or memory" : "",
+                profile.inherit_conversation || profile.isolated
+                    ? ""
+                    : "; starts without this conversation (fork_turns defaults to `none`)");
         }
     }
 
@@ -980,8 +986,10 @@ std::string SubagentOrchestrator::build_task_description(
         "instructions, and optionally a larger max_steps (up to 64). A partial status means "
         "the run used its budget; its findings and history are preserved. Do not pass task_id "
         "to delegate_task: that tool only resumes its own work_id values. "
-        "A new subagent inherits this conversation (fork_turns defaults to `all`), so the "
-        "prompt can focus on the task: state the concrete output you need next. "
+        "A new subagent inherits this conversation unless its profile says otherwise "
+        "(fork_turns defaults to `all`), so the prompt can focus on the task: state the "
+        "concrete output you need next. A subagent that starts without this conversation "
+        "sees only your prompt: make it self-contained. "
         "Select the matching profile with subagent_type. A profile's provider and model are "
         "fixed by user configuration and cannot be overridden in a task prompt. "
         "Task calls in one response run concurrently, writers included; all subagents "

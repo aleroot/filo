@@ -48,7 +48,7 @@ using Catch::Matchers::ContainsSubstring;
 /// answers the completion check depends on the case.
 class GivingUpWorker final : public core::llm::LLMProvider {
 public:
-    enum class OnCheck { Confirm, Continue, Fail };
+    enum class OnCheck { Confirm, Continue, Fail, ConfirmAtHandoff };
 
     explicit GivingUpWorker(OnCheck on_check) : on_check_(on_check) {}
 
@@ -74,6 +74,12 @@ public:
         switch (on_check_) {
             case OnCheck::Confirm: callback(text("`REPORT_FINAL`")); return;
             case OnCheck::Fail: callback(core::llm::StreamChunk::make_error("provider unavailable")); return;
+            case OnCheck::ConfirmAtHandoff:
+                // Works through the rest of the budget, then confirms on the handoff.
+                callback(messages.back().content.contains("final model step")
+                             ? text("REPORT_FINAL\nCOVERAGE: complete")
+                             : list_directory_call(call));
+                return;
             case OnCheck::Continue:
                 callback(tool_ran_since ? text("Updated report: every file listed.")
                                         : list_directory_call(call));
@@ -227,6 +233,40 @@ TEST_CASE("A reply to the completion check replaces the report unless it confirm
     CHECK(completion::resolve_report("earlier", "REPORT_FINAL\n\n**New** report") == "**New** report");
     CHECK(completion::resolve_report("earlier", "Updated report") == "Updated report");
     CHECK(completion::resolve_report("earlier", "It printed REPORT_FINAL once") == "It printed REPORT_FINAL once");
+}
+
+TEST_CASE("A final-step handoff is covered only when its last line says complete",
+          "[agent][orchestration][completion]") {
+    CHECK_THAT(completion::handoff_instruction(), ContainsSubstring("final model step"));
+    CHECK_THAT(completion::handoff_instruction(), ContainsSubstring("COVERAGE: complete"));
+    for (const std::string_view line : {"COVERAGE: complete", "**COVERAGE:** complete", "`coverage: complete`.",
+                                        "Coverage: Complete"}) {
+        INFO(line);
+        const auto handoff = completion::read_handoff(std::format("## Report\nfound it\n\n{}\n", line));
+        CHECK(handoff.covered);
+        CHECK(handoff.report == "## Report\nfound it");
+    }
+    for (const std::string_view report : {"found it\nCOVERAGE: incomplete: hooks", "found it",
+                                          "COVERAGE: complete", "COVERAGE: complete\nfound it",
+                                          "found it\nCOVERAGE: completed except hooks"}) {
+        INFO(report);
+        const auto handoff = completion::read_handoff(std::string(report));
+        CHECK_FALSE(handoff.covered);
+        CHECK(handoff.report == report);
+    }
+}
+
+TEST_CASE("A worker that confirms its report on the final step keeps it and completes",
+          "[agent][orchestration][completion][budget]") {
+    auto provider = std::make_shared<GivingUpWorker>(GivingUpWorker::OnCheck::ConfirmAtHandoff);
+    const auto result = run_explore_task(provider);
+    INFO(result);
+    CHECK_THAT(result, ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, ContainsSubstring(R"("stop_reason":"step_limit")"));
+    CHECK_THAT(result, ContainsSubstring("I could not finish: the listing was cut."));
+    CHECK_THAT(result, !ContainsSubstring("REPORT_FINAL"));
+    CHECK_THAT(result, !ContainsSubstring("COVERAGE"));
+    CHECK(provider->requests().size() == 8);
 }
 
 TEST_CASE("A worker that confirms its report returns it unchanged",

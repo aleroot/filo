@@ -1,5 +1,6 @@
 #include "WorkerCompletion.hpp"
 
+#include "StepBudget.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
@@ -16,6 +17,11 @@ namespace {
 /// What a worker replies to the check when its report stands. A token, not a
 /// phrase, so the check does not depend on the language the worker writes in.
 constexpr std::string_view kReportFinal = "REPORT_FINAL";
+
+/// The handoff's last line: the marker, then `complete` or `incomplete: …`.
+/// A token for the same reason as kReportFinal.
+constexpr std::string_view kCoverage = "COVERAGE:";
+constexpr std::string_view kComplete = "complete";
 
 /// Tools named in a message before the rest are only counted, so a worker
 /// with a large MCP tool set does not get a page of names.
@@ -100,6 +106,26 @@ std::string resolve_report(std::string earlier, std::string_view reply) {
         return rest.empty() ? std::move(earlier) : std::string(rest);
     }
     return std::string(reply);
+}
+
+std::string handoff_instruction() {
+    return std::format(
+        "{} End with one last line: `{} {}` if the report answers every part of the task, "
+        "else `{} incomplete: ` followed by what is still open.",
+        step_budget::default_handoff(), kCoverage, kComplete, kCoverage);
+}
+
+Handoff read_handoff(std::string report) {
+    namespace str = core::utils::str;
+    const std::string_view text = str::trim_ascii_view(report);
+    const std::size_t line_start = text.find_last_of('\n') + 1;  // npos + 1 == 0
+    const std::string line = str::to_lower_ascii_copy(trim_token(text.substr(line_start)));
+    const std::string marker = str::to_lower_ascii_copy(kCoverage);
+    const std::string_view body = str::trim_ascii_view(text.substr(0, line_start));
+    const bool covered = line.starts_with(marker) && !body.empty()
+        && trim_token(std::string_view(line).substr(marker.size())) == kComplete;
+    if (!covered) return {.report = std::move(report)};
+    return {.report = std::string(body), .covered = true};
 }
 
 } // namespace core::agent::worker_completion

@@ -212,6 +212,8 @@ Subagent profiles can deliberately use a different configured provider and model
 
 Profiles inherit the parent provider/model when their respective fields are omitted.
 
+A new subagent starts from the conversation that delegated to it, unless the `task` call passes `fork_turns: "none"`. A profile's `fork_turns` (`"all"` or `"none"`) sets what a call that omits it gets. The built-in `explore` profile uses `"none"`: a search task is self-contained, and a worker that inherits the whole request tends to redo the parts that went to other workers.
+
 The built-in `code-review` profile also decides who reviews: `/review` and the `review` tool use its `provider` and `model`. When that is not the conversation's own model, the review names it ("Reviewed by …" in `/review`, and in the review card header).
 
 ```json

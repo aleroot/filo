@@ -16,6 +16,9 @@ struct Definition {
     std::span<const std::string_view> allowed_tools;
     int max_steps = 0;
     bool read_only = false;
+    /// `fork_turns` when a task call omits it: whether a new worker inherits
+    /// the delegating conversation.
+    bool inherit_conversation = true;
 };
 
 inline constexpr Definition kGeneral{
@@ -48,6 +51,10 @@ inline constexpr Definition kExplore{
     .allowed_tools = core::tools::names::kExploreAllowedTools,
     .max_steps = 24,
     .read_only = true,
+    // A search task is self-contained. Inheriting the conversation also hands
+    // a worker the user's whole request, and parallel workers each split
+    // from it then redo the parts given to the others.
+    .inherit_conversation = false,
 };
 
 inline constexpr std::array kCodeReviewAllowedTools{

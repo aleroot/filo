@@ -27,7 +27,8 @@ struct Insertion {
 
 /// Where the markers go, in payload order. Views into @p payload stay valid
 /// because nothing is modified until every anchor is found.
-[[nodiscard]] std::vector<Insertion> find_breakpoints(std::string& payload) {
+[[nodiscard]] std::vector<Insertion> find_breakpoints(std::string& payload,
+                                                     std::size_t request_local_messages) {
     simdjson::ondemand::parser parser;
     auto document = parser.iterate(simdjson::pad_with_reserve(payload));
     const char* const base = payload.data();
@@ -46,33 +47,39 @@ struct Insertion {
         if ((key == "system" || key == "tools") && value.type() == simdjson::ondemand::json_type::array) {
             mark_block(last_element(value.get_array()));
         } else if (key == "messages") {
-            bool last_is_user = false;
-            bool text_content = false;
-            std::string_view last_block;
-            for (simdjson::ondemand::object message : value.get_array()) {
-                last_is_user = false;
-                last_block = {};
-                for (auto member : message) {
+            struct WireMessage {
+                bool user = false;
+                bool text_content = false;
+                std::string_view last_block;
+            };
+            std::vector<WireMessage> messages;
+            for (simdjson::ondemand::object object : value.get_array()) {
+                WireMessage& message = messages.emplace_back();
+                for (auto member : object) {
                     const std::string_view name = member.unescaped_key();
                     simdjson::ondemand::value content = member.value();
                     if (name == "role") {
-                        last_is_user = std::string_view(content.get_string()) == "user";
+                        message.user = std::string_view(content.get_string()) == "user";
                     } else if (name == "content") {
-                        text_content = content.type() == simdjson::ondemand::json_type::string;
-                        last_block = text_content ? core::utils::str::trim_ascii_view(content.raw_json_token())
-                                                  : last_element(content.get_array());
+                        message.text_content = content.type() == simdjson::ondemand::json_type::string;
+                        message.last_block = message.text_content
+                            ? core::utils::str::trim_ascii_view(content.raw_json_token())
+                            : last_element(content.get_array());
                     }
                 }
             }
-            if (!last_is_user || last_block.empty()) continue;
-            if (!text_content) {
-                mark_block(last_block);
+            // Each request-local message is one plain user message at the end.
+            if (request_local_messages >= messages.size()) continue;
+            const WireMessage& latest = messages[messages.size() - 1 - request_local_messages];
+            if (!latest.user || latest.last_block.empty()) continue;
+            if (!latest.text_content) {
+                mark_block(latest.last_block);
                 continue;
             }
             // String content becomes the one text block that can carry a marker.
-            insertions.push_back({begin_of(last_block), R"([{"type":"text","text":)"});
-            insertions.push_back({end_of(last_block), kMarker});
-            insertions.push_back({end_of(last_block), "}]"});
+            insertions.push_back({begin_of(latest.last_block), R"([{"type":"text","text":)"});
+            insertions.push_back({end_of(latest.last_block), kMarker});
+            insertions.push_back({end_of(latest.last_block), "}]"});
         }
     }
     return insertions;
@@ -80,10 +87,10 @@ struct Insertion {
 
 } // namespace
 
-void add_minimax_cache_breakpoints(std::string& payload) {
+void add_minimax_cache_breakpoints(std::string& payload, std::size_t request_local_messages) {
     std::vector<Insertion> insertions;
     try {
-        insertions = find_breakpoints(payload);
+        insertions = find_breakpoints(payload, request_local_messages);
     } catch (const simdjson::simdjson_error&) {
         return;
     }
