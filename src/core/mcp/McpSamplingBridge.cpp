@@ -216,8 +216,18 @@ void McpSamplingBridge::set_backend(std::shared_ptr<core::llm::LLMProvider> prov
 
 std::string McpSamplingBridge::create_message(std::string_view server_name,
                                               std::string_view params_json) const {
-    std::lock_guard lock(mutex_);
-    if (!provider_) {
+    // The backend is read, not held: set_backend runs on the UI thread at
+    // every thread switch and must not wait out a whole sampling request.
+    std::shared_ptr<core::llm::LLMProvider> provider;
+    std::string default_model;
+    {
+        std::lock_guard lock(mutex_);
+        provider = provider_;
+        default_model = default_model_;
+    }
+    // Sampling requests still run one at a time, as they always have.
+    std::lock_guard request_lock(request_mutex_);
+    if (!provider) {
         throw std::runtime_error(
             std::format("sampling bridge for '{}' has no provider configured", server_name));
     }
@@ -232,7 +242,7 @@ std::string McpSamplingBridge::create_message(std::string_view server_name,
     }
 
     core::llm::ChatRequest request;
-    request.model = default_model_;
+    request.model = default_model;
     request.stream = true;
 
     int64_t max_tokens = 0;
@@ -281,7 +291,7 @@ std::string McpSamplingBridge::create_message(std::string_view server_name,
 
     StreamingSamplingResult sampling_result;
     std::atomic_bool is_final_seen{false};
-    provider_->stream_response(
+    provider->stream_response(
         request,
         [&sampling_result, &is_final_seen](const core::llm::StreamChunk& chunk) {
             sampling_result.text += chunk.content;
@@ -306,7 +316,7 @@ std::string McpSamplingBridge::create_message(std::string_view server_name,
             std::format("provider error while handling sampling: {}", sampling_result.error_message));
     }
 
-    sampling_result.model = provider_->get_last_model();
+    sampling_result.model = provider->get_last_model();
     if (sampling_result.model.empty()) {
         sampling_result.model = request.model;
     }

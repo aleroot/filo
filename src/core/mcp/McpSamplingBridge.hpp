@@ -23,7 +23,9 @@ public:
 private:
     std::shared_ptr<core::llm::LLMProvider> provider_;
     std::string default_model_;
+    /// Guards provider_ and default_model_ only, never a request.
     mutable std::mutex mutex_;
+    mutable std::mutex request_mutex_;
 };
 
 } // namespace core::mcp

@@ -14,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <format>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -600,6 +601,50 @@ TEST_CASE("McpSamplingBridge can switch provider/model backend",
         R"({"messages":[{"role":"user","content":{"type":"text","text":"hello"}}]})");
     REQUIRE_THAT(second, ContainsSubstring(R"("text":"from_b")"));
     REQUIRE_THAT(second, ContainsSubstring(R"("model":"model-b")"));
+}
+
+TEST_CASE("Switching the sampling backend does not wait for a request in flight",
+          "[mcp][sampling][bridge][regression]") {
+    // The UI thread switches the backend at every thread-tab switch; it used
+    // to wait for the whole sampling request holding the bridge's lock.
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    auto slow = std::make_shared<MockSamplingProvider>(
+        [&entered, released](const core::llm::ChatRequest&,
+                             const std::function<void(const core::llm::StreamChunk&)>& callback) {
+            entered.set_value();
+            released.wait();
+            callback(core::llm::StreamChunk::make_content("from_slow"));
+            callback(core::llm::StreamChunk::make_final());
+        },
+        "model-slow");
+    auto next = std::make_shared<MockSamplingProvider>(
+        [](const core::llm::ChatRequest&,
+           const std::function<void(const core::llm::StreamChunk&)>& callback) {
+            callback(core::llm::StreamChunk::make_content("from_next"));
+            callback(core::llm::StreamChunk::make_final());
+        },
+        "model-next");
+    core::mcp::McpSamplingBridge bridge(slow, "model-slow");
+    constexpr std::string_view params =
+        R"({"messages":[{"role":"user","content":{"type":"text","text":"hello"}}]})";
+
+    std::string in_flight;
+    std::thread request([&] { in_flight = bridge.create_message("mock-server", params); });
+    entered.get_future().wait();
+    auto switched = std::async(std::launch::async, [&] { bridge.set_backend(next, "model-next"); });
+    const bool switched_while_busy =
+        switched.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    release.set_value();
+    request.join();
+    switched.wait();
+
+    REQUIRE(switched_while_busy);
+    // The request in flight finishes on the backend it started with.
+    REQUIRE_THAT(in_flight, ContainsSubstring(R"("text":"from_slow")"));
+    const auto after = bridge.create_message("mock-server", params);
+    REQUIRE_THAT(after, ContainsSubstring(R"("text":"from_next")"));
 }
 
 TEST_CASE("normalize_streamable_http_response_body accepts JSON and SSE",
