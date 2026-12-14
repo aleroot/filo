@@ -782,6 +782,13 @@ public:
         return result;
     }
 
+    void forget_session(std::string_view session_id) {
+        std::string prefix = session_id.empty() ? "default" : std::string(session_id);
+        prefix += '\n';
+        std::lock_guard lock(mutex_);
+        std::erase_if(files_, [&](const auto& item) { return item.first.starts_with(prefix); });
+    }
+
 private:
     static constexpr std::size_t kMaxEntries = 512;
     std::mutex mutex_;
@@ -2128,6 +2135,10 @@ HistoryOutput prepare_for_history(
         }
     }
     return {std::move(preview), true};
+}
+
+void forget_cached_reads(std::string_view session_id) {
+    full_cache().forget_session(session_id);
 }
 
 } // namespace core::agent::tool_output_history

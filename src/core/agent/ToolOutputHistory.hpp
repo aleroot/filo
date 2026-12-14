@@ -34,6 +34,11 @@ struct HistoryOutput {
     std::string_view compression_mode,
     Context context);
 
+/// Forgets which files @p session_id has read, so the next full read of an
+/// unchanged file returns its content instead of the "[cached read] ...
+/// unchanged" stub. For when the history no longer holds those reads.
+void forget_cached_reads(std::string_view session_id);
+
 [[nodiscard]] Limits limits_for_tool(std::string_view tool_name);
 
 [[nodiscard]] Limits limits_for_tool(

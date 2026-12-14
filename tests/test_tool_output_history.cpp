@@ -674,6 +674,34 @@ TEST_CASE("ToolOutputHistory full mode returns cached stubs for unchanged read o
     CHECK_THAT(second, !Catch::Matchers::ContainsSubstring("[cached F"));
 }
 
+TEST_CASE("ToolOutputHistory forgets a session's reads once its history lost them",
+          "[agent][tool-history][microcompact][regression]") {
+    using namespace core::agent::tool_output_history;
+    std::string source;
+    for (int i = 0; i < 120; ++i) {
+        source += "int helper_" + std::to_string(i) + "() { return " + std::to_string(i) + "; }\n";
+    }
+    const std::string raw = std::string(R"({"content":")")
+        + core::utils::escape_json_string(source) + R"("})";
+    const Limits limits{.max_chars = 8 * 1024, .head_chars = 5 * 1024, .tail_chars = 3 * 1024};
+    const Context mine{.tool_arguments = R"({"path":"src/forget.cpp"})",
+                       .session_id = "forget-cached-reads-mine"};
+    const Context other{.tool_arguments = R"({"path":"src/forget.cpp"})",
+                        .session_id = "forget-cached-reads-other"};
+
+    (void)prepare_for_history("read", raw, limits, "full", mine);
+    (void)prepare_for_history("read", raw, limits, "full", other);
+    forget_cached_reads("forget-cached-reads-mine");
+
+    // The earlier read is gone from this session's history: the content comes
+    // back instead of a stub pointing at it.
+    const auto again = prepare_for_history("read", raw, limits, "full", mine);
+    CHECK(again.content == raw);
+    // Another session's cache is untouched.
+    const auto theirs = prepare_for_history("read", raw, limits, "full", other);
+    CHECK_THAT(theirs.content, Catch::Matchers::ContainsSubstring("[cached read]"));
+}
+
 TEST_CASE("ToolOutputHistory reports recovery for ultra compression and passthrough",
           "[agent][tool-history]") {
     using namespace core::agent::tool_output_history;

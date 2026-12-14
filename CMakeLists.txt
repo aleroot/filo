@@ -494,6 +494,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/ScriptToolHost.cpp
     src/core/agent/ToolCallPlanner.cpp
     src/core/agent/ToolOutputHistory.cpp
+    src/core/agent/HistoryMicrocompaction.cpp
     src/core/agent/TruncatedToolOutput.cpp
     src/core/verification/Verification.cpp
     src/core/agent/ToolRecovery.cpp
@@ -1137,6 +1138,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_agent_loop_control.cpp
     tests/test_tool_loop_efficiency.cpp
     tests/test_tool_output_history.cpp
+    tests/test_history_microcompaction.cpp
     tests/test_tool_schema.cpp
     tests/test_argument_coercion.cpp
     tests/test_tool_transcript.cpp
@@ -1446,6 +1448,7 @@ source_group(
         tests/test_request_replay_cache.cpp
         tests/test_agent_loop_control.cpp
         tests/test_tool_output_history.cpp
+        tests/test_history_microcompaction.cpp
         tests/test_tool_schema.cpp
         tests/test_tool_recovery.cpp
         tests/test_semantic_history_editor.cpp

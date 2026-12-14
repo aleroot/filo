@@ -53,6 +53,7 @@
 #include "ScriptToolHost.hpp"
 #include "ToolCallScheduler.hpp"
 #include "ToolOutputHistory.hpp"
+#include "HistoryMicrocompaction.hpp"
 #include "ToolRecovery.hpp"
 #include <algorithm>
 #include <atomic>
@@ -2085,6 +2086,50 @@ void Agent::apply_compaction_unlocked(
     refresh_context_window_snapshot_unlocked();
 }
 
+void Agent::microcompact_history_unlocked(
+    const std::function<void(const std::string&)>& status_log) {
+    std::optional<std::chrono::system_clock::time_point> last_exchange;
+    if (const auto visit = prompt_cache_.visit(active_provider_name_, active_model_)) {
+        last_exchange = visit->last_used;
+    }
+    const auto report = history_microcompaction::microcompact(
+        history_, last_exchange, std::chrono::system_clock::now());
+    if (!report.changed()) return;
+    // A full re-read of a file whose earlier read was just cleared must
+    // return the content, not a stub claiming it is still in context.
+    if (report.reads_cleared > 0) {
+        tool_output_history::forget_cached_reads(session_context_.session_id);
+    }
+    if (execution_journal_) {
+        core::utils::JsonWriter event;
+        {
+            auto object = event.object();
+            event.kv_str("trigger", report.trigger).comma();
+            event.kv_num("tools_cleared", report.tools_cleared).comma();
+            event.kv_num("reads_cleared", report.reads_cleared).comma();
+            event.kv_num("media_cleared", report.media_cleared).comma();
+            event.kv_num("tool_chars_before", report.tool_chars_before).comma();
+            event.kv_num("tool_chars_after", report.tool_chars_after).comma();
+            event.kv_num("tokens_saved", report.tokens_saved);
+        }
+        journal_unlocked("microcompaction", event.view());
+    }
+    // The rewritten prefix invalidates what the cache held for the old one,
+    // and the efficiency samples describe the old prompt shape.
+    prompt_cache_.reset();
+    reset_efficiency_tracking_unlocked();
+    refresh_context_window_snapshot_unlocked();
+    if (status_log) {
+        status_log(std::format(
+            "Microcompaction ({}): cleared {} old tool result(s){} (~{} tokens).",
+            report.trigger, report.tools_cleared,
+            report.media_cleared > 0
+                ? std::format(" and {} media part(s)", report.media_cleared)
+                : std::string{},
+            report.tokens_saved));
+    }
+}
+
 std::shared_ptr<const core::llm::ChatRequest> Agent::native_compaction_request_unlocked() const {
     if (!provider_ || !provider_->capabilities().supports_native_compaction) return {};
     const auto replay = prompt_cache_.replay();
@@ -3635,6 +3680,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         if (turn_state->conversation_generation != conversation_generation_) {
             stale_turn = true;
         } else {
+            // Stale tool results leave the history before the request freezes
+            // it, so every later step of the loop reads the smaller prefix.
+            microcompact_history_unlocked(turn_callbacks.on_status_log);
             step = step_scope_unlocked();
             request.messages = history_;
             request_history_size = history_.size();

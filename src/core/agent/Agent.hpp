@@ -1082,6 +1082,11 @@ private:
         HistoryCompactionPlan plan,
         std::string active_skill_context,
         std::optional<core::llm::ContinuationItem> checkpoint = std::nullopt);
+    /// Clears stale tool results (and, after a long idle, stale media) from
+    /// the history before a request is built, so a long tool loop does not
+    /// re-send every old output on every step. No-op below the triggers.
+    void microcompact_history_unlocked(
+        const std::function<void(const std::string&)>& status_log = {});
     /// The conversation as the active provider last read it plus what has
     /// answered it since, for a native compaction; null when the provider
     /// cannot compact natively or did not serve the last request.
