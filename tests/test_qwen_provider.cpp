@@ -904,12 +904,48 @@ TEST_CASE("DashScopeProtocol - vision models request high-resolution images",
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
         R"("vl_high_resolution_images":true)"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("preserve_thinking":true)"));
+    for (const auto* model : {"qwen3.7-plus", "qwen3-vl-plus", "qwen-vl-max"}) {
+        CAPTURE(model);
+        payload = DashScopeProtocol(0, "high").serialize(make_simple_request(model));
+        REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
+            R"("vl_high_resolution_images":true)"));
+    }
+    // qwen3.8/qwen4 understand images but ignore the flag (live Token Plan
+    // probe 2026-12-13: identical image_tokens); Qwen Code's isVisionModel
+    // list leaves them off, so Filo no longer stamps it there.
+    for (const auto* model : {"qwen4-max", "qwen3.8-max", "qwen3.8-flash",
+                              "qwen3-vl-flash", "qwen4-plus"}) {
+        CAPTURE(model);
+        payload = DashScopeProtocol(0, "high").serialize(make_simple_request(model));
+        REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("vl_high_resolution_images"));
+    }
     payload = DashScopeProtocol(0, "high").serialize(make_simple_request("qwen4-max"));
-    REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
-        R"("vl_high_resolution_images":true)"));
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
-    payload = DashScopeProtocol(0, "high").serialize(make_simple_request("qwen4-plus"));
-    REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("vl_high_resolution_images"));
+}
+
+TEST_CASE("DashScopeProtocol - preserve_thinking covers every hosted model",
+          "[qwen][serializer][thinking]") {
+    // Qwen Code stamps preserve_thinking on every DashScope chat request,
+    // including the third-party models the endpoint hosts.
+    for (const auto* model : {"glm-5.2", "deepseek-v4-pro", "MiniMax-M2.5", "kimi-k2.5"}) {
+        CAPTURE(model);
+        const auto payload = DashScopeProtocol(0, "high").serialize(make_simple_request(model));
+        REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("preserve_thinking":true)"));
+    }
+}
+
+TEST_CASE("DashScopeProtocol - hosted MiniMax-M2.5 thinks mandatorily",
+          "[qwen][serializer][thinking][minimax]") {
+    // Qwen Code preset: thinkingMandatory, canDisable:false — even an
+    // explicit disable keeps the toggle on.
+    for (const auto* effort : {"", "high", "none", "off"}) {
+        CAPTURE(effort);
+        auto req = make_simple_request("MiniMax-M2.5");
+        req.effort = effort;
+        const auto payload = DashScopeProtocol(0, "high").serialize(req);
+        REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(R"("enable_thinking":true)"));
+        REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("enable_thinking":false)"));
+    }
 }
 
 TEST_CASE("DashScopeProtocol - enable_thinking injected when budget > 0",
@@ -1428,11 +1464,15 @@ TEST_CASE("Qwen Token Plan hosted tools are selected by model generation",
 
 TEST_CASE("Qwen model traits match Qwen Code",
           "[qwen][traits]") {
-    CHECK(core::llm::qwen_model_supports_preserve_thinking("qwen3-coder-plus"));
-    CHECK(core::llm::qwen_model_supports_preserve_thinking("qwen3.5-plus"));
-    CHECK(core::llm::qwen_model_supports_preserve_thinking("coder-model"));
-    CHECK_FALSE(core::llm::qwen_model_supports_preserve_thinking("glm-5.2"));
-    CHECK_FALSE(core::llm::qwen_model_supports_preserve_thinking("qwen-image-2.0"));
+    CHECK_FALSE(core::llm::qwen_model_supports_high_resolution_images("qwen3-coder-plus"));
+    CHECK(core::llm::qwen_model_supports_high_resolution_images("qwen3.5-plus"));
+    CHECK(core::llm::qwen_model_supports_high_resolution_images("coder-model"));
+    CHECK(core::llm::qwen_model_supports_high_resolution_images("qwen3-vl-plus"));
+    CHECK_FALSE(core::llm::qwen_model_supports_high_resolution_images("qwen3.8-max"));
+    CHECK_FALSE(core::llm::qwen_model_supports_high_resolution_images("qwen4-max"));
+    CHECK_FALSE(core::llm::qwen_model_supports_high_resolution_images("qwen3-vl-flash"));
+    CHECK_FALSE(core::llm::qwen_model_supports_high_resolution_images("glm-5.2"));
+    CHECK_FALSE(core::llm::qwen_model_supports_high_resolution_images("qwen-image-2.0"));
 
     CHECK(core::llm::qwen_model_requires_nonnull_assistant_content("qwen3.8-max"));
     CHECK(core::llm::qwen_model_requires_nonnull_assistant_content("coder-model"));

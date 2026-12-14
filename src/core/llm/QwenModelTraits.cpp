@@ -241,12 +241,26 @@ bool qwen_model_streams_tool_arguments(std::string_view model) {
     return false;
 }
 
-bool qwen_model_supports_preserve_thinking(std::string_view model_id) {
-    // Qwen Code stamps preserve_thinking on every DashScope chat request for
-    // the Qwen family (including coder-model). Restricting it to 3.6+/3.7+
-    // left qwen3-coder-plus and qwen3.5-plus unable to keep reasoning across
-    // tool turns, which is the common Coding Plan / public DashScope path.
-    return is_qwen_chat_model(model_id);
+bool qwen_model_supports_high_resolution_images(std::string_view model_id) {
+    // Qwen Code's isVisionModel list (dashscope.ts): the flag raises the
+    // per-image token cap on the VL/plus families. qwen3.8-max/flash and
+    // qwen4-max understand images but ignore the flag (live Token Plan probe
+    // 2026-12-13: identical image_tokens with and without it), and the
+    // reference deliberately leaves them — and qwen3.8-plus — off the list.
+    const std::string lowered = core::utils::str::to_lower_ascii_copy(
+        core::utils::str::trim_ascii_view(model_id));
+    if (lowered == "coder-model") return true;
+    static constexpr std::array<std::string_view, 5> kPrefixes{
+        "qwen-vl",
+        "qwen3-vl-plus",
+        "qwen3.5-plus",
+        "qwen3.6-plus",
+        "qwen3.7-plus",
+    };
+    for (const auto prefix : kPrefixes) {
+        if (lowered.starts_with(prefix)) return true;
+    }
+    return false;
 }
 
 bool qwen_model_requires_nonnull_assistant_content(

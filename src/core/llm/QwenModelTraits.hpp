@@ -10,7 +10,10 @@ namespace core::llm {
 
 [[nodiscard]] std::vector<int> qwen_model_generation(std::string_view model_id);
 [[nodiscard]] bool is_qwen_text_model(std::string_view model_id);
-[[nodiscard]] bool qwen_model_supports_preserve_thinking(
+/// The models Qwen Code stamps `vl_high_resolution_images` for: the VL/plus
+/// families whose per-image token cap the flag raises. Vision-capable models
+/// outside this list (qwen3.8, qwen4-max) ignore the flag, so it is not sent.
+[[nodiscard]] bool qwen_model_supports_high_resolution_images(
     std::string_view model_id);
 /// DashScope's OpenAI-compatible Qwen models require `content:""` when an
 /// assistant tool-call turn has no visible text. Third-party models hosted on

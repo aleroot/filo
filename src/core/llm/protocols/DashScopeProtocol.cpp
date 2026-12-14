@@ -109,6 +109,9 @@ struct ThinkingPolicy {
     if (id.starts_with("kimi-k2.7-code") || id.starts_with("kimi-k2-thinking")) {
         return {ThinkingMode::Toggle, true};
     }
+    // Hosted MiniMax-M2.5 thinks mandatorily (Qwen Code preset:
+    // thinkingMandatory, canDisable:false); its toggle is always on.
+    if (id.starts_with("minimax-m2.5")) return {ThinkingMode::Toggle, true};
     if (id.starts_with("kimi-k2.") || id.starts_with("glm-4.")
         || id == "coder-model" || id.starts_with("qwen3")
         || id.starts_with("qwen-plus") || id.starts_with("qwen-flash")
@@ -594,9 +597,11 @@ std::string DashScopeProtocol::serialize(const ChatRequest& req) const {
 
 void DashScopeProtocol::append_extra_fields(std::string&       payload,
                                              const ChatRequest& req) const {
-    // Qwen Code always sends vl_high_resolution_images for DashScope vision
-    // models. Omitting it silently downgrades screenshot / image-tool quality.
-    if (qwen_model_supports_vision(req.model)) {
+    // Qwen Code stamps vl_high_resolution_images only for its VL/plus vision
+    // list. qwen3.8/qwen4-max ignore the flag (live probe 2026-12-13), and on
+    // the families that honor it the flag raises the per-image token cap, so
+    // it must not ride on models the reference leaves off the list.
+    if (qwen_model_supports_high_resolution_images(req.model)) {
         payload += R"(,"vl_high_resolution_images":true)";
     }
 
@@ -638,15 +643,11 @@ void DashScopeProtocol::append_extra_fields(std::string&       payload,
         }
     }
     if (id.starts_with("glm-")) payload += R"(,"clear_thinking":false)";
-    if (id.starts_with("kimi-k2.") || id.starts_with("kimi-k3")) {
-        payload += R"(,"preserve_thinking":true)";
-    }
 
-    // Qwen Code stamps preserve_thinking on every DashScope chat request for
-    // the Qwen family so multi-turn tool use keeps the thinking trace.
-    if (qwen_model_supports_preserve_thinking(req.model)) {
-        payload += R"(,"preserve_thinking":true)";
-    }
+    // Qwen Code stamps preserve_thinking on every DashScope chat request, for
+    // every model the endpoint serves, so multi-turn tool use keeps the
+    // thinking trace across providers hosted there.
+    payload += R"(,"preserve_thinking":true)";
 }
 
 DashScopeResponsesProtocol::DashScopeResponsesProtocol()
