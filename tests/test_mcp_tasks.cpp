@@ -923,7 +923,9 @@ TEST_CASE("Persistent delegation preserves partial work for a larger-budget resu
     CHECK(string_at(parse_json(resumed), {"status"}) == "completed");
     const auto requests = provider->requests_snapshot();
     REQUIRE(requests.size() == 2);
-    CHECK(requests.front().tools.empty());
+    // The one-step run is its own handoff: tools stay offered for the cache.
+    CHECK_FALSE(requests.front().tools.empty());
+    CHECK(requests.front().messages.back().content.contains("final model step"));
     CHECK_FALSE(requests.back().tools.empty());
     CHECK(std::ranges::any_of(requests.back().messages, [](const auto& message) {
         return message.role == "assistant" && message.content == "collected evidence";

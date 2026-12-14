@@ -19,6 +19,7 @@
 #include "../llm/OneShotCompletion.hpp"
 #include "../llm/ReasoningEffortResolution.hpp"
 #include "../llm/ReplyLoopGuard.hpp"
+#include "StepBudget.hpp"
 #include "UnfinishedReply.hpp"
 #include "../logging/Logger.hpp"
 #include "../memory/MemorySystem.hpp"
@@ -3638,7 +3639,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
           ? std::min(turn_state->max_steps, BoostPipeline::kMaxSteps)
           : BoostPipeline::kMaxSteps;
     }
-    if (turn_state->max_steps > 0 && turn_state->steps_taken >= turn_state->max_steps) {
+    // A final handoff that called a tool is asked once more, offered none.
+    const bool final_handoff_retry = turn_state->final_handoff_without_tools
+        && turn_state->steps_taken == turn_state->max_steps;
+    if (turn_state->max_steps > 0 && turn_state->steps_taken >= turn_state->max_steps
+        && !final_handoff_retry) {
         if (turn_callbacks.on_step_budget_event) turn_callbacks.on_step_budget_event(StepBudgetEvent::Exhausted);
         turn_failed_.store(true, std::memory_order_release);
         const std::string message = std::format(
@@ -3891,25 +3896,17 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         });
     }
 
-    if (turn_callbacks.reserve_final_step && turn_state->max_steps > 0
-        && turn_state->steps_taken == turn_state->max_steps) {
-        // Keep this instruction request-local: a resume must be free to work
-        // again, and the saved tool transcript must remain intact.
+    auto budget_notice = turn_callbacks.reserve_final_step
+        ? step_budget::notice(turn_state->steps_taken, turn_state->max_steps,
+                              turn_callbacks.final_step_instruction)
+        : std::nullopt;
+    const bool final_handoff = budget_notice && budget_notice->final_handoff;
+    if (budget_notice) {
         request.messages.push_back(core::llm::Message{
-            .role = "user",
-            .content = !turn_callbacks.final_step_instruction.empty()
-                ? turn_callbacks.final_step_instruction
-                : std::string(
-                      "This is your final model step for this run. Return a concise handoff "
-                      "using the evidence already collected: findings with file:line references, "
-                      "work completed, and anything still unresolved. If unfinished, say partial. "
-                      "Do not call tools or claim unverified work is complete."),
-            .synthetic = true,
-        });
-        request.tools.clear();
-        // Also reject unsolicited tool calls during the final handoff.
-        turn_callbacks.allow_tool_calls = false;
-        if (turn_callbacks.on_step_budget_event) turn_callbacks.on_step_budget_event(StepBudgetEvent::Handoff);
+            .role = "user", .content = std::move(budget_notice->text), .synthetic = true});
+        if (final_handoff && turn_callbacks.on_step_budget_event) {
+            turn_callbacks.on_step_budget_event(StepBudgetEvent::Handoff);
+        }
     }
 
     if (turn_callbacks.on_step_begin) {
@@ -3926,6 +3923,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     core::tools::offer_deferred_tools(
         request.tools, request.messages,
         tool_is_allowed_for_turn(core::tools::names::kSelectTools, turn_callbacks));
+    // The final handoff keeps the tools earlier steps offered, so the prompt
+    // cache still holds, and rejects any call it makes instead.
+    if (final_handoff) turn_callbacks.allow_tool_calls = false;
     if (!record_tool_declarations(turn_state, request, request_history_size, provider)) {
         done_callback();
         return;
@@ -5420,10 +5420,17 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 return;
             }
 
-            // An unsolicited tool call cannot extend a worker's final handoff.
+            // An unsolicited tool call cannot extend a worker's final handoff:
+            // it is asked once more for the handoff, this time offered no tools.
             // Its rejection has been paired in history, so this is resumable.
             if (turn_callbacks.reserve_final_step && !turn_callbacks.allow_tool_calls
                 && turn_state->max_steps > 0 && turn_state->steps_taken >= turn_state->max_steps) {
+                if (!turn_state->final_handoff_without_tools) {
+                    turn_state->final_handoff_without_tools = true;
+                    self->step(text_callback, tool_callback, done_callback,
+                               turn_callbacks, turn_state);
+                    return;
+                }
                 done_callback();
                 return;
             }

@@ -79,7 +79,11 @@ public:
         std::function<void(const core::llm::StreamChunk&)> callback) override {
         requests.push_back(request);
         core::llm::StreamChunk chunk;
-        if (request.tools.empty() && !ignore_tool_policy) {
+        // A model that heeds the final-step instruction answers; one that
+        // ignores it calls a tool for as long as tools are offered.
+        const bool final_step = !request.messages.empty()
+            && request.messages.back().content.contains("final model step");
+        if (request.tools.empty() || (final_step && !ignore_tool_policy)) {
             chunk.content = "partial: found relevant files; further investigation needed";
         } else if (std::ranges::any_of(request.messages, [](const auto& message) {
                        return message.role == "assistant" && message.content.starts_with("partial:");
@@ -221,7 +225,9 @@ TEST_CASE("Bounded subagents summarize evidence and resume through task with a l
     REQUIRE(provider->requests.size() == 3);
     CHECK_THAT(provider->requests.front().messages.back().content,
                Catch::Matchers::ContainsSubstring("Budget: 3 model steps"));
-    CHECK(provider->requests.back().tools.empty());
+    // The handoff keeps the tools earlier steps offered, so the prompt cache holds.
+    CHECK(provider->requests.back().tools.size() == provider->requests.front().tools.size());
+    CHECK_FALSE(provider->requests.back().tools.empty());
     CHECK(std::ranges::count_if(provider->requests.back().messages, [](const auto& message) {
         return message.role == "tool";
     }) == 2);
@@ -454,6 +460,39 @@ TEST_CASE("Final handoffs reject unsolicited tool calls", "[agent][orchestration
     CHECK(permission_checks == 0);
     CHECK(result.tool_calls_total == 1);
     CHECK(result.tool_calls_success == 0);
+    // The rejected call is followed by one more handoff request, offered no tools.
+    REQUIRE(provider->requests.size() == 2);
+    CHECK_FALSE(provider->requests.front().tools.empty());
+    CHECK(provider->requests.back().tools.empty());
+    CHECK_THAT(provider->requests.back().messages.back().content,
+               Catch::Matchers::ContainsSubstring("final model step"));
+    CHECK_THAT(result.final_text, Catch::Matchers::ContainsSubstring("found relevant files"));
+}
+
+TEST_CASE("Workers hear how many tool steps remain before the handoff",
+          "[agent][orchestration][budget]") {
+    auto provider = std::make_shared<BudgetProvider>();
+    auto& tools = core::tools::ToolManager::get_instance();
+    tools.register_tool(std::make_shared<core::tools::ListDirectoryTool>());
+    const auto result = core::agent::DelegatedAgentRunner::run({
+        .provider = provider, .tool_manager = tools,
+        .session_context = test_support::make_workspace_session_context(),
+        .max_steps = 12, .prompt = "inspect files",
+        .permission_check = [](auto, auto) { return true; },
+    });
+    CHECK(result.reason() == "step_limit");
+    REQUIRE(provider->requests.size() == 12);
+    const auto last_message = [&](std::size_t request) {
+        return provider->requests[request].messages.back().content;
+    };
+    CHECK_FALSE(last_message(7).contains("Step budget"));
+    CHECK_THAT(last_message(8), Catch::Matchers::ContainsSubstring("Step budget: 3 tool steps left"));
+    CHECK_THAT(last_message(10), Catch::Matchers::ContainsSubstring("Step budget: 1 tool step left"));
+    CHECK_THAT(last_message(11), Catch::Matchers::ContainsSubstring("final model step"));
+    // Notices are request-local: the saved transcript never keeps them.
+    CHECK(std::ranges::none_of(result.history, [](const auto& message) {
+        return message.content.contains("Step budget");
+    }));
 }
 
 TEST_CASE("Interrupted resumes cannot recycle an earlier final answer as completion",

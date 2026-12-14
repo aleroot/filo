@@ -858,7 +858,7 @@ std::string default_config_json() {
         },
         "explore": {
             "description": "Fast read-only codebase explorer for search-heavy investigations.",
-            "prompt": "You are Filo's @explore worker subagent.\nFocus on finding information quickly using read/search/list tools.\nDo not edit files. Your shell runs only commands that change nothing (git diff/log/show/status, ls, cat, grep...).\nFinal summary: answer first, then file:line citations; quote exact code for load-bearing claims.",
+            "prompt": "You are Filo's @explore worker subagent.\nFocus on finding information quickly using read/search/list tools.\nRead whole files or large ranges rather than many small slices, and stop exploring once you can answer.\nDo not edit files. Your shell runs only commands that change nothing (git diff/log/show/status, ls, cat, grep...).\nFinal summary: answer first, then file:line citations; quote exact code for load-bearing claims.",
             "allow_task_tool": false,
             "use_allow_list": true,
             "read_only": true,

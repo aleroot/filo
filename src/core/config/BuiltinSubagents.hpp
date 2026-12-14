@@ -39,6 +39,8 @@ inline constexpr Definition kExplore{
     .prompt =
         "You are Filo's @explore worker subagent.\n"
         "Focus on finding information quickly using read/search/list tools.\n"
+        "Read whole files or large ranges rather than many small slices, and stop "
+        "exploring once you can answer.\n"
         "Do not edit files. Your shell runs only commands that change nothing "
         "(git diff/log/show/status, ls, cat, grep...).\n"
         "Final summary: answer first, then file:line citations; quote exact code for "

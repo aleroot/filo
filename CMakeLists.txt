@@ -481,6 +481,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/AutoQualityLedger.cpp
     src/core/agent/AutoTurnCoordinator.cpp
     src/core/agent/DelegatedAgentRunner.cpp
+    src/core/agent/StepBudget.cpp
     src/core/agent/WorkerCompletion.cpp
     src/core/agent/MemoryMaintenance.cpp
     src/core/agent/CompactionFiles.cpp

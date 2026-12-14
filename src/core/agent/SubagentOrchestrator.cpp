@@ -939,7 +939,9 @@ std::string SubagentOrchestrator::build_task_description(
         "Do the critical path yourself: never delegate the step your next action "
         "depends on, work that is tightly coupled to what you are doing, or the core "
         "of what the user asked for. Do not redo a subagent's work; verify only "
-        "surprising or load-bearing claims.\n\n"
+        "surprising or load-bearing claims. Size each subtask to the profile's model "
+        "steps: split a broad survey into narrower tasks issued together rather than "
+        "one task covering many areas.\n\n"
         "Available subagent execution profiles:\n";
 
     if (profiles_snapshot.empty()) {

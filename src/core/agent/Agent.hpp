@@ -735,6 +735,8 @@ private:
             pending_runtime_recoveries;
         std::mutex recovery_mutex;
         bool final_response_after_repeat_stop_requested = false;
+        // The final handoff called a tool and is asked once more, offered none.
+        bool final_handoff_without_tools = false;
         // A failed optional memory write gets one correction attempt per turn.
         int memory_write_failure_rounds = 0;
         bool memory_disabled_for_turn = false;

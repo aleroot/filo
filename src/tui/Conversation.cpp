@@ -1841,9 +1841,17 @@ Element render_subagent_activity(const ToolActivity::SubagentActivity& subagent,
     }
 
     const std::size_t max_tools = options.expand_tool_results ? subagent.recent_tools.size() : std::min<std::size_t>(subagent.recent_tools.size(), 4);
-    const std::size_t hidden_tools = subagent.recent_tools.size() > max_tools
-        ? subagent.recent_tools.size() - max_tools
-        : 0;
+    // recent_tools keeps only the latest calls; the run's count covers every
+    // finished one, and the calls not yet finished are on top of it.
+    const auto unfinished_tools = static_cast<std::size_t>(std::ranges::count_if(
+        subagent.recent_tools, [](const auto& tool) {
+            return tool.status == ToolActivity::Status::Pending
+                || tool.status == ToolActivity::Status::Executing;
+        }));
+    const std::size_t total_tools = std::max(
+        subagent.recent_tools.size(),
+        static_cast<std::size_t>(std::max(subagent.tool_calls, 0)) + unfinished_tools);
+    const std::size_t hidden_tools = total_tools - max_tools;
     for (std::size_t i = subagent.recent_tools.size() - max_tools; i < subagent.recent_tools.size(); ++i) {
         const auto& tool = subagent.recent_tools[i];
         rows.push_back(

@@ -929,6 +929,30 @@ TEST_CASE("Partial subagents display a resumable handoff rather than completion"
     CHECK_FALSE(message_uses_animation(message, true));
 }
 
+TEST_CASE("Subagent cards count the tool calls their capped list dropped",
+          "[tui][conversation][tool]") {
+    auto message = make_assistant_message("", "", false);
+    auto tool = make_tool_activity("parent", "task", "{}", "inspect files");
+    tool.status = ToolActivity::Status::Succeeded;
+    ToolActivity::SubagentActivity subagent;
+    subagent.id = "task_0123abcd";
+    subagent.worker_name = "explore";
+    subagent.status = ToolActivity::Status::Partial;
+    // The card keeps the latest 12 calls of a run that made 72.
+    subagent.tool_calls = 72;
+    for (int i = 0; i < 12; ++i) {
+        ToolActivity::ChildToolActivity child;
+        child.id = std::format("call_{}", i);
+        child.name = "read";
+        child.status = ToolActivity::Status::Succeeded;
+        subagent.recent_tools.push_back(std::move(child));
+    }
+    tool.subagents.push_back(std::move(subagent));
+    message.tools.push_back(std::move(tool));
+    const auto rendered = render_panel_text({message}, {.expand_tool_results = true});
+    CHECK_THAT(rendered, ContainsSubstring("60 earlier tool calls hidden"));
+}
+
 TEST_CASE("Delegation tool cards retain the worker's terminal status", "[tui][conversation][tool]") {
     for (const auto name : {"task", "delegate_task"}) {
         auto tool = make_tool_activity("parent", name, "{}", "inspect files");
