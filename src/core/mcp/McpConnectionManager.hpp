@@ -101,11 +101,11 @@ public:
     // most @p grace, so a dead server can never hold up the process exit.
     void shutdown_all(std::chrono::milliseconds grace = kDefaultShutdownGrace) noexcept;
 
-    // Offer the tools of server @p name with their schemas, or (@p deferred)
-    // only through select_tools, from the next request on. Lasts until the
-    // next connect_all_async(), whose configuration then decides; a server
-    // still connecting registers its tools this way once it settles.
-    void set_deferred(std::string_view name, bool deferred);
+    // How the tools of server @p name reach the model from the next request
+    // on (ToolLoading.hpp). Lasts until the next connect_all_async(), whose
+    // configuration then decides; a server still connecting registers its
+    // tools this way once it settles.
+    void set_loading(std::string_view name, core::tools::ToolLoading loading);
 
     // Offer (@p enabled) or withhold one tool of server @p name from every
     // conversation, from the next request on. Lasts until the next

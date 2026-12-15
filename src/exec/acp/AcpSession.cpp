@@ -137,8 +137,9 @@ private:
     for (const auto& variable : server.env) out += variable + "\n";
     out += "|\n";
     for (const auto& [name, value] : server.headers) out += name + "=" + value + "\n";
-    // Deferral is decided when the server's tools are registered.
-    if (server.deferred) out += "deferred\n";
+    // How the tools reach the model is decided when they are registered.
+    out += core::tools::tool_loading_name(server.loading);
+    out += '\n';
     return out;
 }
 

@@ -1485,7 +1485,7 @@ void apply_mcp_tool_settings(AppConfig& config,
         for (const auto* settings : {&user, &workspace}) {
             if (const auto it = settings->mcp_tool_loading.find(server.name);
                 it != settings->mcp_tool_loading.end()) {
-                if (is_mcp_tool_loading(it->second)) server.deferred = it->second == kMcpToolsOnDemand;
+                if (const auto loading = core::tools::parse_tool_loading(it->second)) server.loading = *loading;
             }
         }
         for (const auto* settings : {&user, &workspace}) {
@@ -1694,7 +1694,12 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
                 server.oauth_client_id = std::string(value);
             if (!srv["oauth_client_secret"].get(value))
                 server.oauth_client_secret = std::string(value);
-            if (bool deferred = false; !srv["deferred"].get(deferred)) server.deferred = deferred;
+            // `false` (which Filo itself always writes) leaves the choice to
+            // the automatic budget.
+            if (bool deferred = false; !srv["deferred"].get(deferred)) {
+                server.loading = deferred ? core::tools::ToolLoading::on_demand
+                                          : core::tools::ToolLoading::automatic;
+            }
 
             // request_timeout_ms | timeout_ms | timeout (seconds)
             int64_t timeout_ms = 0;
@@ -2202,7 +2207,7 @@ std::string serialize_mcp_servers_overlay(const std::vector<McpServerConfig>& se
                     static_cast<int64_t>(server.request_timeout_ms));
             }
             // Always written: an overlay must be able to undo an inherited `true`.
-            writer.comma().kv_bool("deferred", server.deferred);
+            writer.comma().kv_bool("deferred", server.loading == core::tools::ToolLoading::on_demand);
             if (!server.oauth_client_id.empty()) {
                 writer.comma().kv_str("oauth_client_id", server.oauth_client_id);
             }
@@ -2707,7 +2712,10 @@ bool ConfigManager::persist_mcp_tool_loading(SettingsScope scope,
         return false;
     }
     if (value && !is_mcp_tool_loading(*value)) {
-        if (error) *error = std::format("MCP tool loading must be \"{}\" or \"{}\"", kMcpToolsLoaded, kMcpToolsOnDemand);
+        if (error) {
+            *error = std::format("MCP tool loading must be \"{}\", \"{}\" or \"{}\"",
+                                 kMcpToolsAutomatic, kMcpToolsLoaded, kMcpToolsOnDemand);
+        }
         return false;
     }
     return update_settings_file(scope, std::move(working_dir), error, [&](ManagedSettings& settings) {

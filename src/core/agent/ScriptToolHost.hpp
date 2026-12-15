@@ -15,8 +15,11 @@ namespace core::agent {
 
 /// What the nested calls of an `exec` script need from the agent running it.
 struct NestedToolServices {
-    /// The tools the step offered: the only ones a script may call.
+    /// The tools the step offered, and those it withheld (ChatRequest::
+    /// withheld_tools): the only ones a script may call. A script finds the
+    /// withheld ones with `tools.tool_search(...)`.
     std::span<const core::llm::Tool> offered;
+    std::span<const core::llm::Tool> withheld;
     core::context::SessionContext session_context;
     std::function<std::optional<core::tools::ToolDefinition>(const std::string&)> resolve;
     std::function<ToolApproval(const core::llm::ToolCall&)> approve;
@@ -48,6 +51,9 @@ private:
                                                 core::tools::ToolScriptReply& refusal);
     [[nodiscard]] core::tools::ToolScriptReply refuse(const core::llm::ToolCall& call,
                                                       std::string reason) const;
+    /// Answers `tools.tool_search(...)` from the withheld tools: a read of
+    /// what the step already knows, so it needs no approval.
+    [[nodiscard]] core::tools::ToolScriptReply search(const core::tools::ToolScriptCall& requested);
 
     NestedToolServices services_;
     bool denied_ = false;

@@ -34,7 +34,7 @@ struct ToolSettingsRow {
     enum class Kind {
         Preset,     ///< The preset scale of the built-in tools.
         Tool,       ///< One built-in tool, on or off.
-        McpServer,  ///< One MCP server, loaded or on demand; Enter opens its tools.
+        McpServer,  ///< One MCP server: loaded, automatic or on demand; Enter opens its tools.
         McpTool,    ///< One tool of the opened MCP server, on or off.
     };
     Kind kind = Kind::Preset;
@@ -47,7 +47,7 @@ struct ToolSettingsRow {
     std::string description;
     /// The edited scope does not set it; the value comes from below.
     bool inherited = true;
-    /// A tool that is offered, a server whose tools load on demand.
+    /// A tool that is offered, a server whose tools may be withheld.
     bool on = false;
 };
 

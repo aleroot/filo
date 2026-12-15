@@ -2789,7 +2789,9 @@ std::optional<core::tools::ToolDefinition> Agent::resolve_tool_definition(
     if (tool_name == names::kReadToolResult) return read_tool_result_tool_.get_definition();
     if (tool_name == names::kSelectTools) {
         auto tools = skill_manager_.get_all_tools(session_context_snapshot().transport);
-        std::erase_if(tools, [](const core::llm::Tool& tool) { return !tool.function.deferred; });
+        std::erase_if(tools, [](const core::llm::Tool& tool) {
+            return tool.function.loading == core::tools::ToolLoading::loaded;
+        });
         return core::tools::select_tools_definition(tools);
     }
     if (tool_name == names::kReview) return core::tools::review_tool_definition();
@@ -2915,8 +2917,10 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
         return read_tool_result_tool_.execute(arguments, scope.session_context);
     }
     if (name == names::kSelectTools) {
+        // Loads from what the step withheld; the step's request decided that.
+        if (!scope.request) return R"({"error":"select_tools runs only inside a turn."})";
         return core::tools::execute_select_tools(
-            arguments, skill_manager_.get_all_tools(scope.session_context.transport));
+            arguments, scope.request->tools, scope.request->withheld_tools);
     }
     if (name == names::kReview) {
         return core::tools::execute_review_tool(*this, arguments, scope.cancelled);
@@ -3053,6 +3057,7 @@ ToolApproval Agent::approve_tool_call(
 ScriptToolHost Agent::script_host(const core::llm::ToolCall& call, const ToolCallScope& scope) {
     return ScriptToolHost(NestedToolServices{
         .offered = scope.request->tools,
+        .withheld = scope.request->withheld_tools,
         .session_context = scope.session_context,
         .resolve = [this](const std::string& name) { return resolve_tool_definition(name); },
         .approve = [this, &scope](const core::llm::ToolCall& nested) {
@@ -3095,7 +3100,11 @@ std::string Agent::run_tool_script(const core::llm::ToolCall& call, const ToolCa
     const auto source = core::tools::source_from_arguments(call.function.arguments);
     if (!source) return R"({"error":"exec needs a script."})";
     auto host = script_host(call, scope);
-    return keep_script_media(call, tool_scripts_.execute(*source, scope.request->tools, host));
+    // A script may call the tools the step withheld: they are listed in
+    // ALL_TOOLS, though the exec description leaves them out.
+    auto tools = scope.request->tools;
+    tools.insert(tools.end(), scope.request->withheld_tools.begin(), scope.request->withheld_tools.end());
+    return keep_script_media(call, tool_scripts_.execute(*source, tools, host));
 }
 
 std::string Agent::resume_tool_script(const core::llm::ToolCall& call, const ToolCallScope& scope) {
@@ -3926,8 +3935,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     }
     // After every filter, so select_tools lists only tools this request may offer.
     core::tools::offer_deferred_tools(
-        request.tools, request.messages,
-        tool_is_allowed_for_turn(core::tools::names::kSelectTools, turn_callbacks));
+        request,
+        tool_is_allowed_for_turn(core::tools::names::kSelectTools, turn_callbacks),
+        static_cast<std::size_t>(std::max(0, context_before_edit.max_context_tokens)));
     // The final handoff keeps the tools earlier steps offered, so the prompt
     // cache still holds, and rejects any call it makes instead.
     if (final_handoff) turn_callbacks.allow_tool_calls = false;

@@ -844,8 +844,8 @@ TEST_CASE("ConfigManager reads a deferred MCP server", "[config][select-tools]")
     manager.load(sandbox / "project");
     const auto& servers = manager.get_config().mcp_servers;
     REQUIRE(servers.size() == 2);
-    CHECK(servers[0].deferred);
-    CHECK_FALSE(servers[1].deferred);
+    CHECK(servers[0].loading == core::tools::ToolLoading::on_demand);
+    CHECK(servers[1].loading == core::tools::ToolLoading::automatic);
 
     fs::remove_all(sandbox);
 }

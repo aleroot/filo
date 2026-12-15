@@ -109,7 +109,7 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
         return v.is_object() && std::ranges::all_of(v.members(), [&](const auto& field) {
             return field.second.is_string() && is_mcp_tool_loading(field.second.as_string());
         });
-    }, "an object of \"loaded\" or \"on_demand\" by MCP server name");
+    }, "an object of \"auto\", \"loaded\" or \"on_demand\" by MCP server name");
     check(root, {"mcp_tool_disabled"}, [&](const JsonValue& v) {
         return v.is_object() && std::ranges::all_of(v.members(), [&](const auto& field) {
             return field.second.is_string();

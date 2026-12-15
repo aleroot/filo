@@ -28,8 +28,8 @@ namespace core::tools {
 
 /// How a registered tool is disclosed to the model.
 struct ToolRegistration {
-    /// Listed by `select_tools` and offered once selected (SelectTools.hpp).
-    bool deferred = false;
+    /// How the tool's declaration reaches the model (ToolLoading.hpp).
+    ToolLoading loading = ToolLoading::loaded;
     /// Offered to the model and callable. A disabled tool keeps its name but
     /// is hidden from requests and refuses calls (/settings → Tools).
     bool enabled = true;
@@ -76,7 +76,7 @@ public:
     void register_tool(std::shared_ptr<Tool> tool, ToolRegistration registration = {}) {
         auto def = tool->get_definition();
         std::lock_guard lock(mutex_);
-        tools_[def.name] = {std::move(tool), std::move(def.title), registration.deferred,
+        tools_[def.name] = {std::move(tool), std::move(def.title), registration.loading,
                             registration.enabled};
     }
 
@@ -86,11 +86,11 @@ public:
         return tools_.erase(name) > 0;
     }
 
-    // Thread-safe: how @p names are disclosed from the next request on.
-    void set_deferred(const std::vector<std::string>& names, bool deferred) {
+    // Thread-safe: how @p names reach the model from the next request on.
+    void set_loading(const std::vector<std::string>& names, ToolLoading loading) {
         std::lock_guard lock(mutex_);
         for (const auto& name : names) {
-            if (const auto it = tools_.find(name); it != tools_.end()) it->second.deferred = deferred;
+            if (const auto it = tools_.find(name); it != tools_.end()) it->second.loading = loading;
         }
     }
 
@@ -230,13 +230,13 @@ private:
     struct RegisteredTool {
         std::shared_ptr<Tool> tool;
         std::string title;
-        bool deferred = false;
+        ToolLoading loading = ToolLoading::loaded;
         bool enabled = true;
     };
 
     [[nodiscard]] static ToolDefinition definition_of(const RegisteredTool& registered) {
         auto definition = registered.tool->get_definition();
-        definition.deferred = registered.deferred;
+        definition.loading = registered.loading;
         return definition;
     }
 

@@ -650,6 +650,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/TodoTool.cpp
     src/core/tools/ReadToolResultTool.cpp
     src/core/tools/SelectTools.cpp
+    src/core/tools/ToolSearch.cpp
     src/core/tools/ToolSelection.cpp
     src/core/tools/AdvisorTool.cpp
     src/core/tools/ReviewTool.cpp
@@ -1040,6 +1041,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_kimi_provider.cpp
     tests/test_tool_declarations.cpp
     tests/test_select_tools.cpp
+    tests/test_tool_search.cpp
     tests/test_tool_selection.cpp
     tests/test_tool_settings.cpp
     tests/test_qwen_provider.cpp

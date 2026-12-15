@@ -11,6 +11,7 @@
 #include <memory>
 #include "core/llm/ResponseFormat.hpp"
 #include "core/llm/routing/PolicyConfig.hpp"
+#include "core/tools/ToolLoading.hpp"
 #include "ModelChain.hpp"
 #include "SubagentOverlay.hpp"
 
@@ -131,12 +132,18 @@ inline constexpr std::string_view kInheritedEffort = "inherit";
 inline constexpr std::string_view kUiEffortAlways = "always";
 inline constexpr std::string_view kUiEffortChanged = "changed";
 
-/// The `mcp_tool_loading` values: every tool of the server is offered with
-/// its schema, or listed by `select_tools` and offered once the model loads it.
-inline constexpr std::string_view kMcpToolsLoaded = "loaded";
-inline constexpr std::string_view kMcpToolsOnDemand = "on_demand";
+/// The `mcp_tool_loading` values (core::tools::ToolLoading): every tool of the
+/// server is offered with its schema, listed by `select_tools` and offered
+/// once the model loads it, or withheld only while the tools would take more
+/// than their share of the context window.
+inline constexpr std::string_view kMcpToolsLoaded =
+    core::tools::tool_loading_name(core::tools::ToolLoading::loaded);
+inline constexpr std::string_view kMcpToolsOnDemand =
+    core::tools::tool_loading_name(core::tools::ToolLoading::on_demand);
+inline constexpr std::string_view kMcpToolsAutomatic =
+    core::tools::tool_loading_name(core::tools::ToolLoading::automatic);
 [[nodiscard]] constexpr bool is_mcp_tool_loading(std::string_view value) noexcept {
-    return value == kMcpToolsLoaded || value == kMcpToolsOnDemand;
+    return core::tools::parse_tool_loading(value).has_value();
 }
 
 /// What decides the effort a provider applies when the session names none.
@@ -207,9 +214,11 @@ struct McpServerConfig {
     std::vector<std::string> oauth_scopes;
     std::string oauth_client_id;     // skip DCR when pre-registered
     std::string oauth_client_secret; // confidential clients only (0600 store)
-    // The server's tools are listed by select_tools and offered to the model
-    // only once it loads them (core/tools/SelectTools.hpp).
-    bool deferred = false;
+    // How the server's tools reach the model (core/tools/ToolLoading.hpp).
+    // The configuration file's `"deferred": true` is on_demand; without it the
+    // tools load automatically. settings.json `mcp_tool_loading` can also
+    // choose loaded.
+    core::tools::ToolLoading loading = core::tools::ToolLoading::automatic;
     /// The server's tools the user switched off (/settings → Tools). Applied
     /// from settings.json `mcp_tool_disabled`; not part of the persisted
     /// server configuration.

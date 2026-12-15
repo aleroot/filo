@@ -6185,9 +6185,9 @@ RunResult run(RunOptions opts) {
                                                    &core::config::McpServerConfig::name);
                 const auto mine = std::ranges::find(config.mcp_servers, server.name,
                                                     &core::config::McpServerConfig::name);
-                if (was == before.mcp_servers.end() || was->deferred != server.deferred) {
-                    mcp.set_deferred(server.name, server.deferred);
-                    if (mine != config.mcp_servers.end()) mine->deferred = server.deferred;
+                if (was == before.mcp_servers.end() || was->loading != server.loading) {
+                    mcp.set_loading(server.name, server.loading);
+                    if (mine != config.mcp_servers.end()) mine->loading = server.loading;
                 }
                 const auto off_before = was == before.mcp_servers.end()
                     ? std::vector<std::string>{} : was->disabled_tools;

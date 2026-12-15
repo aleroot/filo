@@ -1,6 +1,7 @@
 #include "ToolSettingsPage.hpp"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <ranges>
 #include <utility>
@@ -25,8 +26,38 @@ using core::tools::ToolSelection;
     return stops;
 }
 
-[[nodiscard]] std::string server_loading_label(bool deferred) {
-    return deferred ? "On demand" : "Loaded";
+using core::tools::ToolLoading;
+
+/// The loading scale, from declared in every request to loaded on demand.
+constexpr std::array kServerLoadingScale{ToolLoading::loaded, ToolLoading::automatic,
+                                         ToolLoading::on_demand};
+
+[[nodiscard]] std::string server_loading_label(ToolLoading loading) {
+    switch (loading) {
+        case ToolLoading::loaded: return "Loaded";
+        case ToolLoading::automatic: return "Automatic";
+        case ToolLoading::on_demand: return "On demand";
+    }
+    return "Automatic";
+}
+
+[[nodiscard]] std::string_view server_loading_help(ToolLoading loading) {
+    switch (loading) {
+        case ToolLoading::loaded: return "Every schema is sent with each request.";
+        case ToolLoading::automatic:
+            return "Schemas are sent while all such servers fit in a tenth of the context window; "
+                   "beyond that the model searches for the tools it needs.";
+        case ToolLoading::on_demand: return "The model searches for the tools it needs and loads them.";
+    }
+    return {};
+}
+
+/// The loading @p step places along the scale from @p current, wrapping.
+[[nodiscard]] ToolLoading stepped_loading(ToolLoading current, int step) {
+    const auto size = static_cast<int>(kServerLoadingScale.size());
+    const auto at = static_cast<int>(std::ranges::find(kServerLoadingScale, current)
+                                     - kServerLoadingScale.begin());
+    return kServerLoadingScale[static_cast<std::size_t>(((at + step) % size + size) % size)];
 }
 
 [[nodiscard]] std::string join_names(const std::vector<std::string>& names) {
@@ -104,25 +135,23 @@ std::vector<ToolSettingsRow> tool_settings_rows(
 
     for (const auto& server : servers) {
         const auto* configured = find_server(config, server.name);
-        const bool deferred = configured && configured->deferred;
+        const auto loading = configured ? configured->loading : ToolLoading::automatic;
         const std::size_t off = configured ? configured->disabled_tools.size() : 0;
         std::string description = server.connected
             ? std::format("{} tool{}", server.tools.size(), server.tools.size() == 1 ? "" : "s")
             : std::string("Not connected");
         if (off > 0) description += std::format(", {} off", off);
         description += ". ";
-        description += deferred
-            ? "Listed by select_tools: the model loads the ones it needs."
-            : "Every schema is sent with each request.";
+        description += server_loading_help(loading);
         description += " Enter opens its tools.";
         rows.push_back(ToolSettingsRow{
             .kind = ToolSettingsRow::Kind::McpServer,
             .name = server.name,
             .label = std::format("MCP {}", server.name),
-            .value = server_loading_label(deferred),
+            .value = server_loading_label(loading),
             .description = std::move(description),
             .inherited = !scoped.mcp_tool_loading.contains(server.name),
-            .on = deferred,
+            .on = loading != ToolLoading::loaded,
         });
     }
     return rows;
@@ -336,13 +365,18 @@ ToolSettingsPage::handle(const ftxui::Event& event, core::config::SettingsScope 
                 if (!next.preset()) last_custom_ = next;
                 return Action{.kind = Action::Kind::Save, .row = row, .value = next.to_setting()};
             }
-            case ToolSettingsRow::Kind::McpServer:
+            case ToolSettingsRow::Kind::McpServer: {
+                const auto config = store_.config();
+                const auto* configured = find_server(config, row.name);
+                const auto next = stepped_loading(
+                    configured ? configured->loading : ToolLoading::automatic,
+                    event == Event::ArrowLeft ? -1 : 1);
                 return Action{
                     .kind = Action::Kind::Save,
                     .row = row,
-                    .value = std::string(row.on ? core::config::kMcpToolsLoaded
-                                                : core::config::kMcpToolsOnDemand),
+                    .value = std::string(core::tools::tool_loading_name(next)),
                 };
+            }
             case ToolSettingsRow::Kind::McpTool: {
                 const auto config = store_.config();
                 const auto* configured = find_server(config, row.server);
@@ -396,7 +430,8 @@ std::string ToolSettingsPage::save(core::config::SettingsScope scope, const Acti
 
     const auto shown = action.value.transform([&](const std::string& value) {
         if (row.kind == ToolSettingsRow::Kind::McpServer) {
-            return server_loading_label(value == core::config::kMcpToolsOnDemand);
+            return server_loading_label(
+                core::tools::parse_tool_loading(value).value_or(ToolLoading::automatic));
         }
         if (row.kind == ToolSettingsRow::Kind::McpTool) {
             // Read the refreshed effective list: a lower layer may still

@@ -77,7 +77,7 @@ struct ConfigFixture {
     void load() { manager.load(project); }
     [[nodiscard]] bool deferred(std::string_view name) const {
         for (const auto& server : manager.get_config().mcp_servers) {
-            if (server.name == name) return server.deferred;
+            if (server.name == name) return server.loading == core::tools::ToolLoading::on_demand;
         }
         FAIL("no MCP server " << name);
         return false;
@@ -113,7 +113,11 @@ public:
             user.mcp_tool_loading.erase(std::string(server));
         }
         for (auto& configured : app.mcp_servers) {
-            if (configured.name == server) configured.deferred = value == core::config::kMcpToolsOnDemand;
+            if (configured.name == server) {
+                configured.loading = value ? core::tools::parse_tool_loading(*value).value_or(
+                                                 core::tools::ToolLoading::automatic)
+                                           : core::tools::ToolLoading::automatic;
+            }
         }
         return true;
     }
@@ -277,7 +281,7 @@ TEST_CASE("The Tools page lists a preset scale, the available tools and MCP serv
     CHECK(std::ranges::none_of(rows, [](const auto& row) { return row.name == "python"; }));
     CHECK(rows[1].label == "Shell");
     CHECK(rows.back().label == "MCP docs");
-    CHECK(rows.back().value == "Loaded");
+    CHECK(rows.back().value == "Automatic");
     CHECK_THAT(rows.back().description, ContainsSubstring("12 tools."));
 }
 
@@ -318,7 +322,7 @@ TEST_CASE("The Tools page steps presets, keeps a hand-made selection, and switch
     save(page, Event::ArrowLeft);
     CHECK(store.app.builtin_tools == "run_terminal_command,read");
 
-    // An MCP server switches between loaded and on demand, and resets.
+    // An MCP server steps along loaded, automatic and on demand, and resets.
     const auto last = page.rows(SettingsScope::User).size();
     for (std::size_t i = 0; i + 1 < last; ++i) {
         REQUIRE(page.handle(Event::ArrowDown, SettingsScope::User).has_value());
@@ -326,6 +330,9 @@ TEST_CASE("The Tools page steps presets, keeps a hand-made selection, and switch
     CHECK_THAT(save(page, Event::ArrowRight), ContainsSubstring("On demand"));
     CHECK(store.user.mcp_tool_loading.at("docs") == "on_demand");
     CHECK(page.rows(SettingsScope::User).back().value == "On demand");
+    CHECK_THAT(save(page, Event::ArrowLeft), ContainsSubstring("Automatic"));
+    CHECK_THAT(save(page, Event::ArrowLeft), ContainsSubstring("Loaded"));
+    CHECK(store.user.mcp_tool_loading.at("docs") == "loaded");
     save(page, Event::Backspace);
     CHECK(store.user.mcp_tool_loading.empty());
     const auto again = page.handle(Event::Backspace, SettingsScope::User);

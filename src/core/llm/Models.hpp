@@ -704,6 +704,11 @@ struct ChatRequest {
     std::optional<float> temperature;
     std::optional<int> max_tokens;
     std::vector<Tool> tools = {};
+    /// Tools the conversation could use but this request does not declare:
+    /// on-demand tools it has not loaded yet (core/tools/SelectTools.hpp).
+    /// Never sent; `select_tools` loads them, and an `exec` script may call
+    /// them directly.
+    std::vector<Tool> withheld_tools = {};
     ResponseFormat response_format;  ///< For JSON mode / structured outputs
     std::string previous_response_id = {}; ///< Responses API incremental continuation id
     std::string prompt_cache_key = {};     ///< Responses API prompt cache key

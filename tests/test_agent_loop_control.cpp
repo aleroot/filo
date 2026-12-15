@@ -4570,7 +4570,7 @@ TEST_CASE("Agent offers a deferred tool only through select_tools until it is se
     core::tools::ToolManager tools;
     tools.register_tool(std::make_shared<NamedNoopTool>("alpha"));
     tools.register_tool(std::make_shared<NamedNoopTool>("lazy_search"),
-                        core::tools::ToolRegistration{.deferred = true});
+                        core::tools::ToolRegistration{.loading = core::tools::ToolLoading::on_demand});
     auto agent = std::make_shared<core::agent::Agent>(
         provider, tools, test_support::make_workspace_session_context());
 

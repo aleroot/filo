@@ -60,6 +60,9 @@ inline constexpr std::string_view kSleep = "sleep";
 inline constexpr std::string_view kViewImage = "view_image";
 // Loads deferred tools into the conversation (SelectTools.hpp).
 inline constexpr std::string_view kSelectTools = "select_tools";
+// The name an exec script searches the withheld tools by, as Codex's
+// `tool_search` (ExecTool.hpp).
+inline constexpr std::string_view kToolSearch = "tool_search";
 
 // Display titles of the tools the Agent serves itself. They are never
 // registered in ToolManager, so its title lookup falls back to

@@ -2,10 +2,12 @@
 
 #include "ToolNames.hpp"
 #include "ToolSchema.hpp"
+#include "ToolSearch.hpp"
 #include "read/ImageFile.hpp"
 #include "../llm/Models.hpp"
 #include "../utils/Base64.hpp"
 #include "../utils/JsonUtils.hpp"
+#include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <simdjson.h>
@@ -37,6 +39,15 @@ constexpr std::size_t kBytesPerToken = 4;
 constexpr int kMaxSchemaDepth = 4;
 
 constexpr std::string_view kPragmaPrefix = "// @exec:";
+
+// codex-rs code-mode-protocol/src/description.rs
+// DEFERRED_NESTED_TOOLS_GUIDANCE, naming tool_search as the way to find them.
+constexpr std::string_view kDeferredNestedToolsGuidance =
+    "Some deferred nested tools may be omitted from this description. They are still available "
+    "on the global `tools` object and listed in `ALL_TOOLS`.\n"
+    "To find one, use `tools.tool_search(...)` or filter `ALL_TOOLS` by `name` and "
+    "`description`.\n\n"
+    "Tool availability can change between calls.\n\n";
 
 // codex-rs code-mode-protocol/src/description.rs MCP_TYPESCRIPT_PREAMBLE:
 // the shared result shape an MCP tool returns, so a script can read
@@ -1081,6 +1092,13 @@ std::optional<std::string> source_from_arguments(std::string_view arguments) {
 }
 
 std::string tool_script_description(const std::vector<core::llm::Tool>& tools) {
+    const auto surface = script_tool_surface(tools);
+    // codex-rs DEFERRED_NESTED_TOOLS_GUIDANCE: some tools are callable but
+    // not described here; tool_search finds them.
+    const bool withholds = std::ranges::contains(
+        surface, names::kToolSearch, [](const core::llm::Tool& tool) -> std::string_view {
+            return tool.function.name;
+        });
     // codex-rs code-mode-protocol/src/description.rs EXEC_DESCRIPTION_TEMPLATE
     // and EXEC_HELPERS_TEMPLATE, naming Filo's runtime, listing only the
     // helpers it implements, and adding how Filo answers a refused call.
@@ -1132,9 +1150,12 @@ std::string tool_script_description(const std::vector<core::llm::Tool>& tools) {
         "entries.\n"
         "- `yield_control()`: yields the accumulated output to the model immediately while the "
         "script keeps running.\n\n"
+        "{}"
         "Shared MCP Types:\n```ts\n{}\n```",
-        kDefaultExecYieldMs, kMcpTypescriptPreamble);
-    for (const auto& tool : script_tool_surface(tools)) {
+        kDefaultExecYieldMs,
+        withholds ? std::string_view(kDeferredNestedToolsGuidance) : std::string_view{},
+        kMcpTypescriptPreamble);
+    for (const auto& tool : surface) {
         description += "\n\n";
         description += render_tool_section(tool.function);
     }
@@ -1297,12 +1318,61 @@ std::vector<core::llm::Tool> script_tool_surface(const std::vector<core::llm::To
             surface.push_back(core::llm::Tool{.function = write_stdin_definition()});
             continue;
         }
+        // A script calls a withheld tool directly; it only has to find it.
+        if (tool.function.name == names::kSelectTools) {
+            surface.push_back(core::llm::Tool{.function = tool_search_definition()});
+            continue;
+        }
         surface.push_back(tool);
         if (names::is_read_tool(tool.function.name)) {
             surface.push_back(core::llm::Tool{.function = view_image_definition()});
         }
     }
     return surface;
+}
+
+ToolDefinition tool_search_definition() {
+    // codex-rs code-mode-protocol TOOL_SEARCH_GUIDANCE and tool_search_spec.rs.
+    return ToolDefinition{
+        .name = std::string(names::kToolSearch),
+        .title = "Tool Search",
+        .description = std::format(
+            "BM25-ranked discovery of deferred tools (up to `limit` matches; {} by default). It "
+            "returns `{{tools: [{{name, description}}]}}` with callable names and full TypeScript "
+            "declarations. Print results with `text()` and inspect unfamiliar declarations before "
+            "calling `tools[result.name](arguments)`.",
+            kDefaultToolSearchLimit),
+        .input_schema =
+            R"({"type":"object","properties":{)"
+            R"("query":{"type":"string","description":"Search query for deferred tools."},)"
+            R"("limit":{"type":"number","description":"Maximum number of tools to return."}},)"
+            R"("required":["query"],"additionalProperties":false})",
+        .output_schema =
+            R"({"type":"object","properties":{"tools":{"type":"array","items":{"type":"object",)"
+            R"("properties":{"name":{"type":"string"},"description":{"type":"string"}},)"
+            R"("required":["name","description"]}}},"required":["tools"]})",
+        .annotations = {.read_only_hint = true, .idempotent_hint = true},
+    };
+}
+
+std::string script_tool_search(std::string_view arguments, std::span<const core::llm::Tool> withheld) {
+    const auto matches = ToolSearchRequest::parse(arguments).run(withheld);
+    core::utils::JsonWriter writer;
+    {
+        auto root = writer.object();
+        writer.key("tools");
+        auto list = writer.array();
+        bool first = true;
+        for (const auto* tool : matches) {
+            if (!first) writer.comma();
+            first = false;
+            auto entry = writer.object();
+            writer.kv_str("name", script_identifier(tool->function.name))
+                .comma()
+                .kv_str("description", render_tool_section(tool->function));
+        }
+    }
+    return std::move(writer).take();
 }
 
 std::optional<ToolDefinition> script_alias_definition(std::string_view tool_name) {

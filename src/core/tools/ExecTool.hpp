@@ -103,9 +103,21 @@ inline constexpr std::uint64_t kDefaultExecYieldMs = 10'000;
 
 /// The tools a script reaches: @p offered, with `run_terminal_command`
 /// presented as `exec_command` and `write_stdin`, `read` joined by
-/// `view_image`, and without the direct-only tools.
+/// `view_image`, `select_tools` presented as `tool_search`, and without the
+/// direct-only tools.
 [[nodiscard]] std::vector<core::llm::Tool> script_tool_surface(
     const std::vector<core::llm::Tool>& offered);
+
+/// Codex's `tool_search` as a script sees it (codex-rs code-mode-protocol
+/// TOOL_SEARCH_GUIDANCE): a ranked search of the withheld tools, which a
+/// script calls directly once it found them.
+[[nodiscard]] ToolDefinition tool_search_definition();
+
+/// The answer to a script's `tools.tool_search(arguments)`: the best matches
+/// among @p withheld as `{tools: [{name, description}]}`, each named by its
+/// script identifier and described by its TypeScript declaration.
+[[nodiscard]] std::string script_tool_search(std::string_view arguments,
+                                             std::span<const core::llm::Tool> withheld);
 
 /// The definition a script call to an alias is validated against, or
 /// nothing when @p tool_name is not an alias.

@@ -634,3 +634,25 @@ text(typeof tools.write_file);
 }
 
 #endif // FILO_ENABLE_JAVASCRIPT
+
+#ifdef FILO_ENABLE_JAVASCRIPT
+TEST_CASE("An exec script finds a withheld tool with tool_search and calls it",
+          "[agent][exec][tool-search]") {
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<AnnotatedNoopTool>("drive_upload"),
+                        core::tools::ToolRegistration{.loading = core::tools::ToolLoading::on_demand});
+    auto provider = std::make_shared<ExecScriptProvider>(R"(
+const found = await tools.tool_search({query: "destructive test tool"});
+const name = found.tools[0].name;
+const result = await tools[name]({value: "x"});
+text([name, ALL_TOOLS.some((tool) => tool.name === name), JSON.stringify(result)].join("|"));
+)");
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+    agent->set_permission_fn([](std::string_view, std::string_view) { return true; });
+
+    CHECK_THAT(run_exec_turn(agent),
+               Catch::Matchers::EndsWith(R"(Output:
+drive_upload|true|{"success":true})"));
+}
+#endif // FILO_ENABLE_JAVASCRIPT

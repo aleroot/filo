@@ -536,3 +536,29 @@ try { image("https://example.com/a.png"); } catch (e) { text(e.message); }
     CHECK(refused.images.empty());
 }
 #endif
+
+TEST_CASE("Scripts find withheld tools with Codex's tool_search", "[exec][tool-search]") {
+    const std::vector<core::llm::Tool> offered{tool("read", "Read a file."),
+                                               tool("select_tools", "Load tools.")};
+    // select_tools is a script's tool_search.
+    const auto surface = core::tools::script_tool_surface(offered);
+    REQUIRE(surface.size() == 3);
+    CHECK(surface[2].function.name == "tool_search");
+    const std::string description = core::tools::tool_script_description(offered);
+    CHECK_THAT(description, ContainsSubstring("Some deferred nested tools may be omitted"));
+    CHECK_THAT(description, ContainsSubstring("### `tool_search`"));
+    CHECK_THAT(description, !ContainsSubstring("### `select_tools`"));
+    // Without withheld tools there is nothing to find.
+    CHECK_THAT(core::tools::tool_script_description({tool("read", "Read a file.")}),
+               !ContainsSubstring("deferred nested tools"));
+
+    const std::vector<core::llm::Tool> withheld{
+        tool("mcp__drive__upload", "Upload a file to Google Drive.", {{"path", "string", "File.", true}}),
+        tool("mcp__slack__post", "Post to Slack."),
+    };
+    const auto found = core::tools::script_tool_search(R"({"query":"upload to drive"})", withheld);
+    CHECK_THAT(found, StartsWith(R"({"tools":[{"name":"mcp__drive__upload","description":"### `mcp__drive__upload`)"));
+    CHECK_THAT(found, ContainsSubstring("declare const tools"));
+    CHECK_THAT(found, !ContainsSubstring("slack"));
+    CHECK(core::tools::script_tool_search(R"({"query":"weather"})", withheld) == R"({"tools":[]})");
+}

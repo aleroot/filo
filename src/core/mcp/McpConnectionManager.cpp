@@ -113,7 +113,7 @@ Attempt attempt_connection(const core::config::McpServerConfig& config,
         attempt.session = std::move(session);
         attempt.activity = std::make_shared<McpServerActivity>();
         attempt.tools = make_server_tools(attempt.session, attempt.tool_defs, config.name, attempt.activity);
-        attempt.registration.deferred = config.deferred;
+        attempt.registration.loading = config.loading;
     } catch (const std::exception& e) {
         attempt.error = e.what();
     } catch (...) {
@@ -206,8 +206,8 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
     std::vector<ServerEntry> held;      // earlier rounds, awaiting their successor
     std::vector<StatusEntry> statuses;  // configuration order
     std::unordered_map<std::string, std::size_t> tool_owner;
-    // set_deferred() choices of the current round, by server name.
-    std::unordered_map<std::string, bool> deferred_overrides;
+    // set_loading() choices of the current round, by server name.
+    std::unordered_map<std::string, core::tools::ToolLoading> loading_overrides;
     // Tools the user switched off, by server name: seeded from the round's
     // configuration, then moved by set_tool_enabled().
     std::unordered_map<std::string, std::vector<std::string>> disabled_tools;
@@ -270,7 +270,7 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
         held.append_range(std::move(servers));
         servers.clear();
         tool_owner.clear();
-        deferred_overrides.clear();
+        loading_overrides.clear();
         disabled_tools.clear();
         auto retired = release_held_locked([&](const ServerEntry& server) {
             return manager != tool_manager
@@ -319,8 +319,8 @@ struct McpConnectionManager::State : std::enable_shared_from_this<State> {
                       std::vector<std::string>& shadowed) {
         ServerEntry entry{.name = name, .index = index, .session = attempt.session};
         auto registration = attempt.registration;
-        if (const auto override = deferred_overrides.find(name); override != deferred_overrides.end()) {
-            registration.deferred = override->second;
+        if (const auto override = loading_overrides.find(name); override != loading_overrides.end()) {
+            registration.loading = override->second;
         }
         const auto off = disabled_tools.find(name);
         for (const auto& tool : attempt.tools) {
@@ -621,14 +621,14 @@ std::vector<std::string> McpConnectionManager::registered_tool_names() const {
     return names;
 }
 
-void McpConnectionManager::set_deferred(std::string_view name, bool deferred) {
+void McpConnectionManager::set_loading(std::string_view name, core::tools::ToolLoading loading) {
     std::lock_guard lock(state_->mutex);
-    state_->deferred_overrides.insert_or_assign(std::string(name), deferred);
+    state_->loading_overrides.insert_or_assign(std::string(name), loading);
     if (!state_->tool_manager) return;
     // A reconnecting server's tools are still registered under `held`.
     for (const auto* group : {&state_->servers, &state_->held}) {
         for (const auto& server : *group) {
-            if (server.name == name) state_->tool_manager->set_deferred(server.tool_names, deferred);
+            if (server.name == name) state_->tool_manager->set_loading(server.tool_names, loading);
         }
     }
 }

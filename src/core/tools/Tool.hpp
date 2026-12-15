@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ToolLoading.hpp"
 #include "../context/SessionContext.hpp"
 
 #include <memory>
@@ -172,10 +173,11 @@ struct ToolDefinition {
     bool agent_only = false;
     /// Optional primary string argument shown in MCP activity rows.
     std::string primary_argument = {};
-    /// Offered to the model only once it loads the tool with `select_tools`
-    /// (SelectTools.hpp). Set by the registry from how the tool was
-    /// registered, never by the tool or a server's metadata.
-    bool deferred = false;
+    /// How the tool's declaration reaches the model: in every request, or
+    /// once the conversation loads it with `select_tools` (SelectTools.hpp).
+    /// Set by the registry from how the tool was registered, never by the
+    /// tool or a server's metadata.
+    ToolLoading loading = ToolLoading::loaded;
 };
 
 [[nodiscard]] constexpr bool tool_allows_transport(
