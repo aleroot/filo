@@ -746,10 +746,11 @@ RunDiagnostics run_for_test(const RunOptions& options,
     const std::string emitted_session_id = session_id;
 
     agent->set_efficiency_decision_fn(
-        [agent, session_stats_registry,
+        [owner = std::weak_ptr{agent}, session_stats_registry,
          &store, &session_id, &session_name, &created_at, &runtime](
             const core::session::SessionEfficiencyDecision&) {
-            auto snap_messages = agent->get_history();
+            const auto agent = owner.lock();
+            if (!agent) return;
             auto snap_mode = agent->get_mode();
             auto snap_context = agent->get_context_summary();
 
@@ -763,7 +764,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
             archived.model = runtime.model_name;
             archived.mode = snap_mode;
             archived.context_summary = snap_context;
-            archived.messages = snap_messages;
+            archived.messages = agent->get_history();
             archived.todos = agent->get_todos();
             archived.memory = agent->session_memory();
 
@@ -1005,7 +1006,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
         emit_text("\n");
     }
 
-    const auto history_after = agent->get_history();
+    auto history_after = agent->get_history();
     if (history_after.size() >= history_before) {
         for (const auto& msg : std::span<const core::llm::Message>(
                  history_after.data() + history_before,
@@ -1065,7 +1066,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
     data.model = runtime.model_name;
     data.mode = agent->get_mode();
     data.context_summary = agent->get_context_summary();
-    data.messages = history_after;
+    data.messages = std::move(history_after);
     data.goal = goal_manager.current();
     data.todos = agent->get_todos();
     data.memory = agent->session_memory();

@@ -3672,9 +3672,8 @@ RunResult run(RunOptions opts) {
     };
 
     configure_runtime_efficiency = [&](const ThreadRuntime::Ptr& runtime) {
-      auto runtime_agent = runtime->agent();
-      runtime_agent->set_efficiency_decision_fn(
-        [runtime, runtime_agent, session_store, session_stats_registry, direct_shell_state,
+      runtime->agent()->set_efficiency_decision_fn(
+        [owner = std::weak_ptr{runtime}, session_store, session_stats_registry, direct_shell_state,
          &thread_runtimes, &ui_mutex, &session_id, &session_name, &session_created_at,
          &session_file_path, &active_provider_name, &active_model_name,
          &wake_ui, &goal_manager, &prompt_history, &thread_forker,
@@ -3682,9 +3681,11 @@ RunResult run(RunOptions opts) {
             // Rotation rewrites session identity and selected presentation
             // state. Defer it while this runtime is hidden; the next visible
             // turn may evaluate the same pressure again without data loss.
-            if (thread_runtimes.current() != runtime) {
+            const auto runtime = owner.lock();
+            if (!runtime || thread_runtimes.current() != runtime) {
                 return;
             }
+            const auto runtime_agent = runtime->agent();
             auto snap_messages = runtime_agent->get_history();
             auto snap_mode = runtime_agent->get_mode();
             auto snap_context = runtime_agent->get_context_summary();
@@ -3708,7 +3709,7 @@ RunResult run(RunOptions opts) {
             archived.working_dir = runtime_agent->workspace_snapshot().primary().string();
             archived.mode = snap_mode;
             archived.context_summary = snap_context;
-            archived.messages = snap_messages;
+            archived.messages = std::move(snap_messages);
             archived.memory = runtime_agent->session_memory();
             archived.handoff_summary = core::session::build_handoff_summary(archived);
 
@@ -7029,11 +7030,13 @@ RunResult run(RunOptions opts) {
         }));
     };
 
-    // Permission function given to each Agent. Capturing the owning runtime
-    // keeps auto-approval annotations on the correct hidden conversation.
+    // A runtime owns its agent. Callbacks stored on the agent must only
+    // borrow the runtime for the duration of a call, even on hidden tabs.
     auto make_permission_fn = [&](const ThreadRuntime::Ptr& runtime) {
-        return [&, runtime](std::string_view tool_name,
-                            std::string_view args) -> bool {
+        return [&, owner = std::weak_ptr{runtime}](
+                   std::string_view tool_name, std::string_view args) -> bool {
+        const auto runtime = owner.lock();
+        if (!runtime) return false;
         bool yolo_enabled = false;
         {
             yolo_enabled = command_line_yolo_enabled
@@ -7430,7 +7433,9 @@ RunResult run(RunOptions opts) {
 
     configure_runtime_agent = [&](const ThreadRuntime::Ptr& runtime) {
         runtime->agent()->set_permission_fn(make_permission_fn(runtime));
-        runtime->agent()->set_loop_break_fn([&, runtime](int rounds) {
+        runtime->agent()->set_loop_break_fn([&, owner = std::weak_ptr{runtime}](int rounds) {
+            const auto runtime = owner.lock();
+            if (!runtime) return;
             append_runtime_history(runtime, std::format(
                 "\n\xe2\x9a\xa0  Agent paused after {} consecutive tool failures"
                 " \xe2\x80\x94 provide guidance or /clear to start fresh.\n",
@@ -7584,29 +7589,21 @@ RunResult run(RunOptions opts) {
         if (thread_has_active_work(runtime)) {
             return "Stop the thread's active work before closing it.";
         }
+        ThreadRuntime::Ptr next;
         if (runtime == thread_runtimes.current()) {
-            auto next = thread_runtimes.successor(target);
+            next = thread_runtimes.successor(target);
             if (!next) {
                 return "No other thread is available.";
             }
-            const auto next_data = live_session_data(next);
-            if (!next_data.has_value()) {
-                return "The next thread is no longer available.";
-            }
-            if (const auto error = resume_session(*next_data); error.has_value()) {
-                return std::format("Could not switch threads: {}", *error);
-            }
         }
 
-        if (!runtime->agent()->get_history().empty()) {
-            auto save_result = save_runtime_snapshot(runtime).get();
-            if (save_result.has_value()) {
-                return std::format(
-                    "Could not archive thread {}: {}",
-                    thread_display_label(runtime),
-                    *save_result);
-            }
+        // Archive once before switching. The successor is already live and
+        // leased, so neither history needs another snapshot for the switch.
+        if (auto error = save_runtime_snapshot(runtime, EmptyHistory::Skip).get()) {
+            return std::format("Could not archive thread {}: {}",
+                               thread_display_label(runtime), *error);
         }
+        if (next) show_thread(next);
         // Older superseded saves may still be winding down. Do not release
         // their runtime/lease until every writer has passed its completion
         // guard.

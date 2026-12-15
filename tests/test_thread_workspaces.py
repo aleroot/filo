@@ -1,6 +1,6 @@
 """Exercise thread workspace isolation through the real TUI (POSIX, Python 3).
 
-Run: python3 tests/test_thread_workspaces.py /path/to/filo
+Run: python3 tests/test_thread_workspaces.py /path/to/filo [--check-leaks] (macOS)
 Uses temporary config/data and a dummy provider; no model requests are made.
 """
 
@@ -124,6 +124,36 @@ with tempfile.TemporaryDirectory(prefix='filo-thread-smoke-') as tmp:
         assert pathlib.Path(nested['working_dir']) == first / 'nested', nested
         assert pathlib.Path(named('second')['working_dir']) == second
         assert pathlib.Path(named('third')['working_dir']) == first
+        # Close a populated thread. Its live successor already owns a
+        # workspace and lease, and the archived thread must remain resumable.
+        os.write(fd, b'\x04')
+        command('!pwd > successor-pwd.txt')
+        wait_for(lambda: (second / 'successor-pwd.txt').exists(), 'close shows successor')
+        wait_for(lambda: 'successor-pwd.txt' in json.dumps(named('second')), 'successor saved')
+        assert 'background-pwd.txt' in json.dumps(named('nested')['messages'])
+        output.clear()
+        command('/resume ' + nested['session_id'])
+        wait_for(lambda: b'Resumed session' in output, 'resume closed tab')
+        command('!pwd > reopened-pwd.txt')
+        wait_for(lambda: 'reopened-pwd.txt' in json.dumps(named('nested')['messages']),
+                 'reopened session continues its archived history')
+        cycles = []
+        if '--check-leaks' in sys.argv[2:]:
+            # Exercise enough owners that stale stack pointers cannot
+            # hide the cycle of the most recently closed tab from leaks.
+            for _ in range(5):
+                output.clear()
+                os.write(fd, b'\x0e')
+                wait_for(lambda: b'started a new one' in output, 'new tab')
+                os.write(fd, b'\x04')
+                output.clear()
+                wait_for(lambda: b'reopened-pwd.txt' in output, 'return to reopened tab')
+            report = subprocess.run(['leaks', '-noContent', str(pid)],
+                                    capture_output=True, text=True)
+            assert 'leaks for' in report.stdout, report.stderr
+            cycles = [line for line in report.stdout.splitlines()
+                      if 'ROOT CYCLE' in line and ('core::agent::Agent' in line
+                                                   or 'tui::ThreadRuntime' in line)]
         command('/quit')
         def exited_status():
             child, status = os.waitpid(pid, os.WNOHANG)
@@ -131,7 +161,8 @@ with tempfile.TemporaryDirectory(prefix='filo-thread-smoke-') as tmp:
         exited = wait_for(exited_status, 'clean exit')
         assert exited[1] == 0, exited
         pid = None
-        print('PASS: thread creation, keyboard navigation, draft restoration, relative workspace changes, shell cwd, and saved workspace isolation', flush=True)
+        assert not cycles, cycles
+        print('PASS: thread creation, keyboard navigation, draft restoration, close and resume, relative workspace changes, shell cwd, and saved workspace isolation', flush=True)
     finally:
         if pid is not None:
             try:

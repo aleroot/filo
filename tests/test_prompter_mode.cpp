@@ -21,6 +21,7 @@
 #include <simdjson.h>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Catch::Matchers;
@@ -291,6 +292,16 @@ TEST_CASE("prompter text mode streams response", "[prompter][text]") {
     REQUIRE_THAT(out.str(), ContainsSubstring("hello"));
     REQUIRE(err.str().empty());
     REQUIRE_FALSE(diag.session_id.empty());
+
+    // The rotation callback lives on the agent. A strong self-capture
+    // would retain the entire conversation and its provider after return.
+    std::weak_ptr lifetime = provider;
+    provider.reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!lifetime.expired() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(lifetime.expired());
 }
 
 TEST_CASE("prompter reports the advisor's work on stderr", "[prompter][advisor]") {
