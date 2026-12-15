@@ -7,6 +7,9 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -29,6 +32,38 @@ constexpr std::string_view kDeniedModelIds[] = {
     "gemini-4-hydrogen-sonar", "gemini-4-hydrogen-tiered-high",
     "gemini-4-hydrogen-tiered-xhigh",
     "tab_flash_lite_preview", "tab_jump_flash_lite_preview"};
+
+/// The context size at which the hub compacts a conversation on @p model: the
+/// `max_token_limit` of the model's `CASCADE_USE_EXPERIMENT_CHECKPOINTER`
+/// experiment (a JSON document in a string), e.g. 512000 for Hydrogen and
+/// 128000 for Flash Lite against a 1M window. Keys with a `/` suffix are
+/// variants behind other flags (`/claude-1m_840k`) and are ignored.
+[[nodiscard]] std::optional<int32_t> checkpoint_token_limit(simdjson::dom::object model) {
+    std::string_view config;
+    if (model.at_pointer("/modelExperiments/experiments/CASCADE_USE_EXPERIMENT_CHECKPOINTER/stringValue")
+            .get(config) != simdjson::SUCCESS) {
+        return std::nullopt;
+    }
+    simdjson::dom::parser parser;
+    simdjson::dom::element checkpointer;
+    if (parser.parse(config.data(), config.size()).get(checkpointer) != simdjson::SUCCESS) {
+        return std::nullopt;
+    }
+    if (bool enabled = false;
+        checkpointer["enabled"].get(enabled) != simdjson::SUCCESS || !enabled) {
+        return std::nullopt;
+    }
+    // proto3 JSON writes the int64 as a string.
+    int64_t limit = 0;
+    if (std::string_view text; checkpointer["max_token_limit"].get(text) == simdjson::SUCCESS) {
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), limit);
+        if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+    } else if (checkpointer["max_token_limit"].get(limit) != simdjson::SUCCESS) {
+        return std::nullopt;
+    }
+    if (limit <= 0 || limit > std::numeric_limits<int32_t>::max()) return std::nullopt;
+    return static_cast<int32_t>(limit);
+}
 
 [[nodiscard]] bool is_denied_model_id(std::string_view id) {
     for (const auto denied : kDeniedModelIds) {
@@ -83,6 +118,10 @@ constexpr std::string_view kDeniedModelIds[] = {
             merged.context_window = shared_limit(merged.context_window, sku.context_window);
             merged.max_output_tokens =
                 shared_limit(merged.max_output_tokens, sku.max_output_tokens);
+            if (sku.auto_compact_token_limit) {
+                merged.auto_compact_token_limit = shared_limit(
+                    merged.auto_compact_token_limit.value_or(0), *sku.auto_compact_token_limit);
+            }
             merged.aliases.push_back(std::move(sku.canonical_id));
         }
         merged.reasoning = antigravity::thinking_family_profile(levels);
@@ -179,6 +218,7 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
             capabilities |= static_cast<uint32_t>(ModelCapability::Reasoning);
         }
         info.capabilities = capabilities;
+        info.auto_compact_token_limit = checkpoint_token_limit(model_object);
 
         result.models.push_back(std::move(info));
     }

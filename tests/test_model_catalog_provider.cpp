@@ -2469,6 +2469,67 @@ TEST_CASE("CodeAssistModelCatalogProvider folds thinking-level SKUs into one mod
     CHECK(legacy.model->canonical_id == "claude-opus-5-5");
 }
 
+TEST_CASE("CodeAssistModelCatalogProvider compacts where the hub's checkpointer does",
+          "[llm][model-catalog][antigravity][compaction]") {
+    // Shape served on 2026-12-15: the experiment value is a JSON document in a
+    // string, its int64 written as a string; a `/suffix` key is a variant
+    // behind another flag.
+    const auto checkpointer = [](std::string_view limit, bool enabled) {
+        return std::format(
+            R"("modelExperiments": {{"experiments": {{"CASCADE_USE_EXPERIMENT_CHECKPOINTER": {{"stringValue": "{{\n  \"strategy\": \"CHECKPOINT_STRATEGY_SAME_MODEL\",\n  \"max_token_limit\": {},\n  \"enabled\": {}\n}}"}}, "retry_model_capacity_exhausted": {{"boolValue": true}}}}}})",
+            limit, enabled ? "true" : "false");
+    };
+    const std::string body = std::format(R"JSON({{"models": {{
+        "gemini-4-hydrogen-low": {{"displayName": "Gemini 4 Hydrogen (Low)", "maxTokens": 1048576, {0}}},
+        "gemini-4-hydrogen-high": {{"displayName": "Gemini 4 Hydrogen (High)", "maxTokens": 1048576, {1}}},
+        "gemini-3.5-flash-lite": {{"displayName": "Gemini 3.5 Flash Lite", "maxTokens": 1048576, {2}}},
+        "claude-opus-5-5": {{"displayName": "Claude Opus 5.5", "maxTokens": 1000000,
+          "modelExperiments": {{"experiments": {{
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": {{"stringValue": "{{\"max_token_limit\": \"840000\", \"enabled\": true}}"}},
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {{"stringValue": "{{\"max_token_limit\": \"256000\", \"enabled\": true}}"}}}}}}}},
+        "gemini-3-flash": {{"displayName": "Gemini 3 Flash", "maxTokens": 1048576, {3}}},
+        "gemini-3.1-flash-lite": {{"displayName": "Gemini 3.1 Flash Lite", "maxTokens": 1048576, {4}}},
+        "gemini-nano": {{"displayName": "Gemini Nano", "maxTokens": 1048576}}
+    }}}})JSON",
+        checkpointer(R"(\"512000\")", true), checkpointer(R"(\"400000\")", true),
+        checkpointer(R"(\"128000\")", true), checkpointer(R"(\"128000\")", false),
+        checkpointer("64000", true));
+
+    const auto result = CodeAssistModelCatalogProvider().parse_models_response(body);
+    REQUIRE(result.ok());
+    const auto limit_of = [&](std::string_view id) -> std::optional<int32_t> {
+        for (const auto& model : result.models) {
+            if (model.canonical_id == id) return model.auto_compact_token_limit;
+        }
+        FAIL("missing " << id);
+        return std::nullopt;
+    };
+    // A folded family compacts where its earliest level would.
+    CHECK(limit_of("gemini-4-hydrogen") == 400000);
+    CHECK(limit_of("gemini-3.5-flash-lite") == 128000);
+    CHECK(limit_of("claude-opus-5-5") == 256000);
+    CHECK(limit_of("gemini-3-flash") == std::nullopt);
+    CHECK(limit_of("gemini-3.1-flash-lite") == 64000);
+    CHECK(limit_of("gemini-nano") == std::nullopt);
+
+    // The provider hands the limit to compaction, configured SKU ids included.
+    const std::string provider_name = "antigravity-checkpointer-test";
+    auto named = CodeAssistModelCatalogProvider(provider_name).parse_models_response(body);
+    REQUIRE(named.ok());
+    ModelCatalogDiscoveryResult success;
+    success.attempted = true;
+    success.fetched = static_cast<int>(named.models.size());
+    ModelCatalogAvailability::instance().record_result(provider_name, success, named.models);
+    const HttpLLMProvider provider(
+        "http://127.0.0.1:9", core::auth::ApiKeyCredentialSource::as_bearer("test-key"),
+        "gemini-4-hydrogen", std::make_unique<core::llm::protocols::GeminiAntigravityProtocol>(),
+        core::config::ApiType::Gemini, provider_name);
+    CHECK(provider.auto_compaction_limit("gemini-4-hydrogen") == 400000);
+    CHECK(provider.auto_compaction_limit("gemini-4-hydrogen-high") == 400000);
+    CHECK(provider.auto_compaction_limit("gemini-3.5-flash-lite") == 128000);
+    CHECK(provider.auto_compaction_limit("gemini-nano") == std::nullopt);
+}
+
 TEST_CASE("Antigravity folding follows the catalog, not a list of vendors or tiers",
           "[llm][model-catalog][antigravity][effort]") {
     // A family Filo has never heard of, sold at tiers the backend does not
