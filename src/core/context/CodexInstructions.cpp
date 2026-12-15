@@ -33,6 +33,28 @@ void use_filo_search_tools(std::string& instructions) {
     instructions.replace(start, length, kFiloSearchLine);
 }
 
+// The live catalog's template (since 2026-12-15) sends the model to a
+// ChatGPT `plugin_management` plugin and skill, which Filo does not have.
+constexpr std::string_view kPluginManagementHeading = "## Plugin Management and Suggestions\n";
+
+void drop_plugin_management(std::string& instructions) {
+    const auto start = instructions.find(kPluginManagementHeading);
+    if (start == std::string::npos || (start > 0 && instructions[start - 1] != '\n')) return;
+    // The section runs to the next heading of level one or two.
+    std::size_t end = instructions.size();
+    for (std::size_t at = instructions.find('\n', start); at != std::string::npos;
+         at = instructions.find('\n', at + 1)) {
+        const std::string_view rest = std::string_view(instructions).substr(at + 1);
+        if (rest.starts_with("# ") || rest.starts_with("## ")) {
+            end = at + 1;
+            break;
+        }
+    }
+    std::size_t begin = start;
+    while (begin > 0 && instructions[begin - 1] == '\n' && end == instructions.size()) --begin;
+    instructions.erase(begin, end - begin);
+}
+
 [[nodiscard]] std::string collaboration_block(std::string_view body) {
     std::string block;
     block.reserve(kCollaborationOpen.size() + body.size() + kCollaborationClose.size());
@@ -60,6 +82,7 @@ CodexPrompt codex_prompt_for(std::string_view model_id,
     }
     if (instructions.empty()) return {};
     use_filo_search_tools(instructions);
+    drop_plugin_management(instructions);
 
     const std::string_view selected = plan_mode(mode)
         ? (catalog_collaboration_plan.empty()

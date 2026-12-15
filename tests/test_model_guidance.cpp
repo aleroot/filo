@@ -189,6 +189,20 @@ TEST_CASE("A code-mode model reads Codex's instructions instead of Filo's doctri
         "names; they are faster than shell commands like `grep` or `find` and need no shell "
         "escaping.\n- Next rule."));
 
+    // The live template's plugin_management section names a ChatGPT plugin
+    // Filo does not have; the rest of the plugin guidance stays.
+    const auto plugins = core::context::codex_prompt_for(
+        "gpt-6.3-astra", "BUILD",
+        "# Plugins and Apps\n\nUse plugins.\n\n## Plugin Management and Suggestions\n\n"
+        "The `plugin_management` plugin provides tools.\n- Unblock a task.\n\n",
+        {}, {}, true);
+    CHECK(plugins.instructions == "# Plugins and Apps\n\nUse plugins.");
+    const auto middle = core::context::codex_prompt_for(
+        "gpt-6.3-astra", "BUILD",
+        "Intro.\n## Plugin Management and Suggestions\n\nUse `plugin_management`.\n\n# Next\n\nKept.",
+        {}, {}, true);
+    CHECK(middle.instructions == "Intro.\n# Next\n\nKept.");
+
     const auto prompt = runtime_layer(workspace.path(), "BUILD", nullptr);
     const auto context = test_support::make_session_context(core::workspace::WorkspaceSnapshot{
         .primary = workspace.path(), .enforce = true, .version = 1});
