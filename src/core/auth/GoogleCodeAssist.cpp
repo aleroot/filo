@@ -26,8 +26,11 @@ constexpr std::string_view kApiVersion = "v1internal";
         {"Authorization", "Bearer " + std::string(access_token)},
         {"Content-Type", "application/json"},
     };
+    // Only the Antigravity hub identity sets a User-Agent here, and the hub's
+    // transport headers go with it.
     if (!user_agent.empty()) {
         headers["User-Agent"] = std::string(user_agent);
+        core::auth::antigravity::apply_hub_transport_headers(headers);
     }
     return cpr::Post(
         cpr::Url{std::string(url)},
@@ -88,7 +91,9 @@ std::string client_metadata_json(std::string_view project_id,
 std::string load_code_assist_payload(std::string_view project_id,
                                      std::string_view ide_type) {
     std::string json = "{";
-    if (!project_id.empty()) {
+    // The hub sends `{"metadata":{"ideType":"ANTIGRAVITY"}}` even when it
+    // knows the project.
+    if (!project_id.empty() && ide_type != "ANTIGRAVITY") {
         json += R"("cloudaicompanionProject":")";
         json += core::utils::escape_json_string(project_id);
         json += R"(",)";

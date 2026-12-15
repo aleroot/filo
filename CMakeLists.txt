@@ -1150,6 +1150,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_mcp_client_session.cpp
     tests/test_mcp_http_tool_call.cpp
     tests/test_connection_reuse.cpp
+    tests/test_antigravity_transport_headers.cpp
     tests/test_mcp_oauth.cpp
     tests/test_request_replay_cache.cpp
     tests/test_agent_stop.cpp
@@ -1453,6 +1454,7 @@ source_group(
         tests/test_mcp_client_session.cpp
         tests/test_mcp_http_tool_call.cpp
         tests/test_connection_reuse.cpp
+        tests/test_antigravity_transport_headers.cpp
         tests/test_mcp_oauth.cpp
         tests/test_integration_daemon_reliability.cpp
         tests/test_integration_mcp_client_session.cpp

@@ -314,8 +314,7 @@ ModelCatalogDiscoveryResult discover_and_register_models(
 
     discovery.attempted = true;
 
-    cpr::Header headers = protocol.build_model_catalog_headers(auth);
-    headers["Accept"] = "application/json";
+    const cpr::Header headers = protocol.build_model_catalog_headers(auth);
 
     std::vector<ModelInfo> available_models;
     std::string page_token;
@@ -325,7 +324,7 @@ ModelCatalogDiscoveryResult discover_and_register_models(
         const std::string url = core::utils::uri::append_query_params(build_url(base_url, path), auth.query_params);
 
         const ModelCatalogRequest page_request =
-            catalog_provider->catalog_request(page_token);
+            catalog_provider->catalog_request(page_token, auth);
         const cpr::Timeout timeout{std::max(1, options.timeout_ms)};
         cpr::Response response = page_request.method == "POST"
             ? cpr::Post(cpr::Url{url}, headers, cpr::Body{page_request.body}, timeout)

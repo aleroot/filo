@@ -420,13 +420,15 @@ public:
     /**
      * @brief Headers for the model catalog request (the API's model list).
      *
-     * Defaults to build_headers(). A protocol overrides it when its message
-     * headers carry options the catalog endpoint refuses, e.g. Anthropic
-     * beta flags `/v1/models` rejects with HTTP 400.
+     * Defaults to build_headers() asking for JSON. A protocol overrides it
+     * when its message headers carry options the catalog endpoint refuses,
+     * e.g. Anthropic beta flags `/v1/models` rejects with HTTP 400.
      */
     [[nodiscard]] virtual cpr::Header
     build_model_catalog_headers(const core::auth::AuthInfo& auth) const {
-        return build_headers(auth);
+        cpr::Header headers = build_headers(auth);
+        headers["Accept"] = "application/json";
+        return headers;
     }
 
     /**

@@ -30,18 +30,19 @@ constexpr std::size_t kMaxBodyBytes = 256 * 1024;
 std::optional<std::string> post(std::string_view url, std::string_view authorization,
                                 std::string_view body) {
     std::string response_body;
-    const auto response = cpr::Post(
-        cpr::Url{std::string(url)},
-        cpr::Header{{"Authorization", std::string(authorization)},
-                    {"Content-Type", "application/json"},
-                    {"User-Agent", core::auth::antigravity::user_agent()}},
-        cpr::Body{std::string(body)},
-        cpr::Timeout{2500}, cpr::ConnectTimeout{1500}, cpr::Redirect{false},
-        cpr::WriteCallback{[&](std::string_view bytes, intptr_t) {
-            if (bytes.size() > kMaxBodyBytes - response_body.size()) return false;
-            response_body.append(bytes);
-            return true;
-        }});
+    cpr::Session session;
+    session.SetUrl(cpr::Url{std::string(url)});
+    session.SetHeader(core::auth::antigravity::control_plane_headers(authorization));
+    session.SetBody(cpr::Body{std::string(body)});
+    session.SetTimeout(cpr::Timeout{2500});
+    session.SetConnectTimeout(cpr::ConnectTimeout{1500});
+    session.SetRedirect(cpr::Redirect{false});
+    session.SetWriteCallback(cpr::WriteCallback{[&](std::string_view bytes, intptr_t) {
+        if (bytes.size() > kMaxBodyBytes - response_body.size()) return false;
+        response_body.append(bytes);
+        return true;
+    }});
+    const auto response = session.Post();
     if (response.status_code != 200 || response.error.code != cpr::ErrorCode::OK) return std::nullopt;
     return response_body;
 }
@@ -212,7 +213,10 @@ private:
     }
 
     UsageTransport transport_;
-    UsageSnapshotCache<Reading> readings_{std::chrono::minutes(1)};
+    // The hub reads quota only when its quota view is open (an idle hub made
+    // no such call in minutes of capture), so a read after every response
+    // would stand out; one every few minutes keeps the status bar useful.
+    UsageSnapshotCache<Reading> readings_{std::chrono::minutes(5)};
     // A failed plan read only costs the tier label, so it is retried within
     // minutes instead of hiding the plan for the hour.
     UsageSnapshotCache<std::string> plans_{std::chrono::hours(1), std::chrono::minutes(5)};

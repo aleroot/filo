@@ -2373,6 +2373,10 @@ TEST_CASE("CodeAssistModelCatalogProvider serves the hub fetchAvailableModels di
     const ModelCatalogRequest request = catalog.catalog_request();
     CHECK(request.method == "POST");
     CHECK(request.body == "{}");
+    // With the account's project, the body names it as the hub's does.
+    core::auth::AuthInfo auth;
+    auth.properties["project_id"] = "aicode-consumers";
+    CHECK(catalog.catalog_request({}, auth).body == R"({"project":"aicode-consumers"})");
 
     const auto result = catalog.parse_models_response(R"JSON({
       "models": {

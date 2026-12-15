@@ -27,6 +27,8 @@
 
 #include "core/utils/HostTarget.hpp"
 
+#include <cpr/cprtypes.h>
+
 #include <cstdlib>
 #include <format>
 #include <string>
@@ -69,6 +71,28 @@ inline constexpr std::string_view kAntigravityChangelist = "1044234510";
     constexpr auto host = core::utils::build_host_target();
     return std::format("antigravity/hub/{} (aidev_client; os_type={:go}; arch={:go}; cl={})",
                        client_version(), host.os, host.arch, kAntigravityChangelist);
+}
+
+/// A header value libcurl leaves off the wire: it skips a header with nothing
+/// after the colon, and adds no `Accept: */*` of its own once one is named.
+inline constexpr std::string_view kOmittedHeaderValue = " ";
+
+/// Gives @p headers the transport headers of the hub's Go HTTP client, which
+/// sends no `Accept` and offers only `Accept-Encoding: gzip`; libcurl would
+/// otherwise add `Accept: */*` and offer every coding it knows. The offer
+/// replaces libcurl's, which still decodes a gzip reply.
+inline void apply_hub_transport_headers(cpr::Header& headers) {
+    headers["Accept"] = std::string(kOmittedHeaderValue);
+    headers["Accept-Encoding"] = "gzip";
+}
+
+/// Headers of a hub control-plane call (`loadCodeAssist`, quota reads, …).
+[[nodiscard]] inline cpr::Header control_plane_headers(std::string_view authorization) {
+    cpr::Header headers{{"Authorization", std::string(authorization)},
+                        {"Content-Type", "application/json"},
+                        {"User-Agent", user_agent()}};
+    apply_hub_transport_headers(headers);
+    return headers;
 }
 
 } // namespace core::auth::antigravity

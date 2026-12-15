@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ModelRegistry.hpp"
+#include "core/auth/ICredentialSource.hpp"
 #include "core/config/ConfigManager.hpp"
 
 #include <memory>
@@ -44,9 +45,11 @@ public:
     [[nodiscard]] virtual std::string model_list_path(std::string_view page_token = {}) const = 0;
     [[nodiscard]] virtual ModelCatalogResult parse_models_response(std::string_view body) const = 0;
 
-    /// Request envelope for `model_list_path()`; defaults to a bodiless GET.
+    /// Request envelope for `model_list_path()` on behalf of @p auth's
+    /// account; defaults to a bodiless GET.
     [[nodiscard]] virtual ModelCatalogRequest
-    catalog_request(std::string_view /*page_token*/ = {}) const {
+    catalog_request(std::string_view /*page_token*/ = {},
+                    const core::auth::AuthInfo& /*auth*/ = {}) const {
         return {};
     }
 };
@@ -81,7 +84,9 @@ public:
 
     [[nodiscard]] std::string_view provider_name() const noexcept override;
     [[nodiscard]] std::string model_list_path(std::string_view page_token = {}) const override;
-    [[nodiscard]] ModelCatalogRequest catalog_request(std::string_view page_token = {}) const override;
+    /// Names the account's Code Assist project, as the hub does.
+    [[nodiscard]] ModelCatalogRequest catalog_request(
+        std::string_view page_token = {}, const core::auth::AuthInfo& auth = {}) const override;
     [[nodiscard]] ModelCatalogResult parse_models_response(std::string_view body) const override;
 
 private:

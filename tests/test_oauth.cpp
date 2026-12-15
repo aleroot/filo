@@ -943,9 +943,8 @@ TEST_CASE("Google Code Assist — Antigravity metadata mirrors the hub client",
           == R"({"ideType":"ANTIGRAVITY"})");
 
     const std::string load = load_code_assist_payload("proj", "ANTIGRAVITY");
-    CHECK_THAT(load, Catch::Matchers::ContainsSubstring(R"("cloudaicompanionProject":"proj")"));
-    CHECK_THAT(load, Catch::Matchers::ContainsSubstring(R"("metadata":{"ideType":"ANTIGRAVITY"})"));
-    CHECK_THAT(load, !Catch::Matchers::ContainsSubstring("pluginType"));
+    // The hub loads with metadata only, even when it knows the project.
+    CHECK(load == R"({"metadata":{"ideType":"ANTIGRAVITY"}})");
 
     // The hub onboards with tier + metadata only — no cloudaicompanionProject.
     const std::string onboard = onboard_user_payload("free-tier", "proj", "ANTIGRAVITY");

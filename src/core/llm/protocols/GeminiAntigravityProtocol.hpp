@@ -37,6 +37,9 @@ struct AntigravityModelWireProfile {
 [[nodiscard]] std::optional<AntigravityModelWireProfile>
 antigravity_wire_profile(std::string_view model);
 
+/// Lets the next prepare_context() make the once-per-process start-up calls.
+void antigravity_reset_startup_calls_for_testing();
+
 /// Longest server-suggested wait (`RetryInfo.retryDelay`) a retry honours;
 /// gemini-cli gives up beyond its 30 s maximum backoff the same way.
 inline constexpr int32_t kMaxHonouredRetryDelaySeconds = 30;
@@ -113,14 +116,21 @@ public:
     explicit GeminiAntigravityProtocol(std::shared_ptr<antigravity::IUsageSource> usage = {});
 
     void prepare_request(ChatRequest& request) override;
-    /// Registers a new conversation's trajectory (`writeTrajectoryAcls`)
-    /// before its first request, as the hub does. Best-effort.
+    /// The hub's calls around generation, all best-effort: once per process
+    /// `fetchUserInfo` (twice) and `listExperiments`; for a new agent
+    /// conversation (`continue_open_turns`) `writeTrajectoryAcls`, then the
+    /// Flash Lite title request.
     void prepare_context(ChatRequest& request, std::string_view base_url,
                          const core::auth::AuthInfo& auth,
                          const std::function<bool()>& cancelled,
                          const ProtocolRequester& requester) override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
+    /// The hub's own headers: unlike other catalogs, no `Accept`.
+    [[nodiscard]] cpr::Header build_model_catalog_headers(
+        const core::auth::AuthInfo& auth) const override;
+    void prepare_headers(cpr::Header& headers, const ChatRequest& request,
+                         std::string_view base_url) override;
     [[nodiscard]] std::string build_url(std::string_view base_url,
                                         std::string_view model) const override;
     void on_response(const HttpResponse& response) override;

@@ -1140,28 +1140,50 @@ TEST_CASE("Antigravity labels name the previous user turn's execution",
     CHECK(second_execution != first_execution);
 }
 
-TEST_CASE("Antigravity registers a conversation's trajectory before its first request",
+TEST_CASE("Antigravity makes the hub's calls around a conversation's first request",
           "[gemini][antigravity]") {
+    core::llm::protocols::antigravity_reset_startup_calls_for_testing();
     GeminiAntigravityProtocol protocol;
     std::vector<ProtocolRequest> sent;
     const ProtocolRequester requester = [&](const ProtocolRequest& request) {
         sent.push_back(request);
         return ProtocolResponse{.status_code = 200, .body = "{}"};
     };
+    const auto methods = [&] {
+        std::vector<std::string> names;
+        for (const auto& request : sent) {
+            names.push_back(request.url.substr(request.url.find("/v1internal:") + 12));
+        }
+        return names;
+    };
     core::auth::AuthInfo auth;
     auth.headers["Authorization"] = "Bearer test-token";
 
-    auto request = antigravity_request("gemini-3.8-flash-high", "Trajectory registration");
+    auto request = antigravity_request("gemini-3.8-flash-high", "Fix the \"login\" bug");
+    request.auth_properties["project_id"] = "aicode-consumers";
+    request.continue_open_turns = true; // An agent's step loop.
+    protocol.prepare_request(request);
     protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com/", auth, {},
                              requester);
-    REQUIRE(sent.size() == 1);
-    CHECK(sent[0].url == "https://daily-cloudcode-pa.googleapis.com/v1internal:writeTrajectoryAcls");
-    CHECK(sent[0].headers.at("Authorization") == "Bearer test-token");
-    CHECK(sent[0].headers.at("User-Agent") == core::auth::antigravity::user_agent());
+    // Start-up reads first, then the new trajectory and its title.
+    REQUIRE(methods() == std::vector<std::string>{"fetchUserInfo", "fetchUserInfo",
+                                                  "listExperiments", "writeTrajectoryAcls",
+                                                  "streamGenerateContent?alt=sse"});
+    CHECK(sent[0].url == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo");
+    CHECK(sent[0].body == R"({"project":"aicode-consumers"})");
+    CHECK(sent[2].body == R"({"project":"aicode-consumers","metadata":{"updateChannel":"stable"}})");
+    for (const auto& call : sent) {
+        CHECK(call.headers.at("Authorization") == "Bearer test-token");
+        CHECK(call.headers.at("User-Agent") == core::auth::antigravity::user_agent());
+        // Go's transport: no Accept, gzip only.
+        CHECK(call.headers.at("Accept") == core::auth::antigravity::kOmittedHeaderValue);
+        CHECK(call.headers.at("Accept-Encoding") == "gzip");
+    }
 
-    // The body names the trajectory the request's labels carry, and nothing else.
+    // The registration names the trajectory the request's labels carry, and
+    // nothing else.
     simdjson::dom::parser body_parser;
-    const auto body = parse_json(body_parser, sent[0].body);
+    const auto body = parse_json(body_parser, sent[3].body);
     CHECK(body.get_object().size() == 1);
     std::string_view registered;
     REQUIRE(body["trajectoryId"].get(registered) == simdjson::SUCCESS);
@@ -1171,16 +1193,61 @@ TEST_CASE("Antigravity registers a conversation's trajectory before its first re
     REQUIRE(doc["request"]["labels"]["trajectory_id"].get(labelled) == simdjson::SUCCESS);
     CHECK(registered == labelled);
 
+    // The title request, field for field as the hub sends it.
+    simdjson::dom::parser title_parser;
+    const auto title = parse_json(title_parser, sent[4].body);
+    std::vector<std::string_view> keys;
+    for (const auto field : title.get_object()) keys.push_back(field.key);
+    CHECK(keys == std::vector<std::string_view>{"project", "requestId", "request", "model",
+                                                "userAgent", "requestType"});
+    std::string_view value;
+    REQUIRE(title["requestId"].get(value) == simdjson::SUCCESS);
+    CHECK(value.starts_with("checkpoint/"));
+    CHECK(value.size() == std::string_view("checkpoint/").size() + 36);
+    CHECK(title["model"].get_string().value() == "gemini-3.5-flash-lite");
+    CHECK(title["requestType"].get_string().value() == "checkpoint");
+    CHECK(title["request"]["contents"].at(0)["parts"].at(0)["text"].get_string().value()
+          == "Fix the \"login\" bug");
+    CHECK(title["request"]["systemInstruction"]["role"].get_string().value() == "user");
+    CHECK_THAT(std::string(title["request"]["systemInstruction"]["parts"].at(0)["text"]
+                               .get_string().value()),
+               Catch::Matchers::StartsWith("You are a conversation title generator. The message "
+                                           "provided is a transcript of a USER's request \u2014"));
+    CHECK(title["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+              .get_string().value() == "LOW");
+    CHECK(title["request"]["sessionId"].get_string().value()
+          == doc["request"]["sessionId"].get_string().value());
+    CHECK(title["request"]["tools"].error() == simdjson::NO_SUCH_FIELD);
+    CHECK(title["request"]["labels"].error() == simdjson::NO_SUCH_FIELD);
+
     // Requests that replay a model turn belong to a registered trajectory.
     request.messages.push_back(Message{.role = "assistant", .content = "Hello"});
     request.messages.push_back(Message{.role = "user", .content = "Again"});
     protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", auth, {},
                              requester);
-    CHECK(sent.size() == 1);
+    CHECK(sent.size() == 5);
 
-    // A failed registration never fails the request, and without a requester
-    // the protocol sends nothing.
-    auto other = antigravity_request("gemini-3.8-flash-high", "Another conversation");
+    // A second conversation of the process gets no second start-up.
+    sent.clear();
+    auto second = antigravity_request("gemini-3.8-flash-high", "Another conversation");
+    second.continue_open_turns = true;
+    protocol.prepare_context(second, "https://daily-cloudcode-pa.googleapis.com", auth, {},
+                             requester);
+    CHECK(methods() == std::vector<std::string>{"writeTrajectoryAcls",
+                                                "streamGenerateContent?alt=sse"});
+
+    // A compaction, review or side query is no conversation: no trajectory,
+    // no title.
+    sent.clear();
+    auto helper = antigravity_request("gemini-3.8-flash-high", "Summarize this transcript");
+    protocol.prepare_context(helper, "https://daily-cloudcode-pa.googleapis.com", auth, {},
+                             requester);
+    CHECK(sent.empty());
+
+    // A failed call never fails the request, and without a requester the
+    // protocol sends nothing.
+    auto other = antigravity_request("gemini-3.8-flash-high", "A third conversation");
+    other.continue_open_turns = true;
     const ProtocolRequester failing = [](const ProtocolRequest&) -> ProtocolResponse {
         throw std::runtime_error("offline");
     };
@@ -1188,6 +1255,20 @@ TEST_CASE("Antigravity registers a conversation's trajectory before its first re
                                            auth, {}, failing));
     CHECK_NOTHROW(protocol.prepare_context(other, "https://daily-cloudcode-pa.googleapis.com",
                                            auth, {}, {}));
+}
+
+TEST_CASE("Antigravity streams with the hub's transport headers", "[gemini][antigravity]") {
+    GeminiAntigravityProtocol protocol;
+    core::auth::AuthInfo auth;
+    auth.headers["Authorization"] = "Bearer test-token";
+    cpr::Header headers = protocol.build_headers(auth);
+    // HttpLLMProvider asks for an event stream; the hub does not.
+    headers["Accept"] = "text/event-stream";
+    protocol.prepare_headers(headers, antigravity_request("gemini-3.8-flash-high"),
+                             "https://daily-cloudcode-pa.googleapis.com");
+    CHECK(headers.at("Accept") == core::auth::antigravity::kOmittedHeaderValue);
+    CHECK(headers.at("Accept-Encoding") == "gzip");
+    CHECK(headers.size() == 5);
 }
 
 TEST_CASE("Antigravity requests list their fields in the hub's order", "[gemini][antigravity]") {

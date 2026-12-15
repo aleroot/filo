@@ -3,6 +3,7 @@
 #include "ModelCatalogJson.hpp"
 #include "ModelCatalogTraits.hpp"
 #include "../AntigravityModelTraits.hpp"
+#include "core/utils/JsonUtils.hpp"
 
 #include <simdjson.h>
 
@@ -151,9 +152,15 @@ std::string CodeAssistModelCatalogProvider::model_list_path(
 }
 
 ModelCatalogRequest
-CodeAssistModelCatalogProvider::catalog_request(std::string_view /*page_token*/) const {
-    // The real hub client posts an empty JSON object.
-    return {.method = "POST", .body = "{}"};
+CodeAssistModelCatalogProvider::catalog_request(std::string_view /*page_token*/,
+                                                const core::auth::AuthInfo& auth) const {
+    // The hub posts `{"project":"aicode-consumers"}` (its account's project).
+    const auto project = auth.properties.find("project_id");
+    if (project == auth.properties.end() || project->second.empty()) {
+        return {.method = "POST", .body = "{}"};
+    }
+    return {.method = "POST",
+            .body = R"({"project":")" + core::utils::escape_json_string(project->second) + "\"}"};
 }
 
 ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
