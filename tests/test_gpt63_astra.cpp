@@ -109,6 +109,26 @@ TEST_CASE("The persistent effort is a selection, not a reasoning level",
     CHECK(elsewhere.kind == ReasoningEffortResolutionKind::UnsupportedProviderDefault);
 }
 
+TEST_CASE("A conversation started from another never inherits persistent mode",
+          "[gpt63][effort][persistent]") {
+    // codex-rs #67983: the model's default, else medium.
+    CHECK_FALSE(effort_instead_of_persistent("high", "low").has_value());
+    CHECK_FALSE(effort_instead_of_persistent("", "low").has_value());
+    CHECK(effort_instead_of_persistent("persistent", "low") == "low");
+    CHECK(effort_instead_of_persistent("Persistent", "") == "medium");
+    CHECK(effort_instead_of_persistent("persistent", "persistent") == "medium");
+
+    auto provider = codex_provider();
+    // Inherited levels, and auto, pass through.
+    CHECK(spawned_conversation_effort(provider, "gpt-6.3-astra", "xhigh") == "xhigh");
+    CHECK(spawned_conversation_effort(provider, "gpt-6.3-astra", "").empty());
+    // Persistent, named or configured, becomes the catalog default.
+    CHECK(spawned_conversation_effort(provider, "gpt-6.3-astra", "persistent") == "low");
+    provider.set_configured_effort("persistent");
+    CHECK(spawned_conversation_effort(provider, "gpt-6.3-astra", "") == "low");
+    CHECK(spawned_conversation_effort(provider, "gpt-6.3-astra", "high") == "high");
+}
+
 TEST_CASE("Codex sends persistent as effort disabled with codex-rs developer guidance",
           "[gpt63][codex][persistent]") {
     auto provider = codex_provider();

@@ -1,5 +1,7 @@
 #include "ReasoningEffortResolution.hpp"
 
+#include "LLMProvider.hpp"
+
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
@@ -154,6 +156,26 @@ std::string selectable_effort_levels() {
     levels += ", ";
     levels += kPersistentEffort;
     return levels;
+}
+
+std::optional<std::string> effort_instead_of_persistent(std::string_view effective,
+                                                        std::string_view model_default) {
+    if (normalized_effort_token(effective) != kPersistentEffort) return std::nullopt;
+    if (model_default.empty() || normalized_effort_token(model_default) == kPersistentEffort) {
+        return std::string("medium");
+    }
+    return std::string(model_default);
+}
+
+std::string spawned_conversation_effort(const LLMProvider& provider,
+                                        std::string_view model,
+                                        std::string inherited) {
+    const std::string effective = inherited.empty() ? provider.configured_effort() : inherited;
+    if (auto replaced = effort_instead_of_persistent(
+            effective, provider.catalog_default_effort(model))) {
+        return std::move(*replaced);
+    }
+    return inherited;
 }
 
 std::string normalized_effort_token(std::string_view token) {

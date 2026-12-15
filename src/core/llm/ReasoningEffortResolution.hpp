@@ -12,6 +12,8 @@
 
 namespace core::llm {
 
+class LLMProvider;
+
 enum class ReasoningEffortResolutionKind {
     ProviderDefault,
     Exact,
@@ -49,6 +51,21 @@ inline constexpr std::string_view kPersistentEffort = "persistent";
 /// Every effort a user can select, as help text lists them:
 /// "auto, off, low, medium, high, xhigh, max, ultra, persistent".
 [[nodiscard]] std::string selectable_effort_levels();
+
+/// The level a conversation started from another one runs at instead of
+/// persistent mode, which belongs to the conversation the user drives
+/// (codex-rs #67983). @p effective is the effort it would otherwise run at.
+/// nullopt when that is not persistent; else @p model_default, or `medium`
+/// when the model names none or names persistent itself.
+[[nodiscard]] std::optional<std::string> effort_instead_of_persistent(
+    std::string_view effective, std::string_view model_default);
+
+/// The effort a conversation started from another one (a delegated worker, a
+/// fork) runs at on @p provider and @p model, given the @p inherited one
+/// ("" = whatever the provider is configured with): @p inherited unchanged,
+/// unless it, or the configured effort it defers to, selects persistent mode.
+[[nodiscard]] std::string spawned_conversation_effort(
+    const LLMProvider& provider, std::string_view model, std::string inherited);
 
 /// An effort token as the selection parser compares it: lowercase, without
 /// spaces, `-` or `_` ("X-High" is "xhigh").

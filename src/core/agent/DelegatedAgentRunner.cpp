@@ -4,6 +4,7 @@
 #include "ToolRecovery.hpp"
 #include "WorkerCompletion.hpp"
 #include "../config/ConfigManager.hpp"
+#include "../llm/ReasoningEffortResolution.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../utils/DetachedWorkTracker.hpp"
 
@@ -222,6 +223,9 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
     if (!request.model.empty()) {
         agent->set_active_model(request.model);
     }
+    // A worker runs at the effort it was given, except persistent mode.
+    request.effort = core::llm::spawned_conversation_effort(
+        *request.provider, agent->get_active_model_name(), std::move(request.effort));
     if (request.permission_check) {
         agent->set_permission_fn(std::move(request.permission_check));
     }

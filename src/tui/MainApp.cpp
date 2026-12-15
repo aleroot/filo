@@ -3004,11 +3004,16 @@ RunResult run(RunOptions opts) {
         created->set_execution_journal(source->execution_journal());
         created->set_active_provider_name(provider_name);
         created->apply_auto_compact_setting(config);
-        created->set_effort_level(parent ? parent->get_effort_level() : session_effort_value);
         created->apply_tool_setting(config);
         created->set_active_model(!data.model.empty() ? data.model
             : parent ? parent->get_active_model_name()
                      : active_model_name);
+        // A fork runs at its parent's effort, except persistent mode.
+        created->set_effort_level(parent
+            ? core::llm::spawned_conversation_effort(*created->get_provider(),
+                                                     created->get_active_model_name(),
+                                                     parent->get_effort_level())
+            : session_effort_value);
         created->load_history(data.messages, data.context_summary, data.mode);
         created->restore_session_memory(data.memory);
         restore_prompt_cache(*created, data);

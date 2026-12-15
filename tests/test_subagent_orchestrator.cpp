@@ -419,6 +419,27 @@ TEST_CASE("Worker cancellation before admission survives the turn's stop reset",
     CHECK(provider->requests_snapshot().empty());
 }
 
+TEST_CASE("A worker never runs in persistent mode",
+          "[agent][orchestration][effort][persistent]") {
+    // codex-rs #67983: a conversation started from another runs the model's
+    // default instead (medium when the provider names none).
+    for (const auto& [given, sent] : {std::pair{"persistent", "medium"}, std::pair{"high", "high"}}) {
+        auto provider = std::make_shared<RecordingProvider>();
+        const auto result = core::agent::DelegatedAgentRunner::run({
+            .provider = provider,
+            .tool_manager = core::tools::ToolManager::get_instance(),
+            .session_context = test_support::make_workspace_session_context(),
+            .max_steps = 3,
+            .prompt = "inspect files",
+            .effort = given,
+        });
+        CHECK(result.status() == "completed");
+        const auto requests = provider->requests_snapshot();
+        REQUIRE_FALSE(requests.empty());
+        CHECK(requests.front().effort == sent);
+    }
+}
+
 TEST_CASE("Delegated agents obey the policy of the process", "[agent][orchestration][policy]") {
     using namespace core::policy;
     auto provider = std::make_shared<RecordingProvider>();
