@@ -139,12 +139,23 @@ TEST_CASE("MiniMax withholds images its endpoint would reject instead of failing
 TEST_CASE("MiniMax inlines at most four images per message", "[minimax][vision]") {
     const auto png = ContentPart::make_image_url(data_url("image/png", kPng));
     auto request = request_with({png, png, png, png, png, ContentPart::make_image_url("https://example.test/a.png")});
+    request.model = "MiniMax-M4";
     prepare_minimax_images(request);
     const auto& parts = request.messages.front().content_parts;
     REQUIRE(parts.size() == 6);
-    for (std::size_t i = 0; i < kMiniMaxImagesPerMessage; ++i) CHECK(parts[i].type == ContentPartType::Image);
+    for (std::size_t i = 0; i < 4; ++i) CHECK(parts[i].type == ContentPartType::Image);
     CHECK(parts[4].text == "[Image omitted: MiniMax accepts at most 4 images per message]");
     CHECK(parts[5].url == "https://example.test/a.png");
+}
+
+TEST_CASE("MiniMax M3 inlines up to nine images per message", "[minimax][vision]") {
+    const auto png = ContentPart::make_image_url(data_url("image/png", kPng));
+    auto request = request_with(std::vector<ContentPart>(10, png));
+    prepare_minimax_images(request);
+    const auto& parts = request.messages.front().content_parts;
+    REQUIRE(parts.size() == 10);
+    for (std::size_t i = 0; i < 9; ++i) CHECK(parts[i].type == ContentPartType::Image);
+    CHECK(parts[9].text == "[Image omitted: MiniMax accepts at most 9 images per message]");
 }
 
 TEST_CASE("MiniMax keeps only the newest images of a long conversation", "[minimax][vision]") {

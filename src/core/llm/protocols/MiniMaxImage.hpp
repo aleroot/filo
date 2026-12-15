@@ -13,8 +13,8 @@
  *  - the media type is detected from the bytes (`native-image-mime.ts`), and
  *    an unusable image becomes text instead of failing the turn
  *    (`user-media.ts`);
- *  - a user message inlines at most four images (`max_attachments_count`,
- *    `minimax-model-catalog.ts`), and a request keeps only the newest twenty
+ *  - a user message inlines at most `max_attachments_count` images (four,
+ *    nine for M3; see minimax_attachments_per_message), and a request keeps only the newest twenty
  *    images whose base64 fits the body limit (`request-image-limit.ts`,
  *    `selectMultimodalAttachments`). Older ones become a note naming the file;
  *  - each user message that attached local images starts with a
@@ -34,8 +34,6 @@ namespace core::llm::protocols {
 
 /// Per-image ceiling documented for MiniMax's Messages endpoint.
 inline constexpr std::size_t kMiniMaxImageMaxBytes = 10 * 1024 * 1024;
-/// Images one user message may inline (MiniMax Code's `max_attachments_count`).
-inline constexpr std::size_t kMiniMaxImagesPerMessage = 4;
 /// Images one request may carry, newest first (MiniMax Code's
 /// `DEFAULT_MAX_IMAGES_PER_REQUEST`).
 inline constexpr std::size_t kMiniMaxImagesPerRequest = 20;

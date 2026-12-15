@@ -14,6 +14,9 @@ inline constexpr std::string_view kMiniMaxDefaultModel = "MiniMax-M3.1-Flash";
 /// quota only.
 inline constexpr std::string_view kMiniMaxM4Model = "MiniMax-M4";
 inline constexpr std::string_view kMiniMaxPlanDefaultModel = kMiniMaxM4Model;
+/// M4 served faster at twice the list price: pay-as-you-go only (the M Plan
+/// rejects it), otherwise the same parameters as M4.
+inline constexpr std::string_view kMiniMaxM4HighspeedModel = "MiniMax-M4-Highspeed";
 /// The delivered catalog's second model (`model_order` M4, DeepSeek-Flash,
 /// Flash, M3), currently the DeepSeek-V4.1-Flash-1214 snapshot: a Flash-class
 /// model that thinks at the server's default effort and takes text and images
@@ -45,11 +48,15 @@ inline constexpr std::size_t kMiniMaxRequestBodyLimit = 64 * 1024 * 1024;
 /// On Go, Explore and Build, M4 and DeepSeek-Flash consume only the weekly M
 /// Plan quota; the 5-hour window does not apply to them.
 [[nodiscard]] bool is_minimax_weekly_only_model(std::string_view model);
+/// Images one user message may inline: the delivered catalog's
+/// `max_attachments_count`, 9 for M3 and 4 for every other model.
+[[nodiscard]] std::size_t minimax_attachments_per_message(std::string_view model);
 /// Explicit provider `context_window` values: the working windows MiniMax
 /// Code offers (400000, 512000) and the 1M ceiling. 0 means model default.
 [[nodiscard]] bool is_minimax_context_window_choice(int configured) noexcept;
 /// Working context for admission and compaction. `configured` 0 keeps the
-/// model default (M4 and DeepSeek-Flash at 400k, M3 at 512k, Flash at 1M).
+/// model default (M4, M4-Highspeed and DeepSeek-Flash at 400k, M3 at 512k,
+/// Flash at 1M).
 /// An explicit choice replaces that default and is still capped at the 1M
 /// ceiling.
 [[nodiscard]] int minimax_working_context_window(std::string_view model,

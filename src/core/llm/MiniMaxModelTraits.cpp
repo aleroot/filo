@@ -9,6 +9,7 @@ std::string canonical_minimax_model(std::string_view model) {
     if (id == "minimax-m3.1-flash" || id == "minimax-m3.1-flash-preview") return std::string(kMiniMaxDefaultModel);
     if (id == "minimax-m3") return "MiniMax-M3";
     if (id == "minimax-m4") return std::string(kMiniMaxM4Model);
+    if (id == "minimax-m4-highspeed") return std::string(kMiniMaxM4HighspeedModel);
     if (id == "deepseek-flash") return std::string(kMiniMaxDeepSeekFlashModel);
     return std::string(model);
 }
@@ -27,6 +28,10 @@ bool is_minimax_weekly_only_model(std::string_view model) {
     return id == kMiniMaxM4Model || id == kMiniMaxDeepSeekFlashModel;
 }
 
+std::size_t minimax_attachments_per_message(std::string_view model) {
+    return canonical_minimax_model(model) == "MiniMax-M3" ? 9 : 4;
+}
+
 bool is_minimax_context_window_choice(int configured) noexcept {
     return configured == kMiniMaxContextWindow || configured == kMiniMaxConservativeContextWindow
         || configured == kMiniMaxM4ContextWindow;
@@ -35,7 +40,9 @@ bool is_minimax_context_window_choice(int configured) noexcept {
 int minimax_working_context_window(std::string_view model, int configured) noexcept {
     if (is_minimax_context_window_choice(configured)) return std::min(configured, kMiniMaxContextWindow);
     const auto id = canonical_minimax_model(model);
-    if (id == kMiniMaxM4Model || id == kMiniMaxDeepSeekFlashModel) return kMiniMaxM4ContextWindow;
+    if (id == kMiniMaxM4Model || id == kMiniMaxM4HighspeedModel || id == kMiniMaxDeepSeekFlashModel) {
+        return kMiniMaxM4ContextWindow;
+    }
     return id == "MiniMax-M3" ? kMiniMaxConservativeContextWindow : kMiniMaxContextWindow;
 }
 
@@ -48,7 +55,8 @@ std::string_view minimax_effort_ceiling(int max_tokens) noexcept {
 
 std::optional<ModelInfo> minimax_model_info(std::string_view model) {
     const auto id = canonical_minimax_model(model);
-    const bool m4 = id == kMiniMaxM4Model;
+    const bool highspeed = id == kMiniMaxM4HighspeedModel;
+    const bool m4 = id == kMiniMaxM4Model || highspeed;
     const bool flash = id == kMiniMaxDefaultModel;
     const bool deepseek_flash = id == kMiniMaxDeepSeekFlashModel;
     if (!m4 && !flash && !deepseek_flash && id != "MiniMax-M3") return std::nullopt;
@@ -102,7 +110,9 @@ std::optional<ModelInfo> minimax_model_info(std::string_view model) {
     // doubles above 512k input tokens. DeepSeek-Flash follows DeepSeek's
     // peak/off-peak schedule (off-peak is half price); the card has no clock,
     // so it carries the peak rate as an upper bound.
-    if (m4) {
+    if (highspeed) {
+        info.pricing = {.input_per_mtok = 1.60, .output_per_mtok = 6.20, .cached_input_per_mtok = 0.10};
+    } else if (m4) {
         info.pricing = {.input_per_mtok = 0.80, .output_per_mtok = 3.10, .cached_input_per_mtok = 0.05};
     } else if (flash) {
         info.pricing = {.input_per_mtok = 0.15, .output_per_mtok = 0.60, .cached_input_per_mtok = 0.015};

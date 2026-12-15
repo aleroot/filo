@@ -34,13 +34,13 @@ struct Attachment {
     Withheld withheld = Withheld::Unsupported;
 };
 
-[[nodiscard]] std::string reason(Withheld withheld) {
+[[nodiscard]] std::string reason(Withheld withheld, std::size_t per_message) {
     switch (withheld) {
     case Withheld::Unsupported:
         return std::format("MiniMax accepts only JPEG, PNG, GIF or WebP images up to {} MiB",
                            kMiniMaxImageMaxBytes / (1024 * 1024));
     case Withheld::MessageFull:
-        return std::format("MiniMax accepts at most {} images per message", kMiniMaxImagesPerMessage);
+        return std::format("MiniMax accepts at most {} images per message", per_message);
     case Withheld::RequestFull:
         return std::format("this request keeps only the {} most recent images", kMiniMaxImagesPerRequest);
     case Withheld::BodyFull: return "the request body limit leaves no room for it";
@@ -77,15 +77,15 @@ struct Attachment {
     return attachment;
 }
 
-[[nodiscard]] std::string withheld_text(const Attachment& attachment) {
-    std::string text = "[Image omitted: " + reason(attachment.withheld);
+[[nodiscard]] std::string withheld_text(const Attachment& attachment, std::size_t per_message) {
+    std::string text = "[Image omitted: " + reason(attachment.withheld, per_message);
     if (!attachment.path.empty()) text += ". Original file: " + attachment.path;
     return text + ']';
 }
 
 /// MiniMax Code's attachment reminder: the model learns which file each
 /// image is, and can hand that path to a tool. Empty without local files.
-[[nodiscard]] std::string attachment_reminder(std::span<const Attachment> attachments) {
+[[nodiscard]] std::string attachment_reminder(std::span<const Attachment> attachments, std::size_t per_message) {
     using core::utils::str::escape_xml;
     std::string entries;
     for (const auto& attachment : attachments) {
@@ -97,7 +97,7 @@ struct Attachment {
                                escape_xml(attachment.path), sent);
         entries += '\n';
         entries += sent ? "This media attachment is also provided inline to the model."
-                        : "This image was not sent inline: " + reason(attachment.withheld)
+                        : "This image was not sent inline: " + reason(attachment.withheld, per_message)
                               + ". Use the exact local path with an appropriate file/tool workflow when its contents are needed.";
         entries += "\n</attachment>\n";
     }
@@ -173,6 +173,7 @@ std::string_view minimax_image_mime(std::string_view bytes) noexcept {
 
 void prepare_minimax_images(ChatRequest& request) {
     const std::size_t video_bytes = withhold_videos(request);
+    const std::size_t per_message = minimax_attachments_per_message(request.model);
     // Oldest first: within a message the first images are the ones kept.
     std::vector<Attachment> attachments;
     for (std::size_t m = 0; m < request.messages.size(); ++m) {
@@ -184,7 +185,7 @@ void prepare_minimax_images(ChatRequest& request) {
             if (!attachment) continue;
             attachment->message = m;
             attachment->part = p;
-            if (attachment->withheld == Withheld::No && ++inlined > kMiniMaxImagesPerMessage) {
+            if (attachment->withheld == Withheld::No && ++inlined > per_message) {
                 attachment->withheld = Withheld::MessageFull;
             }
             attachments.push_back(std::move(*attachment));
@@ -209,14 +210,14 @@ void prepare_minimax_images(ChatRequest& request) {
     for (const auto& attachment : attachments) {
         if (attachment.withheld == Withheld::No) continue;
         request.messages[attachment.message].content_parts[attachment.part] =
-            ContentPart::make_text(withheld_text(attachment));
+            ContentPart::make_text(withheld_text(attachment, per_message));
     }
 
     // Reminders go in last: inserting them shifts the part indices above.
     for (std::size_t m = 0; m < request.messages.size(); ++m) {
         auto& message = request.messages[m];
         if (message.role != "user") continue;
-        const auto reminder = attachment_reminder(std::ranges::equal_range(attachments, m, {}, &Attachment::message));
+        const auto reminder = attachment_reminder(std::ranges::equal_range(attachments, m, {}, &Attachment::message), per_message);
         if (!reminder.empty()) message.content_parts.insert(message.content_parts.begin(), ContentPart::make_text(reminder));
     }
 }

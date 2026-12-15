@@ -274,6 +274,27 @@ TEST_CASE("MiniMax M4 works at 400k and opts into 1M like MiniMax Code", "[minim
     CHECK(registry->provider == "minimax");
 }
 
+TEST_CASE("MiniMax M4-Highspeed is M4 on pay-as-you-go only", "[minimax][m4][catalog]") {
+    const auto info = minimax_model_info("minimax-m4-highspeed");
+    REQUIRE(info);
+    CHECK(info->canonical_id == "MiniMax-M4-Highspeed");
+    CHECK(info->context_window == kMiniMaxM4ContextWindow);
+    CHECK(info->reasoning.catalog_default_effort == std::optional<std::string>("max"));
+    CHECK(info->supports(ModelCapability::VideoInput));
+    CHECK_FALSE(is_minimax_plan_model("MiniMax-M4-Highspeed"));
+    const TokenUsage cold{.prompt_tokens = 1'000'000, .completion_tokens = 1'000'000};
+    CHECK(core::budget::estimate_usage_cost(cold, "MiniMax-M4-Highspeed") == Catch::Approx(7.80));
+    constexpr std::string_view listing = R"({"data":[{"id":"MiniMax-M4"},{"id":"MiniMax-M4-Highspeed"}]})";
+    CHECK(MiniMaxProtocol(false).model_catalog("minimax")->parse_models_response(listing).models.size() == 2);
+    CHECK(MiniMaxProtocol(true).model_catalog("minimax-m-plan")->parse_models_response(listing).models.size() == 1);
+    MiniMaxProtocol api(false);
+    auto req = request("MiniMax-M4-Highspeed");
+    api.prepare_request(req);
+    const auto payload = api.serialize(req);
+    CHECK_THAT(payload, ContainsSubstring(R"("model":"MiniMax-M4-Highspeed")"));
+    CHECK_THAT(payload, ContainsSubstring(R"("effort":"max")"));
+}
+
 TEST_CASE("MiniMax DeepSeek-Flash thinks at the server default and takes no video", "[minimax][deepseek-flash]") {
     // The delivered catalog's second model: forced_on, effort options low..max
     // plus `default`, default_effort default, 400k working window, text and
