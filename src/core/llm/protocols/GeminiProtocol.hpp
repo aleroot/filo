@@ -68,9 +68,14 @@ struct GeminiRequestExtras {
     /// `thoughtSignature` per part, so a turn that issued several calls has
     /// all of them signed.
     bool skip_thought_signature_on_all_calls = false;
-    /// Emit one `{"functionDeclarations":[…]}` element per tool instead of a
-    /// single element holding every declaration (the Antigravity hub shape).
-    bool tool_declaration_per_element = false;
+    /// Replay a model turn's thinking as a leading `{"text":…,"thought":true}`
+    /// part when the turn kept a signature, which goes on the first part after
+    /// it. The hub does this for Anthropic models, whose thinking blocks must
+    /// come back signed; Gemini gets only the signatures.
+    bool replay_signed_thoughts = false;
+    /// Role of the content carrying a `functionResponse`: the hub sends
+    /// `model` for Gemini and `user` for Anthropic models.
+    std::string tool_result_role = "model";
     /// Emit the request's fields in the hub's order: `contents`,
     /// `systemInstruction`, `tools`, `labels`, `generationConfig`, `sessionId`.
     bool hub_field_order = false;
@@ -85,12 +90,10 @@ struct GeminiRequestExtras {
     /// includeThoughts`). Without it Gemini 3+ still thinks, but the thoughts
     /// are never returned, so the UI shows no reasoning.
     bool include_thoughts = false;
-    /// `thinkingConfig.thinkingLevel`: "LOW" / "MEDIUM" / "HIGH" (empty = omit,
-    /// i.e. let the backend apply the model default).
+    /// `thinkingConfig.thinkingLevel`: "LOW" / "MEDIUM" / "HIGH", or a
+    /// number sent unquoted (the hub sends 100 for `xhigh`). Empty = omit,
+    /// i.e. let the backend apply the model default.
     std::string thinking_level;
-    /// `thinkingConfig.thinkingBudget`; -1 asks for dynamic budgeting (the
-    /// `*-tiered` SKUs). Mutually exclusive with `thinking_level` in practice.
-    std::optional<int> thinking_budget;
 };
 
 /// Value of `thoughtSignature` that makes Cloud Code Assist skip validation.

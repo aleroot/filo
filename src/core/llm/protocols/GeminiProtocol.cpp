@@ -6,6 +6,7 @@
 #include "../../tools/ToolSchema.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <simdjson.h>
 
@@ -38,16 +39,35 @@ recorded_thought_signatures(const Message& msg) {
     return signatures;
 }
 
-/// One `{"text":…}` part, carrying the signature the model put on its text
-/// (recorded under an empty call id) when there is one.
+/// Call id under which a signature found on a thought part is recorded: an
+/// Anthropic model signs its thinking rather than a call or the reply text.
+constexpr std::string_view kThinkingSignatureCallId = "#thought";
+
+/// The signature for the first part after a turn's thinking: the one the
+/// model put on its text (recorded under an empty call id), else, when the
+/// turn's thinking is replayed, the one it put on that thinking.
+[[nodiscard]] const std::pair<std::string, std::string>*
+turn_signature(const std::vector<std::pair<std::string, std::string>>& signatures,
+               bool with_thinking) {
+    for (const auto& entry : signatures) {
+        if (entry.first.empty()) return &entry;
+    }
+    if (!with_thinking) return nullptr;
+    for (const auto& entry : signatures) {
+        if (entry.first == kThinkingSignatureCallId) return &entry;
+    }
+    return nullptr;
+}
+
+/// One `{"text":…}` part, carrying the turn's signature (see turn_signature)
+/// when there is one.
 void append_text_part(std::string& payload, std::string_view text,
-                      const std::vector<std::pair<std::string, std::string>>& signatures) {
+                      const std::vector<std::pair<std::string, std::string>>& signatures,
+                      bool with_thinking) {
     payload += R"({"text":")";
     payload += core::utils::escape_json_string(text);
     payload += '"';
-    const auto signed_text = std::find_if(signatures.begin(), signatures.end(),
-        [](const auto& entry) { return entry.first.empty(); });
-    if (signed_text != signatures.end()) {
+    if (const auto* signed_text = turn_signature(signatures, with_thinking)) {
         payload += R"(,"thoughtSignature":")";
         payload += core::utils::escape_json_string(signed_text->second);
         payload += '"';
@@ -345,13 +365,9 @@ std::string serialize_gemini_request(const ChatRequest& req,
     const std::size_t tools_at = payload.size();
     // Tools (Gemini uses functionDeclarations with uppercase type names).
     if (!req.tools.empty()) {
-        // The Antigravity hub sends one `functionDeclarations` array per tool;
-        // the public Gemini API accepts either shape, so plain Gemini keeps the
-        // single grouped element.
-        const bool per_element = extras && extras->tool_declaration_per_element;
-        payload += per_element ? R"("tools":[)" : R"("tools":[{"functionDeclarations":[)";
+        // One element holding every declaration, as the Antigravity hub sends.
+        payload += R"("tools":[{"functionDeclarations":[)";
         for (size_t i = 0; i < req.tools.size(); ++i) {
-            if (per_element) payload += R"({"functionDeclarations":[)";
             const auto& def = req.tools[i].function;
             payload += R"({"name":")";
             payload += core::utils::escape_json_string(def.name);
@@ -362,10 +378,9 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 core::tools::schema::canonical_input_schema(def),
                 gemini_model_requires_property_ordering(effective_model));
             payload += '}';
-            if (per_element) payload += "]}";
             if (i < req.tools.size() - 1) payload += ',';
         }
-        payload += per_element ? "]," : "]}],";
+        payload += "]}],";
     }
 
     const std::size_t config_at = payload.size();
@@ -387,8 +402,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
         payload += R"("maxOutputTokens":)" + std::to_string(*max_output_tokens);
         has_config = true;
     }
-    if (extras && (extras->include_thoughts || !extras->thinking_level.empty()
-                   || extras->thinking_budget.has_value())) {
+    if (extras && (extras->include_thoughts || !extras->thinking_level.empty())) {
         if (has_config) payload += ',';
         payload += R"("thinkingConfig":{)";
         bool first_thinking = true;
@@ -398,15 +412,13 @@ std::string serialize_gemini_request(const ChatRequest& req,
         }
         if (!extras->thinking_level.empty()) {
             if (!first_thinking) payload += ',';
-            payload += R"("thinkingLevel":")";
-            payload += core::utils::escape_json_string(extras->thinking_level);
-            payload += '"';
-            first_thinking = false;
-        }
-        if (extras->thinking_budget.has_value()) {
-            if (!first_thinking) payload += ',';
-            payload += R"("thinkingBudget":)";
-            payload += std::to_string(*extras->thinking_budget);
+            payload += R"("thinkingLevel":)";
+            if (std::ranges::all_of(extras->thinking_level,
+                                    [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                payload += extras->thinking_level;
+            } else {
+                append_json_escaped_string(payload, extras->thinking_level);
+            }
         }
         payload += '}';
         has_config = true;
@@ -435,12 +447,27 @@ std::string serialize_gemini_request(const ChatRequest& req,
         // Tool results ride on a `model` turn: Gemini has no "function" role
         // and rejects it with `INVALID_ARGUMENT: Role 'function' is not
         // supported` (valid roles are SYSTEM/USER/MODEL/...), and the native
-        // Cloud Code Assist clients send `functionResponse` parts as `model`.
-        if (tool_result) role = "model";
+        // Cloud Code Assist clients send `functionResponse` parts as `model`
+        // (the Antigravity hub: as `user` for Anthropic models).
+        if (tool_result) role = extras ? extras->tool_result_role : "model";
 
         payload += R"({"role":")";
         payload += core::utils::escape_json_string(role);
         payload += R"(","parts":[)";
+
+        const auto signatures = recorded_thought_signatures(msg);
+        // The model's signed thinking leads its turn (see
+        // replay_signed_thoughts); the signature itself goes on the part
+        // after it.
+        const bool replay_thinking = !tool_result && msg.role == "assistant" && extras
+            && extras->replay_signed_thoughts && !msg.reasoning_content.empty()
+            && msg.reasoning_protocol == "gemini" && !signatures.empty()
+            && (!msg.content.empty() || !msg.tool_calls.empty());
+        if (replay_thinking) {
+            payload += R"({"text":")";
+            payload += core::utils::escape_json_string(msg.reasoning_content);
+            payload += R"(","thought":true},)";
+        }
 
         if (tool_result) {
             payload += R"({"functionResponse":{)";
@@ -468,20 +495,24 @@ std::string serialize_gemini_request(const ChatRequest& req,
             }
             payload += "}}}";
         } else if (!msg.tool_calls.empty()) {
-            const auto signatures = recorded_thought_signatures(msg);
             // Text the model wrote before its calls belongs to the same turn.
             if (!msg.content.empty()) {
-                append_text_part(payload, msg.content, signatures);
+                append_text_part(payload, msg.content, signatures, replay_thinking);
                 payload += ',';
             }
             for (size_t j = 0; j < msg.tool_calls.size(); ++j) {
                 const auto& tc = msg.tool_calls[j];
                 payload += '{';
-                const auto recorded = std::find_if(signatures.begin(), signatures.end(),
+                const auto own = std::find_if(signatures.begin(), signatures.end(),
                     [&](const auto& entry) { return entry.first == tc.id; });
+                // Without text, the turn's own signature (an Anthropic model
+                // signs its thinking) goes on the first call.
+                const auto* recorded = own != signatures.end() ? &*own
+                    : j == 0 && msg.content.empty() ? turn_signature(signatures, replay_thinking)
+                    : nullptr;
                 const bool sign_call = extras && (extras->skip_thought_signature_on_all_calls
                     || (j == 0 && extras->skip_thought_signature_on_first_call));
-                if (recorded != signatures.end()) {
+                if (recorded != nullptr) {
                     payload += R"("thoughtSignature":")";
                     payload += core::utils::escape_json_string(recorded->second);
                     payload += R"(",)";
@@ -534,7 +565,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 first_part = false;
             }
         } else {
-            append_text_part(payload, msg.content, recorded_thought_signatures(msg));
+            append_text_part(payload, msg.content, signatures, replay_thinking);
         }
 
         payload += "]}";
@@ -613,15 +644,18 @@ GeminiChunkParts parse_gemini_sse_chunk(std::string_view json_sv) {
                 else            parsed.content.append(text_v);
                 // A reply's text can be signed too, usually on its last,
                 // empty chunk; the hub replays it on the text part, keyed
-                // here by an empty call id.
+                // here by an empty call id. A signed thought (an Anthropic
+                // model's thinking) is kept apart: only a replay that sends
+                // the thinking back uses it.
                 std::string_view signature_v;
-                if (!is_thought
-                    && part["thoughtSignature"].get(signature_v) == simdjson::SUCCESS
+                if (part["thoughtSignature"].get(signature_v) == simdjson::SUCCESS
                     && !signature_v.empty()) {
                     parsed.signatures.push_back(ContinuationItem{
                         .provider = "gemini",
                         .kind = std::string(kThoughtSignatureContinuationKind),
-                        .payload = R"({"call_id":"","signature":")"
+                        .payload = R"({"call_id":")"
+                            + std::string(is_thought ? kThinkingSignatureCallId : "")
+                            + R"(","signature":")"
                             + core::utils::escape_json_string(signature_v) + "\"}",
                     });
                 }

@@ -57,7 +57,7 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     // entry): the tiered Hydrogen levels and the unnamed `-sonar` build.
     {"gemini-4-hydrogen-tiered-high", {"MODEL_PLACEHOLDER_M530", kGemini4MaxOutputTokens}},
     {"gemini-4-hydrogen-tiered-xhigh", {"MODEL_PLACEHOLDER_M531", kGemini4MaxOutputTokens}},
-    {"gemini-4-hydrogen-sonar", {"MODEL_PLACEHOLDER_M578", kGeminiMaxOutputTokens}},
+    {"gemini-4-hydrogen-sonar", {"MODEL_PLACEHOLDER_M578", kGeminiMaxOutputTokens, "LOW"}},
     // Ultra-plan only; listed `disabled` (and answered 404) for other plans.
     {"gemini-4-carbon-disabled", {"MODEL_PLACEHOLDER_M670", kGemini4MaxOutputTokens}},
     // "Orchestrator (Argon)" and the Hydrogen worker it offloads to. The
@@ -67,21 +67,22 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     {"gemini-pro-orchestrator-neon", {"MODEL_PLACEHOLDER_M537", kGemini4MaxOutputTokens}},
     {"gemini-flash-worker-agy", {"MODEL_PLACEHOLDER_M669", kGemini4MaxOutputTokens}},
     // Gemini 3.8 Flash. `-tiered` is the SKU the hub's own agent runs: it
-    // carries no display name and asks for a dynamic thinking budget.
+    // carries no display name. The third field of a SKU whose id names no
+    // level is the catalog's `thinkingLevel` (checked live against 2.40.1).
     {"gemini-3.8-flash-low", {"MODEL_PLACEHOLDER_M320", kGeminiMaxOutputTokens}},
     {"gemini-3.8-flash-medium", {"MODEL_PLACEHOLDER_M319", kGeminiMaxOutputTokens}},
     {"gemini-3.8-flash-high", {"MODEL_PLACEHOLDER_M318", kGeminiMaxOutputTokens}},
-    {"gemini-3.8-flash-tiered", {"MODEL_PLACEHOLDER_M322", kGeminiMaxOutputTokens}},
-    {"gemini-3.5-flash-lite", {"MODEL_PLACEHOLDER_M198", 65535}},
-    {"gemini-3.1-flash-lite", {"MODEL_PLACEHOLDER_M50", 65535}},
+    {"gemini-3.8-flash-tiered", {"MODEL_PLACEHOLDER_M322", kGeminiMaxOutputTokens, "HIGH"}},
+    {"gemini-3.5-flash-lite", {"MODEL_PLACEHOLDER_M198", 65535, "LOW"}},
+    {"gemini-3.1-flash-lite", {"MODEL_PLACEHOLDER_M50", 65535, "LOW"}},
     {"gemini-3.1-flash-image", {"MODEL_PLACEHOLDER_M21", kGeminiMaxOutputTokens}},
     // Image generator listed since 2.40.1 (catalog `imageGenerationModelIds`).
     {"gemini-nano-banana-3", {"MODEL_PLACEHOLDER_M470", kGeminiMaxOutputTokens}},
-    {"gemini-3-flash", {"MODEL_PLACEHOLDER_M18", kGeminiMaxOutputTokens}},
+    {"gemini-3-flash", {"MODEL_PLACEHOLDER_M18", kGeminiMaxOutputTokens, "HIGH"}},
     {"gemini-2.5-pro", {"MODEL_GOOGLE_GEMINI_2_5_PRO", 65535}},
-    {"gemini-2.5-flash", {"MODEL_GOOGLE_GEMINI_2_5_FLASH", 65535}},
-    {"gemini-2.5-flash-lite", {"MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE", 65535}},
-    {"gemini-2.5-flash-thinking", {"MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING", 65535}},
+    {"gemini-2.5-flash", {"MODEL_GOOGLE_GEMINI_2_5_FLASH", 65535, "LOW"}},
+    {"gemini-2.5-flash-lite", {"MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE", 65535, "LOW"}},
+    {"gemini-2.5-flash-thinking", {"MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING", 65535, "LOW"}},
     // Anthropic-backed SKUs: measured 128000 maxOutputTokens on
     // `daily-cloudcode-pa` (the 64000 ceiling of the 4.x ids is gone).
     {"claude-opus-5-5-low", {"MODEL_PLACEHOLDER_M400", kClaudeMaxOutputTokens}},
@@ -170,10 +171,22 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     return digit != std::string::npos && lowered[digit] >= '3';
 }
 
+/// The `thinkingLevel` the hub sends for a level name: the upper-cased name,
+/// except `xhigh`, which the catalog numbers 100 and the hub sends as that
+/// number (seen live on 2.40.1 for every `-xhigh` SKU).
+[[nodiscard]] std::string wire_thinking_level(std::string_view level) {
+    if (core::utils::str::to_lower_ascii_copy(level) == "xhigh") return "100";
+    std::string wire(level);
+    std::ranges::transform(wire, wire.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return wire;
+}
+
 /// `thinkingConfig.thinkingLevel` for an id that is a single SKU: the caller's
-/// effort hint wins, else the SKU's own `-low` / `-medium` / `-high` suffix.
-/// Empty when neither names a level, in which case the backend applies its
-/// default.
+/// effort hint wins, else the level the SKU's id names, else the catalog's
+/// level from the snapshot. Empty when none applies, in which case the
+/// backend applies its default.
 [[nodiscard]] std::string thinking_level_for(std::string_view model,
                                              std::string_view effort) {
     const std::string hint = core::utils::str::to_lower_ascii_copy(effort);
@@ -182,9 +195,12 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     if (hint == "high" || hint == "xhigh" || hint == "max") return "HIGH";
 
     const std::string lowered = core::utils::str::to_lower_ascii_copy(model);
-    if (lowered.ends_with("-low")) return "LOW";
-    if (lowered.ends_with("-medium")) return "MEDIUM";
-    if (lowered.ends_with("-high")) return "HIGH";
+    for (const std::string_view level : {"xhigh", "low", "medium", "high"}) {
+        if (lowered.ends_with("-" + std::string(level))) return wire_thinking_level(level);
+    }
+    if (const auto profile = antigravity_wire_profile(lowered)) {
+        return std::string(profile->thinking_level);
+    }
     return {};
 }
 
@@ -228,11 +244,7 @@ struct WireModel {
 
     const std::string level = antigravity::select_thinking_level(
         profile, req.effort, variant ? variant->level : std::string_view{});
-    std::string thinking_level = level;
-    std::ranges::transform(thinking_level, thinking_level.begin(), [](unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    return {antigravity::thinking_variant_id(family, level), std::move(thinking_level)};
+    return {antigravity::thinking_variant_id(family, level), wire_thinking_level(level)};
 }
 
 std::string trim_trailing_slashes(std::string_view url) {
@@ -352,10 +364,15 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
 
     GeminiRequestExtras extras;
     extras.system_instruction_role = "user";
-    // The hub sends no `toolConfig` at all, one `functionDeclarations` element
-    // per tool, and one thought signature per replayed call part.
-    extras.tool_declaration_per_element = true;
+    // The hub sends no `toolConfig` at all, and one thought signature per
+    // replayed call part.
     extras.hub_field_order = true;
+    // For a non-Gemini model (Claude) the hub sends each turn's thinking back
+    // with its signature, and tool results as `user` turns; seen on 2.40.1.
+    if (!gemini) {
+        extras.replay_signed_thoughts = true;
+        extras.tool_result_role = "user";
+    }
     extras.skip_thought_signature_on_all_calls = is_gemini3_or_newer(model);
     extras.session_id = installation_session_id();
     extras.labels_json = std::move(labels);
@@ -368,11 +385,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
         // includeThoughts is the only way the backend surfaces reasoning: the
         // model thinks either way, but without it no thought parts come back.
         extras.include_thoughts = true;
-        if (lowered.ends_with("-tiered")) {
-            extras.thinking_budget = -1;
-        } else {
-            extras.thinking_level = wire.thinking_level;
-        }
+        extras.thinking_level = wire.thinking_level;
     }
 
     // Envelope in the hub's own key order: project, requestId, request, model,

@@ -467,12 +467,17 @@ TEST_CASE("Gemini replays a signed reply's text with its signature",
         R"({"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"EpEEsig","text":""}]},"finishReason":"STOP"}]})");
     REQUIRE(last.signatures.size() == 1);
     CHECK(has_valid_continuation_payload(last.signatures[0]));
+    // A signed thought is recorded apart; Gemini's replay leaves it out.
     const auto thought = parse_gemini_sse_chunk(
         R"({"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"hm","thoughtSignature":"T"}]}}]})");
-    CHECK(thought.signatures.empty());
+    REQUIRE(thought.signatures.size() == 1);
+    CHECK_THAT(thought.signatures[0].payload,
+               Catch::Matchers::ContainsSubstring(R"("call_id":"#thought")"));
 
     Message reply{.role = "assistant", .content = "The word is pineapple."};
-    reply.continuation_items = last.signatures;
+    reply.continuation_items = thought.signatures;
+    reply.continuation_items.insert(reply.continuation_items.end(),
+                                    last.signatures.begin(), last.signatures.end());
     ChatRequest req;
     req.model = "gemini-3-flash";
     req.messages = {Message{.role = "user", .content = "word?"}, reply,
@@ -983,17 +988,13 @@ TEST_CASE("GeminiAntigravityProtocol mirrors the hub tool shape and signs every 
     // The hub sends no toolConfig, not even with tools declared.
     REQUIRE(doc["request"]["toolConfig"].error() == simdjson::NO_SUCH_FIELD);
 
-    // One `functionDeclarations` element per tool.
+    // One `functionDeclarations` element holding every tool (2.40.1 hub).
     simdjson::dom::array tools;
     REQUIRE(doc["request"]["tools"].get(tools) == simdjson::SUCCESS);
-    REQUIRE(tools.size() == 2);
-    for (auto tool_result : tools) {
-        simdjson::dom::element tool;
-        REQUIRE(tool_result.get(tool) == simdjson::SUCCESS);
-        simdjson::dom::array declarations;
-        REQUIRE(tool["functionDeclarations"].get(declarations) == simdjson::SUCCESS);
-        REQUIRE(declarations.size() == 1);
-    }
+    REQUIRE(tools.size() == 1);
+    simdjson::dom::array declarations;
+    REQUIRE(tools.at(0)["functionDeclarations"].get(declarations) == simdjson::SUCCESS);
+    CHECK(declarations.size() == 2);
 
     // Every replayed call part is signed: the hub carries one thoughtSignature
     // per part, so a turn that issued two calls has two of them.
@@ -1189,21 +1190,89 @@ TEST_CASE("GeminiAntigravityProtocol asks for thought summaries at the SKU's lev
     REQUIRE(hinted_doc["model"].get(hinted_model) == simdjson::SUCCESS);
     CHECK(hinted_model == "gemini-4-argon-low");
 
-    // `*-tiered` SKUs budget dynamically instead of pinning a level.
+    // A SKU whose id names no level gets the catalog's level, as the 2.40.1
+    // hub sends it (`-tiered` too: HIGH, no thinking budget).
     const auto tiered =
         parse_json(p3, protocol.serialize(antigravity_request("gemini-3.8-flash-tiered")));
-    int64_t budget = 0;
-    REQUIRE(tiered["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"].get(budget)
-            == simdjson::SUCCESS);
-    CHECK(budget == -1);
-    CHECK(tiered["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].error()
+    std::string_view tiered_level;
+    REQUIRE(tiered["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                .get(tiered_level) == simdjson::SUCCESS);
+    CHECK(tiered_level == "HIGH");
+    CHECK(tiered["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"].error()
           == simdjson::NO_SUCH_FIELD);
+    simdjson::dom::parser p5;
+    const auto lite =
+        parse_json(p5, protocol.serialize(antigravity_request("gemini-3.5-flash-lite")));
+    std::string_view lite_level;
+    REQUIRE(lite["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                .get(lite_level) == simdjson::SUCCESS);
+    CHECK(lite_level == "LOW");
 
     // A SKU that cannot think gets no thinkingConfig.
     const auto image =
         parse_json(p4, protocol.serialize(antigravity_request("gemini-3.1-flash-image")));
     CHECK(image["request"]["generationConfig"]["thinkingConfig"].error()
           == simdjson::NO_SUCH_FIELD);
+}
+
+TEST_CASE("GeminiAntigravityProtocol replays Claude's signed thinking like the hub",
+          "[gemini][antigravity][signature]") {
+    // Shape the 2.40.1 hub sends for an Anthropic model (captured 2026-12-15
+    // from the hub's own language server): each turn's thinking leads it as a
+    // `thought` part, the signature goes on the part after it, and the tool
+    // result rides on a `user` turn.
+    const auto thinking = parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"I should read the file first."},{"thought":true,"text":"","thoughtSignature":"SIG1"},{"functionCall":{"id":"toolu_1","name":"read_file","args":{"Path":"a.txt"}}}]}}]})");
+    REQUIRE(thinking.tools.size() == 1);
+    const auto answer = parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"It says pineapple."},{"thought":true,"text":"","thoughtSignature":"SIG2"},{"text":"The word is pineapple."}]},"finishReason":"STOP"}]})");
+
+    Message call{.role = "assistant"};
+    call.tool_calls = thinking.tools;
+    call.reasoning_content = thinking.reasoning;
+    call.reasoning_protocol = "gemini";
+    call.continuation_items = thinking.signatures;
+    Message result{.role = "tool", .content = "pineapple", .name = "read_file",
+                   .tool_call_id = "toolu_1"};
+    Message reply{.role = "assistant", .content = answer.content};
+    reply.reasoning_content = answer.reasoning;
+    reply.reasoning_protocol = "gemini";
+    reply.continuation_items = answer.signatures;
+
+    const auto history = [&](std::string model) {
+        auto req = antigravity_request(std::move(model));
+        req.messages.push_back(call);
+        req.messages.push_back(result);
+        req.messages.push_back(reply);
+        req.messages.push_back(Message{.role = "user", .content = "Thanks."});
+        return GeminiAntigravityProtocol{}.serialize(req);
+    };
+
+    const std::string claude = history("claude-opus-5-5-high");
+    CHECK_THAT(claude, Catch::Matchers::ContainsSubstring(
+        R"({"role":"model","parts":[{"text":"I should read the file first.","thought":true},{"thoughtSignature":"SIG1","functionCall":{"id":"toolu_1","name":"read_file","args":{"Path":"a.txt"}}}]})"));
+    CHECK_THAT(claude, Catch::Matchers::ContainsSubstring(
+        R"({"role":"user","parts":[{"functionResponse":{"id":"toolu_1","name":"read_file")"));
+    CHECK_THAT(claude, Catch::Matchers::ContainsSubstring(
+        R"({"role":"model","parts":[{"text":"It says pineapple.","thought":true},{"text":"The word is pineapple.","thoughtSignature":"SIG2"}]})"));
+
+    // Gemini gets neither the thinking nor a thought's signature back, and
+    // its tool results stay on `model` turns.
+    const std::string gemini = history("gemini-3-flash");
+    CHECK_THAT(gemini, !Catch::Matchers::ContainsSubstring(R"("thought":true)"));
+    CHECK_THAT(gemini, !Catch::Matchers::ContainsSubstring("SIG1"));
+    CHECK_THAT(gemini, !Catch::Matchers::ContainsSubstring("SIG2"));
+    CHECK_THAT(gemini, Catch::Matchers::ContainsSubstring(
+        R"({"role":"model","parts":[{"functionResponse":{"id":"toolu_1")"));
+
+    // Thinking from another model kept no signature here, so it stays out.
+    Message unsigned_turn = reply;
+    unsigned_turn.continuation_items.clear();
+    auto req = antigravity_request("claude-opus-5-5-high");
+    req.messages.push_back(unsigned_turn);
+    req.messages.push_back(Message{.role = "user", .content = "Thanks."});
+    CHECK_THAT(GeminiAntigravityProtocol{}.serialize(req),
+               !Catch::Matchers::ContainsSubstring(R"("thought":true)"));
 }
 
 TEST_CASE("Antigravity thinking families are one model whose effort picks the SKU",
@@ -1218,12 +1287,13 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
     const auto wire_for = [&](const ChatRequest& req) {
         simdjson::dom::parser parser;
         const auto doc = parse_json(parser, protocol.serialize(req));
-        std::string_view model, model_enum, level;
+        std::string_view model, model_enum;
         REQUIRE(doc["model"].get(model) == simdjson::SUCCESS);
         REQUIRE(doc["request"]["labels"]["model_enum"].get(model_enum) == simdjson::SUCCESS);
-        REQUIRE(doc["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].get(level)
-                == simdjson::SUCCESS);
-        return Wire{std::string(model), std::string(model_enum), std::string(level)};
+        // A level is a name, or a number (100 for xhigh) as the hub sends it.
+        const auto level = doc["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"];
+        REQUIRE(level.error() == simdjson::SUCCESS);
+        return Wire{std::string(model), std::string(model_enum), simdjson::minify(level)};
     };
     const auto with_effort = [](std::string model, std::string effort) {
         auto req = antigravity_request(std::move(model));
@@ -1235,12 +1305,12 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         const Wire low = wire_for(with_effort("claude-opus-5-5", "low"));
         CHECK(low.model == "claude-opus-5-5-low");
         CHECK(low.model_enum == "MODEL_PLACEHOLDER_M400");
-        CHECK(low.level == "LOW");
+        CHECK(low.level == R"("LOW")");
 
         const Wire medium = wire_for(with_effort("gemini-4-argon", "medium"));
         CHECK(medium.model == "gemini-4-argon-medium");
         CHECK(medium.model_enum == "MODEL_PLACEHOLDER_M418");
-        CHECK(medium.level == "MEDIUM");
+        CHECK(medium.level == R"("MEDIUM")");
     }
 
     SECTION("auto and off use the strongest level, levels above high clamp to it") {
@@ -1249,7 +1319,7 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
             const Wire wire = wire_for(with_effort("claude-sonnet-5-5", effort));
             CHECK(wire.model == "claude-sonnet-5-5-high");
             CHECK(wire.model_enum == "MODEL_PLACEHOLDER_M405");
-            CHECK(wire.level == "HIGH");
+            CHECK(wire.level == R"("HIGH")");
         }
         CHECK(wire_for(with_effort("gemini-3.8-flash", "minimal")).model == "gemini-3.8-flash-low");
     }
@@ -1258,22 +1328,23 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         const Wire top = wire_for(with_effort("gemini-4-hydrogen", "max"));
         CHECK(top.model == "gemini-4-hydrogen-xhigh");
         CHECK(top.model_enum == "MODEL_PLACEHOLDER_M528");
-        CHECK(top.level == "XHIGH");
+        // The hub sends xhigh as the catalog's number, unquoted (2.40.1).
+        CHECK(top.level == "100");
 
         const Wire high = wire_for(with_effort("gemini-4-hydrogen", "high"));
         CHECK(high.model == "gemini-4-hydrogen-high");
         CHECK(high.model_enum == "MODEL_PLACEHOLDER_M525");
-        CHECK(high.level == "HIGH");
+        CHECK(high.level == R"("HIGH")");
 
         // xhigh is opt-in: without an effort the family runs at high.
         const Wire unset = wire_for(with_effort("gemini-4-hydrogen", ""));
         CHECK(unset.model == "gemini-4-hydrogen-high");
-        CHECK(unset.level == "HIGH");
+        CHECK(unset.level == R"("HIGH")");
         CHECK(wire_for(with_effort("gemini-4-hydrogen-xhigh", "")).model
               == "gemini-4-hydrogen-xhigh");
 
         // A single SKU tops out at HIGH whatever effort is asked for.
-        CHECK(wire_for(with_effort("gemini-pro-orchestrator-g1-pro", "xhigh")).level == "HIGH");
+        CHECK(wire_for(with_effort("gemini-pro-orchestrator-g1-pro", "xhigh")).level == R"("HIGH")");
 
         const auto profile = antigravity_wire_profile("gemini-4-hydrogen-low");
         REQUIRE(profile.has_value());
@@ -1290,6 +1361,7 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         const Wire top = wire_for(with_effort("gemini-4-neon", "max"));
         CHECK(top.model == "gemini-4-neon-xhigh");
         CHECK(top.model_enum == "MODEL_PLACEHOLDER_M535");
+        CHECK(top.level == "100");
         CHECK(protocol.reasoning_capabilities("gemini-4-neon")
                   .supports(ReasoningCapability::XHighEffort));
         const auto orchestrator = antigravity_wire_profile("gemini-pro-orchestrator-neon");

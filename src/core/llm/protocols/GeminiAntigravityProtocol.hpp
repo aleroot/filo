@@ -22,9 +22,13 @@ using core::auth::antigravity::kAntigravityClientVersion;
 /// client tags each request with (empty when the id carries none).
 /// `max_output_tokens` is the fixed `generationConfig.maxOutputTokens` the
 /// client sends for that SKU, independent of the thinking budget.
+/// `thinking_level` is the catalog's `thinkingLevel` for a SKU whose id names
+/// no level (`gemini-3-flash`), which the hub sends on every request; empty
+/// when the id names its level or the snapshot does not know it.
 struct AntigravityModelWireProfile {
     std::string_view model_enum;
     int max_output_tokens;
+    std::string_view thinking_level = {};
 };
 
 /// Wire profile for a routed Antigravity model id, or `nullopt` when the id is
@@ -71,9 +75,15 @@ struct GoogleErrorVerdict {
  *    execution (the hub mints one UUID per user message), derived here from
  *    the conversation like the other ids;
  *  - `systemInstruction.role = "user"` and no `toolConfig`: the hub sends none;
- *  - one `functionDeclarations` element per tool, the thought-signature bypass
- *    on every replayed call part of Gemini 3+ turns, and the per-SKU fixed
- *    output cap (Claude falls back to the 128000 ceiling);
+ *  - one `functionDeclarations` element holding every tool, the
+ *    thought-signature bypass on every replayed call part of Gemini 3+ turns,
+ *    and the per-SKU fixed output cap (Claude falls back to the 128000
+ *    ceiling);
+ *  - Claude turns replayed as the hub does: each turn's thinking as a leading
+ *    `thought` part, its signature on the part after it, and tool results as
+ *    `user` turns;
+ *  - `thinkingLevel` as the hub sends it: the level the SKU's id names
+ *    (`xhigh` as the number 100), else the catalog's level from the snapshot;
  *  - thinking-level families: the backend sells `claude-opus-5-5` & co. as one
  *    SKU per level (`-low` / `-medium` / `-high`). The catalog folds them into
  *    one model, this protocol reports an effort ladder for it, and the request
