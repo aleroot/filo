@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <regex>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -86,16 +87,16 @@ std::optional<ReasoningEffortRejection> parse_reasoning_effort_rejection(
     const simdjson::padded_string padded(body);
     if (parser.parse(padded).get(doc) != simdjson::SUCCESS) return std::nullopt;
     simdjson::dom::element error = doc;
-    (void)doc["error"].get(error);
+    std::ignore = doc["error"].get(error);
     std::string_view param;
     std::string_view message_view;
-    (void)error["param"].get(param);
-    (void)error["message"].get(message_view);
+    std::ignore = error["param"].get(param);
+    std::ignore = error["message"].get(message_view);
     // A named parameter is authoritative; the message only speaks for an
     // error that names none.
     if (!param.empty() ? !names_effort_field(param) : !names_effort_field(message_view)) return std::nullopt;
     std::string_view code;
-    (void)error["code"].get(code);
+    std::ignore = error["code"].get(code);
     const std::string message = core::utils::str::to_lower_ascii_copy(message_view);
     if (!refuses_value(code, message)) return std::nullopt;
 

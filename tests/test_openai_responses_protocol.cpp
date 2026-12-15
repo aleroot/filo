@@ -26,6 +26,7 @@
 #include <fstream>
 #include <regex>
 #include <simdjson.h>
+#include <tuple>
 
 using namespace core::llm;
 using namespace core::llm::protocols;
@@ -3042,8 +3043,8 @@ namespace {
     for (const auto tool : tools) {
         std::string_view type;
         std::string_view name;
-        (void)tool["type"].get(type);
-        (void)tool["name"].get(name);
+        std::ignore = tool["type"].get(type);
+        std::ignore = tool["name"].get(name);
         names.push_back(std::string(type) + "/" + std::string(name));
     }
     return names;

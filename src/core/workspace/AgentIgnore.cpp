@@ -122,7 +122,7 @@ bool unescape_leading_marker(std::string& line) {
     } else {
         rule.segments = split_segments(rule.pattern);
         if (rule.segments.empty()) return std::nullopt;
-        rule.match = std::ranges::contains(rule.segments, "**")
+        rule.match = std::ranges::contains(rule.segments, std::string_view("**"))
             ? Match::RecursivePath : Match::Path;
     }
     return rule;

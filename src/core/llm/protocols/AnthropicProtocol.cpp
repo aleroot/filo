@@ -17,6 +17,7 @@
 #include <limits>
 #include <optional>
 #include <unordered_set>
+#include <tuple>
 #include <utility>
 
 namespace core::llm::protocols {
@@ -697,8 +698,8 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
             held_tool_error_ = false;
             std::string_view from;
             std::string_view to;
-            (void)content_block["from"]["model"].get(from);
-            (void)content_block["to"]["model"].get(to);
+            std::ignore = content_block["from"]["model"].get(from);
+            std::ignore = content_block["to"]["model"].get(to);
             core::logging::info("[Anthropic] {} declined the turn; {} continues it (server-side fallback)",
                                 from.empty() ? "the requested model" : from, to.empty() ? "a fallback model" : to);
         } else if (type_v == "server_tool_use" || type_v == "advisor_tool_result") {

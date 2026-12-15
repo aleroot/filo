@@ -501,9 +501,14 @@ MaintenanceOutcome apply_maintenance_verdicts(
                         }
                     }
                 }
-                const auto revised = edited && !edited->empty()
-                    ? store.revise({{original.id, original.content}}, *edited, kSource)
-                    : core::memory::MemoryMutationResult{};
+                core::memory::MemoryMutationResult revised;
+                if (edited && !edited->empty()) {
+                    // A named vector, not a braced list in a conditional:
+                    // GCC flags the latter's backing array as dangling.
+                    std::vector<core::memory::MemoryRevisionTarget> targets;
+                    targets.push_back({.id = original.id, .expected_content = original.content});
+                    revised = store.revise(targets, *edited, kSource);
+                }
                 if (revised.ok && revised.entry) {
                     checked.push_back(revised.entry->id);
                     ++outcome.edited;
