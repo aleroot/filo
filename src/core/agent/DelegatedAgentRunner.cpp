@@ -233,9 +233,14 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
         .max_steps_per_turn = request.max_steps,
     });
 
+    auto run_state = std::make_shared<RunState>();
+    run_state->execution_lease = std::move(request.execution_lease);
+    run_state->called_tools_earlier = request.resume_state
+        && std::ranges::any_of(request.resume_state->messages,
+                               [](const core::llm::Message& message) { return message.role == "tool"; });
     if (request.resume_state.has_value()) {
         agent->load_history(
-            request.resume_state->messages,
+            std::move(request.resume_state->messages),
             request.resume_state->context_summary,
             request.resume_state->mode);
     }
@@ -243,11 +248,6 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
         request.on_agent_ready(agent);
     }
 
-    auto run_state = std::make_shared<RunState>();
-    run_state->execution_lease = std::move(request.execution_lease);
-    run_state->called_tools_earlier = request.resume_state
-        && std::ranges::any_of(request.resume_state->messages,
-                               [](const core::llm::Message& message) { return message.role == "tool"; });
     result.settled = run_state->settled.get_future().share();
     auto worker_cancel_requested = [run_state, check = request.cancellation_requested]() {
         return run_state->stop_requested.load(std::memory_order_acquire) || (check && check());

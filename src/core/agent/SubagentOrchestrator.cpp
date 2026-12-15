@@ -553,7 +553,7 @@ std::string SubagentOrchestrator::execute_task(
         ran = std::move(second);
         *plan = std::move(*fallback);
     }
-    const auto& result = *ran;
+    auto& result = *ran;
 
     session->pending_run = result.settled;
     session->max_steps = plan->max_steps;
@@ -561,8 +561,8 @@ std::string SubagentOrchestrator::execute_task(
     {
         std::lock_guard session_lock(session->mutex);
         session->model = plan->model_name;
-        session->history = result.history;
-        session->context_summary = result.context_summary;
+        session->history = std::move(result.history);
+        session->context_summary = std::move(result.context_summary);
     }
 
     return render_success_json(
