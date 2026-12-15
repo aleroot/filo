@@ -766,6 +766,7 @@ void add_coding_plan_attribution_headers(cpr::Header& headers, const ChatRequest
 [[nodiscard]] std::string zai_format_error(
     std::string_view protocol_name,
     const HttpResponse& response);
+[[nodiscard]] bool zai_response_is_context_overflow(const HttpResponse& response);
 
 } // namespace
 
@@ -773,6 +774,10 @@ std::string ZaiProtocol::format_error_message(const HttpResponse& response) cons
     // Shared with the Coding wire: business-code formatting, General-API hints,
     // and context-overflow guidance all live in one place.
     return zai_format_error(name(), response);
+}
+
+bool ZaiProtocol::is_context_overflow(const HttpResponse& response) const {
+    return zai_response_is_context_overflow(response);
 }
 
 int64_t parse_zai_subscription_end(std::string_view payload) noexcept {
@@ -1139,6 +1144,16 @@ void substitute_glm_video_blocks(std::string& payload, const ChatRequest& req) {
     }
 }
 
+/// ZCode parity: business code 1261 (and equivalent wordings) mean the
+/// conversation no longer fits the model's context window.
+[[nodiscard]] bool zai_response_is_context_overflow(const HttpResponse& response) {
+    const auto error = parse_api_error(response.body);
+    return (error.has_value()
+            && (zai_is_context_overflow_code(error->code)
+                || zai_error_mentions_context_overflow(error->message)))
+        || zai_error_mentions_context_overflow(response.body);
+}
+
 [[nodiscard]] std::string zai_format_error(
     std::string_view protocol_name,
     const HttpResponse& response) {
@@ -1146,7 +1161,7 @@ void substitute_glm_video_blocks(std::string& payload, const ChatRequest& req) {
     if (!error.has_value()) {
         std::string plain = "[HTTP Error: " + std::to_string(response.status_code) +
                " - " + std::string(response.body) + "]";
-        if (zai_error_mentions_context_overflow(response.body)) {
+        if (zai_response_is_context_overflow(response)) {
             plain += "\n[Z.ai] Context window exceeded — compact the session (/compact) "
                      "or start a new one, then retry.";
         }
@@ -1161,12 +1176,9 @@ void substitute_glm_video_blocks(std::string& payload, const ChatRequest& req) {
         message += " This request used the General API. If your API key is for "
                    "the GLM Coding Plan, pick a model listed under GLM Coding Plan.";
     }
-    // ZCode parity: business code 1261 (and equivalent wordings) mean the
-    // conversation no longer fits the model's context window. That failure is
-    // terminal — surface the compaction escape hatch instead of a bare code.
-    if (zai_is_context_overflow_code(error->code)
-        || zai_error_mentions_context_overflow(error->message)
-        || zai_error_mentions_context_overflow(response.body)) {
+    // Filo compacts and sends again once; if it is refused after that,
+    // surface the compaction escape hatch instead of a bare code.
+    if (zai_response_is_context_overflow(response)) {
         message += "\n[Z.ai] Context window exceeded — compact the session (/compact) "
                    "or start a new one, then retry.";
     }
@@ -1301,6 +1313,10 @@ bool ZaiCodingProtocol::is_retryable(const HttpResponse& response) const noexcep
 std::string ZaiCodingProtocol::format_error_message(
     const HttpResponse& response) const {
     return zai_format_error(name(), response);
+}
+
+bool ZaiCodingProtocol::is_context_overflow(const HttpResponse& response) const {
+    return zai_response_is_context_overflow(response);
 }
 
 void ZaiCodingProtocol::enrich_rate_limit(std::string_view base_url,

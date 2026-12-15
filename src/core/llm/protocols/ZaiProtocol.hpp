@@ -66,6 +66,7 @@ public:
         const HttpResponse& response) const noexcept override;
     [[nodiscard]] std::string
     format_error_message(const HttpResponse& response) const override;
+    [[nodiscard]] bool is_context_overflow(const HttpResponse& response) const override;
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
@@ -119,6 +120,7 @@ public:
 
     [[nodiscard]] std::string
     format_error_message(const HttpResponse& response) const override;
+    [[nodiscard]] bool is_context_overflow(const HttpResponse& response) const override;
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;

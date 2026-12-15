@@ -88,6 +88,7 @@
 #include "ProtocolRequest.hpp"
 #include "../Models.hpp"
 #include "../AdvisorSupport.hpp"
+#include "../ContextOverflow.hpp"
 #include "../PromptCacheProfile.hpp"
 #include "../ReasoningCapabilities.hpp"
 #include "../ToolCallIds.hpp"
@@ -845,6 +846,7 @@ public:
     //   2. on_response()           — side-effect hook; always called.
     //   3. format_error_message()  — only when status_code != 200.
     //   4. is_retryable()          — only when status_code != 200.
+    //   5. is_context_overflow()   — only for a final non-200 response.
     //
     // All three methods operate on a `const HttpResponse&` which is valid only
     // for the duration of the call.  Do not store the reference.
@@ -932,6 +934,18 @@ public:
     format_error_message(const HttpResponse& response) const {
         return "[HTTP Error: " + std::to_string(response.status_code) +
                " - " + std::string(response.body) + "]";
+    }
+
+    /**
+     * @brief Whether a failed response refuses the request as larger than the
+     *        model's context window.
+     *
+     * The agent then compacts the conversation and sends it again. The
+     * default recognizes every provider's usual wording; a wire with its own
+     * business codes extends it.
+     */
+    [[nodiscard]] virtual bool is_context_overflow(const HttpResponse& response) const {
+        return is_context_overflow_error(response.body);
     }
 
     /**

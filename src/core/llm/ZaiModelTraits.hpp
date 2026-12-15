@@ -53,8 +53,8 @@ void append_glm_anthropic_thinking_fields(
 
 /// Wording-based context-overflow detection for payloads that arrive
 /// without a structured business code (Anthropic-style 400s, gateway
-/// rewraps). Narrow on purpose: only phrases confirmed in ZCode's
-/// classifier and the backend's own messages.
+/// rewraps): every provider's usual wording (is_context_overflow_error) plus
+/// the phrases confirmed in ZCode's classifier and the backend's own messages.
 [[nodiscard]] bool zai_error_mentions_context_overflow(
     std::string_view message) noexcept;
 

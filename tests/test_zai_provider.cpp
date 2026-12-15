@@ -723,6 +723,14 @@ TEST_CASE("Z.ai context-overflow errors carry compaction guidance and stay termi
     CHECK_FALSE(general.is_retryable(by_code));
     CHECK_THAT(general.format_error_message(by_code),
                Catch::Matchers::ContainsSubstring("/compact"));
+
+    // The agent compacts and sends again on the same signals.
+    const HttpResponse by_bare_code{400, R"({"error":{"code":1261,"message":"x"}})", {}};
+    CHECK(coding.is_context_overflow(by_bare_code));
+    CHECK(general.is_context_overflow(by_bare_code));
+    CHECK(coding.is_context_overflow(by_wording));
+    const HttpResponse unrelated{400, R"({"error":{"code":1113,"message":"Insufficient balance"}})", {}};
+    CHECK_FALSE(general.is_context_overflow(unrelated));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

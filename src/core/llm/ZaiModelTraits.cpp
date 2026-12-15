@@ -1,4 +1,5 @@
 #include "ZaiModelTraits.hpp"
+#include "ContextOverflow.hpp"
 
 #include "core/utils/AsciiUtils.hpp"
 #include "core/utils/StringUtils.hpp"
@@ -303,19 +304,18 @@ bool zai_is_context_overflow_code(int code) noexcept {
 }
 
 bool zai_error_mentions_context_overflow(std::string_view message) noexcept {
-    static constexpr std::array<std::string_view, 6> kOverflowPhrases{{
+    // ZCode's wordings beyond the ones every provider shares.
+    static constexpr std::array<std::string_view, 3> kZaiOverflowPhrases{{
         "context window",
-        "context_length_exceeded",
-        "prompt is too long",
-        "maximum context length",
         "input length exceeds",
         "too many tokens",
     }};
-    return std::ranges::any_of(
-        kOverflowPhrases,
-        [&](std::string_view phrase) {
-            return core::utils::ascii::icontains(message, phrase);
-        });
+    return is_context_overflow_error(message)
+        || std::ranges::any_of(
+            kZaiOverflowPhrases,
+            [&](std::string_view phrase) {
+                return core::utils::ascii::icontains(message, phrase);
+            });
 }
 
 bool zai_error_is_signature_rejection(

@@ -794,6 +794,25 @@ private:
                         std::function<void()> done_callback,
                         TurnCallbacks turn_callbacks,
                         std::shared_ptr<TurnState> turn_state);
+    /// When a compaction may start.
+    enum class CompactionTrigger {
+        /// Once the history has grown past the auto-compact threshold.
+        WhenDue,
+        /// Right away, whatever the threshold or auto-compact setting: the
+        /// provider refused the request as larger than its context window.
+        Now,
+    };
+    /// Compacts the history, then takes the turn's next step. When the
+    /// compaction ends without compacting, @p not_compacted runs instead; an
+    /// empty one steps anyway. Returns false, and does nothing, when no
+    /// compaction starts.
+    bool compact_then_step(CompactionTrigger trigger,
+                           std::function<void(const std::string&)> text_callback,
+                           std::function<void(const std::string&, const std::string&)> tool_callback,
+                           std::function<void()> done_callback,
+                           TurnCallbacks turn_callbacks,
+                           std::shared_ptr<TurnState> turn_state,
+                           std::function<void()> not_compacted = {});
 
     // True while the turn identified by `turn_state` still owns the current
     // conversation. Destructive history replacement bumps conversation_generation_
@@ -994,11 +1013,9 @@ private:
     // status_log_callback receives out-of-band lifecycle status (compaction
     // progress). It must be distinct from the streaming assistant chunk
     // callback so status text never lands in the assistant response body.
-    // @p force compacts whatever the trigger setting, even with auto-compact
-    // off: the provider refused the request as too large.
     bool check_auto_compact(std::function<void(const std::string&)> status_log_callback,
                             std::function<void(bool)> finished_callback = {},
-                            bool force = false);
+                            CompactionTrigger trigger = CompactionTrigger::WhenDue);
     void run_memory_background_review(
         core::llm::protocols::RateLimitInfo rate_limit,
         std::function<void(const std::string&)> status_log_callback);

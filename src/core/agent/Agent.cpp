@@ -4130,7 +4130,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         // window, before any output. Compacting the conversation is what
         // fixes that, so the turn compacts once and sends again instead of
         // ending on the error, as MiniMax Code does. Nothing of the refused
-        // attempt is kept.
+        // attempt is kept unless the turn ends on it.
         if (chunk.is_final && chunk.is_error && chunk.context_overflow
             && assistant_response->empty() && reasoning_accum->empty()
             && tool_calls_accum->empty()
@@ -4147,8 +4147,10 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             } else {
                 text_callback(status);
             }
-            const auto fail_turn = [self, text_callback, done_callback, turn_state,
-                                    error = chunk.content] {
+            // The turn ends on the refusal, as it would have without the
+            // recovery, when the history cannot be compacted.
+            auto end_on_refusal = [self, text_callback, done_callback, turn_state,
+                                   error = chunk.content] {
                 text_callback(error);
                 self->turn_failed_.store(true, std::memory_order_release);
                 static_cast<void>(self->apply_to_history_if_turn_current(
@@ -4158,24 +4160,19 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     }));
                 done_callback();
             };
-            const bool compacting = self->check_auto_compact(
-                turn_callbacks.on_status_log ? turn_callbacks.on_status_log : text_callback,
-                [self, text_callback, tool_callback, done_callback, turn_callbacks,
-                 turn_state, fail_turn](bool compacted) {
-                    if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
-                        done_callback();
-                        return;
-                    }
-                    if (!compacted) {
-                        fail_turn();
-                        return;
-                    }
-                    turn_state->prompt_plan.reset();
-                    self->step(text_callback, tool_callback, done_callback,
-                               turn_callbacks, turn_state);
-                },
-                /*force=*/true);
-            if (!compacting) fail_turn();
+            pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
+                                               turn_callbacks, turn_state, end_on_refusal] {
+                // The conversation may have moved on while this waited.
+                if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
+                    done_callback();
+                    return;
+                }
+                if (!self->compact_then_step(CompactionTrigger::Now, text_callback, tool_callback,
+                                             done_callback, turn_callbacks, turn_state,
+                                             end_on_refusal)) {
+                    end_on_refusal();
+                }
+            });
             return;
         }
 
@@ -6016,29 +6013,44 @@ void Agent::take_next_step(std::function<void(const std::string&)> text_callback
                            std::function<void()> done_callback,
                            TurnCallbacks turn_callbacks,
                            std::shared_ptr<TurnState> turn_state) {
-    auto self = shared_from_this();
     if (turn_state->provider && turn_state->provider->capabilities().supports_mid_turn_compaction
-        && check_auto_compact(
-            turn_callbacks.on_status_log,
-            [self, text_callback, tool_callback, done_callback,
-             turn_callbacks, turn_state](bool compacted) {
-                if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
-                    done_callback();
-                    return;
-                }
-                if (compacted) turn_state->prompt_plan.reset();
-                self->step(text_callback, tool_callback, done_callback,
-                           turn_callbacks, turn_state);
-            })) {
+        && compact_then_step(CompactionTrigger::WhenDue, text_callback, tool_callback,
+                             done_callback, turn_callbacks, turn_state)) {
         return;
     }
     step(std::move(text_callback), std::move(tool_callback), std::move(done_callback),
          std::move(turn_callbacks), std::move(turn_state));
 }
 
+bool Agent::compact_then_step(CompactionTrigger trigger,
+                              std::function<void(const std::string&)> text_callback,
+                              std::function<void(const std::string&, const std::string&)> tool_callback,
+                              std::function<void()> done_callback,
+                              TurnCallbacks turn_callbacks,
+                              std::shared_ptr<TurnState> turn_state,
+                              std::function<void()> not_compacted) {
+    auto self = shared_from_this();
+    return check_auto_compact(
+        turn_callbacks.on_status_log,
+        [self, text_callback, tool_callback, done_callback, turn_callbacks, turn_state,
+         not_compacted](bool compacted) {
+            if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
+                done_callback();
+                return;
+            }
+            if (!compacted && not_compacted) {
+                not_compacted();
+                return;
+            }
+            if (compacted) turn_state->prompt_plan.reset();
+            self->step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
+        },
+        trigger);
+}
+
 bool Agent::check_auto_compact(std::function<void(const std::string&)> status_log_callback,
                                std::function<void(bool)> finished_callback,
-                               bool force) {
+                               CompactionTrigger trigger) {
     int threshold = 0;
     HistoryCompactionPlan plan;
     std::shared_ptr<core::llm::LLMProvider> provider;
@@ -6053,7 +6065,7 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
         threshold = auto_compact_policy_.configured_token_threshold;
         // A refused request cannot go out until the conversation is
         // smaller, whatever the trigger setting.
-        if (force) threshold = std::max(threshold, 1);
+        if (trigger == CompactionTrigger::Now) threshold = std::max(threshold, 1);
         provider = provider_;
         model = active_model_;
         compaction = core::context::ContextWindowTracker::compaction_decision(
@@ -6062,7 +6074,7 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
             model,
             auto_compact_policy_,
             context_calibration_unlocked());
-        if (force) compaction.should_compact = true;
+        if (trigger == CompactionTrigger::Now) compaction.should_compact = true;
         if (threshold > 0 && compaction.should_compact) {
             plan = HistoryCompactionPlanner::plan(
                 history_,

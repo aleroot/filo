@@ -359,6 +359,20 @@ TEST_CASE("MiniMax DeepSeek-Flash thinks at the server default and takes no vide
     CHECK(registry->provider == "minimax");
 }
 
+TEST_CASE("MiniMax context-window refusals are recognized, other invalid params are not",
+          "[minimax][errors][overflow]") {
+    MiniMaxProtocol protocol(true);
+    const cpr::Header headers;
+    const HttpResponse overflow{400,
+        R"json({"type":"error","error":{"type":"invalid_request_error","message":"invalid params, context window exceeds limit (2013)"}})json",
+        headers};
+    CHECK(protocol.is_context_overflow(overflow));
+    const HttpResponse unknown_model{400,
+        R"json({"type":"error","error":{"type":"invalid_request_error","message":"invalid params, unknown model 'X' (2013)"}})json",
+        headers};
+    CHECK_FALSE(protocol.is_context_overflow(unknown_model));
+}
+
 TEST_CASE("MiniMax pay-as-you-go cost estimates use the list prices and cache reads", "[minimax][accounting]") {
     const TokenUsage cold{.prompt_tokens = 1'000'000, .completion_tokens = 1'000'000};
     const TokenUsage warm{.prompt_tokens = 1'000'000, .completion_tokens = 0, .cached_prompt_tokens = 1'000'000};
