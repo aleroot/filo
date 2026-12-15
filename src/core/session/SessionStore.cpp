@@ -1893,8 +1893,10 @@ std::optional<SessionData> SessionStore::find_by_id(std::string_view session_id,
 std::optional<SessionData> SessionStore::load_by_index(int index) const {
     if (index < 1) return std::nullopt;
 
+    const auto catalogue = list();
+    if (static_cast<std::size_t>(index) > catalogue.size()) return std::nullopt;
     int valid_session_index = 0;
-    for (const auto& info : list()) {
+    for (const auto& info : catalogue) {
         std::optional<core::persistence::BundleFile::Position> position;
         auto data = load_by_path(info.path, &position);
         if (!data.has_value()) continue;
@@ -1934,7 +1936,10 @@ std::optional<SessionData> SessionStore::load(std::string_view id_or_index) cons
     const auto [ptr, ec] = std::from_chars(
         id_or_index.data(), id_or_index.data() + id_or_index.size(), idx);
     if (ec == std::errc{} && ptr == id_or_index.data() + id_or_index.size()) {
-        return load_by_index(idx);
+        // An eight-digit session ID also parses as a decimal index.
+        auto indexed = load_by_index(idx);
+        if (indexed || id_or_index.size() != 8) return indexed;
+        return load_by_id(id_or_index);
     }
     if (auto by_id = load_by_id(id_or_index); by_id.has_value()) {
         return by_id;

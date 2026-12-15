@@ -806,6 +806,14 @@ TEST_CASE("SessionStore::load dispatches by integer index or ID", "[session][sto
     const auto by_idx = store.load("1");
     REQUIRE(by_idx.has_value());
     CHECK(by_idx->session_id == "dispatch1");
+
+    REQUIRE(store.save(make_test_session("03590204")));
+    const auto numeric_id = store.load("03590204");
+    REQUIRE(numeric_id);
+    CHECK(numeric_id->session_id == "03590204");
+    CHECK_FALSE(store.load_by_index(3590204));
+    REQUIRE(store.save(make_test_session("00000000")));
+    REQUIRE(store.load("00000000"));
 }
 
 TEST_CASE("SessionStore round-trips the session name", "[session][store][rename]") {
