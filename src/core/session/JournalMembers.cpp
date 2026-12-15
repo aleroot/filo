@@ -141,23 +141,36 @@ std::size_t find_intact(std::string_view bytes, std::size_t from) {
     return std::string_view::npos;
 }
 
+std::optional<std::string> next_record(std::string_view& bytes, std::uint64_t unread,
+                                       std::size_t& skipped) {
+    while (!bytes.empty()) {
+        const auto header = probe(bytes);
+        if (header.kind == Header::Partial && unread != 0) break;
+        if (header.kind == Header::Complete) {
+            if (header.length <= bytes.size()) {
+                if (auto record = decode(bytes.substr(0, header.length))) {
+                    bytes.remove_prefix(header.length);
+                    return record;
+                }
+            } else if (header.length - bytes.size() <= unread) {
+                break;
+            }
+        }
+        // A bad length can overlap a good member. Look for its first byte
+        // even at the end of a chunk, where the full signature may not fit.
+        const auto next = bytes.find(static_cast<char>(kFixedHeader.front()), 1);
+        const auto drop = std::min(next, bytes.size());
+        skipped += drop;
+        bytes.remove_prefix(drop);
+    }
+    return std::nullopt;
+}
+
 std::vector<std::string> decode_all(std::string_view bytes, std::size_t* skipped_bytes) {
     std::vector<std::string> records;
     std::size_t skipped = 0;
-    std::size_t at = 0;
-    while (at < bytes.size()) {
-        const auto header = probe(bytes.substr(at));
-        if (header.kind == Header::Complete && header.length <= bytes.size() - at) {
-            if (auto record = decode(bytes.substr(at, header.length))) {
-                records.push_back(std::move(*record));
-                at += header.length;
-                continue;
-            }
-        }
-        const auto next = find_intact(bytes, at + 1);
-        const auto resume = next == std::string_view::npos ? bytes.size() : next;
-        skipped += resume - at;
-        at = resume;
+    while (auto record = next_record(bytes, 0, skipped)) {
+        records.push_back(std::move(*record));
     }
     if (skipped_bytes) *skipped_bytes = skipped;
     return records;

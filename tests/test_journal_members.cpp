@@ -148,3 +148,26 @@ TEST_CASE("A member claiming a huge record is refused without reading that much"
         member[member.size() - 4 + i] = static_cast<char>(((claimed + 1) >> (8 * i)) & 0xff);
     CHECK_FALSE(members::decode(member).has_value());
 }
+
+TEST_CASE("Journal recovery works at every split of a damaged stream", "[journal][members]") {
+    const auto first = member_of("one");
+    auto damaged = member_of("broken");
+    const auto last = member_of("two");
+    // Its claimed length overlaps the next member. Even a partial header
+    // of that next member must be retained for the following chunk.
+    damaged[16] = static_cast<char>(damaged.size() + 8);
+    const auto bytes = first + damaged + last + first.substr(0, 7);
+    for (std::size_t split = 0; split <= bytes.size(); ++split) {
+        CAPTURE(split);
+        std::string_view rest(bytes.data(), split);
+        std::vector<std::string> records;
+        std::size_t skipped = 0;
+        const auto unread = bytes.size() - split;
+        while (auto record = members::next_record(rest, unread, skipped)) records.push_back(*record);
+        rest = std::string_view(bytes).substr(split - rest.size());
+        while (auto record = members::next_record(rest, 0, skipped)) records.push_back(*record);
+        CHECK(rest.empty());
+        CHECK(skipped == damaged.size() + 7);
+        CHECK(records == std::vector<std::string>{"one", "two"});
+    }
+}

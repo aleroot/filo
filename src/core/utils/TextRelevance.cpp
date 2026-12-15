@@ -60,58 +60,60 @@ std::string Bm25Query::terms_of(std::string_view text) {
 
 std::vector<double> Bm25Query::score(std::span<const std::string_view> documents) const {
     if (terms_.empty()) return std::vector<double>(documents.size(), 0.0);
-    std::vector<std::string> analyzed;
-    analyzed.reserve(documents.size());
-    for (const auto document : documents) analyzed.push_back(terms_of(document));
-    return score_terms(std::vector<std::string_view>(analyzed.begin(), analyzed.end()));
+    Corpus corpus(*this);
+    for (const auto document : documents) corpus.add_terms(terms_of(document));
+    return corpus.scores();
 }
 
 std::vector<double> Bm25Query::score_terms(std::span<const std::string_view> analyzed) const {
-    std::vector<double> scores(analyzed.size(), 0.0);
-    if (terms_.empty() || analyzed.empty()) return scores;
+    if (terms_.empty()) return std::vector<double>(analyzed.size(), 0.0);
+    Corpus corpus(*this);
+    for (const auto document : analyzed) corpus.add_terms(document);
+    return corpus.scores();
+}
 
-    // What one document contributes: how often each query term occurs in it,
-    // and its length in terms for the length normalisation.
-    struct DocumentTerms {
-        std::vector<std::pair<std::string_view, std::size_t>> query_term_counts;
-        std::size_t length = 0;
-    };
-    std::vector<DocumentTerms> documents(analyzed.size());
-    std::unordered_map<std::string_view, std::size_t> document_frequency;
-    std::size_t total_length = 0;
-    for (std::size_t i = 0; i < analyzed.size(); ++i) {
-        auto& document = documents[i];
-        std::string_view rest = analyzed[i];
-        while (!rest.empty()) {
-            const auto space = rest.find(' ');
-            const auto word = rest.substr(0, space);
-            rest = space == std::string_view::npos ? std::string_view{} : rest.substr(space + 1);
-            if (word.empty()) continue;
-            ++document.length;
-            if (const auto term = terms_.find(word); term != terms_.end()) {
-                const std::string_view key = *term;
-                auto counted = std::ranges::find(document.query_term_counts, key,
-                                                 &std::pair<std::string_view, std::size_t>::first);
-                if (counted == document.query_term_counts.end()) {
-                    document.query_term_counts.emplace_back(key, 1);
-                    ++document_frequency[key];
-                } else {
-                    ++counted->second;
-                }
-            }
+Bm25Query::Corpus::Corpus(const Bm25Query& query) : document_frequency_(query.terms_.size()) {
+    for (const auto& term : query.terms_) ids_.emplace(term, ids_.size());
+}
+
+void Bm25Query::Corpus::add_terms(std::string_view rest) {
+    const auto begin = counts_.size();
+    std::size_t length = 0;
+    while (!rest.empty()) {
+        const auto space = rest.find(' ');
+        const auto word = rest.substr(0, space);
+        rest = space == std::string_view::npos ? std::string_view{} : rest.substr(space + 1);
+        if (word.empty()) continue;
+        ++length;
+        const auto term = ids_.find(word);
+        if (term == ids_.end()) continue;
+        const auto id = term->second;
+        auto at = begin;
+        while (at < counts_.size() && counts_[at].first != id) ++at;
+        if (at == counts_.size()) {
+            counts_.emplace_back(id, 1);
+            ++document_frequency_[id];
+        } else {
+            ++counts_[at].second;
         }
-        total_length += document.length;
     }
+    total_length_ += length;
+    documents_.push_back({length, counts_.size()});
+}
 
-    const double population = static_cast<double>(analyzed.size());
-    const double average_length = total_length > 0
-        ? static_cast<double>(total_length) / population
+std::vector<double> Bm25Query::Corpus::scores() const {
+    std::vector<double> scores(size(), 0.0);
+    const double population = static_cast<double>(size());
+    const double average_length = total_length_ > 0
+        ? static_cast<double>(total_length_) / population
         : 1.0;
-    for (std::size_t i = 0; i < documents.size(); ++i) {
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < size(); ++i) {
         const double length_penalty = 1.0 - kBm25B
-            + kBm25B * (static_cast<double>(documents[i].length) / average_length);
-        for (const auto& [term, frequency] : documents[i].query_term_counts) {
-            const double df = static_cast<double>(document_frequency[term]);
+            + kBm25B * (static_cast<double>(documents_[i].length) / average_length);
+        while (at < documents_[i].counts_end) {
+            const auto [term, frequency] = counts_[at++];
+            const double df = static_cast<double>(document_frequency_[term]);
             const double idf = std::log(1.0 + (population - df + 0.5) / (df + 0.5));
             const double f = static_cast<double>(frequency);
             scores[i] += idf * (f * (kBm25K1 + 1.0)) / (f + kBm25K1 * length_penalty);

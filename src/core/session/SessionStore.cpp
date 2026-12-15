@@ -754,10 +754,11 @@ std::string SessionStore::message_json(const core::llm::Message& message) {
 
 std::optional<core::llm::Message> SessionStore::message_from_json(std::string_view json) {
     // Journal replay decodes tens of thousands of messages; one parser per
-    // thread keeps its buffers instead of allocating them for each.
+    // thread reuses small buffers, but must release oversized tool results.
     thread_local simdjson::dom::parser parser;
+    const core::utils::json::ParserRetentionGuard guard{parser};
     simdjson::dom::element element;
-    if (parser.parse(json.data(), json.size()).get(element) != simdjson::SUCCESS
+    if (parser.parse_unpadded(json).get(element) != simdjson::SUCCESS
         || !element.is_object()) {
         return std::nullopt;
     }

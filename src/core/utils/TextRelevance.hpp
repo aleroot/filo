@@ -4,7 +4,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace core::utils {
@@ -26,6 +28,8 @@ namespace core::utils {
  */
 class Bm25Query {
 public:
+    class Corpus;
+
     explicit Bm25Query(std::string_view query);
 
     /// True when the query has no term, so every score would be zero.
@@ -59,6 +63,27 @@ private:
         }
     };
     std::unordered_set<std::string, Hash, std::equal_to<>> terms_;
+};
+
+/// Collect BM25 statistics one document at a time. Input text can be
+/// discarded immediately. A single flat list stores only matching terms.
+class Bm25Query::Corpus {
+public:
+    explicit Corpus(const Bm25Query& query);
+    void add_terms(std::string_view analyzed);
+    [[nodiscard]] std::size_t size() const noexcept { return documents_.size(); }
+    [[nodiscard]] std::vector<double> scores() const;
+
+private:
+    struct Document {
+        std::size_t length;
+        std::size_t counts_end;
+    };
+    std::unordered_map<std::string, std::size_t, Hash, std::equal_to<>> ids_;
+    std::vector<std::size_t> document_frequency_;
+    std::vector<std::pair<std::size_t, std::size_t>> counts_;
+    std::vector<Document> documents_;
+    std::size_t total_length_ = 0;
 };
 
 } // namespace core::utils

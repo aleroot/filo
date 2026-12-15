@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <fcntl.h>
+#include <limits>
 #include <optional>
 #include <system_error>
 #include <unistd.h>
@@ -86,9 +87,9 @@ struct IndexedEntry {
 
 [[nodiscard]] std::optional<std::vector<IndexedEntry>> read_index(const fs::path& path,
                                                                   std::string_view signature) {
-    const auto bytes = core::utils::read_file(path);
-    if (!bytes) return std::nullopt;
-    std::string_view rest = *bytes;
+    const auto file = core::utils::read_regular_file(path, std::numeric_limits<std::size_t>::max());
+    if (!file) return std::nullopt;
+    std::string_view rest = file->bytes;
     if (!rest.starts_with(kIndexMagic)) return std::nullopt;
     rest.remove_prefix(kIndexMagic.size());
     const auto line_end = rest.find('\n');
@@ -216,13 +217,18 @@ void write_index(const fs::path& path, std::string_view signature,
 /// conversation cannot be read.
 [[nodiscard]] std::vector<IndexedEntry> transcript_of(const SessionStore& store,
                                                       const ExecutionJournal& journal,
-                                                      const SessionInfo& info) {
+                                                      const SessionInfo& info,
+                                                      std::string_view signature) {
     const auto index_path = SessionStore::search_index_path(store.sessions_dir(), info.session_id);
-    const auto signature = source_signature(info.path, journal, info.session_id);
     auto entries = index_path.empty() ? std::nullopt : read_index(index_path, signature);
     if (!entries) {
         entries = build_entries(store, journal, info.session_id);
-        if (entries && !index_path.empty()) write_index(index_path, signature, *entries);
+        // A live conversation can grow during replay. Its snapshot is still
+        // useful for listing and ranking, but cannot be cached as this version.
+        if (entries && !index_path.empty()
+            && source_signature(info.path, journal, info.session_id) == signature) {
+            write_index(index_path, signature, *entries);
+        }
     }
     return entries ? std::move(*entries) : std::vector<IndexedEntry>{};
 }
@@ -246,28 +252,37 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
 
     // Every entry of every searched conversation is one BM25 document, so IDF
     // reflects how common a term is across this project's whole history.
-    std::vector<std::vector<IndexedEntry>> transcripts;
-    transcripts.reserve(sessions.size());
-    for (const auto& info : sessions) transcripts.push_back(transcript_of(store_, journal, info));
-
-    std::vector<std::string_view> documents;
-    std::vector<std::pair<std::size_t, std::size_t>> owners;  // (session, entry)
-    for (std::size_t s = 0; s < transcripts.size(); ++s) {
-        for (std::size_t e = 0; e < transcripts[s].size(); ++e) {
-            documents.emplace_back(transcripts[s][e].terms);
-            owners.emplace_back(s, e);
-        }
+    // Keep only term counts and the document range of each conversation.
+    // Reopen just the winning indexes for snippets, using the same signature
+    // so a concurrent rewrite cannot put another message at a ranked offset.
+    struct Range {
+        std::string signature;
+        std::size_t begin;
+        std::size_t end;
+    };
+    std::vector<Range> ranges;
+    ranges.reserve(sessions.size());
+    core::utils::Bm25Query::Corpus corpus(query);
+    std::vector<IndexedEntry> single;
+    for (const auto& info : sessions) {
+        auto signature = source_signature(info.path, journal, info.session_id);
+        auto entries = transcript_of(store_, journal, info, signature);
+        const auto begin = corpus.size();
+        for (const auto& entry : entries) corpus.add_terms(entry.terms);
+        ranges.push_back({std::move(signature), begin, corpus.size()});
+        if (sessions.size() == 1) single = std::move(entries);
     }
-    const auto scores = query.score_terms(documents);
+    const auto scores = corpus.scores();
 
     // Per conversation: its matching entries, best first.
     std::vector<std::vector<std::pair<double, std::size_t>>> matches(sessions.size());
-    for (std::size_t d = 0; d < scores.size(); ++d) {
-        if (scores[d] > 0.0) matches[owners[d].first].emplace_back(scores[d], owners[d].second);
-    }
     std::vector<std::pair<double, std::size_t>> ranked;  // (aggregate, session)
     for (std::size_t s = 0; s < matches.size(); ++s) {
         auto& found = matches[s];
+        const auto& range = ranges[s];
+        for (auto d = range.begin; d < range.end; ++d) {
+            if (scores[d] > 0.0) found.emplace_back(scores[d], d - range.begin);
+        }
         if (found.empty()) continue;
         std::ranges::sort(found, [](const auto& lhs, const auto& rhs) {
             return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second < rhs.second;
@@ -288,10 +303,27 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
     const std::size_t per_session = wanted_id.empty() ? kHitsPerSession : request.limit;
     std::vector<SessionSearchHit> hits;
     for (const auto& [aggregate, s] : ranked) {
+        if (hits.size() == request.limit) break;
         const auto& info = sessions[s];
+        const auto& range = ranges[s];
+        auto entries = std::move(single);
+        if (sessions.size() > 1) {
+            const auto path = SessionStore::search_index_path(store_.sessions_dir(), info.session_id);
+            if (auto cached = read_index(path, range.signature)) {
+                entries = std::move(*cached);
+            } else {
+                // An unwritable or evicted index can be reconstructed only
+                // while the source still matches the ranked conversation.
+                if (source_signature(info.path, journal, info.session_id) != range.signature) continue;
+                auto rebuilt = build_entries(store_, journal, info.session_id);
+                if (!rebuilt || source_signature(info.path, journal, info.session_id) != range.signature) continue;
+                entries = std::move(*rebuilt);
+            }
+        }
+        if (entries.size() != range.end - range.begin) continue;
         for (std::size_t i = 0; i < std::min(per_session, matches[s].size()); ++i) {
             if (hits.size() == request.limit) return hits;
-            const auto& entry = transcripts[s][matches[s][i].second];
+            const auto& entry = entries[matches[s][i].second];
             hits.push_back({
                 .session_id = info.session_id,
                 .title = title_of(info),
@@ -329,7 +361,8 @@ std::vector<SessionListing> SessionSearch::list(const SessionListRequest& reques
             .current = info.session_id == request.current_session_id,
         };
         std::vector<ListedPrompt> prompts;
-        for (const auto& entry : transcript_of(store_, journal, info)) {
+        const auto signature = source_signature(info.path, journal, info.session_id);
+        for (const auto& entry : transcript_of(store_, journal, info, signature)) {
             listing.messages = std::max(listing.messages, entry.number);
             if (!entry.text.starts_with(kUserPrefix)) continue;
             ++listing.prompts;

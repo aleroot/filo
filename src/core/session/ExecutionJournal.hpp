@@ -2,6 +2,7 @@
 
 #include "SessionStore.hpp"
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -55,6 +56,11 @@ public:
     /// Every record of @p session_id as a JSON line without its newline, in
     /// order: the plain journal's first, then the compressed one's. A torn or
     /// damaged record is left out, never the ones around it.
+    /// The view is valid only during the callback.
+    void for_each_record(std::string_view session_id,
+                         const std::function<void(std::string_view)>& visit) const;
+
+    /// Collect all records for callers that need to keep them.
     [[nodiscard]] std::vector<std::string> records(std::string_view session_id) const;
 
     /// @p message as the journal records it: SessionStore::message_json, but

@@ -12,6 +12,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sys/stat.h>
@@ -188,23 +189,46 @@ bool ExecutionJournal::has_records(std::string_view id) const {
     return false;
 }
 
+void ExecutionJournal::for_each_record(std::string_view id,
+                                       const std::function<void(std::string_view)>& visit) const {
+    if (!valid_id(id)) return;
+    // Read up to the size at open. Concurrent appends belong to the next
+    // replay. Only a record crossing the chunk boundary needs carrying over.
+    for (const bool compressed : {false, true}) {
+        auto file = core::utils::RegularFileReader::open(
+            compressed ? path_for(id) : legacy_path_for(id), std::numeric_limits<std::size_t>::max());
+        if (!file) continue;
+        auto unread = file->stamp().size;
+        std::string pending;
+        std::size_t skipped = 0;
+        while (unread != 0) {
+            const auto chunk = file->next();
+            if (!chunk || chunk->empty()) break;
+            unread -= chunk->size();
+            const auto carried = pending.size();
+            pending.append(chunk->data(), chunk->size());
+            std::string_view rest = pending;
+            if (compressed) {
+                while (auto record = members::next_record(rest, unread, skipped)) {
+                    if (record->ends_with('\n')) record->pop_back();
+                    visit(*record);
+                }
+            } else {
+                // A final line without a newline was torn.
+                // The carried prefix has already been scanned for a newline.
+                for (auto end = rest.find('\n', carried); end != rest.npos; end = rest.find('\n')) {
+                    if (end != 0) visit(rest.substr(0, end));
+                    rest.remove_prefix(end + 1);
+                }
+            }
+            pending.erase(0, pending.size() - rest.size());
+        }
+    }
+}
+
 std::vector<std::string> ExecutionJournal::records(std::string_view id) const {
     std::vector<std::string> result;
-    if (!valid_id(id)) return result;
-    if (const auto legacy = core::utils::read_file(legacy_path_for(id))) {
-        // Whole lines only: one without its newline was torn.
-        std::string_view rest = *legacy;
-        for (auto newline = rest.find('\n'); newline != std::string_view::npos; newline = rest.find('\n')) {
-            if (newline > 0) result.emplace_back(rest.substr(0, newline));
-            rest.remove_prefix(newline + 1);
-        }
-    }
-    if (const auto compressed = core::utils::read_file(path_for(id))) {
-        for (auto& record : members::decode_all(*compressed)) {
-            if (record.ends_with('\n')) record.pop_back();
-            result.push_back(std::move(record));
-        }
-    }
+    for_each_record(id, [&](std::string_view record) { result.emplace_back(record); });
     return result;
 }
 

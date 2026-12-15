@@ -54,6 +54,13 @@ struct Probe {
 /// npos. Used to step over damage.
 [[nodiscard]] std::size_t find_intact(std::string_view bytes, std::size_t from);
 
+/// Consume through the next intact member, skipping damage. Leave an
+/// incomplete candidate in bytes only if it can fit in the unread file tail.
+/// At EOF pass zero for unread, so a torn member cannot hide later records.
+[[nodiscard]] std::optional<std::string> next_record(std::string_view& bytes,
+                                                      std::uint64_t unread,
+                                                      std::size_t& skipped);
+
 /// Every intact record in @p bytes, in order. Damaged or foreign bytes are
 /// stepped over and their size added to @p skipped_bytes, when given.
 [[nodiscard]] std::vector<std::string> decode_all(std::string_view bytes,

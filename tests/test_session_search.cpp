@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <random>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -443,4 +444,47 @@ TEST_CASE("BM25 snippets show the matching part of a long text", "[session][sear
     CHECK(scores[1] == 0.0);
     CHECK(scores[2] > scores[0]);
     CHECK(core::utils::Bm25Query(" ,. ").empty());
+}
+
+TEST_CASE("Replay crosses large plain and compressed records and drops torn tails",
+          "[session][search][journal]") {
+    History history;
+    const std::string id = "bbbbbbbb";
+    std::string large(240000, 'a');
+    std::mt19937 rng(43);
+    for (auto& ch : large) ch = static_cast<char>('a' + rng() % 26);
+    history.record(id, message("assistant", large));
+    history.record(id, message("assistant", "end"));
+    REQUIRE(fs::file_size(history.journal.path_for(id)) > 131072);
+    {
+        std::ofstream legacy(history.journal.legacy_path_for(id));
+        legacy << R"({"actor":"agent","event":"message","data":{"role":"user","content":")"
+               << large << "\"}}\n"
+               << R"({"actor":"agent","event":"message","data":{"role":"user","content":"torn"}})";
+    }
+    const auto restored = core::session::with_recorded_history(
+        history.session(id, history.dir.path, "2026-09-01T10:00:00Z"), history.journal);
+    REQUIRE(restored.messages.size() == 3);
+    CHECK(restored.messages.front().role == "user");
+    CHECK(restored.messages.front().content == large);
+    CHECK(restored.messages[1].content == large);
+    CHECK(restored.messages.back().content == "end");
+}
+
+TEST_CASE("Search can recover ranked snippets without a writable index", "[session][search]") {
+    History history;
+    history.conversation(history.session("aaaaaaaa", history.dir.path, "2026-09-01T10:00:00Z"),
+                         {message("user", "quartz"), message("assistant", "quartz quartz")});
+    history.conversation(history.session("bbbbbbbb", history.dir.path, "2026-09-02T10:00:00Z"),
+                         {message("user", "a longer quartz discussion with more words")});
+    const auto index = core::session::SessionStore::search_index_path(history.store.sessions_dir(), "aaaaaaaa");
+    // A regular file in place of the directory works even when tested as root.
+    std::ofstream(index.parent_path()) << "blocked";
+    REQUIRE(fs::is_regular_file(index.parent_path()));
+    const auto hits = core::session::SessionSearch(history.store).search({.query = "quartz"});
+    REQUIRE(hits.size() == 3);
+    CHECK(hits[0].session_id == "aaaaaaaa");
+    CHECK(hits[0].message == 2);
+    CHECK_THAT(hits[0].snippet, ContainsSubstring("quartz quartz"));
+    CHECK(hits[2].session_id == "bbbbbbbb");
 }
