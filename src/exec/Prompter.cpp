@@ -718,11 +718,10 @@ RunDiagnostics run_for_test(const RunOptions& options,
             err << *notice << "\n";
         }
         if (options.continue_last) {
-            auto handoff_source = *resumed_session;
-            handoff_source.goal.reset();
+            resumed_session->goal.reset();
             agent->load_history(
                 {},
-                core::session::build_handoff_summary(handoff_source),
+                core::session::build_handoff_summary(*resumed_session),
                 resumed_session->mode);
             agent->set_session_goal(goal_manager.active_goal());
         } else {
@@ -731,11 +730,12 @@ RunDiagnostics run_for_test(const RunOptions& options,
             created_at = resumed_session->created_at;
             agent->set_session_id(session_id);
             agent->load_history(
-                resumed_session->messages,
+                std::move(resumed_session->messages),
                 resumed_session->context_summary,
                 resumed_session->mode);
             agent->set_session_goal(goal_manager.active_goal());
         }
+        resumed_session.reset();
     }
 
     agent->set_session_id(session_id);

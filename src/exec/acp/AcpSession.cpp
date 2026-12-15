@@ -695,10 +695,9 @@ void AgentSession::save() const {
     data.provider = provider_name();
     data.model = agent_->get_active_model_name();
     data.mode = agent_->get_mode();
-    for (auto message : agent_->get_history()) {
-        if (message.role == "system") continue;
+    data.messages = agent_->get_history();
+    for (const auto& message : data.messages) {
         if (message.role == "user" && !message.synthetic) ++data.stats.turn_count;
-        data.messages.push_back(std::move(message));
     }
     data.todos = agent_->get_todos();
     data.memory = agent_->session_memory();

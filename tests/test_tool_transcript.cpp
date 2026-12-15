@@ -96,3 +96,24 @@ TEST_CASE("tool transcript validation reports orphaned results",
     REQUIRE(issue.has_value());
     CHECK(issue->message_index == 0);
 }
+
+TEST_CASE("Valid tool batches keep their storage and validate independently",
+          "[tool-transcript][history]") {
+    std::vector<core::llm::Message> history{
+        {.role = "assistant", .tool_calls = {
+            {.id = "a", .function = {.name = "read"}},
+            {.id = "b", .function = {.name = "read"}}}},
+        {.role = "tool", .tool_call_id = "b"},
+        {.role = "tool", .tool_call_id = "a"},
+        {.role = "assistant", .tool_calls = {{.id = "c", .function = {.name = "read"}}}},
+        {.role = "tool", .tool_call_id = "c"},
+    };
+    const auto* storage = history.data();
+    CHECK(core::llm::repair_tool_transcript(history).removed_calls == 0);
+    CHECK(history.data() == storage);
+    CHECK_FALSE(core::llm::validate_tool_transcript(history));
+    history.pop_back();
+    const auto missing = core::llm::validate_tool_transcript(history);
+    REQUIRE(missing);
+    CHECK(missing->message_index == 3);
+}

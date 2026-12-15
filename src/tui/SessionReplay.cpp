@@ -1,5 +1,6 @@
 #include "SessionReplay.hpp"
 
+#include <algorithm>
 #include <format>
 #include <string>
 
@@ -7,6 +8,13 @@ namespace tui {
 
 std::vector<UiMessage> build_resumed_ui_messages(
     const core::session::SessionData& data,
+    SessionReplayOptions options) {
+    return build_resumed_ui_messages(data, data.messages, options);
+}
+
+std::vector<UiMessage> build_resumed_ui_messages(
+    const core::session::SessionData& data,
+    std::span<const core::llm::Message> history,
     SessionReplayOptions options) {
     // Format timestamp for display: "YYYY-MM-DDTHH:MM" -> "YYYY-MM-DD HH:MM"
     std::string ts = data.last_active_at.empty() ? data.created_at : data.last_active_at;
@@ -27,13 +35,17 @@ std::vector<UiMessage> build_resumed_ui_messages(
     }
 
     std::vector<UiMessage> ui_messages;
-    ui_messages.reserve(data.messages.size() + 1);
+    // Tool results update their assistant card and need no row of their own.
+    const auto rows = std::ranges::count_if(history, [](const auto& msg) {
+        return msg.role == "assistant" || (msg.role == "user" && !msg.synthetic);
+    });
+    ui_messages.reserve(static_cast<std::size_t>(rows) + 1);
     ui_messages.push_back(make_system_message(std::move(header)));
 
     // Track the current assistant UI message index so that tool result messages
     // can update the matching tool activity's status.
     int current_asst_idx = -1;
-    for (const auto& msg : data.messages) {
+    for (const auto& msg : history) {
         if (msg.role == "user") {
             if (msg.synthetic) continue;
             std::string user_text = msg.content;

@@ -54,6 +54,14 @@ CompletedToolCallNormalization normalize_completed_tool_calls(
 }
 
 ToolTranscriptRepair repair_tool_transcript(std::vector<Message>& messages) {
+    // Live conversations already have normalized calls. Leave their storage
+    // intact instead of moving every message into a second vector on save.
+    const bool needs_repair = std::ranges::any_of(messages, [](const Message& message) {
+        return message.role == "assistant"
+            && !std::ranges::all_of(message.tool_calls, has_replayable_identity);
+    });
+    if (!needs_repair) return {};
+
     ToolTranscriptRepair repair;
     std::vector<Message> repaired;
     repaired.reserve(messages.size());
@@ -113,6 +121,7 @@ ToolTranscriptRepair repair_tool_transcript(std::vector<Message>& messages) {
 
 std::optional<ToolTranscriptIssue> validate_tool_transcript(
     const std::vector<Message>& messages) {
+    std::vector<bool> matched;
     for (std::size_t index = 0; index < messages.size();) {
         const auto& message = messages[index];
         if (message.role == "tool") {
@@ -137,7 +146,7 @@ std::optional<ToolTranscriptIssue> validate_tool_transcript(
             }
         }
 
-        std::vector<bool> matched(message.tool_calls.size(), false);
+        matched.assign(message.tool_calls.size(), false);
         std::size_t result_count = 0;
         std::size_t result_index = index + 1;
         while (result_index < messages.size()

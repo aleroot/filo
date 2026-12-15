@@ -309,3 +309,15 @@ TEST_CASE("Session replay leaves non-file tools without a diff",
     REQUIRE(messages[1].tools.size() == 1);
     CHECK(messages[1].tools[0].diff_preview.empty());
 }
+
+TEST_CASE("Session replay uses the agent's repaired transcript with the saved header",
+          "[tui][session_replay]") {
+    core::session::SessionData data;
+    data.session_id = "saved-id";
+    data.messages.push_back({.role = "user", .content = "old"});
+    const std::vector<core::llm::Message> repaired{{.role = "user", .content = "recovered"}};
+    const auto rows = tui::build_resumed_ui_messages(data, repaired, {});
+    REQUIRE(rows.size() == 2);
+    CHECK_THAT(rows.front().text, Catch::Matchers::ContainsSubstring("saved-id"));
+    CHECK(rows.back().text == "recovered");
+}

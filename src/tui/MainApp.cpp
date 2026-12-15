@@ -2089,7 +2089,7 @@ RunResult run(RunOptions opts) {
 
         // Restore agent state.
         agent->set_session_id(data.session_id);
-        agent->load_history(data.messages, data.context_summary, data.mode);
+        agent->load_history(std::move(data.messages), data.context_summary, data.mode);
         agent->restore_session_memory(data.memory);
         restore_prompt_cache(*agent, data);
         data.messages = agent->get_history();
@@ -3106,10 +3106,8 @@ RunResult run(RunOptions opts) {
         if (!next_agent) {
             return std::unexpected(next_agent.error());
         }
-        auto replay_data = data;
-        replay_data.messages = (*next_agent)->get_history();
         auto next_messages = std::make_shared<std::vector<UiMessage>>(
-            build_resumed_ui_messages(replay_data));
+            build_resumed_ui_messages(data, (*next_agent)->get_history(), {}));
         if (auto notice = core::session::SessionStore::working_dir_mismatch_notice(
                 data.working_dir, (*next_agent)->workspace_snapshot().primary().string());
             notice.has_value()) {
@@ -3218,6 +3216,18 @@ RunResult run(RunOptions opts) {
         wake_ui();
         // A parent opened again hears what its forks delivered meanwhile.
         if (thread_forker) thread_forker->reconcile(target_runtime);
+    };
+
+    // Open tabs already own a session lease and a live agent. Switching
+    // needs neither a copy of the destination history nor a session reopen.
+    auto switch_thread_tab = [&](const ThreadRuntime::Ptr& target) {
+        if (!target || target == current_runtime) return;
+        {
+            std::lock_guard lock(ui_mutex);
+            session_picker_state = {};
+        }
+        park_current_thread();
+        show_thread(target);
     };
 
     auto resume_session = [&](const core::session::SessionData& data)
@@ -3496,7 +3506,7 @@ RunResult run(RunOptions opts) {
                 "Stop all active work before replacing or branching its history.");
         }
 
-        const auto original_messages = agent->get_history();
+        auto original_messages = agent->get_history();
         const std::string snap_mode = agent->get_mode();
         const std::string snap_context = agent->get_context_summary();
 
@@ -3527,7 +3537,6 @@ RunResult run(RunOptions opts) {
         original.model           = model_name;
         original.mode            = snap_mode;
         original.context_summary = snap_context;
-        original.messages        = original_messages;
         original.goal            = snap_goal;
         original.todos           = snap_todos;
         original.memory          = agent->session_memory();
@@ -3543,11 +3552,13 @@ RunResult run(RunOptions opts) {
         original.stats.turn_count = stats_snapshot.turn_count;
         original.stats.tool_calls_total = stats_snapshot.tool_calls_total;
         original.stats.tool_calls_success = stats_snapshot.tool_calls_success;
+        // Copy only the common metadata before attaching either transcript.
+        auto branch = original;
+        original.messages = std::move(original_messages);
         original.handoff_summary = core::session::build_handoff_summary(original);
 
         const std::string new_session_id = core::session::SessionStore::generate_id();
         const std::string new_created_at = core::session::SessionStore::now_iso8601();
-        auto branch = original;
         branch.session_id = new_session_id;
         branch.name.clear();  // the fork starts unnamed; the original keeps its name
         branch.created_at = new_created_at;
@@ -8040,7 +8051,7 @@ RunResult run(RunOptions opts) {
             return;
         }
 
-        const auto history = agent->get_history();
+        auto history = agent->get_history();
         if (target.history_index >= history.size()
             || history[target.history_index].role != "user") {
             append_history("\n✗  The selected rewind point is no longer available.\n");
@@ -8060,17 +8071,15 @@ RunResult run(RunOptions opts) {
             return;
         }
 
-        std::vector<core::llm::Message> prefix(
-            history.begin(),
-            history.begin() + static_cast<std::ptrdiff_t>(target.history_index));
+        history.resize(target.history_index);
         const auto mode = agent->get_mode();
-        const auto branch = branch_session(prefix, {});
+        const auto branch = branch_session(history, {});
         if (!branch) {
             append_history(std::format("\n✗  {}\n", branch.error()));
             return;
         }
 
-        agent->load_history(prefix, {}, mode);
+        agent->load_history(std::move(history), {}, mode);
         {
             std::lock_guard lock(ui_mutex);
             (void)truncate_ui_before_user_turn(*selected_messages, target.user_ordinal);
@@ -9968,8 +9977,8 @@ RunResult run(RunOptions opts) {
         .show =
             [&](const ThreadRuntime::Ptr& runtime) {
                 static_cast<void>(post_ui_task([&, runtime] {
-                    if (const auto data = live_session_data(runtime)) {
-                        static_cast<void>(resume_session(*data));
+                    if (runtime && thread_runtimes.find(runtime->session_id()) == runtime) {
+                        switch_thread_tab(runtime);
                     }
                 }));
             },
@@ -10356,18 +10365,15 @@ RunResult run(RunOptions opts) {
                 // Prefer an already-loaded runtime: its in-memory state is
                 // authoritative, and a brand-new thread may not exist on
                 // disk yet. Only fall back to the store for cold sessions.
-                std::optional<core::session::SessionData> data_opt;
                 if (!id_or_idx.empty()) {
                     if (auto runtime = thread_runtimes.find(id_or_idx)) {
-                        data_opt = live_session_data(runtime);
+                        switch_thread_tab(runtime);
+                        return;
                     }
                 }
-                if (!data_opt.has_value()) {
-                    data_opt = id_or_idx.empty()
-                        ? session_store->load_most_recent()
-                        : session_store->load(id_or_idx);
-                }
-
+                const auto data_opt = id_or_idx.empty()
+                    ? session_store->load_most_recent()
+                    : session_store->load(id_or_idx);
                 if (!data_opt.has_value()) {
                     append_history(std::format(
                         "\n\xe2\x9c\x97  Session '{}' not found. Use /sessions to list available sessions.\n",
@@ -10737,18 +10743,6 @@ RunResult run(RunOptions opts) {
                 || agents_visualizer_popover_box.Contain(x, y)
                 || (document_pane.open && document_pane.pane_box.Contain(x, y));
         });
-
-    // Open tabs already own a session lease and a live agent. Switching
-    // needs neither a copy of the destination history nor a session reopen.
-    auto switch_thread_tab = [&](const ThreadRuntime::Ptr& target) {
-        if (!target || target == current_runtime) return;
-        {
-            std::lock_guard lock(ui_mutex);
-            session_picker_state = {};
-        }
-        park_current_thread();
-        show_thread(target);
-    };
 
     auto navigate_thread_tabs = [&](ThreadTabShortcut shortcut) {
         // Several keypresses can arrive between renders. Resolve each one
@@ -12009,22 +12003,12 @@ RunResult run(RunOptions opts) {
                     }
                 }
                 if (!info.session_id.empty()) {
-                    std::optional<core::session::SessionData> data_opt;
-                    if (session_picker_resource
-                        == SessionPickerResource::ActiveThreads) {
-                        if (auto runtime = thread_runtimes.find(info.session_id)) {
-                            data_opt = live_session_data(runtime);
-                        }
-                    } else {
-                        // The catalogue remains persistence-backed. If its
-                        // session already belongs to a live thread, however,
-                        // that runtime is the authoritative in-memory owner.
-                        if (auto runtime = thread_runtimes.find(info.session_id)) {
-                            data_opt = live_session_data(runtime);
-                        } else {
-                            data_opt = session_store->load_by_id(info.session_id);
-                        }
+                    if (const auto runtime = thread_runtimes.find(info.session_id)) {
+                        switch_thread_tab(runtime);
+                        return true;
                     }
+                    const auto data_opt = session_picker_resource == SessionPickerResource::ActiveThreads
+                        ? std::nullopt : session_store->load_by_id(info.session_id);
                     if (data_opt) {
                         if (const auto resume_error = resume_session(*data_opt);
                             resume_error.has_value()) {
