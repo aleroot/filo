@@ -1534,6 +1534,60 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         CHECK(model == "gemini-9-test-low");
     }
 
+    SECTION("the live catalog's SKU values win over the snapshot") {
+        // A plan's own level the snapshot never saw (Claude `-max`).
+        auto req = with_effort("claude-opus-5-5", "max");
+        req.catalog_reasoning = ModelReasoningProfile{
+            .effort = ReasoningCapabilities{ReasoningCapability::Effort},
+            .complete = true,
+            .supported_efforts = {"low", "high", "max"},
+        };
+        req.catalog_skus = {
+            CatalogSku{.id = "claude-opus-5-5-high", .wire_label = "MODEL_PLACEHOLDER_M402",
+                       .max_output_tokens = 128000, .thinking_level = 3},
+            CatalogSku{.id = "claude-opus-5-5-max", .wire_label = "MODEL_PLACEHOLDER_M999",
+                       .max_output_tokens = 120000, .thinking_level = 101},
+        };
+        req.max_tokens = 200'000;
+        simdjson::dom::parser parser;
+        const auto doc = parse_json(parser, protocol.serialize(req));
+        std::string_view model, model_enum;
+        REQUIRE(doc["model"].get(model) == simdjson::SUCCESS);
+        CHECK(model == "claude-opus-5-5-max");
+        REQUIRE(doc["request"]["labels"]["model_enum"].get(model_enum) == simdjson::SUCCESS);
+        CHECK(model_enum == "MODEL_PLACEHOLDER_M999");
+        int64_t max_tokens = 0;
+        REQUIRE(doc["request"]["generationConfig"]["maxOutputTokens"].get(max_tokens)
+                == simdjson::SUCCESS);
+        CHECK(max_tokens == 120000);
+        // A number the enum does not name goes out bare, like xhigh's 100.
+        CHECK(simdjson::minify(
+                  doc["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"])
+              == "101");
+
+        // A number the enum names goes out by name.
+        req.catalog_skus[1].thinking_level = 6;
+        simdjson::dom::parser named_parser;
+        const auto named = parse_json(named_parser, protocol.serialize(req));
+        std::string_view level;
+        REQUIRE(named["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].get(level)
+                == simdjson::SUCCESS);
+        CHECK(level == "MAX");
+
+        // A single SKU unknown to the snapshot is labelled from the catalog.
+        auto single = with_effort("gemini-4-carbon-high", "");
+        single.catalog_skus = {CatalogSku{.id = "gemini-4-carbon-high",
+                                          .wire_label = "MODEL_PLACEHOLDER_M671",
+                                          .max_output_tokens = 262144, .thinking_level = 3}};
+        simdjson::dom::parser single_parser;
+        const auto carbon = parse_json(single_parser, protocol.serialize(single));
+        REQUIRE(carbon["request"]["labels"]["model_enum"].get(model_enum) == simdjson::SUCCESS);
+        CHECK(model_enum == "MODEL_PLACEHOLDER_M671");
+        REQUIRE(carbon["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].get(level)
+                == simdjson::SUCCESS);
+        CHECK(level == "HIGH");
+    }
+
     SECTION("single SKUs are sent unchanged") {
         simdjson::dom::parser parser;
         const auto doc = parse_json(

@@ -9,13 +9,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace core::llm::protocols {
@@ -27,7 +27,7 @@ constexpr int kGeminiMaxOutputTokens = 65536;
 
 // Per-wire-id constants snapshotted from `v1internal:fetchAvailableModels` as
 // served to the 2.33.0 hub client (2026-11-18), rechecked against 2.40.1
-// (2026-12-15: every id still listed kept its enum and cap). Ids the catalog
+// and 2.41.1 (2026-12-15: every id still listed kept its enum and cap). Ids the catalog
 // no longer lists stay: an older configured id still gets its label. `model_enum` is telemetry-only
 // (the backend does not require it) but the real client never omits it for the
 // ids it lists, so neither does Filo; an id absent from this snapshot simply
@@ -179,28 +179,58 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     return digit != std::string::npos && lowered[digit] >= '3';
 }
 
-/// The `thinkingLevel` the hub sends for a level name: the upper-cased name,
-/// except `xhigh`, which the catalog numbers 100 and the hub sends as that
-/// number (seen live on 2.40.1 for every `-xhigh` SKU).
+/// The `thinkingLevel` the hub sends for a SKU whose live catalog entry says
+/// `thinkingLevel: n`. The hub carries the number into the request's
+/// ThinkingLevel enum and proto-JSON writes it: by name where the enum defines
+/// one (1 LOW, 2 MEDIUM, 3 HIGH, 4 MINIMAL, 5 EXTRA_HIGH, 6 MAX, 7 XHIGH),
+/// the bare number otherwise. Seen live on 2.40.1 and 2.41.1 for 1, 2, 3 and
+/// 100 (the `-xhigh` SKUs); the names for 4-7 follow from the same rule.
+[[nodiscard]] std::string catalog_thinking_level(std::int64_t level) {
+    constexpr std::array<std::string_view, 8> kNames{
+        "", "LOW", "MEDIUM", "HIGH", "MINIMAL", "EXTRA_HIGH", "MAX", "XHIGH"};
+    if (level > 0 && level < static_cast<std::int64_t>(kNames.size())) {
+        return std::string(kNames[static_cast<std::size_t>(level)]);
+    }
+    return std::to_string(level);
+}
+
+/// The catalog's `thinkingLevel` number for each level a SKU id can name. The
+/// `-xhigh` SKUs are listed as 100, not as the enum's XHIGH (seen live).
+constexpr std::array<std::pair<std::string_view, std::int64_t>, 6> kCatalogLevelNumbers{{
+    {"low", 1}, {"medium", 2}, {"high", 3}, {"minimal", 4}, {"max", 6}, {"xhigh", 100}}};
+static_assert(std::ranges::all_of(antigravity::kThinkingLevels, [](std::string_view level) {
+    return std::ranges::any_of(kCatalogLevelNumbers,
+                               [&](const auto& entry) { return entry.first == level; });
+}), "every SKU level needs a catalog number");
+
+/// The `thinkingLevel` the hub sends for a level name, when the live catalog
+/// has not described the SKU: what it sends for that level's catalog number.
 [[nodiscard]] std::string wire_thinking_level(std::string_view level) {
-    if (core::utils::str::to_lower_ascii_copy(level) == "xhigh") return "100";
-    std::string wire(level);
-    std::ranges::transform(wire, wire.begin(), [](unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    return wire;
+    const std::string lowered = core::utils::str::to_lower_ascii_copy(level);
+    for (const auto& [name, number] : kCatalogLevelNumbers) {
+        if (name == lowered) return catalog_thinking_level(number);
+    }
+    return {};
+}
+
+/// The live catalog's `thinkingLevel` for the SKU `id`, as the hub sends it.
+[[nodiscard]] std::optional<std::string> catalog_thinking_level_for(const ChatRequest& req,
+                                                                    std::string_view id) {
+    const CatalogSku* sku = find_catalog_sku(req.catalog_skus, id);
+    if (sku == nullptr || !sku->thinking_level) return std::nullopt;
+    return catalog_thinking_level(*sku->thinking_level);
 }
 
 /// `thinkingConfig.thinkingLevel` for an id that is a single SKU: the caller's
-/// effort hint wins, else the level the SKU's id names, else the catalog's
-/// level from the snapshot. Empty when none applies, in which case the
-/// backend applies its default.
-[[nodiscard]] std::string thinking_level_for(std::string_view model,
+/// effort hint wins, else the live catalog's level for the SKU, else the level
+/// the SKU's id names, else the catalog's level from the snapshot. Empty when
+/// none applies, in which case the backend applies its default.
+[[nodiscard]] std::string thinking_level_for(const ChatRequest& req, std::string_view model,
                                              std::string_view effort) {
     const std::string hint = core::utils::str::to_lower_ascii_copy(effort);
-    if (hint == "low") return "LOW";
-    if (hint == "medium") return "MEDIUM";
-    if (hint == "high" || hint == "xhigh" || hint == "max") return "HIGH";
+    if (hint == "low" || hint == "medium") return wire_thinking_level(hint);
+    if (hint == "high" || hint == "xhigh" || hint == "max") return wire_thinking_level("high");
+    if (auto level = catalog_thinking_level_for(req, model)) return std::move(*level);
 
     const std::string lowered = core::utils::str::to_lower_ascii_copy(model);
     for (const std::string_view level : {"xhigh", "low", "medium", "high"}) {
@@ -247,12 +277,14 @@ struct WireModel {
         ? *req.catalog_reasoning
         : snapshot_family_profile(family);
     if (profile.supported_efforts.empty()) {
-        return {model, thinking_level_for(model, req.effort)};
+        return {model, thinking_level_for(req, model, req.effort)};
     }
 
     const std::string level = antigravity::select_thinking_level(
         profile, req.effort, variant ? variant->level : std::string_view{});
-    return {antigravity::thinking_variant_id(family, level), wire_thinking_level(level)};
+    std::string id = antigravity::thinking_variant_id(family, level);
+    std::string thinking = catalog_thinking_level_for(req, id).value_or(wire_thinking_level(level));
+    return {std::move(id), std::move(thinking)};
 }
 
 std::string trim_trailing_slashes(std::string_view url) {
@@ -459,7 +491,14 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     const std::string trajectory_id = trajectory_id_for(anchor);
     const std::string cascade_id = uuid_from_seed(anchor + "#agent");
     const std::string used_claude = claude ? "true" : "false";
+    // The live catalog's values for the SKU win over the snapshot's: a SKU
+    // the snapshot does not know (a plan's own models, a new level) still
+    // goes out labelled and capped as the hub sends it.
     const auto profile = antigravity_wire_profile(model);
+    const CatalogSku* catalog_sku = find_catalog_sku(req.catalog_skus, model);
+    const std::string_view model_enum = catalog_sku && !catalog_sku->wire_label.empty()
+        ? std::string_view(catalog_sku->wire_label)
+        : profile ? profile->model_enum : std::string_view{};
 
     // Alphabetical, exactly as the hub serialises it.
     std::string labels = "{";
@@ -475,9 +514,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
                      uuid_from_seed(anchor + "#execution/" + std::to_string(executions - 2)));
     }
     append_label("last_step_index", std::to_string(step - 1));
-    if (profile.has_value() && !profile->model_enum.empty()) {
-        append_label("model_enum", profile->model_enum);
-    }
+    if (!model_enum.empty()) append_label("model_enum", model_enum);
     append_label("request_id", trajectory_id + "-" + std::to_string(prior_requests));
     append_label("root_cascade_id", cascade_id);
     append_label("trajectory_id", trajectory_id);
@@ -502,7 +539,9 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     extras.skip_thought_signature_on_all_calls = is_gemini3_or_newer(model);
     extras.session_id = installation_session_id();
     extras.labels_json = std::move(labels);
-    if (profile.has_value()) {
+    if (catalog_sku && catalog_sku->max_output_tokens > 0) {
+        extras.max_output_tokens_cap = catalog_sku->max_output_tokens;
+    } else if (profile.has_value()) {
         extras.max_output_tokens_cap = profile->max_output_tokens;
     } else if (claude) {
         extras.max_output_tokens_cap = kClaudeMaxOutputTokens;

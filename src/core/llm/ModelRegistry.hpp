@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ReasoningCapabilities.hpp"
+#include "CatalogSku.hpp"
 #include "CatalogToolMode.hpp"
 #include "../utils/AtomicSharedPtr.hpp"
 
@@ -349,6 +350,10 @@ struct ModelInfo {
     /// standard set this model was trained to call (for example
     /// `request_user_input_async`). A model fact like `tool_mode`.
     std::vector<std::string> experimental_supported_tools;
+    /// The wire ids behind this model and what the live catalog fixes for
+    /// each (see CatalogSku). Provider-scoped like `wire_protocol`. Empty when
+    /// the catalog does not describe SKUs.
+    std::vector<CatalogSku> catalog_skus = {};
     /// Provider-advertised automatic compaction threshold, when supplied.
     std::optional<int32_t> auto_compact_token_limit = {};
     /// codex-rs `effective_context_window_percent`: the share of the window a

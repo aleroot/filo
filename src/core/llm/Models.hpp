@@ -5,6 +5,7 @@
 #include "../tools/StrictToolSchema.hpp"
 #include "../tools/Tool.hpp"
 #include "Advisor.hpp"
+#include "CatalogSku.hpp"
 #include "CatalogToolMode.hpp"
 #include "DisplaySection.hpp"
 #include "PromptCacheProfile.hpp"
@@ -778,6 +779,9 @@ struct ChatRequest {
     std::optional<ModelReasoningProfile> catalog_reasoning = {};
     /// Serving endpoint's context limit, when its live catalog supplied one.
     std::optional<int> catalog_context_window = {};
+    /// The wire ids the live catalog lists behind `model`, with their
+    /// per-id request values (ModelInfo::catalog_skus). Empty when it lists none.
+    std::vector<CatalogSku> catalog_skus = {};
     /// Wire the serving endpoint declares for this model, when its live catalog
     /// names one. Empty means the provider's default wire. Copied onto the
     /// request for the same reason as `catalog_context_window`: discovery is

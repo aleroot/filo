@@ -204,6 +204,9 @@ void apply_live_catalog_metadata(ChatRequest& request,
     if (live->context_window > 0) {
         request.catalog_context_window = live->context_window;
     }
+    if (!live->catalog_skus.empty()) {
+        request.catalog_skus = live->catalog_skus;
+    }
     if (!live->wire_protocol.empty()) {
         request.catalog_wire_protocol = live->wire_protocol;
     }

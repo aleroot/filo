@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -114,7 +115,9 @@ constexpr std::string_view kDeniedModelIds[] = {
         for (const std::size_t index : family->second) {
             ModelInfo& sku = skus[index];
             folded[index] = true;
-            levels.push_back(antigravity::split_thinking_variant(sku.canonical_id)->level);
+            // A view into the level table, not into the id moved below.
+            const std::string_view level = antigravity::split_thinking_variant(sku.canonical_id)->level;
+            levels.push_back(*std::ranges::find(antigravity::kThinkingLevels, level));
             merged.capabilities &= sku.capabilities;
             merged.context_window = shared_limit(merged.context_window, sku.context_window);
             merged.max_output_tokens =
@@ -123,6 +126,7 @@ constexpr std::string_view kDeniedModelIds[] = {
                 merged.auto_compact_token_limit = shared_limit(
                     merged.auto_compact_token_limit.value_or(0), *sku.auto_compact_token_limit);
             }
+            std::ranges::move(sku.catalog_skus, std::back_inserter(merged.catalog_skus));
             merged.aliases.push_back(std::move(sku.canonical_id));
         }
         merged.reasoning = antigravity::thinking_family_profile(levels);
@@ -176,14 +180,17 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         return result;
     }
 
-    // The hub keeps its image generators (Nano Banana & co.) out of the agent
-    // picker; they cannot drive a tool loop.
-    std::vector<std::string_view> image_generators;
-    if (simdjson::dom::array ids;
-        document["imageGenerationModelIds"].get(ids) == simdjson::SUCCESS) {
+    // The hub keeps its media models out of the agent picker: image
+    // generators (Nano Banana & co.), and since 2.41.1 music and speech
+    // generators; none of them can drive a tool loop.
+    std::vector<std::string_view> media_models;
+    for (const std::string_view list : {"imageGenerationModelIds", "musicGenerationModelIds",
+                                        "ttsModelIds", "audioTranscriptionModelIds"}) {
+        simdjson::dom::array ids;
+        if (document[list].get(ids) != simdjson::SUCCESS) continue;
         for (const auto id : ids) {
             std::string_view value;
-            if (id.get(value) == simdjson::SUCCESS) image_generators.push_back(value);
+            if (id.get(value) == simdjson::SUCCESS) media_models.push_back(value);
         }
     }
 
@@ -199,7 +206,7 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         // A SKU the account's plan does not include (e.g. Gemini 4 Carbon
         // outside Ultra): listed for upsell, answered 404 when called.
         if (model.optional_boolean("disabled").value_or(false)) continue;
-        if (is_denied_model_id(id) || std::ranges::find(image_generators, id) != image_generators.end()) {
+        if (is_denied_model_id(id) || std::ranges::find(media_models, id) != media_models.end()) {
             continue;
         }
 
@@ -226,6 +233,17 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         }
         info.capabilities = capabilities;
         info.auto_compact_token_limit = checkpoint_token_limit(model_object);
+
+        // What the hub sends for this id: its telemetry enum, output cap and
+        // thinking level, which a folded family keeps per level.
+        CatalogSku sku{.id = info.canonical_id, .max_output_tokens = info.max_output_tokens};
+        // An absent enum leaves the label empty.
+        static_cast<void>(model.string("model", sku.wire_label));
+        if (int64_t level = 0;
+            model_object["thinkingLevel"].get(level) == simdjson::SUCCESS && level > 0) {
+            sku.thinking_level = level;
+        }
+        info.catalog_skus.push_back(std::move(sku));
 
         result.models.push_back(std::move(info));
     }

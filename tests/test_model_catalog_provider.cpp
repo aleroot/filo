@@ -2396,10 +2396,16 @@ TEST_CASE("CodeAssistModelCatalogProvider serves the hub fetchAvailableModels di
         "gemini-4-hydrogen-tiered-xhigh": {"displayName": "Gemini 4 Hydrogen (XHigh)"},
         "gemini-4-hydrogen-sonar": {"supportsThinking": true},
         "tab_flash_lite_preview": {"maxOutputTokens": 4096},
-        "gemini-nano-banana-3": {"displayName": "Nano Banana 3", "supportsImages": true}
+        "gemini-nano-banana-3": {"displayName": "Nano Banana 3", "supportsImages": true},
+        "lyria-4": {"displayName": "Lyria 4"},
+        "gemini-4-tts": {"displayName": "Gemini 4 TTS"},
+        "models/proactive-observer-v10": {"displayName": "Observer"}
       },
       "agentModelSorts": [{"groups": [{"modelIds": ["gemini-3.1-pro-low"]}]}],
-      "imageGenerationModelIds": ["gemini-nano-banana-3", "gemini-3-pro-image"]
+      "imageGenerationModelIds": ["gemini-nano-banana-3", "gemini-3-pro-image"],
+      "musicGenerationModelIds": ["lyria-4"],
+      "ttsModelIds": ["gemini-4-tts"],
+      "audioTranscriptionModelIds": ["models/proactive-observer-v10"]
     })JSON");
 
     REQUIRE(result.ok());
@@ -2418,6 +2424,48 @@ TEST_CASE("CodeAssistModelCatalogProvider serves the hub fetchAvailableModels di
     // catalogs report.
     const auto missing = catalog.parse_models_response(R"({"agentModelSorts":[]})");
     CHECK_FALSE(missing.ok());
+}
+
+TEST_CASE("CodeAssistModelCatalogProvider keeps each SKU's wire values",
+          "[llm][model-catalog][antigravity][effort]") {
+    CodeAssistModelCatalogProvider catalog;
+    const auto result = catalog.parse_models_response(R"JSON({
+      "models": {
+        "claude-opus-5-5-high": {"displayName": "Claude Opus 5.5 (High)", "supportsThinking": true,
+                                 "model": "MODEL_PLACEHOLDER_M402", "thinkingLevel": 3,
+                                 "maxOutputTokens": 128000},
+        "claude-opus-5-5-max": {"displayName": "Claude Opus 5.5 (Max)", "supportsThinking": true,
+                                "model": "MODEL_PLACEHOLDER_M999", "thinkingLevel": 101,
+                                "maxOutputTokens": 120000},
+        "gemini-3-flash": {"displayName": "Gemini 3 Flash", "supportsThinking": true,
+                           "model": "MODEL_PLACEHOLDER_M18", "thinkingLevel": 3,
+                           "maxOutputTokens": 65536},
+        "gemini-3.1-flash-image": {"displayName": "Gemini 3.1 Flash Image"}
+      }
+    })JSON");
+
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 3);
+    const auto& family = result.models[0];
+    CHECK(family.canonical_id == "claude-opus-5-5");
+    REQUIRE(family.catalog_skus.size() == 2);
+    const CatalogSku* max = find_catalog_sku(family.catalog_skus, "claude-opus-5-5-max");
+    REQUIRE(max != nullptr);
+    CHECK(max->wire_label == "MODEL_PLACEHOLDER_M999");
+    CHECK(max->max_output_tokens == 120000);
+    CHECK(max->thinking_level == 101);
+    CHECK(family.reasoning.supported_efforts.size() == 2);
+
+    const auto& single = result.models[1];
+    REQUIRE(single.catalog_skus.size() == 1);
+    CHECK(single.catalog_skus[0].id == "gemini-3-flash");
+    CHECK(single.catalog_skus[0].thinking_level == 3);
+
+    // A SKU the catalog gives no enum or level for still records its id.
+    const auto& image = result.models[2];
+    REQUIRE(image.catalog_skus.size() == 1);
+    CHECK(image.catalog_skus[0].wire_label.empty());
+    CHECK_FALSE(image.catalog_skus[0].thinking_level.has_value());
 }
 
 TEST_CASE("CodeAssistModelCatalogProvider folds thinking-level SKUs into one model",
