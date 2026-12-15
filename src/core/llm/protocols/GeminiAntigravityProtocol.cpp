@@ -1,6 +1,7 @@
 #include "GeminiAntigravityProtocol.hpp"
 #include "GeminiProtocol.hpp"
 #include "../AntigravityModelTraits.hpp"
+#include "../../logging/Logger.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/StringUtils.hpp"
 #include <simdjson.h>
@@ -128,6 +129,12 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
         break;
     }
     return "filo-antigravity";
+}
+
+/// The hub's trajectory: one per conversation, named in `labels.trajectory_id`,
+/// `requestId` and `writeTrajectoryAcls`.
+[[nodiscard]] std::string trajectory_id_for(std::string_view anchor) {
+    return uuid_from_seed(std::string(anchor) + "#trajectory");
 }
 
 /// The hub derives one signed 64-bit `sessionId` per installation and reuses it
@@ -282,6 +289,34 @@ void GeminiAntigravityProtocol::prepare_request(ChatRequest& request) {
     project_ = project != request.auth_properties.end() ? project->second : std::string{};
 }
 
+void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::string_view base_url,
+                                                const core::auth::AuthInfo& auth,
+                                                const std::function<bool()>& cancelled,
+                                                const ProtocolRequester& requester) {
+    // The hub registers each new trajectory (`{"trajectoryId":…}`, answered
+    // `{}`) right before the trajectory's first generate call; seen on 2.40.1.
+    // Later requests of the conversation, which replay a model turn, skip it.
+    if (!requester || (cancelled && cancelled())) return;
+    if (std::ranges::any_of(request.messages,
+                            [](const Message& m) { return m.role == "assistant"; })) {
+        return;
+    }
+    try {
+        const auto response = requester(ProtocolRequest{
+            .url = trim_trailing_slashes(base_url) + "/v1internal:writeTrajectoryAcls",
+            .headers = build_headers(auth),
+            .body = R"({"trajectoryId":")" + trajectory_id_for(conversation_anchor(request)) + "\"}",
+            .timeout = std::chrono::seconds(5),
+            .connect_timeout = std::chrono::seconds(2),
+            .max_response_bytes = 4 * 1024,
+        });
+        if (response.status_code != 200) {
+            core::logging::debug("[Antigravity] writeTrajectoryAcls: HTTP {} {}",
+                                 response.status_code, response.error);
+        }
+    } catch (...) { /* Registration is best-effort and must not fail generation. */ }
+}
+
 ReasoningCapabilities
 GeminiAntigravityProtocol::reasoning_capabilities(std::string_view model) const noexcept {
     try {
@@ -330,7 +365,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     }
     const int step = std::max(contents, 1);
 
-    const std::string trajectory_id = uuid_from_seed(anchor + "#trajectory");
+    const std::string trajectory_id = trajectory_id_for(anchor);
     const std::string cascade_id = uuid_from_seed(anchor + "#agent");
     const std::string used_claude = claude ? "true" : "false";
     const auto profile = antigravity_wire_profile(model);

@@ -113,6 +113,12 @@ public:
     explicit GeminiAntigravityProtocol(std::shared_ptr<antigravity::IUsageSource> usage = {});
 
     void prepare_request(ChatRequest& request) override;
+    /// Registers a new conversation's trajectory (`writeTrajectoryAcls`)
+    /// before its first request, as the hub does. Best-effort.
+    void prepare_context(ChatRequest& request, std::string_view base_url,
+                         const core::auth::AuthInfo& auth,
+                         const std::function<bool()>& cancelled,
+                         const ProtocolRequester& requester) override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
     [[nodiscard]] std::string build_url(std::string_view base_url,

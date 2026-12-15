@@ -1140,6 +1140,56 @@ TEST_CASE("Antigravity labels name the previous user turn's execution",
     CHECK(second_execution != first_execution);
 }
 
+TEST_CASE("Antigravity registers a conversation's trajectory before its first request",
+          "[gemini][antigravity]") {
+    GeminiAntigravityProtocol protocol;
+    std::vector<ProtocolRequest> sent;
+    const ProtocolRequester requester = [&](const ProtocolRequest& request) {
+        sent.push_back(request);
+        return ProtocolResponse{.status_code = 200, .body = "{}"};
+    };
+    core::auth::AuthInfo auth;
+    auth.headers["Authorization"] = "Bearer test-token";
+
+    auto request = antigravity_request("gemini-3.8-flash-high", "Trajectory registration");
+    protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com/", auth, {},
+                             requester);
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].url == "https://daily-cloudcode-pa.googleapis.com/v1internal:writeTrajectoryAcls");
+    CHECK(sent[0].headers.at("Authorization") == "Bearer test-token");
+    CHECK(sent[0].headers.at("User-Agent") == core::auth::antigravity::user_agent());
+
+    // The body names the trajectory the request's labels carry, and nothing else.
+    simdjson::dom::parser body_parser;
+    const auto body = parse_json(body_parser, sent[0].body);
+    CHECK(body.get_object().size() == 1);
+    std::string_view registered;
+    REQUIRE(body["trajectoryId"].get(registered) == simdjson::SUCCESS);
+    simdjson::dom::parser request_parser;
+    const auto doc = parse_json(request_parser, protocol.serialize(request));
+    std::string_view labelled;
+    REQUIRE(doc["request"]["labels"]["trajectory_id"].get(labelled) == simdjson::SUCCESS);
+    CHECK(registered == labelled);
+
+    // Requests that replay a model turn belong to a registered trajectory.
+    request.messages.push_back(Message{.role = "assistant", .content = "Hello"});
+    request.messages.push_back(Message{.role = "user", .content = "Again"});
+    protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", auth, {},
+                             requester);
+    CHECK(sent.size() == 1);
+
+    // A failed registration never fails the request, and without a requester
+    // the protocol sends nothing.
+    auto other = antigravity_request("gemini-3.8-flash-high", "Another conversation");
+    const ProtocolRequester failing = [](const ProtocolRequest&) -> ProtocolResponse {
+        throw std::runtime_error("offline");
+    };
+    CHECK_NOTHROW(protocol.prepare_context(other, "https://daily-cloudcode-pa.googleapis.com",
+                                           auth, {}, failing));
+    CHECK_NOTHROW(protocol.prepare_context(other, "https://daily-cloudcode-pa.googleapis.com",
+                                           auth, {}, {}));
+}
+
 TEST_CASE("Antigravity requests list their fields in the hub's order", "[gemini][antigravity]") {
     auto request = antigravity_request("gemini-3.8-flash-high");
     request.tools.push_back(Tool{.type = "function",
