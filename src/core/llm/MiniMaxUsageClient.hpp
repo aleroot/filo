@@ -7,7 +7,7 @@
 namespace core::llm {
 /// Pure decoder. Missing or inconsistent quota is unknown, never zero usage.
 /// `model` selects the view: its own `model_remains` entry when the server
-/// lists one, else the shared text bucket. A weekly-only model (M4) drops the
+/// lists one, else the shared text bucket. A weekly-only model (M4, DeepSeek-Flash) drops the
 /// 5-hour window of a shared bucket, which does not meter it. Empty means the
 /// pay-as-you-go default model.
 [[nodiscard]] std::optional<protocols::RateLimitInfo> parse_minimax_quota(

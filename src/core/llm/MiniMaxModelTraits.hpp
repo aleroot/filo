@@ -15,8 +15,9 @@ inline constexpr std::string_view kMiniMaxDefaultModel = "MiniMax-M3.1-Flash";
 inline constexpr std::string_view kMiniMaxM4Model = "MiniMax-M4";
 inline constexpr std::string_view kMiniMaxPlanDefaultModel = kMiniMaxM4Model;
 /// The delivered catalog's second model (`model_order` M4, DeepSeek-Flash,
-/// Flash, M3): a Flash-class model that thinks at the server's default effort
-/// and takes text and images only.
+/// Flash, M3), currently the DeepSeek-V4.1-Flash-1214 snapshot: a Flash-class
+/// model that thinks at the server's default effort and takes text and images
+/// only.
 inline constexpr std::string_view kMiniMaxDeepSeekFlashModel = "DeepSeek-Flash";
 // Documented context ceiling for every curated model. Discovery keeps the
 // tighter of this and any API-reported `max_input_tokens`.
@@ -41,8 +42,8 @@ inline constexpr std::size_t kMiniMaxRequestBodyLimit = 64 * 1024 * 1024;
 [[nodiscard]] std::string canonical_minimax_model(std::string_view model);
 [[nodiscard]] std::optional<ModelInfo> minimax_model_info(std::string_view model);
 [[nodiscard]] bool is_minimax_plan_model(std::string_view model);
-/// On Go, Explore and Build, M4 consumes only the weekly M Plan quota; the
-/// 5-hour window does not apply to it.
+/// On Go, Explore and Build, M4 and DeepSeek-Flash consume only the weekly M
+/// Plan quota; the 5-hour window does not apply to them.
 [[nodiscard]] bool is_minimax_weekly_only_model(std::string_view model);
 /// Explicit provider `context_window` values: the working windows MiniMax
 /// Code offers (400000, 512000) and the 1M ceiling. 0 means model default.

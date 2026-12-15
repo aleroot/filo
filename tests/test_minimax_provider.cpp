@@ -312,7 +312,7 @@ TEST_CASE("MiniMax DeepSeek-Flash thinks at the server default and takes no vide
     CHECK_FALSE(info->supports(ModelCapability::VideoInput));
     CHECK_FALSE(info->reasoning.catalog_default_effort.has_value());
     CHECK(is_minimax_plan_model("deepseek-flash"));
-    CHECK_FALSE(is_minimax_weekly_only_model("DeepSeek-Flash"));
+    CHECK(is_minimax_weekly_only_model("DeepSeek-Flash"));
     CHECK(minimax_working_context_window("DeepSeek-Flash") == 400000);
     CHECK(minimax_working_context_window("DeepSeek-Flash", 1000000) == 1000000);
     CHECK(minimax_working_context_window("DeepSeek-Flash", 300000) == 400000);
@@ -345,6 +345,8 @@ TEST_CASE("MiniMax pay-as-you-go cost estimates use the list prices and cache re
     CHECK(core::budget::estimate_usage_cost(warm, "MiniMax-M4") == Catch::Approx(0.05));
     CHECK(core::budget::estimate_usage_cost(cold, "MiniMax-M3.1-Flash") == Catch::Approx(0.75));
     CHECK(core::budget::estimate_usage_cost(warm, "MiniMax-M3.1-Flash") == Catch::Approx(0.015));
+    CHECK(core::budget::estimate_usage_cost(cold, "DeepSeek-Flash") == Catch::Approx(1.50));
+    CHECK(core::budget::estimate_usage_cost(warm, "DeepSeek-Flash") == Catch::Approx(0.006));
     CHECK(core::budget::context_window_for_model("MiniMax-M4") == kMiniMaxM4ContextWindow);
 }
 
