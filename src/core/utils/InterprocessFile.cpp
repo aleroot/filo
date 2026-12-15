@@ -31,13 +31,20 @@ std::shared_ptr<std::mutex> process_mutex_for(const std::filesystem::path& path)
     static std::mutex registry_mutex;
     static std::unordered_map<std::string, std::weak_ptr<std::mutex>> registry;
 
-    std::lock_guard lock(registry_mutex);
+    static std::size_t next_sweep = 64;
+
     const auto key = normalized_key(path);
-    if (auto existing = registry[key].lock()) {
-        return existing;
+    std::lock_guard lock(registry_mutex);
+    // Session and journal paths can be unique for every conversation.
+    // Amortize cleanup even when many locks are held simultaneously.
+    if (registry.size() >= next_sweep) {
+        std::erase_if(registry, [](const auto& entry) { return entry.second.expired(); });
+        next_sweep = std::max<std::size_t>(64, 2 * registry.size());
     }
+    auto& slot = registry[key];
+    if (auto existing = slot.lock()) return existing;
     auto created = std::make_shared<std::mutex>();
-    registry[key] = created;
+    slot = created;
     return created;
 }
 

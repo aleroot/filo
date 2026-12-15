@@ -21,15 +21,12 @@
 #include <fstream>
 #include <limits>
 #include <map>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <ranges>
 #include <set>
 #include <string>
 #include <system_error>
 #include <tuple>
-#include <unordered_map>
 
 namespace core::memory {
 namespace {
@@ -251,46 +248,16 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
     return split_exported_markdown_scope(std::move(result));
 }
 
-[[nodiscard]] std::string lock_key_for_path(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto absolute = path.is_absolute()
-        ? path
-        : std::filesystem::current_path(ec) / path;
-    return (ec ? path : absolute).lexically_normal().string();
-}
-
-std::mutex& mutex_for_path(const std::filesystem::path& path) {
-    static std::mutex registry_mutex;
-    static std::unordered_map<std::string, std::unique_ptr<std::mutex>> locks;
-
-    const auto key = lock_key_for_path(path);
-    std::lock_guard lock(registry_mutex);
-    auto [it, inserted] = locks.try_emplace(key);
-    if (inserted) {
-        it->second = std::make_unique<std::mutex>();
-    }
-    return *it->second;
-}
-
-/// What one operation on a store holds: this process's mutex for the file,
-/// then the file lock other Filo processes honour (released first).
-struct StoreLock {
-    std::unique_lock<std::mutex> process;
-    core::utils::InterprocessFileLock file;
-};
-
-/// Every read and write of a store file goes through here. nullopt, with
-/// @p error set, when the store is off or another process keeps the lock.
-[[nodiscard]] std::optional<StoreLock> lock_store(const MemoryStore& store, std::string* error) {
+// InterprocessFileLock serializes both threads in this process and other
+// processes accessing the store. A second per-store mutex is redundant.
+[[nodiscard]] std::optional<core::utils::InterprocessFileLock> lock_store(
+    const MemoryStore& store, std::string* error) {
     if (store.is_off()) {
         if (error) *error = memory_off_notice(store.location());
         return std::nullopt;
     }
-    std::unique_lock process(mutex_for_path(store.path()));
-    auto file = core::utils::InterprocessFileLock::acquire(
+    return core::utils::InterprocessFileLock::acquire(
         core::utils::lock_path_for(store.path()), error);
-    if (!file) return std::nullopt;
-    return StoreLock{.process = std::move(process), .file = std::move(*file)};
 }
 
 [[nodiscard]] std::size_t active_entry_limit(const MemorySettings& settings) noexcept {

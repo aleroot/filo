@@ -50,6 +50,27 @@ TEST_CASE("InterprocessFileLock grants one owner and supports handoff", "[concur
     CHECK(error.empty());
 }
 
+TEST_CASE("InterprocessFileLock retains live owners while recycling stale paths",
+          "[concurrency][file]") {
+    using core::utils::InterprocessFileLock;
+    TempDir temp;
+    const auto path = temp.path / "held.lock";
+    auto owner = InterprocessFileLock::acquire(path);
+    REQUIRE(owner);
+    for (int i = 0; i < 256; ++i) {
+        REQUIRE(InterprocessFileLock::acquire(temp.path / std::to_string(i)));
+    }
+    // A replacement inode has no flock. Only the live process mutex can
+    // prevent another thread from entering the same critical section.
+    REQUIRE(std::filesystem::remove(path));
+    bool acquired = false;
+    std::thread follower([&] { acquired = InterprocessFileLock::try_acquire(path).has_value(); });
+    follower.join();
+    CHECK_FALSE(acquired);
+    owner.reset();
+    CHECK(InterprocessFileLock::try_acquire(path));
+}
+
 TEST_CASE("InterprocessFileLock is not fooled by a lock file unlinked while it waits",
           "[concurrency][file]") {
     // A sweep of lock files may unlink one while a process waits on it. That
