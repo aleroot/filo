@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,11 @@ struct RequestFingerprint {
 };
 
 [[nodiscard]] RequestFingerprint fingerprint(const core::llm::ChatRequest& request);
+
+/// fingerprint(request), given @p tools_json: Serializer::serialize of a
+/// request carrying only @p request's tools, when the caller has it already.
+[[nodiscard]] RequestFingerprint fingerprint(const core::llm::ChatRequest& request,
+                                             std::string_view tools_json);
 
 /// The `request_prefix` journal record of @p current: its message count and,
 /// against @p previous (the same conversation's last request, null for the

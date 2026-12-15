@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <charconv>
 #include <format>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -78,39 +80,69 @@ struct TextSpan {
 /// document order, and where the caller wants them recorded.
 class LinkRecorder {
 public:
-    explicit LinkRecorder(const MarkdownLinkTargets* targets) : targets_(targets) {}
+    /// Numbers links from @p first_ordinal and their pieces from
+    /// @p first_part: a block built on its own for the cache numbers them as
+    /// the whole document would.
+    explicit LinkRecorder(const MarkdownLinkTargets* targets,
+                          std::size_t first_ordinal = 0,
+                          std::size_t first_part = 0)
+        : targets_(targets), first_ordinal_(first_ordinal), next_part_(first_part) {}
 
-    /// Links met so far; a block that adds none can be replayed without
-    /// renumbering the links after it.
-    [[nodiscard]] std::size_t count() const noexcept { return hrefs_.size(); }
+    /// The ordinal the next link gets.
+    [[nodiscard]] std::size_t count() const noexcept { return first_ordinal_ + hrefs_.size(); }
+    /// The number the next recorded piece of a link gets.
+    [[nodiscard]] std::size_t parts() const noexcept { return next_part_; }
+    [[nodiscard]] const MarkdownLinkTargets* targets() const noexcept { return targets_; }
 
     [[nodiscard]] std::size_t add(std::string href) {
         hrefs_.push_back(std::move(href));
-        return hrefs_.size() - 1;
+        return count() - 1;
+    }
+
+    /// What this recorder met since it was made, for a block built alone.
+    [[nodiscard]] markdown_reuse::BlockLinks recorded(std::size_t first_part) const {
+        return {.hrefs = hrefs_, .parts = next_part_ - first_part};
+    }
+
+    /// Counts the links of a block replayed instead of built.
+    void skip(const markdown_reuse::BlockLinks& links) {
+        hrefs_.insert(hrefs_.end(), links.hrefs.begin(), links.hrefs.end());
+        next_part_ += links.parts;
     }
 
     /// @p element, recorded as one part of link @p ordinal and drawn selected
     /// when that link holds the keyboard.
     [[nodiscard]] Element mark(Element element, std::size_t ordinal) {
-        if (targets_ == nullptr || ordinal >= hrefs_.size()) return element;
+        if (targets_ == nullptr || ordinal < first_ordinal_ || ordinal >= count()) return element;
         if (targets_->selected == ordinal) element = std::move(element) | inverted;
         if (targets_->hitboxes != nullptr) {
             element = std::move(element) | reflect((*targets_->hitboxes)[markdown_link_key(
-                targets_->scope, ordinal, next_part_++, hrefs_[ordinal])]);
+                targets_->scope, ordinal, next_part_++, hrefs_[ordinal - first_ordinal_])]);
         }
         return element;
     }
 
 private:
     const MarkdownLinkTargets* targets_;
+    std::size_t first_ordinal_ = 0;
     std::vector<std::string> hrefs_;
     std::size_t next_part_ = 0;
 };
 
-/// The base colour of the text being drawn, and the links of the render.
+/// A list whose items the render may keep and replay one by one: where in
+/// the document it is, and whether its last item is still growing.
+struct ListReuse {
+    /// Names the list among everything the cache holds.
+    std::string key;
+    bool last_item_growing = false;
+};
+
+/// The base colour of the text being drawn, the links of the render, and
+/// whether the list being drawn may reuse its items.
 struct InlineContext {
     Color base;
     LinkRecorder* links = nullptr;
+    const ListReuse* list_reuse = nullptr;
 
     [[nodiscard]] InlineContext with_base(Color color) const { return {color, links}; }
 };
@@ -1036,16 +1068,125 @@ static Element render_blockquote(const Block& block, const InlineContext& ctx)
     return vbox(std::move(rows));
 }
 
-static Element render_list(const Block& block, const InlineContext& ctx)
+// ============================================================================
+// Reuse across frames
+// ============================================================================
+
+/// Appends @p value and a separator to a cache key. Keys are built for every
+/// block of a streaming answer on every frame, so without std::format.
+static void append_key_field(std::string& key, std::size_t value)
+{
+    char digits[24];
+    const auto end = std::to_chars(std::begin(digits), std::end(digits), value).ptr;
+    key.append(digits, end);
+    key += '\x1f';
+}
+
+/// Builds one piece of a document (a block, or an item of a list) given the
+/// context to draw it with. Owns what it draws: the cache may call it again in
+/// a later frame, for a new width or a selection.
+using PieceBuilder = std::function<Element(const InlineContext&)>;
+
+static bool selects_link(const LinkRecorder& links, std::size_t first, std::size_t count)
+{
+    const auto* targets = links.targets();
+    return targets != nullptr && targets->selected.has_value()
+        && *targets->selected >= first && *targets->selected < first + count;
+}
+
+/// The piece named by @p key as drawn in an earlier frame, or built now and
+/// kept for the next. Its links are numbered and reported as building it in
+/// place would; a piece holding the link selected from the keyboard is built
+/// in place, since the cache keeps pieces as they look unselected.
+/// @p make_builder returns the PieceBuilder; it is only called when the piece
+/// must be built, so a replayed piece copies none of its source.
+template <typename MakeBuilder>
+static Element reuse_piece(std::string key,
+                           std::size_t source_lines,
+                           std::size_t source_bytes,
+                           const InlineContext& ctx,
+                           MakeBuilder&& make_builder)
+{
+    LinkRecorder& links = *ctx.links;
+    const MarkdownLinkTargets* live = links.targets();
+    markdown_reuse::Hitboxes* live_boxes = live != nullptr ? live->hitboxes : nullptr;
+    const std::string scope = live != nullptr ? live->scope : std::string{};
+    const std::size_t first_ordinal = links.count();
+    const std::size_t first_part = links.parts();
+    // Where the piece's links start decides their numbers and hitbox keys.
+    key += '\x1f';
+    append_key_field(key, first_ordinal);
+    append_key_field(key, first_part);
+    key += scope;
+
+    const auto build_in_place = [&] {
+        const markdown_reuse::BlockBuild building;
+        return make_builder()(InlineContext{ctx.base, &links});
+    };
+    if (auto found = markdown_reuse::find(key, live_boxes)) {
+        if (!selects_link(links, first_ordinal, found->links->hrefs.size())) {
+            links.skip(*found->links);
+            return std::move(found->element);
+        }
+        return build_in_place();
+    }
+
+    // Built alone, as it would be in place: same numbers, same keys.
+    const auto build_alone = [build = PieceBuilder(make_builder()), scope, first_ordinal, first_part, base = ctx.base](
+                                 markdown_reuse::Hitboxes* boxes,
+                                 markdown_reuse::BlockLinks* recorded) {
+        const MarkdownLinkTargets targets{.hitboxes = boxes, .scope = scope};
+        LinkRecorder recorder(&targets, first_ordinal, first_part);
+        Element element;
+        {
+            const markdown_reuse::BlockBuild building;
+            element = build(InlineContext{base, &recorder});
+        }
+        if (recorded != nullptr) *recorded = recorder.recorded(first_part);
+        return element;
+    };
+    auto boxes = std::make_shared<markdown_reuse::Hitboxes>();
+    markdown_reuse::BlockLinks recorded;
+    auto built = build_alone(boxes.get(), &recorded);
+    if (selects_link(links, first_ordinal, recorded.hrefs.size())) {
+        return build_in_place();
+    }
+    const bool has_links = !recorded.hrefs.empty();
+    links.skip(recorded);
+    auto remembered = markdown_reuse::remember(
+        std::move(key),
+        markdown_reuse::BuiltBlock{
+            .element = std::move(built),
+            .hitboxes = std::move(boxes),
+            .links = std::move(recorded),
+            .rebuild = [build_alone](markdown_reuse::Hitboxes* target) {
+                return build_alone(target, nullptr);
+            },
+            .source_lines = source_lines,
+            .source_bytes = source_bytes,
+        },
+        live_boxes);
+    if (remembered.cached || !has_links) {
+        return std::move(remembered.element);
+    }
+    // Not cached, and its links report into a map nobody reads: build it
+    // again reporting into the caller's.
+    return build_alone(live_boxes, nullptr);
+}
+
+/// Appends the rows of list lines [@p begin, @p end) to @p rows. Items are
+/// numbered from @p num, which ends past the last one drawn.
+static void render_list_rows(const std::vector<std::string>& lines,
+                             std::size_t begin,
+                             std::size_t end_of_rows,
+                             bool ordered,
+                             int& num,
+                             const InlineContext& ctx,
+                             std::vector<Element>& rows)
 {
     static constexpr std::array<const char*, 3> bullets = {"• ", "◦ ", "▸ "};
-    const bool ordered = block.kind == BlockKind::OrderedList;
-
-    std::vector<Element> rows;
-    rows.reserve(block.lines.size());
-    int num = 1;
-    for (std::size_t i = 0; i < block.lines.size();) {
-        const auto& l = block.lines[i];
+    for (std::size_t i = begin; i < end_of_rows;) {
+        const auto& l = lines[i];
         if (is_blank(l)) {
             rows.push_back(ftxui::text(""));
             ++i;
@@ -1068,10 +1209,10 @@ static Element render_list(const Block& block, const InlineContext& ctx)
         // emphasis can cross a soft newline without leaking into the next item.
         const std::size_t end = [&] {
             std::size_t next = i + 1;
-            while (next < block.lines.size() && !is_blank(block.lines[next])) {
+            while (next < end_of_rows && !is_blank(lines[next])) {
                 const bool next_is_item = ordered
-                    ? is_ol(block.lines[next])
-                    : is_ul(block.lines[next]);
+                    ? is_ol(lines[next])
+                    : is_ul(lines[next]);
                 if (next_is_item) break;
                 ++next;
             }
@@ -1082,8 +1223,8 @@ static Element render_list(const Block& block, const InlineContext& ctx)
         content_lines.reserve(end - i);
         content_lines.push_back(list_item_content(l));
         for (std::size_t j = i + 1; j < end; ++j) {
-            const int continuation_spaces = list_leading_spaces(block.lines[j]);
-            content_lines.emplace_back(block.lines[j].substr(
+            const int continuation_spaces = list_leading_spaces(lines[j]);
+            content_lines.emplace_back(lines[j].substr(
                 static_cast<std::size_t>(continuation_spaces)));
         }
         auto inline_rows = render_inline_rows(join_soft_lines(content_lines), ctx);
@@ -1109,7 +1250,7 @@ static Element render_list(const Block& block, const InlineContext& ctx)
                 continue;
             }
 
-            const auto& continuation = block.lines[i + j];
+            const auto& continuation = lines[i + j];
             const int continuation_spaces = list_leading_spaces(continuation);
             rows.push_back(
                 hbox({
@@ -1120,6 +1261,64 @@ static Element render_list(const Block& block, const InlineContext& ctx)
             );
         }
         i = end;
+    }
+}
+
+static Element render_list(const Block& block, const InlineContext& ctx)
+{
+    const bool ordered = block.kind == BlockKind::OrderedList;
+    const auto& lines = block.lines;
+    std::vector<Element> rows;
+    rows.reserve(lines.size());
+    int num = 1;
+    if (ctx.list_reuse == nullptr) {
+        render_list_rows(lines, 0, lines.size(), ordered, num, ctx, rows);
+        return vbox(std::move(rows));
+    }
+
+    // One piece per item, from its first line to the next item's: an item
+    // draws nothing from the lines of another, only its number.
+    const auto is_item = [ordered](std::string_view line) {
+        return ordered ? is_ol(line) : is_ul(line);
+    };
+    for (std::size_t begin = 0; begin < lines.size();) {
+        std::size_t end = begin + 1;
+        while (end < lines.size() && !is_item(lines[end])) ++end;
+        const int first_number = num;
+        for (std::size_t i = begin; i < end; ++i) {
+            if (is_item(lines[i])) ++num;
+        }
+        if (end == lines.size() && ctx.list_reuse->last_item_growing) {
+            int number = first_number;
+            render_list_rows(lines, begin, end, ordered, number, ctx, rows);
+            break;
+        }
+        std::string key = ctx.list_reuse->key;
+        key += "\x1fitem\x1f";
+        append_key_field(key, begin);
+        append_key_field(key, static_cast<std::size_t>(first_number));
+        std::size_t source_bytes = 0;
+        for (std::size_t i = begin; i < end; ++i) {
+            key += lines[i];
+            key += '\n';
+            source_bytes += lines[i].size();
+        }
+        rows.push_back(reuse_piece(
+            std::move(key), end - begin, source_bytes, ctx,
+            [&lines, begin, end, ordered, first_number] {
+                return PieceBuilder(
+                    [item = std::vector<std::string>(
+                         lines.begin() + static_cast<std::ptrdiff_t>(begin),
+                         lines.begin() + static_cast<std::ptrdiff_t>(end)),
+                     ordered, first_number](const InlineContext& piece) {
+                        std::vector<Element> item_rows;
+                        int number = first_number;
+                        render_list_rows(item, 0, item.size(), ordered, number, piece,
+                                         item_rows);
+                        return vbox(std::move(item_rows));
+                    });
+            }));
+        begin = end;
     }
     return vbox(std::move(rows));
 }
@@ -1153,23 +1352,37 @@ static Element render_block(const Block& block, const InlineContext& ctx)
 
 } // anonymous namespace
 
-/// Names a block's cached drawing: who renders it and where, everything that
-/// decides how it looks, and its full source.
+/// Names a block among everything the cache holds: who renders it, where,
+/// and everything that decides how it looks, but not its source.
+static void append_block_key_prefix(std::string& key,
+                                    const markdown_reuse::Call& call,
+                                    std::size_t index,
+                                    const Block& block,
+                                    std::string_view color_key)
+{
+    key += call.owner;
+    key += '\x1f';
+    append_key_field(key, call.ordinal);
+    append_key_field(key, index);
+    append_key_field(key, static_cast<std::size_t>(block.kind));
+    append_key_field(key, static_cast<std::size_t>(block.level));
+    append_key_field(key, static_cast<std::size_t>(active_theme()));
+    key += color_key;
+    key += '\x1f';
+}
+
+/// Names a block's cached drawing: append_block_key_prefix() and its full
+/// source.
 static std::string block_cache_key(const markdown_reuse::Call& call,
                                    std::size_t index,
                                    const Block& block,
-                                   Color base_color)
+                                   std::string_view color_key)
 {
-    std::size_t size = call.owner.size() + block.language.size() + 64;
+    std::size_t size = call.owner.size() + color_key.size() + block.language.size() + 64;
     for (const auto& line : block.lines) size += line.size() + 1;
     std::string key;
     key.reserve(size);
-    key += call.owner;
-    key += std::format("\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f", call.ordinal, index,
-                       static_cast<int>(block.kind), block.level,
-                       static_cast<int>(active_theme()));
-    key += base_color.Print(false);
-    key += '\x1f';
+    append_block_key_prefix(key, call, index, block, color_key);
     key += block.language;
     key += '\x1f';
     for (const auto& line : block.lines) {
@@ -1206,40 +1419,36 @@ Element render_markdown(std::string_view text, const MarkdownRenderOptions& opti
                            : nullptr);
     const InlineContext ctx{base_color, &links};
     const auto reuse = markdown_reuse::begin_call();
+    const std::string color_key = reuse ? base_color.Print(false) : std::string{};
     Elements elements;
     elements.reserve(blocks.size());
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         const auto& b = blocks[i];
-        if (!reuse || i + 1 == blocks.size()) {
+        const bool last = i + 1 == blocks.size();
+        if (!reuse) {
             elements.push_back(render_block(b, ctx));
             continue;
         }
-        auto key = block_cache_key(*reuse, i, b, base_color);
-        if (auto cached = markdown_reuse::find(key)) {
-            elements.push_back(std::move(*cached));
+        if (b.kind == BlockKind::UnorderedList || b.kind == BlockKind::OrderedList) {
+            // A long list is one block: it is kept item by item, so the
+            // item still growing is the only one built.
+            ListReuse list{.key = {}, .last_item_growing = last};
+            append_block_key_prefix(list.key, *reuse, i, b, color_key);
+            elements.push_back(render_list(b, InlineContext{base_color, &links, &list}));
             continue;
         }
-        const std::size_t links_before = links.count();
-        Element built;
-        {
-            const markdown_reuse::BlockBuild building;
-            built = render_block(b, ctx);
-        }
-        // A block with links records their hitboxes while it is laid out,
-        // so it must be built in every frame that draws it.
-        if (links.count() != links_before) {
-            elements.push_back(std::move(built));
+        if (last) {
+            elements.push_back(render_block(b, ctx));
             continue;
         }
         std::size_t source_bytes = 0;
         for (const auto& line : b.lines) source_bytes += line.size();
-        elements.push_back(markdown_reuse::remember(
-            std::move(key), b.lines.size(), source_bytes, std::move(built),
-            [block = b, base_color]() {
-                // No links (checked above), so no recorder is needed.
-                const markdown_reuse::BlockBuild building;
-                LinkRecorder no_links(nullptr);
-                return render_block(block, InlineContext{base_color, &no_links});
+        elements.push_back(reuse_piece(
+            block_cache_key(*reuse, i, b, color_key), b.lines.size(), source_bytes, ctx,
+            [&b] {
+                return PieceBuilder([block = b](const InlineContext& piece) {
+                    return render_block(block, piece);
+                });
             }));
     }
     return vbox(std::move(elements)) | xflex;

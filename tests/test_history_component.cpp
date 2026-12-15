@@ -1166,6 +1166,40 @@ TEST_CASE("Cached transcript frames match the canonical render cell for cell whi
     }
 }
 
+TEST_CASE("Streaming lists and linked paragraphs match the canonical render cell for cell",
+          "[tui][history_component][render_cache][layout][visual]") {
+    const auto [width, height] = GENERATE(std::pair{96, 60}, std::pair{48, 20});
+    std::atomic<size_t> tick{0};
+    tui::markdown_reuse::clear();
+    auto source = rich_transcript();
+    auto snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+    tui::HistoryComponent history(
+        std::function<tui::HistoryComponent::MessageSnapshot()>{[&]() { return snapshot; }},
+        tick,
+        [] { return mock_options(); });
+
+    const std::string answer =
+        "See [Agent.cpp](/src/core/agent/Agent.cpp:12) and [docs](https://example.com).\n\n"
+        "- one with [a](https://a.example)\n\n- two that wraps across a narrow terminal "
+        "width more than once\n\n- three\n  continued\n\n"
+        "1. first\n2. second [b](https://b.example)\n3. third\n\n"
+        "Done with [c](https://c.example).";
+    for (std::size_t end = 0; end < answer.size(); end = std::min(end + 9, answer.size())) {
+        source.back().text = answer.substr(0, std::min(end + 9, answer.size()));
+        snapshot = std::make_shared<const std::vector<tui::UiMessage>>(source);
+        for (int pass = 0; pass < 2; ++pass) {
+            auto actual = ftxui::Screen(width, height);
+            ftxui::Render(actual, history.OnRender());
+            auto expected = ftxui::Screen(width, height);
+            ftxui::Render(expected, tui::render_history_panel(uncached(source), 0, mock_options()));
+            INFO("text:\n" << source.back().text << "\npass " << pass);
+            require_same_cells(actual, expected);
+        }
+    }
+    CHECK(tui::markdown_reuse::stats().hits > 0);
+    tui::markdown_reuse::clear();
+}
+
 TEST_CASE("virtualized viewport matches the canonical FTXUI transcript layout",
           "[tui][history_component][render_cache][layout]") {
     std::atomic<size_t> tick{0};
@@ -2041,4 +2075,41 @@ TEST_CASE("HistoryComponent opens a link clicked in a reply, not one dragged acr
     mouse(history, link, ftxui::Mouse::Released);
     REQUIRE(opened.size() == 1);
     CHECK(opened.front() == "/work/bench.md:3");
+}
+
+TEST_CASE("A link in a streaming reply opens from the replayed blocks above the tail",
+          "[tui][history_component][document][render_cache]") {
+    tui::markdown_reuse::clear();
+    std::atomic<size_t> tick{0};
+    std::vector<tui::UiMessage> messages{tui::make_assistant_message(
+        "Intro with [bench.md](/work/bench.md:3).\n\n"
+        "- item with [notes.md](/work/notes.md:9)\n\n"
+        "- the last item",
+        "", /*pending=*/true)};
+    tui::HistoryComponent history(
+        [&messages]() { return messages; },
+        tick,
+        []() { return tui::ConversationRenderOptions{}; });
+    std::vector<std::string> opened;
+    history.SetLinkOpener([&opened](std::string_view href) { opened.emplace_back(href); });
+
+    // Each frame the tail grows; the blocks holding the links are replayed.
+    std::string rendered;
+    for (const std::string_view delta : {" grows", " and", " grows."}) {
+        messages.back().text += delta;
+        rendered = render_history_text(history);
+    }
+    CHECK(tui::markdown_reuse::stats().hits > 0);
+
+    for (const auto& [label, href] : {std::pair{"bench.md", "/work/bench.md:3"},
+                                      std::pair{"notes.md", "/work/notes.md:9"}}) {
+        const auto link = rendered_cell_of(rendered, label);
+        REQUIRE(link.row >= 0);
+        opened.clear();
+        mouse(history, link, ftxui::Mouse::Pressed);
+        mouse(history, link, ftxui::Mouse::Released);
+        REQUIRE(opened.size() == 1);
+        CHECK(opened.front() == href);
+    }
+    tui::markdown_reuse::clear();
 }

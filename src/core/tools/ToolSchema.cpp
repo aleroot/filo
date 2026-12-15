@@ -10,8 +10,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -719,7 +722,75 @@ std::string_view issue_code_name(ArgumentIssueCode code) noexcept {
     return "unknown";
 }
 
+namespace {
+
+/// Everything compute_canonical_input_schema reads from @p definition,
+/// unambiguously joined.
+[[nodiscard]] std::string canonical_schema_key(const ToolDefinition& definition) {
+    std::string key;
+    const auto field = [&key](std::string_view value) {
+        key += std::to_string(value.size());
+        key += ':';
+        key += value;
+    };
+    if (!definition.input_schema.empty()) {
+        key += 'S';
+        field(definition.input_schema);
+        return key;
+    }
+    key += 'P';
+    for (const auto& parameter : definition.parameters) {
+        field(parameter.name);
+        field(parameter.type);
+        field(parameter.description);
+        field(parameter.schema);
+        field(parameter.items_schema);
+        key += parameter.required ? '1' : '0';
+    }
+    return key;
+}
+
+/// Remembers recent canonical schemas by the key canonical_schema_key()
+/// gives. Thread-safe; it holds results, never decides them.
+class CanonicalSchemaMemo {
+public:
+    template <typename Compute>
+    [[nodiscard]] std::string get_or_compute(std::string key, Compute&& compute) {
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto found = schemas_.find(key); found != schemas_.end()) {
+                return found->second;
+            }
+        }
+        std::string schema = std::forward<Compute>(compute)();
+        std::lock_guard lock(mutex_);
+        if (schemas_.size() >= kMaxEntries) schemas_.clear();
+        schemas_.emplace(std::move(key), schema);
+        return schema;
+    }
+
+private:
+    /// Several sets of tools (subagents, MCP servers) stay well under this;
+    /// past it the memo starts over rather than tracking recency.
+    static constexpr std::size_t kMaxEntries = 256;
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::string> schemas_;
+};
+
+CanonicalSchemaMemo& canonical_schema_memo() {
+    static CanonicalSchemaMemo memo;
+    return memo;
+}
+
+} // namespace
+
 std::string canonical_input_schema(const ToolDefinition& definition) {
+    return canonical_schema_memo().get_or_compute(
+        canonical_schema_key(definition),
+        [&definition] { return detail::compute_canonical_input_schema(definition); });
+}
+
+std::string detail::compute_canonical_input_schema(const ToolDefinition& definition) {
     if (!definition.input_schema.empty()) {
         return canonicalize_schema_json(core::utils::json::schema::ensure_property_types(
             definition.input_schema,

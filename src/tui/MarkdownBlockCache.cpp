@@ -33,9 +33,13 @@ thread_local int g_last_width = kDefaultLayoutWidth;
 /// its element again. The element tree is several times the size of its cells
 /// and is only needed for a new width or a selection, so it is not kept.
 struct BlockEntry {
-    std::function<ftxui::Element()> rebuild;
+    markdown_reuse::Rebuild rebuild;
     /// The element the block was first built as, until it is first drawn.
     ftxui::Element inner;
+    /// The boxes of the block's links, relative to its top-left cell, as of
+    /// the last width it was drawn at. `inner` reports into it.
+    std::shared_ptr<markdown_reuse::Hitboxes> link_boxes;
+    std::shared_ptr<const markdown_reuse::BlockLinks> links;
     int width = -1;
     ftxui::Requirement requirement;
     std::optional<CellRaster> raster;
@@ -51,7 +55,8 @@ struct BlockEntry {
     /// Lays the block out at @p w and draws it once. True when it was redrawn.
     bool ensure(int w) {
         if (w == width) return false;
-        auto element = inner ? std::move(inner) : rebuild();
+        if (!inner) link_boxes->clear();
+        auto element = inner ? std::move(inner) : rebuild(link_boxes.get());
         inner.reset();
         const int height = layout_element(element, w, 0, 0);
         requirement = element->requirement();
@@ -138,7 +143,8 @@ thread_local int g_block_depth = 0;
 /// selection lays the real element out, so FTXUI can collect its text.
 class CachedBlockNode final : public ftxui::Node {
 public:
-    explicit CachedBlockNode(std::shared_ptr<BlockEntry> entry) : entry_(std::move(entry)) {}
+    CachedBlockNode(std::shared_ptr<BlockEntry> entry, markdown_reuse::Hitboxes* hitboxes)
+        : entry_(std::move(entry)), hitboxes_(hitboxes) {}
 
     void ComputeRequirement() override {
         if (entry_->width >= 0) {
@@ -146,7 +152,8 @@ public:
             return;
         }
         if (!entry_->inner) {
-            entry_->inner = entry_->rebuild();
+            entry_->link_boxes->clear();
+            entry_->inner = entry_->rebuild(entry_->link_boxes.get());
         }
         entry_->inner->ComputeRequirement();
         requirement_ = entry_->inner->requirement();
@@ -162,6 +169,14 @@ public:
             needs_iteration_ = true;
         }
         selected_inner_.reset();
+        // Where the links are now, as their reflect() would report it.
+        if (hitboxes_ != nullptr) {
+            for (const auto& [key, local] : *entry_->link_boxes) {
+                auto placed = local;
+                placed.Shift(box.x_min, box.y_min);
+                (*hitboxes_)[key] = placed;
+            }
+        }
     }
 
     void Check(Status* status) override {
@@ -176,7 +191,7 @@ public:
             return;
         }
         // Selection needs the real text nodes, laid out where this block is.
-        selected_inner_ = entry_->rebuild();
+        selected_inner_ = entry_->rebuild(hitboxes_);
         layout_element(selected_inner_, std::max(box_.x_max - box_.x_min + 1, 1),
                        box_.x_min, box_.y_min);
         selected_inner_->Select(selection);
@@ -188,6 +203,13 @@ public:
     }
 
     void Render(ftxui::Screen& screen) override {
+        // Clipped like reflect() clips: only what the screen shows is hit.
+        if (hitboxes_ != nullptr) {
+            for (const auto& [key, local] : *entry_->link_boxes) {
+                auto& box = (*hitboxes_)[key];
+                box = ftxui::Box::Intersection(screen.stencil, box);
+            }
+        }
         if (selected_inner_) {
             selected_inner_->Render(screen);
             return;
@@ -200,6 +222,7 @@ public:
 
 private:
     std::shared_ptr<BlockEntry> entry_;
+    markdown_reuse::Hitboxes* hitboxes_ = nullptr;
     bool needs_iteration_ = false;
     ftxui::Element selected_inner_;
 };
@@ -238,7 +261,7 @@ BlockBuild::~BlockBuild() {
     --g_block_depth;
 }
 
-std::optional<ftxui::Element> find(const std::string& key) {
+std::optional<Found> find(const std::string& key, Hitboxes* hitboxes) {
     const auto found = g_cache.index.find(key);
     if (found == g_cache.index.end()) {
         return std::nullopt;
@@ -246,14 +269,14 @@ std::optional<ftxui::Element> find(const std::string& key) {
     g_cache.lru.splice(g_cache.lru.begin(), g_cache.lru, found->second);
     found->second->used = g_cache.epoch;
     ++g_cache.hits;
-    return std::make_shared<CachedBlockNode>(found->second->entry);
+    const auto& entry = found->second->entry;
+    return Found{.element = std::make_shared<CachedBlockNode>(entry, hitboxes),
+                 .links = entry->links};
 }
 
-ftxui::Element remember(std::string key,
-                        std::size_t source_lines,
-                        std::size_t source_bytes,
-                        ftxui::Element built,
-                        std::function<ftxui::Element()> rebuild) {
+Remembered remember(std::string key, BuiltBlock block, Hitboxes* hitboxes) {
+    const std::size_t source_lines = block.source_lines;
+    const std::size_t source_bytes = block.source_bytes;
     // A rough size, as the block is only laid out later: a row per source
     // line, plus wrapping.
     const auto width = static_cast<std::size_t>(std::max(g_last_width, 1));
@@ -268,11 +291,13 @@ ftxui::Element remember(std::string key,
         // Full of blocks this build still uses: an answer longer than the
         // budget caches its first blocks and rebuilds the rest, rather than
         // evicting blocks it is about to need again.
-        return built;
+        return {.element = std::move(block.element), .cached = false};
     }
     auto entry = std::make_shared<BlockEntry>();
-    entry->inner = std::move(built);
-    entry->rebuild = std::move(rebuild);
+    entry->inner = std::move(block.element);
+    entry->rebuild = std::move(block.rebuild);
+    entry->link_boxes = std::move(block.hitboxes);
+    entry->links = std::make_shared<const BlockLinks>(std::move(block.links));
     entry->cell_total = &g_cache.cells;
     entry->accounted = estimated_cells;
     if (const auto stale = g_cache.index.find(key); stale != g_cache.index.end()) {
@@ -284,7 +309,8 @@ ftxui::Element remember(std::string key,
         .key = std::move(key), .owner = g_scope_owner, .entry = entry, .used = g_cache.epoch});
     g_cache.index.emplace(g_cache.lru.front().key, g_cache.lru.begin());
     g_cache.evict_over_budget();
-    return std::make_shared<CachedBlockNode>(std::move(entry));
+    return {.element = std::make_shared<CachedBlockNode>(std::move(entry), hitboxes),
+            .cached = true};
 }
 
 void forget(std::string_view owner) {

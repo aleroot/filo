@@ -58,6 +58,13 @@ private:
 } // namespace
 
 RequestFingerprint fingerprint(const core::llm::ChatRequest& request) {
+    core::llm::ChatRequest tools_only;
+    tools_only.tools = request.tools;
+    return fingerprint(request, core::llm::Serializer::serialize(tools_only));
+}
+
+RequestFingerprint fingerprint(const core::llm::ChatRequest& request,
+                               std::string_view tools_json) {
     RequestFingerprint result;
 
     Hasher settings;
@@ -75,9 +82,7 @@ RequestFingerprint fingerprint(const core::llm::ChatRequest& request) {
     }
     result.settings = settings.value();
 
-    core::llm::ChatRequest tools_only;
-    tools_only.tools = request.tools;
-    result.tools = Hasher{}.add(core::llm::Serializer::serialize(tools_only)).value();
+    result.tools = Hasher{}.add(tools_json).value();
 
     if (!request.prompt_plan.empty()) {
         for (const auto& layer : request.prompt_plan.layers()) {

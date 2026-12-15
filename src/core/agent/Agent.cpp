@@ -3968,6 +3968,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             core::llm::ChatRequest tools_only;
             tools_only.tools = request.tools;
             auto tools = core::llm::Serializer::serialize(tools_only);
+            // Which part of the prompt changed since the last request: the
+            // evidence a prompt-cache miss is traced with.
+            auto current = fingerprint(request, tools);
             const bool tools_changed = new_session || tools != journal_request_tools_;
             if (tools_changed || system != journal_request_context_) {
                 std::string record;
@@ -3983,9 +3986,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 journal_request_tools_ = std::move(tools);
                 journal_context_session_id_ = session_context_.session_id;
             }
-            // Which part of the prompt changed since the last request: the
-            // evidence a prompt-cache miss is traced with.
-            auto current = fingerprint(request);
             journal_unlocked("request_prefix",
                              describe_prefix_change(
                                  new_session || !journal_request_fingerprint_

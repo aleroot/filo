@@ -3,14 +3,19 @@
 #include "tui/MarkdownBlockCache.hpp"
 #include "tui/Conversation.hpp"
 #include "tui/MarkdownRenderer.hpp"
+#include "tui/ElementLayout.hpp"
 
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/dom/node.hpp>
 #include <ftxui/dom/selection.hpp>
 #include <ftxui/screen/screen.hpp>
 
+#include <algorithm>
+#include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 using namespace tui;
 
@@ -43,6 +48,84 @@ std::string draw(ftxui::Element element, int width, int height) {
 ftxui::Element render_in_scope(std::string_view owner, std::string_view markdown) {
     const MarkdownReuseScope scope(owner);
     return render_markdown(markdown);
+}
+
+/// Answers shaped like the ones models stream: links (web and file) in most
+/// paragraphs, long loose and tight lists, ordered and nested lists, items
+/// with continuation paragraphs, code, tables and quotes.
+const std::vector<std::string> kStreamDocuments = {
+    "## Findings\n\n"
+    "The loop is in [Agent.cpp](/src/core/agent/Agent.cpp:3589) and the "
+    "renderer in [the docs](https://example.com/render) explains **why**.\n\n"
+    "- first item with a [link](https://a.example) and `code`\n\n"
+    "- second item that is long enough to wrap across a narrow terminal width "
+    "more than once, see [Conversation.cpp](/src/tui/Conversation.cpp:3394)\n\n"
+    "- third item\n  continued on a soft line with *emphasis*\n\n"
+    "  an indented paragraph inside the third item\n\n"
+    "- fourth item\n\n"
+    "Closing paragraph with [one](https://one.example) and [two](https://two.example).",
+
+    "1. one [a](https://a.example)\n2. two\n3. three with a long tail that wraps "
+    "when the terminal is narrow enough to force it\n"
+    "   - nested bullet [b](https://b.example)\n"
+    "   - another nested bullet\n"
+    "4. four\n5. five\n\n"
+    "```cpp\nint main() {\n    return 0;\n}\n```\n\n"
+    "| col | link |\n|---|---|\n| 1 | [x](https://x.example) |\n| 2 | y |\n\n"
+    "> quoted [ref](https://q.example) that wraps across the terminal width\n\n"
+    "- a\n- b\n- c [c](https://c.example)\n- d\n- e",
+
+    "Intro with [first](https://f.example).\n\n"
+    "Heading\n-------\n\n"
+    "- tight [l1](https://l1.example)\n- tight [l2](https://l2.example)\n"
+    "- tight [l3](https://l3.example)\n- tight [l4](https://l4.example)\n\n"
+    "Text after the list, then a rule.\n\n---\n\n"
+    "Final [last](https://last.example) words.",
+};
+
+struct Frame {
+    std::string screen;
+    std::map<std::string, std::string> hitboxes;
+};
+
+std::string describe(const ftxui::Box& box) {
+    return std::to_string(box.x_min) + "," + std::to_string(box.x_max) + ","
+         + std::to_string(box.y_min) + "," + std::to_string(box.y_max);
+}
+
+/// Lays @p element out at its full height, as the transcript lays out a card,
+/// with its top @p scrolled rows above an 18-row screen, and draws it there:
+/// the rows and links above and below the screen are clipped.
+std::string draw_clipped(ftxui::Element element, int width, int scrolled) {
+    element = ftxui::vbox({std::move(element)})
+        | ftxui::bgcolor(ftxui::Color::RGB(20, 30, 40))
+        | ftxui::color(ftxui::Color::Blue);
+    static_cast<void>(layout_element(element, width, 0, -scrolled));
+    auto screen = ftxui::Screen(width, 18);
+    element->Render(screen);
+    return screen.ToString();
+}
+
+/// One frame of @p markdown with its links recorded, rendered inside a reuse
+/// scope for @p owner, or from scratch when @p owner is empty.
+Frame render_frame(std::string_view owner,
+                   std::string_view markdown,
+                   int width,
+                   std::optional<std::size_t> selected = std::nullopt,
+                   int scrolled = 4) {
+    std::unordered_map<std::string, ftxui::Box> hitboxes;
+    const MarkdownRenderOptions options{
+        .links = {.hitboxes = &hitboxes, .scope = "scope", .selected = selected}};
+    ftxui::Element element;
+    if (owner.empty()) {
+        element = render_markdown(markdown, options);
+    } else {
+        const MarkdownReuseScope scope(owner);
+        element = render_markdown(markdown, options);
+    }
+    Frame frame{.screen = draw_clipped(std::move(element), width, scrolled), .hitboxes = {}};
+    for (const auto& [key, box] : hitboxes) frame.hitboxes[key] = describe(box);
+    return frame;
 }
 
 } // namespace
@@ -93,7 +176,40 @@ TEST_CASE("Markdown outside a reuse scope, or nested in a block, is never cached
     markdown_reuse::clear();
 }
 
-TEST_CASE("Blocks with links are built every time so their hitboxes stay live",
+TEST_CASE("Streamed markdown replays exactly what a fresh build draws and links",
+          "[markdown][block_cache][streaming]") {
+    markdown_reuse::clear();
+    for (const auto& document : kStreamDocuments) {
+        for (const int width : {80, 37}) {
+            // Odd steps cut the text everywhere: mid-word, mid-link, between
+            // a list item and the blank line that makes the list loose.
+            for (std::size_t end = 1;; end = std::min(end + 7, document.size())) {
+                const auto prefix = std::string_view(document).substr(0, end);
+                INFO("width " << width << " prefix:\n" << prefix);
+                const auto expected = render_frame("", prefix, width);
+                // The first frame caches; the second replays.
+                for (int pass = 0; pass < 2; ++pass) {
+                    const auto actual = render_frame("live", prefix, width);
+                    CHECK(actual.screen == expected.screen);
+                    CHECK(actual.hitboxes == expected.hitboxes);
+                }
+                if (end == document.size()) break;
+            }
+            // A link selected from the keyboard is drawn wherever it is.
+            for (const std::size_t selected : {0U, 2U, 5U}) {
+                INFO("width " << width << " selected " << selected);
+                const auto expected = render_frame("", document, width, selected);
+                const auto actual = render_frame("live", document, width, selected);
+                CHECK(actual.screen == expected.screen);
+                CHECK(actual.hitboxes == expected.hitboxes);
+            }
+            markdown_reuse::forget("live");
+        }
+    }
+    markdown_reuse::clear();
+}
+
+TEST_CASE("Blocks with links are replayed and still report where their links are",
           "[markdown][block_cache]") {
     markdown_reuse::clear();
     const std::string text =
@@ -114,9 +230,31 @@ TEST_CASE("Blocks with links are built every time so their hitboxes stay live",
             CHECK_FALSE(box.IsEmpty());
         }
     }
-    // The plain paragraph and both blank lines are cached; neither the linked
-    // paragraph nor the last block is.
-    CHECK(markdown_reuse::stats().blocks == 3);
+    // Everything but the last block is cached, the linked paragraph too.
+    CHECK(markdown_reuse::stats().blocks == 4);
+    markdown_reuse::clear();
+}
+
+TEST_CASE("A list still growing rebuilds only its last item", "[markdown][block_cache][streaming]") {
+    markdown_reuse::clear();
+    std::string text = "Intro.\n\n";
+    for (int i = 0; i < 20; ++i) {
+        text += "- item " + std::to_string(i) + " with a [link](https://example.com/"
+              + std::to_string(i) + ")\n\n";
+    }
+    text += "- the last item";
+    static_cast<void>(render_frame("list", text, 60));
+    const auto before = markdown_reuse::stats();
+
+    text += " grows";
+    const auto frame = render_frame("list", text, 60);
+    const auto after = markdown_reuse::stats();
+    // The intro and its blank line, then the twenty finished items (each with
+    // the blank line after it) replay; only the item still growing is built.
+    CHECK(after.hits - before.hits == 22);
+    CHECK(after.blocks == before.blocks);
+    CHECK(frame.screen == render_frame("", text, 60).screen);
+    CHECK(frame.hitboxes == render_frame("", text, 60).hitboxes);
     markdown_reuse::clear();
 }
 

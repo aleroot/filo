@@ -92,6 +92,13 @@ struct ArgumentIssue {
  */
 [[nodiscard]] std::string canonical_input_schema(const ToolDefinition& definition);
 
+namespace detail {
+/// canonical_input_schema computed afresh. canonical_input_schema remembers
+/// recent results by everything that shapes them, since every request, its
+/// journal record and each tool call's validation ask for the same schemas.
+[[nodiscard]] std::string compute_canonical_input_schema(const ToolDefinition& definition);
+} // namespace detail
+
 /**
  * Canonical input schema with every schema-annotation "description" removed.
  *

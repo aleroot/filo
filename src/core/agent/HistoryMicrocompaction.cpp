@@ -139,10 +139,7 @@ Report microcompact(
         if (is_cleared_placeholder(message.content)) continue;
         const std::size_t chars = message.content.size();
         if (chars == 0) continue;
-        const bool spendable = !carries_offload_reference(message.content)
-            && !carries_skill_content(message.content)
-            && !recovery::result_indicates_error(message.content);
-        tools.push_back({.index = i, .chars = chars, .spendable = spendable,
+        tools.push_back({.index = i, .chars = chars, .spendable = false,
                          .pending = i >= pending_start,
                          .read = names::is_read_tool(names::canonical_alias(it->second))});
         total_chars += chars;
@@ -155,6 +152,15 @@ Report microcompact(
         && settings.tool_results_total_chars_threshold > 0
         && total_chars > settings.tool_results_total_chars_threshold;
     if (!idle && !size) return {};
+
+    // Only now is it worth reading every result: this runs before each
+    // request, and usually neither trigger fires.
+    for (auto& tool : tools) {
+        const auto& content = history[tool.index].content;
+        tool.spendable = !carries_offload_reference(content)
+            && !carries_skill_content(content)
+            && !recovery::result_indicates_error(content);
+    }
 
     // Each kind protects its own most-recent budget of spendable committed
     // results; the pending batch is protected on top of that budget.
