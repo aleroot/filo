@@ -71,6 +71,9 @@ struct GeminiRequestExtras {
     /// Emit one `{"functionDeclarations":[…]}` element per tool instead of a
     /// single element holding every declaration (the Antigravity hub shape).
     bool tool_declaration_per_element = false;
+    /// Emit the request's fields in the hub's order: `contents`,
+    /// `systemInstruction`, `tools`, `labels`, `generationConfig`, `sessionId`.
+    bool hub_field_order = false;
     /// Request-level `sessionId` (empty = omit).
     std::string session_id;
     /// Raw JSON object emitted as request-level `labels` (empty = omit).

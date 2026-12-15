@@ -5,7 +5,6 @@
 #include "core/auth/GoogleCodeAssist.hpp"
 #include "core/llm/protocols/GeminiAntigravityProtocol.hpp"
 #include "core/llm/AntigravityUsageClient.hpp"
-#include "core/llm/protocols/AntigravityConversationState.hpp"
 #include "core/llm/protocols/GeminiCodeAssistProtocol.hpp"
 #include "core/llm/protocols/GeminiProtocol.hpp"
 #include "core/llm/HttpLLMProvider.hpp"
@@ -155,7 +154,7 @@ TEST_CASE("GeminiProvider Serializes Tool Calls and Responses", "[GeminiProvider
     REQUIRE(std::string(resp_name) == "get_weather");
 
     simdjson::ondemand::object resp_result;
-    REQUIRE(fn_resp["response"]["result"].get_object().get(resp_result) == simdjson::SUCCESS);
+    REQUIRE(fn_resp["response"]["output"].get_object().get(resp_result) == simdjson::SUCCESS);
     int64_t temp;
     REQUIRE(resp_result["temperature"].get_int64().get(temp) == simdjson::SUCCESS);
     REQUIRE(temp == 22);
@@ -219,7 +218,7 @@ TEST_CASE("Gemini serializer keeps malformed tool data inside valid JSON",
                 .get_object().get(arguments) == simdjson::SUCCESS);
     CHECK(arguments.size() == 0);
     CHECK(document["contents"].at(1)["parts"].at(0)["functionResponse"]
-              ["response"]["result"].get_string().value()
+              ["response"]["output"].get_string().value()
           == "[invalid tool arguments: arguments are not valid JSON]");
 }
 
@@ -454,6 +453,47 @@ TEST_CASE("Gemini thought signatures round-trip on the call they signed",
         CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
             R"({"thoughtSignature":"skip_thought_signature_validator","functionCall":{"id":"call_222")"));
     }
+}
+
+TEST_CASE("Gemini replays a signed reply's text with its signature",
+          "[gemini][sse][signature]") {
+    // Shape observed from the Antigravity 2.40.1 hub (2026-12-15): the reply's
+    // signature arrives on its final, empty text chunk, and the hub sends it
+    // back on the text part. Thought parts keep theirs out of the replay.
+    const auto text = parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"role":"model","parts":[{"text":"The word is pineapple."}]}}]})");
+    CHECK(text.signatures.empty());
+    const auto last = parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"EpEEsig","text":""}]},"finishReason":"STOP"}]})");
+    REQUIRE(last.signatures.size() == 1);
+    CHECK(has_valid_continuation_payload(last.signatures[0]));
+    const auto thought = parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"hm","thoughtSignature":"T"}]}}]})");
+    CHECK(thought.signatures.empty());
+
+    Message reply{.role = "assistant", .content = "The word is pineapple."};
+    reply.continuation_items = last.signatures;
+    ChatRequest req;
+    req.model = "gemini-3-flash";
+    req.messages = {Message{.role = "user", .content = "word?"}, reply,
+                    Message{.role = "user", .content = "Uppercase it."}};
+    CHECK_THAT(GeminiProtocol{}.serialize(req), Catch::Matchers::ContainsSubstring(
+        R"({"role":"model","parts":[{"text":"The word is pineapple.","thoughtSignature":"EpEEsig"}]})"));
+}
+
+TEST_CASE("Gemini keeps a turn's text in front of its calls", "[gemini][tools][signature]") {
+    Message turn{.role = "assistant", .content = "Let me look."};
+    turn.tool_calls.push_back(ToolCall{.id = "call_1", .type = "function",
+                                       .function = {.name = "read", .arguments = R"({"p":"a"})"}});
+    turn.continuation_items.push_back(ContinuationItem{
+        .provider = "gemini",
+        .kind = std::string(kThoughtSignatureContinuationKind),
+        .payload = R"({"call_id":"call_1","signature":"S1"})"});
+    ChatRequest req;
+    req.model = "gemini-3-flash";
+    req.messages = {Message{.role = "user", .content = "read a"}, turn};
+    CHECK_THAT(GeminiProtocol{}.serialize(req), Catch::Matchers::ContainsSubstring(
+        R"({"role":"model","parts":[{"text":"Let me look."},{"thoughtSignature":"S1","functionCall":{"id":"call_1","name":"read","args":{"p":"a"}}}]})"));
 }
 
 TEST_CASE("parse_gemini_sse_chunk - function call args are stringified", "[gemini][sse][tools]") {
@@ -759,6 +799,14 @@ TEST_CASE("GeminiAntigravityProtocol reads the Google error body before retrying
         const std::string body = error_body(429, "RATE_LIMIT_EXCEEDED", "3600s");
         CHECK_FALSE(protocol.is_retryable(HttpResponse{429, body, headers}));
     }
+    SECTION("a capacity shortage with a long delay is still retried") {
+        // Observed live on gemini-4-hydrogen-high (2026-12-15).
+        const std::string body = error_body(503, "MODEL_CAPACITY_EXHAUSTED", "59s");
+        CHECK_FALSE(classify_google_error(body).terminal());
+        CHECK(protocol.is_retryable(HttpResponse{503, body, headers}));
+        protocol.on_response(HttpResponse{503, body, headers});
+        CHECK(protocol.last_rate_limit().retry_after == 59);
+    }
     SECTION("a body that is not a Google error keeps the status rule") {
         CHECK(protocol.is_retryable(HttpResponse{503, "upstream connect error", headers}));
         CHECK(classify_google_error("").reason.empty());
@@ -1039,45 +1087,76 @@ TEST_CASE("GeminiAntigravityProtocol tags wire-profile models with model_enum an
             == simdjson::NO_SUCH_FIELD);
 }
 
-TEST_CASE("Antigravity responseId becomes the next request's last_execution_id",
+TEST_CASE("Antigravity labels name the previous user turn's execution",
           "[gemini][antigravity]") {
-    AntigravityConversationState::instance().clear();
     GeminiAntigravityProtocol protocol;
-    auto first = antigravity_request("gemini-3.8-flash-high", "Execution handle conversation");
+    const auto labels_of = [&](const ChatRequest& request) {
+        simdjson::dom::parser parser;
+        const auto doc = parse_json(parser, protocol.serialize(request));
+        std::string_view source;
+        REQUIRE(doc["request"]["labels"]["trajectory_source"].get(source) == simdjson::SUCCESS);
+        CHECK(source == "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT");
+        std::string_view execution;
+        return doc["request"]["labels"]["last_execution_id"].get(execution) == simdjson::SUCCESS
+            ? std::string(execution)
+            : std::string{};
+    };
 
-    protocol.prepare_request(first);
-    simdjson::dom::parser p1;
-    const auto d1 = parse_json(p1, protocol.serialize(first));
-    REQUIRE(d1["request"]["labels"]["last_execution_id"].error() == simdjson::NO_SUCH_FIELD);
+    // The first user turn, including Filo's context preamble and its tool
+    // round, has no previous execution.
+    auto request = antigravity_request("gemini-3.8-flash-high", "Execution handle conversation");
+    request.messages.insert(request.messages.begin() + 1,
+                            Message{.role = "user", .content = "[Project Context]"});
+    CHECK(labels_of(request).empty());
+    Message call{.role = "assistant"};
+    call.tool_calls.push_back(ToolCall{.id = "call_1", .type = "function",
+                                       .function = {.name = "read", .arguments = "{}"}});
+    request.messages.push_back(call);
+    request.messages.push_back(Message{.role = "tool", .content = "ok", .name = "read",
+                                       .tool_call_id = "call_1"});
+    CHECK(labels_of(request).empty());
 
-    const auto parsed = protocol.parse_event(
-        "data: {\"response\":{\"responseId\":\"resp-77\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi\"}]}}]}}\n\n");
-    REQUIRE(parsed.response_id == "resp-77");
+    // Every request of the second turn names the first turn's execution.
+    request.messages.push_back(Message{.role = "assistant", .content = "Done"});
+    request.messages.push_back(Message{.role = "user", .content = "More"});
+    const std::string first_execution = labels_of(request);
+    REQUIRE(first_execution.size() == 36);
+    CHECK(first_execution[14] == '4');
+    request.messages.push_back(call);
+    CHECK(labels_of(request) == first_execution);
 
-    auto second = first;
-    second.messages.push_back(Message{.role = "assistant", .content = "Hi"});
-    second.messages.push_back(Message{.role = "user", .content = "More"});
-    simdjson::dom::parser p2;
-    const auto d2 = parse_json(p2, protocol.serialize(second));
-    std::string_view execution_id;
-    REQUIRE(d2["request"]["labels"]["last_execution_id"].get(execution_id) == simdjson::SUCCESS);
-    REQUIRE(execution_id == "resp-77");
+    // A message injected after a tool result stays in the same execution.
+    request.messages.push_back(Message{.role = "tool", .content = "ok", .name = "read",
+                                       .tool_call_id = "call_1"});
+    request.messages.push_back(Message{.role = "user", .content = "[Project Context Update]"});
+    CHECK(labels_of(request) == first_execution);
+
+    // The third turn names the second.
+    request.messages.push_back(Message{.role = "assistant", .content = "Done again"});
+    request.messages.push_back(Message{.role = "user", .content = "Again"});
+    const std::string second_execution = labels_of(request);
+    CHECK(second_execution.size() == 36);
+    CHECK(second_execution != first_execution);
 }
 
-TEST_CASE("AntigravityConversationState drops the oldest conversations at capacity",
-          "[gemini][antigravity]") {
-    auto& state = AntigravityConversationState::instance();
-    state.clear();
+TEST_CASE("Antigravity requests list their fields in the hub's order", "[gemini][antigravity]") {
+    auto request = antigravity_request("gemini-3.8-flash-high");
+    request.tools.push_back(Tool{.type = "function",
+                                 .function = {.name = "read", .description = "Read a file"}});
+    const std::string payload = GeminiAntigravityProtocol{}.serialize(request);
+    simdjson::dom::parser parser;
+    const auto doc = parse_json(parser, payload);
+    std::vector<std::string_view> keys;
+    for (const auto field : doc["request"].get_object()) keys.push_back(field.key);
+    CHECK(keys == std::vector<std::string_view>{"contents", "systemInstruction", "tools", "labels",
+                                                "generationConfig", "sessionId"});
 
-    constexpr std::size_t overflow = 8;
-    const std::size_t total = AntigravityConversationState::kMaxTrackedConversations + overflow;
-    for (std::size_t i = 0; i < total; ++i) {
-        state.record_execution_id("anchor-" + std::to_string(i), "exec-" + std::to_string(i));
-    }
-
-    CHECK(state.execution_id("anchor-0").empty());
-    CHECK(state.execution_id("anchor-" + std::to_string(total - 1))
-          == "exec-" + std::to_string(total - 1));
+    // Plain Gemini keeps its own order.
+    simdjson::dom::parser plain_parser;
+    const auto plain = parse_json(plain_parser, GeminiProtocol{}.serialize(request));
+    std::vector<std::string_view> plain_keys;
+    for (const auto field : plain.get_object()) plain_keys.push_back(field.key);
+    CHECK(plain_keys.front() == "systemInstruction");
 }
 
 TEST_CASE("GeminiAntigravityProtocol asks for thought summaries at the SKU's level",

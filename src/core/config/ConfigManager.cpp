@@ -834,7 +834,7 @@ std::string default_config_json() {
         "claude":         { "model": "claude-sonnet-5" },
         "claude-thinking":{ "model": "claude-sonnet-4-6", "thinking_budget": 10000 },
         "gemini":         { "model": "gemini-2.5-flash" },
-        "gemini-oauth":   { "model": "gemini-2.5-flash", "auth_type": "oauth_google" },
+        "gemini-oauth":   { "model": "gemini-4-hydrogen", "auth_type": "oauth_google" },
         "kimi":           { "model": "kimi-k3", "reasoning_effort": "max" },
         "kimi-code":     { "model": "k3.1-pro", "base_url": "https://api.kimi.ai/coding/v1" },
         "kimi-code-fast":{ "model": "kimi-for-coding-highspeed", "base_url": "https://api.kimi.ai/coding/v1" },

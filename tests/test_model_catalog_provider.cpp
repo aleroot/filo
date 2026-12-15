@@ -2391,10 +2391,11 @@ TEST_CASE("CodeAssistModelCatalogProvider serves the hub fetchAvailableModels di
         "gemini-4-hydrogen-tiered-high": {"displayName": "Gemini 4 Hydrogen (High)"},
         "gemini-4-hydrogen-tiered-xhigh": {"displayName": "Gemini 4 Hydrogen (XHigh)"},
         "gemini-4-hydrogen-sonar": {"supportsThinking": true},
-        "tab_flash_lite_preview": {"maxOutputTokens": 4096}
+        "tab_flash_lite_preview": {"maxOutputTokens": 4096},
+        "gemini-nano-banana-3": {"displayName": "Nano Banana 3", "supportsImages": true}
       },
       "agentModelSorts": [{"groups": [{"modelIds": ["gemini-3.1-pro-low"]}]}],
-      "imageGenerationModelIds": ["gemini-3-pro-image"]
+      "imageGenerationModelIds": ["gemini-nano-banana-3", "gemini-3-pro-image"]
     })JSON");
 
     REQUIRE(result.ok());

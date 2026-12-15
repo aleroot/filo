@@ -130,6 +130,17 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         return result;
     }
 
+    // The hub keeps its image generators (Nano Banana & co.) out of the agent
+    // picker; they cannot drive a tool loop.
+    std::vector<std::string_view> image_generators;
+    if (simdjson::dom::array ids;
+        document["imageGenerationModelIds"].get(ids) == simdjson::SUCCESS) {
+        for (const auto id : ids) {
+            std::string_view value;
+            if (id.get(value) == simdjson::SUCCESS) image_generators.push_back(value);
+        }
+    }
+
     for (auto field : models) {
         simdjson::dom::object model_object;
         if (field.value.get(model_object) != simdjson::SUCCESS) continue;
@@ -142,7 +153,9 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         // A SKU the account's plan does not include (e.g. Gemini 4 Carbon
         // outside Ultra): listed for upsell, answered 404 when called.
         if (model.optional_boolean("disabled").value_or(false)) continue;
-        if (is_denied_model_id(id)) continue;
+        if (is_denied_model_id(id) || std::ranges::find(image_generators, id) != image_generators.end()) {
+            continue;
+        }
 
         ModelInfo info;
         info.canonical_id = std::string(id);

@@ -44,7 +44,8 @@ inline constexpr int32_t kMaxHonouredRetryDelaySeconds = 30;
 struct GoogleErrorVerdict {
     std::string reason;
     int32_t retry_delay_seconds = 0;
-    /// A spent quota or a delay past kMaxHonouredRetryDelaySeconds.
+    /// A spent quota, or a delay past kMaxHonouredRetryDelaySeconds on
+    /// anything but a capacity shortage.
     [[nodiscard]] bool terminal() const noexcept;
 };
 
@@ -64,9 +65,11 @@ struct GoogleErrorVerdict {
  *    across turns without per-conversation protocol state; request-level
  *    `sessionId` is one signed 64-bit value per installation, and `labels` is
  *    alphabetical: `cascade_id`, `last_step_index`, `model_enum`, `request_id`,
- *    `root_cascade_id`, `trajectory_id`, `used_claude`,
- *    `used_claude_conservative`, `used_non_gemini_model`, plus the previous
- *    response's `last_execution_id` (AntigravityConversationState) once known;
+ *    `root_cascade_id`, `trajectory_id`, `trajectory_source`, `used_claude`,
+ *    `used_claude_conservative`, `used_non_gemini_model`, plus, from the second
+ *    user turn on, `last_execution_id`: the id of the previous user turn's
+ *    execution (the hub mints one UUID per user message), derived here from
+ *    the conversation like the other ids;
  *  - `systemInstruction.role = "user"` and no `toolConfig`: the hub sends none;
  *  - one `functionDeclarations` element per tool, the thought-signature bypass
  *    on every replayed call part of Gemini 3+ turns, and the per-SKU fixed
@@ -104,7 +107,6 @@ public:
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
     [[nodiscard]] std::string build_url(std::string_view base_url,
                                         std::string_view model) const override;
-    ParseResult parse_event(std::string_view raw_event) override;
     void on_response(const HttpResponse& response) override;
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
@@ -133,10 +135,6 @@ public:
 private:
     /// Failed attempts seen by this per-stream clone; selects the host.
     int failed_attempts_ = 0;
-    /// Conversation anchor of the request this clone is streaming. Latched by
-    /// prepare_request()/serialize() so parse_event() can attribute the
-    /// response's `responseId` to the right trajectory (copied by clone()).
-    std::string stream_anchor_;
     std::shared_ptr<antigravity::IUsageSource> usage_;
     /// SKU and Code Assist project of the request this clone is streaming,
     /// latched by prepare_request() so the quota read matches the wire.

@@ -38,6 +38,23 @@ recorded_thought_signatures(const Message& msg) {
     return signatures;
 }
 
+/// One `{"text":…}` part, carrying the signature the model put on its text
+/// (recorded under an empty call id) when there is one.
+void append_text_part(std::string& payload, std::string_view text,
+                      const std::vector<std::pair<std::string, std::string>>& signatures) {
+    payload += R"({"text":")";
+    payload += core::utils::escape_json_string(text);
+    payload += '"';
+    const auto signed_text = std::find_if(signatures.begin(), signatures.end(),
+        [](const auto& entry) { return entry.first.empty(); });
+    if (signed_text != signatures.end()) {
+        payload += R"(,"thoughtSignature":")";
+        payload += core::utils::escape_json_string(signed_text->second);
+        payload += '"';
+    }
+    payload += '}';
+}
+
 [[nodiscard]] bool gemini_model_requires_property_ordering(std::string_view model) {
     return model.starts_with("gemini-2.0");
 }
@@ -299,6 +316,8 @@ std::string serialize_gemini_request(const ChatRequest& req,
     std::string payload;
     payload.reserve(estimated_request_bytes(req));
     payload += "{";
+    // Where each top-level field starts, so the hub order can be assembled.
+    const std::size_t system_at = payload.size();
 
     // System instruction (top-level, not a content turn).
     std::string system_prompt;
@@ -323,6 +342,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
                    R"("}]},)";
     }
 
+    const std::size_t tools_at = payload.size();
     // Tools (Gemini uses functionDeclarations with uppercase type names).
     if (!req.tools.empty()) {
         // The Antigravity hub sends one `functionDeclarations` array per tool;
@@ -348,6 +368,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
         payload += per_element ? "]," : "]}],";
     }
 
+    const std::size_t config_at = payload.size();
     // generationConfig (temperature, maxOutputTokens).
     payload += R"("generationConfig":{)";
     bool has_config = false;
@@ -403,6 +424,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
     }
     payload += "},";
 
+    const std::size_t contents_at = payload.size();
     // Contents (the conversation).
     payload += R"("contents":[)";
     for (size_t i = 0; i < filtered_messages.size(); ++i) {
@@ -431,7 +453,9 @@ std::string serialize_gemini_request(const ChatRequest& req,
             }
             payload += R"("name":")";
             payload += core::utils::escape_json_string(msg.name);
-            payload += R"(","response":{"result":)";
+            // Google's own clients (the Antigravity hub, gemini-cli) wrap the
+            // tool's output as `{"output": …}`.
+            payload += R"(","response":{"output":)";
             // Tool output is often JSON, but denials and failures are plain
             // text. Preserve valid JSON values; encode all other results as a
             // JSON string so one tool error cannot corrupt the next request.
@@ -445,6 +469,11 @@ std::string serialize_gemini_request(const ChatRequest& req,
             payload += "}}}";
         } else if (!msg.tool_calls.empty()) {
             const auto signatures = recorded_thought_signatures(msg);
+            // Text the model wrote before its calls belongs to the same turn.
+            if (!msg.content.empty()) {
+                append_text_part(payload, msg.content, signatures);
+                payload += ',';
+            }
             for (size_t j = 0; j < msg.tool_calls.size(); ++j) {
                 const auto& tc = msg.tool_calls[j];
                 payload += '{';
@@ -505,28 +534,52 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 first_part = false;
             }
         } else {
-            payload += R"({"text":")";
-            payload += core::utils::escape_json_string(msg.content);
-            payload += "\"}";
+            append_text_part(payload, msg.content, recorded_thought_signatures(msg));
         }
 
         payload += "]}";
         if (i < filtered_messages.size() - 1) payload += ',';
     }
     payload += ']';
+    const std::size_t session_at = payload.size();
     if (extras) {
         if (!extras->session_id.empty()) {
             payload += R"(,"sessionId":")";
             payload += core::utils::escape_json_string(extras->session_id);
             payload += '"';
         }
-        if (!extras->labels_json.empty()) {
-            payload += R"(,"labels":)";
-            payload += extras->labels_json;
-        }
     }
-    payload += '}';
-    return payload;
+    const std::size_t labels_at = payload.size();
+    if (extras && !extras->labels_json.empty()) {
+        payload += R"(,"labels":)";
+        payload += extras->labels_json;
+    }
+    if (!extras || !extras->hub_field_order) {
+        payload += '}';
+        return payload;
+    }
+
+    // The fields above end in ',' up to `contents`, and start with one after
+    // it; reassemble them comma-separated in the hub's order.
+    const std::string_view built = payload;
+    const auto field = [&](std::size_t from, std::size_t to) {
+        std::string_view text = built.substr(from, to - from);
+        if (!text.empty() && text.front() == ',') text.remove_prefix(1);
+        if (!text.empty() && text.back() == ',') text.remove_suffix(1);
+        return text;
+    };
+    std::string ordered;
+    ordered.reserve(payload.size() + 1);
+    ordered += '{';
+    for (const std::string_view text : {field(contents_at, session_at), field(system_at, tools_at),
+                                        field(tools_at, config_at), field(labels_at, payload.size()),
+                                        field(config_at, contents_at), field(session_at, labels_at)}) {
+        if (text.empty()) continue;
+        if (ordered.size() > 1) ordered += ',';
+        ordered += text;
+    }
+    ordered += '}';
+    return ordered;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -558,6 +611,20 @@ GeminiChunkParts parse_gemini_sse_chunk(std::string_view json_sv) {
                 [[maybe_unused]] const auto thought_err = part["thought"].get(is_thought);
                 if (is_thought) parsed.reasoning.append(text_v);
                 else            parsed.content.append(text_v);
+                // A reply's text can be signed too, usually on its last,
+                // empty chunk; the hub replays it on the text part, keyed
+                // here by an empty call id.
+                std::string_view signature_v;
+                if (!is_thought
+                    && part["thoughtSignature"].get(signature_v) == simdjson::SUCCESS
+                    && !signature_v.empty()) {
+                    parsed.signatures.push_back(ContinuationItem{
+                        .provider = "gemini",
+                        .kind = std::string(kThoughtSignatureContinuationKind),
+                        .payload = R"({"call_id":"","signature":")"
+                            + core::utils::escape_json_string(signature_v) + "\"}",
+                    });
+                }
                 continue;
             }
 

@@ -1,5 +1,4 @@
 #include "GeminiAntigravityProtocol.hpp"
-#include "AntigravityConversationState.hpp"
 #include "GeminiProtocol.hpp"
 #include "../AntigravityModelTraits.hpp"
 #include "../../utils/JsonUtils.hpp"
@@ -25,7 +24,9 @@ constexpr int kClaudeMaxOutputTokens = 128000;
 constexpr int kGeminiMaxOutputTokens = 65536;
 
 // Per-wire-id constants snapshotted from `v1internal:fetchAvailableModels` as
-// served to the 2.33.0 hub client (2026-11-18). `model_enum` is telemetry-only
+// served to the 2.33.0 hub client (2026-11-18), rechecked against 2.40.1
+// (2026-12-15: every id still listed kept its enum and cap). Ids the catalog
+// no longer lists stay: an older configured id still gets its label. `model_enum` is telemetry-only
 // (the backend does not require it) but the real client never omits it for the
 // ids it lists, so neither does Filo; an id absent from this snapshot simply
 // sends no label. `max_output_tokens` is the fixed `generationConfig.
@@ -37,7 +38,7 @@ struct WireProfileEntry {
 
 constexpr int kGemini4MaxOutputTokens = 262144;
 
-constexpr std::array<WireProfileEntry, 37> kWireProfiles{{
+constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     // Gemini 4 Argon — the frontier tier since the 2.27.0 client.
     {"gemini-4-argon-low", {"MODEL_PLACEHOLDER_M419", kGeminiMaxOutputTokens}},
     {"gemini-4-argon-medium", {"MODEL_PLACEHOLDER_M418", kGeminiMaxOutputTokens}},
@@ -74,6 +75,8 @@ constexpr std::array<WireProfileEntry, 37> kWireProfiles{{
     {"gemini-3.5-flash-lite", {"MODEL_PLACEHOLDER_M198", 65535}},
     {"gemini-3.1-flash-lite", {"MODEL_PLACEHOLDER_M50", 65535}},
     {"gemini-3.1-flash-image", {"MODEL_PLACEHOLDER_M21", kGeminiMaxOutputTokens}},
+    // Image generator listed since 2.40.1 (catalog `imageGenerationModelIds`).
+    {"gemini-nano-banana-3", {"MODEL_PLACEHOLDER_M470", kGeminiMaxOutputTokens}},
     {"gemini-3-flash", {"MODEL_PLACEHOLDER_M18", kGeminiMaxOutputTokens}},
     {"gemini-2.5-pro", {"MODEL_GOOGLE_GEMINI_2_5_PRO", 65535}},
     {"gemini-2.5-flash", {"MODEL_GOOGLE_GEMINI_2_5_FLASH", 65535}},
@@ -262,9 +265,6 @@ GeminiAntigravityProtocol::GeminiAntigravityProtocol(std::shared_ptr<antigravity
 
 void GeminiAntigravityProtocol::prepare_request(ChatRequest& request) {
     GeminiCodeAssistProtocol::prepare_request(request);
-    // Latch the conversation anchor so parse_event() can attribute the
-    // response's responseId to this trajectory (see stream_anchor_).
-    stream_anchor_ = conversation_anchor(request);
     wire_model_ = resolve_wire_model(request).id;
     const auto project = request.auth_properties.find("project_id");
     project_ = project != request.auth_properties.end() ? project->second : std::string{};
@@ -302,6 +302,20 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     const auto prior_requests = static_cast<int>(std::count_if(
         req.messages.begin(), req.messages.end(),
         [](const Message& m) { return m.role == "assistant"; }));
+    // A user message sent after the model's final reply starts a new
+    // execution, which the hub names with its own UUID; from the second one
+    // on, labels carry the previous one's. Consecutive user messages (Filo's
+    // context preamble and the prompt) are one execution.
+    int executions = 1;
+    const Message* previous = nullptr;
+    for (const auto& message : req.messages) {
+        if (message.role == "system") continue;
+        if (message.role == "user" && previous && previous->role == "assistant"
+            && previous->tool_calls.empty()) {
+            ++executions;
+        }
+        previous = &message;
+    }
     const int step = std::max(contents, 1);
 
     const std::string trajectory_id = uuid_from_seed(anchor + "#trajectory");
@@ -309,9 +323,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     const std::string used_claude = claude ? "true" : "false";
     const auto profile = antigravity_wire_profile(model);
 
-    // Alphabetical, exactly as the hub serialises it. The previous response's
-    // execution handle appears only once a response has been observed for
-    // this conversation.
+    // Alphabetical, exactly as the hub serialises it.
     std::string labels = "{";
     bool first_label = true;
     const auto append_label = [&](std::string_view key, std::string_view value) {
@@ -320,10 +332,9 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
         first_label = false;
     };
     append_label("cascade_id", cascade_id);
-    if (const std::string last_execution_id =
-            AntigravityConversationState::instance().execution_id(anchor);
-        !last_execution_id.empty()) {
-        append_label("last_execution_id", last_execution_id);
+    if (executions >= 2) {
+        append_label("last_execution_id",
+                     uuid_from_seed(anchor + "#execution/" + std::to_string(executions - 2)));
     }
     append_label("last_step_index", std::to_string(step - 1));
     if (profile.has_value() && !profile->model_enum.empty()) {
@@ -332,6 +343,8 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     append_label("request_id", trajectory_id + "-" + std::to_string(prior_requests));
     append_label("root_cascade_id", cascade_id);
     append_label("trajectory_id", trajectory_id);
+    // The hub's own UI starts every cascade from this source.
+    append_label("trajectory_source", "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT");
     append_label("used_claude", used_claude);
     append_label("used_claude_conservative", used_claude);
     append_label("used_non_gemini_model", gemini ? "false" : "true");
@@ -342,6 +355,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     // The hub sends no `toolConfig` at all, one `functionDeclarations` element
     // per tool, and one thought signature per replayed call part.
     extras.tool_declaration_per_element = true;
+    extras.hub_field_order = true;
     extras.skip_thought_signature_on_all_calls = is_gemini3_or_newer(model);
     extras.session_id = installation_session_id();
     extras.labels_json = std::move(labels);
@@ -405,17 +419,6 @@ std::string GeminiAntigravityProtocol::build_url(std::string_view base_url,
     return GeminiCodeAssistProtocol::build_url(base_url, model);
 }
 
-ParseResult GeminiAntigravityProtocol::parse_event(std::string_view raw_event) {
-    ParseResult result = GeminiCodeAssistProtocol::parse_event(raw_event);
-    // The hub client echoes the previous responseId as labels.last_execution_id
-    // on the next request of the trajectory; remember it for this conversation.
-    if (!result.response_id.empty()) {
-        AntigravityConversationState::instance().record_execution_id(
-            stream_anchor_, result.response_id);
-    }
-    return result;
-}
-
 GoogleErrorVerdict classify_google_error(std::string_view body) {
     GoogleErrorVerdict verdict;
     if (body.empty()) return verdict;
@@ -455,8 +458,12 @@ bool GoogleErrorVerdict::terminal() const noexcept {
     // Mirrors gemini-cli's classifyGoogleError + retryWithBackoff: a spent
     // quota, or a server delay longer than a retry would wait, is the user's
     // to see now rather than after a ladder of doomed attempts.
+    // A capacity shortage is transient whatever delay it suggests (observed:
+    // 59 s), and the hub keeps retrying it (`retry_model_capacity_exhausted`);
+    // HttpLLMProvider's own server-delay ceiling still bounds the wait.
     return reason == "QUOTA_EXHAUSTED" || reason == "INSUFFICIENT_G1_CREDITS_BALANCE"
-        || retry_delay_seconds > kMaxHonouredRetryDelaySeconds;
+        || (retry_delay_seconds > kMaxHonouredRetryDelaySeconds
+            && reason != "MODEL_CAPACITY_EXHAUSTED");
 }
 
 void GeminiAntigravityProtocol::on_response(const HttpResponse& response) {

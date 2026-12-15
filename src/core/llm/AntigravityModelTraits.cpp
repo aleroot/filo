@@ -97,7 +97,7 @@ std::string select_thinking_level(const ModelReasoningProfile& family,
 }
 
 bool takes_thinking_config(std::string_view model) {
-    if (ascii::iends_with(model, "-image")) return false;
+    if (ascii::iends_with(model, "-image") || ascii::icontains(model, "nano-banana")) return false;
     return ascii::istarts_with(model, "gemini-") || ascii::istarts_with(model, "claude-");
 }
 
