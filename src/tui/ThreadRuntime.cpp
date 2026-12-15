@@ -16,6 +16,12 @@ ThreadRuntime::ThreadRuntime(
     , messages_(std::move(messages))
     , lease_(std::move(lease)) {}
 
+ThreadRuntime::TabIdentity ThreadRuntime::tab_identity() const {
+    std::lock_guard lock(metadata_mutex_);
+    return {metadata_.session_id,
+            metadata_.thread_name.empty() ? metadata_.session_id : metadata_.thread_name};
+}
+
 std::string ThreadRuntime::session_id() const {
     std::lock_guard lock(metadata_mutex_);
     return metadata_.session_id;
@@ -78,6 +84,11 @@ void ThreadRuntime::return_prompt(std::string text) {
 std::optional<std::string> ThreadRuntime::take_returned_prompt() {
     std::lock_guard lock(prompt_draft_mutex_);
     return std::exchange(returned_prompt_, std::nullopt);
+}
+
+bool ThreadRuntime::review_active() const {
+    std::lock_guard lock(review_mutex_);
+    return review_activity_.active;
 }
 
 ReviewActivity ThreadRuntime::review_activity() const {
@@ -363,6 +374,11 @@ std::vector<ThreadRuntime::Ptr> ThreadRuntimeRegistry::snapshot() const {
         result.push_back(runtime);
     }
     return result;
+}
+
+bool ThreadRuntimeRegistry::any_turn_active() const {
+    std::lock_guard lock(mutex_);
+    return std::ranges::any_of(runtimes_, [](const auto& entry) { return entry.second->turn_active(); });
 }
 
 std::unordered_set<std::string> ThreadRuntimeRegistry::running_session_ids() const {

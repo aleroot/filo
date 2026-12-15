@@ -211,12 +211,19 @@ TEST_CASE("ThreadRuntimeRegistry selection never stops another runtime",
     CHECK(first->turn_active());
     CHECK_FALSE(second->turn_active());
     CHECK(registry.running_session_ids().contains("aaaa1111"));
+    CHECK(registry.any_turn_active());
+    CHECK(first->tab_identity().label == "aaaa1111");
+    first->mutate_metadata([](auto& metadata) { metadata.thread_name = "Build"; });
+    const auto tab = first->tab_identity();
+    CHECK(tab.label == "Build");
+    CHECK(tab.session_id == "aaaa1111");
 
     first->messages()->push_back(tui::UiMessage{.text = "still owned by first"});
     CHECK(first->messages()->size() == 1);
     CHECK(second->messages()->empty());
 
     CHECK_FALSE(first->finish_turn(true).has_value());
+    CHECK_FALSE(registry.any_turn_active());
 }
 
 TEST_CASE("ThreadRuntimeRegistry only erases idle non-current runtimes",
@@ -432,6 +439,8 @@ TEST_CASE("ThreadRuntime keeps review activity isolated per thread",
     });
 
     CHECK(first->review_activity().active);
+    CHECK(first->review_active());
+    CHECK_FALSE(second->review_active());
     CHECK(first->review_activity().hint == "staged changes");
     CHECK(first->review_activity().view.total_groups == 17);
     CHECK_FALSE(second->review_activity().active);

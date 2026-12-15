@@ -4,6 +4,7 @@
 #include <cctype>
 #include <format>
 #include <string_view>
+#include <utility>
 
 namespace tui {
 
@@ -124,9 +125,9 @@ RewindPickerEventResult handle_rewind_picker_event(
 
     if (event == ftxui::Event::Return) {
         if (state.selected >= 0 && state.selected < count) {
-            result.selection = state.options[static_cast<std::size_t>(state.selected)];
+            result.selection = std::move(state.options[static_cast<std::size_t>(state.selected)]);
         }
-        state.active = false;
+        state = {};
         return result;
     }
 
@@ -135,14 +136,14 @@ RewindPickerEventResult handle_rewind_picker_event(
             .label = "Cancel",
             .action = RewindPickerOption::Action::Cancel,
         };
-        state.active = false;
+        state = {};
         return result;
     }
 
     for (int n = 1; n <= std::min(count, 9); ++n) {
         if (event == ftxui::Event::Character(static_cast<char>('0' + n))) {
-            result.selection = state.options[static_cast<std::size_t>(n - 1)];
-            state.active = false;
+            result.selection = std::move(state.options[static_cast<std::size_t>(n - 1)]);
+            state = {};
             return result;
         }
     }

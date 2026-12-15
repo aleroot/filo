@@ -198,6 +198,10 @@ TEST_CASE("rewind picker exposes recent user checkpoints",
         false);
     REQUIRE(selected.selection.has_value());
     CHECK(selected.selection->prompt == "second\nprompt");
+    CHECK(state.options.empty());
+    REQUIRE(open_rewind_picker(state, history));
+    CHECK(handle_rewind_picker_event(state, ftxui::Event::Escape, false).handled);
+    CHECK(state.options.empty());
     CHECK_FALSE(state.active);
 }
 

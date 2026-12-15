@@ -1476,10 +1476,20 @@ RunResult run(RunOptions opts) {
     NotesPanelState notes_panel_state;
 
     struct PromptsPickerState {
-        bool active = false;
+        // Immutable while open so redraws share the same history snapshot.
+        std::shared_ptr<const std::vector<std::string>> prompts;
         int selected = 0;
-        std::vector<std::string> prompts;  // newest-first
-        std::string status_message;        // ephemeral feedback (e.g. copy confirmation)
+        std::string status_message;
+
+        void populate(std::vector<std::string> newest_first) {
+            if (newest_first.empty()) {
+                *this = {};
+                return;
+            }
+            prompts = std::make_shared<const std::vector<std::string>>(std::move(newest_first));
+            selected = std::min(selected, static_cast<int>(prompts->size()) - 1);
+            status_message.clear();
+        }
     };
     PromptsPickerState prompts_picker_state;
 
@@ -2482,7 +2492,7 @@ RunResult run(RunOptions opts) {
     auto current_thread_has_stoppable_activity = [&]() -> bool {
         return !list_active_terminals().empty()
             || (current_runtime && current_runtime->turn_active())
-            || (current_runtime && current_runtime->review_activity().active);
+            || (current_runtime && current_runtime->review_active());
     };
 
     auto other_threads_working = [&]() -> std::size_t {
@@ -2492,7 +2502,7 @@ RunResult run(RunOptions opts) {
                 continue;
             }
             if (runtime->turn_active()
-                || runtime->review_activity().active
+                || runtime->review_active()
                 || direct_shell_state->has_active_for(runtime->session_id())) {
                 ++working;
             }
@@ -2558,14 +2568,14 @@ RunResult run(RunOptions opts) {
         }
         std::lock_guard lock(ui_mutex);
         const bool review_active =
-            runtime_snapshot && runtime_snapshot->review_activity().active;
+            runtime_snapshot && runtime_snapshot->review_active();
         const bool conversation_animation_active =
             direct_shell_animation_count.load(std::memory_order_relaxed) > 0
             || remote_activity_active;
         // Banner thread tabs spin for every running thread, hidden ones too.
         const bool thread_tabs_animating = ui_show_banner
             && thread_runtimes.size() > 1
-            && !thread_runtimes.running_session_ids().empty();
+            && thread_runtimes.any_turn_active();
         bool fallback_animation_active =
             conversation_animation_active || thread_tabs_animating;
         if (!assistant_active && !review_active && !fallback_animation_active) {
@@ -3027,8 +3037,7 @@ RunResult run(RunOptions opts) {
         if (!runtime) {
             return {};
         }
-        const auto metadata = runtime->metadata();
-        return metadata.thread_name.empty() ? metadata.session_id : metadata.thread_name;
+        return runtime->tab_identity().label;
     };
 
     // Snapshot a live thread's in-memory state into SessionData so resume
@@ -3295,13 +3304,9 @@ RunResult run(RunOptions opts) {
         {
             std::lock_guard lock(ui_mutex);
             static_cast<void>(history_store->load());
-            prompts_picker_state.prompts = history_store->entries_newest_first();
-            if (prompts_picker_state.prompts.empty()) {
-                return false;
-            }
-            prompts_picker_state.active = true;
             prompts_picker_state.selected = 0;
-            prompts_picker_state.status_message.clear();
+            prompts_picker_state.populate(history_store->entries_newest_first());
+            if (!prompts_picker_state.prompts) return false;
         }
         prompt_history.reload();
         wake_ui();
@@ -7575,7 +7580,7 @@ RunResult run(RunOptions opts) {
                     command.session_id, target_session_id);
             });
         return runtime->turn_active()
-            || runtime->review_activity().active
+            || runtime->review_active()
             || runtime->queued_turn_count() > 0
             || runtime->workers_in_flight() > 0
             || has_active_shell
@@ -8559,7 +8564,7 @@ RunResult run(RunOptions opts) {
                              std::move(answers));
             notes_panel_state.fork_states = std::move(work.fork_states);
             notes_panel_state.work_status = std::move(work.status);
-            session_picker_state.active = false;
+            session_picker_state = {};
             command_option_picker_state.active = false;
         }
         wake_ui();
@@ -10292,7 +10297,7 @@ RunResult run(RunOptions opts) {
                 || conversation_search_state.active
                 || settings_panel_state.active
                 || remote_activity_panel_state.active
-                || prompts_picker_state.active
+                || prompts_picker_state.prompts
                 || file_picker_state.active
                 || session_picker_state.active
                 || notes_panel_state.active) return;
@@ -11873,6 +11878,9 @@ RunResult run(RunOptions opts) {
             if (session_picker_state.active) {
                 session_picker_resource = session_picker_state.resource;
                 session_picker_result = handle_session_picker_event(session_picker_state, event);
+                if (!session_picker_state.active && session_picker_result.action != SessionPickerAction::Open) {
+                    session_picker_state = {};
+                }
             }
         }
         if (session_picker_result.handled) {
@@ -11999,8 +12007,9 @@ RunResult run(RunOptions opts) {
                     std::lock_guard lock(ui_mutex);
                     const auto idx = static_cast<std::size_t>(*session_picker_result.filtered_index);
                     if (idx < session_picker_state.filtered.size()) {
-                        info = session_picker_state.filtered[idx];
+                        info = std::move(session_picker_state.filtered[idx]);
                     }
+                    session_picker_state = {};
                 }
                 if (!info.session_id.empty()) {
                     if (const auto runtime = thread_runtimes.find(info.session_id)) {
@@ -12030,14 +12039,13 @@ RunResult run(RunOptions opts) {
         }
 
         bool prompts_picker_was_active = false;
-        std::optional<int> prompts_choice;
         std::optional<int> prompts_delete_idx;
         bool prompts_copy_requested = false;
         {
             std::lock_guard lock(ui_mutex);
-            if (prompts_picker_state.active) {
+            if (prompts_picker_state.prompts) {
                 prompts_picker_was_active = true;
-                const int count = static_cast<int>(prompts_picker_state.prompts.size());
+                const int count = static_cast<int>(prompts_picker_state.prompts->size());
                 if (event == Event::ArrowUp) {
                     if (count > 0) {
                         prompts_picker_state.selected = (prompts_picker_state.selected + count - 1) % count;
@@ -12050,8 +12058,10 @@ RunResult run(RunOptions opts) {
                     }
                 } else if (event == Event::Return) {
                     if (count > 0) {
-                        prompts_choice = prompts_picker_state.selected;
-                        prompts_picker_state.active = false;
+                        input_text = (*prompts_picker_state.prompts)[
+                            static_cast<std::size_t>(prompts_picker_state.selected)];
+                        input_cursor_position = static_cast<int>(input_text.size());
+                        prompts_picker_state = {};
                     }
                 } else if (tui::is_ctrl_enter_event(event)) {
                     if (count > 0) {
@@ -12062,7 +12072,7 @@ RunResult run(RunOptions opts) {
                         prompts_delete_idx = prompts_picker_state.selected;
                     }
                 } else if (event == Event::Escape) {
-                    prompts_picker_state.active = false;
+                    prompts_picker_state = {};
                 }
             }
         }
@@ -12071,7 +12081,7 @@ RunResult run(RunOptions opts) {
                 std::string prompt_text;
                 {
                     std::lock_guard lock(ui_mutex);
-                    prompt_text = prompts_picker_state.prompts[
+                    prompt_text = (*prompts_picker_state.prompts)[
                         static_cast<size_t>(prompts_picker_state.selected)];
                 }
                 if (const auto err = core::commands::copy_text_to_clipboard(prompt_text);
@@ -12104,15 +12114,7 @@ RunResult run(RunOptions opts) {
                         : 0;
                 if (history_store->remove_at_and_save(store_idx, &error)) {
                     std::lock_guard lock(ui_mutex);
-                    prompts_picker_state.prompts = history_store->entries_newest_first();
-                    if (prompts_picker_state.prompts.empty()) {
-                        prompts_picker_state.active = false;
-                    } else {
-                        prompts_picker_state.selected = std::min(
-                            prompts_picker_state.selected,
-                            static_cast<int>(prompts_picker_state.prompts.size()) - 1);
-                    }
-                    prompts_picker_state.status_message.clear();
+                    prompts_picker_state.populate(history_store->entries_newest_first());
                 } else {
                     append_history(std::format(
                         "\n\xe2\x9c\x97  Failed to delete prompt: {}\n", error));
@@ -12120,18 +12122,6 @@ RunResult run(RunOptions opts) {
                 prompt_history.reload();
                 wake_ui();
                 return true;
-            }
-            if (prompts_choice.has_value()) {
-                std::string prompt_text;
-                {
-                    std::lock_guard lock(ui_mutex);
-                    prompt_text = prompts_picker_state.prompts[
-                        static_cast<size_t>(*prompts_choice)];
-                    input_text = std::move(prompt_text);
-                    input_cursor_position = static_cast<int>(input_text.size());
-                    prompts_picker_state.status_message.clear();
-                }
-                wake_ui();
             }
             return true;
         }
@@ -12903,7 +12893,7 @@ RunResult run(RunOptions opts) {
                 if (tools_interrupted || shell_interrupted) {
                     const bool session_running = current_runtime
                         && (current_runtime->turn_active()
-                            || current_runtime->review_activity().active);
+                            || current_runtime->review_active());
                     append_history(session_running
                         ? "\n»  Interrupted the running tool; the session continues. "
                           "Press Ctrl+C again to stop the session.\n"
@@ -13076,10 +13066,7 @@ RunResult run(RunOptions opts) {
         std::string                     session_picker_rename_buffer;
         std::string                     session_picker_status;
         std::unordered_set<std::string> session_picker_running_ids;
-        bool                            prompts_picker_active = false;
-        int                             prompts_picker_selected = 0;
-        std::vector<std::string>        prompts_picker_prompts;
-        std::string                     prompts_picker_status;
+        PromptsPickerState prompts_picker_snapshot;
         bool                            rewind_picker_active = false;
         int                             rewind_picker_selected = 0;
         std::vector<RewindPickerOption> rewind_picker_options;
@@ -13117,11 +13104,11 @@ RunResult run(RunOptions opts) {
             model_picker_selected = model_picker_state.selected;
             model_provider_picker_active = model_provider_picker_state.active;
             model_provider_picker_selected = model_provider_picker_state.selected;
-            model_provider_picker_providers = model_provider_picker_state.providers;
+            if (model_provider_picker_active) model_provider_picker_providers = model_provider_picker_state.providers;
             provider_model_picker_active = provider_model_picker_state.active;
             provider_model_picker_selected = provider_model_picker_state.selected;
             provider_model_picker_provider = provider_model_picker_state.provider_name;
-            provider_model_picker_models = provider_model_picker_state.models;
+            if (provider_model_picker_active) provider_model_picker_models = provider_model_picker_state.models;
             provider_model_picker_keys = provider_model_picker_state.keys;
             model_provider_picker_previous_model =
                 model_provider_picker_state.previous_model_available;
@@ -13131,22 +13118,22 @@ RunResult run(RunOptions opts) {
             command_option_picker_title = command_option_picker_state.title;
             command_option_picker_current = command_option_picker_state.current_value;
             command_option_picker_help = command_option_picker_state.help_text;
-            command_option_picker_options = command_option_picker_state.options;
+            if (command_option_picker_active) command_option_picker_options = command_option_picker_state.options;
             provider_picker_active    = provider_picker_state.active;
             provider_picker_selected  = provider_picker_state.selected;
-            provider_picker_providers = provider_picker_state.providers;
+            if (provider_picker_active) provider_picker_providers = provider_picker_state.providers;
             review_picker_active = review_picker_state.active;
             review_picker_selected = review_picker_state.selected;
             review_picker_mode = review_picker_state.mode;
             review_picker_input = review_picker_state.input_text;
-            review_picker_base_refs = review_picker_state.filtered_base_refs;
+            if (review_picker_active) review_picker_base_refs = review_picker_state.filtered_base_refs;
             review_picker_base_ref_selected = review_picker_state.selected_base_ref;
             {
-                const auto review = current_runtime->review_activity();
+                auto review = current_runtime->review_activity();
                 review_activity_active = review.active;
                 review_activity_hint = review.hint;
                 review_activity_started_at = review.started_at;
-                review_view_snapshot = review.view;
+                review_view_snapshot = std::move(review.view);
             }
             review_details_panel_visible =
                 review_details_panel_active && review_activity_active;
@@ -13178,13 +13165,13 @@ RunResult run(RunOptions opts) {
             local_model_picker_active   = local_model_picker_state.active;
             local_model_picker_selected = local_model_picker_state.selected;
             local_model_picker_dir      = local_model_picker_state.current_dir.string();
-            local_model_picker_entries  = local_model_picker_state.entries;
-            file_picker_snapshot        = file_picker_state;
+            if (local_model_picker_active) local_model_picker_entries = local_model_picker_state.entries;
+            if (file_picker_state.active) file_picker_snapshot = file_picker_state;
             session_picker_active = session_picker_state.active;
             if (notes_panel_state.active) notes_panel_snapshot = notes_panel_state;
             session_picker_selected = session_picker_state.selected;
             session_picker_resource = session_picker_state.resource;
-            session_picker_filtered = session_picker_state.filtered;
+            if (session_picker_active) session_picker_filtered = session_picker_state.filtered;
             session_picker_current_id = session_picker_state.current_session_id;
             session_picker_query = session_picker_state.query;
             session_picker_filter_active =
@@ -13193,10 +13180,7 @@ RunResult run(RunOptions opts) {
                 session_picker_state.mode == SessionPickerMode::Rename;
             session_picker_rename_buffer = session_picker_state.rename_buffer;
             session_picker_status = session_picker_state.status_message;
-            prompts_picker_active = prompts_picker_state.active;
-            prompts_picker_selected = prompts_picker_state.selected;
-            prompts_picker_prompts = prompts_picker_state.prompts;
-            prompts_picker_status = prompts_picker_state.status_message;
+            prompts_picker_snapshot = prompts_picker_state;
             rewind_picker_active = rewind_picker_state.active;
             rewind_picker_selected = rewind_picker_state.selected;
             rewind_picker_options = rewind_picker_state.options;
@@ -13204,10 +13188,10 @@ RunResult run(RunOptions opts) {
             conversation_search_active = conversation_search_state.active;
             conversation_search_selected = conversation_search_state.selected;
             conversation_search_query = conversation_search_state.query;
-            conversation_search_hits = conversation_search_state.hits;
+            if (conversation_search_active) conversation_search_hits = conversation_search_state.hits;
             stderr_panel_active = stderr_panel_state.active
                 && !stderr_panel_state.lines.empty();
-            stderr_panel_lines = stderr_panel_state.lines;
+            if (stderr_panel_active) stderr_panel_lines = stderr_panel_state.lines;
             remote_activity_panel_active = remote_activity_panel_state.active;
             remote_activity_panel_selected = remote_activity_panel_state.selected;
             usage_panel_visible = usage_details_panel_active;
@@ -13240,39 +13224,24 @@ RunResult run(RunOptions opts) {
         if (external_session_status.empty()) {
             external_session_status = notes_editor.status_label();
         }
-        session_picker_running_ids = thread_runtimes.running_session_ids();
+        if (session_picker_active) session_picker_running_ids = thread_runtimes.running_session_ids();
 
         std::vector<ThreadTab> thread_tabs;
         thread_tab_session_ids.clear();
-        if (auto runtimes = thread_runtimes.ordered_snapshot();
-            runtimes.size() > 1) {
-            struct RuntimeTabSnapshot {
-                ThreadRuntime::Ptr runtime;
-                ThreadRuntimeMetadata metadata;
-            };
-            std::vector<RuntimeTabSnapshot> snapshots;
-            snapshots.reserve(runtimes.size());
-            for (auto& runtime : runtimes) {
-                snapshots.push_back({runtime, runtime->metadata()});
-            }
+        if (ui_show_banner && thread_runtimes.size() > 1) {
+            const auto runtimes = thread_runtimes.ordered_snapshot();
             const auto selected_runtime = thread_runtimes.current();
-            thread_tabs.reserve(snapshots.size());
-            thread_tab_session_ids.reserve(snapshots.size());
-            for (std::size_t i = 0; i < snapshots.size(); ++i) {
-                const auto& item = snapshots[i];
-                std::string label = item.metadata.thread_name;
-                if (label.empty()) {
-                    label = item.metadata.session_id;
-                }
+            thread_tabs.reserve(runtimes.size());
+            thread_tab_session_ids.reserve(runtimes.size());
+            for (const auto& runtime : runtimes) {
+                auto tab = runtime->tab_identity();
                 thread_tabs.push_back(ThreadTab{
-                    .label = std::move(label),
-                    .active = item.runtime == selected_runtime,
-                    .activity = turn_activity_state(
-                        *item.runtime,
-                        item.runtime->unseen_completion()),
-                    .waiting = thread_modals.waiting(item.metadata.session_id),
+                    .label = std::move(tab.label),
+                    .active = runtime == selected_runtime,
+                    .activity = turn_activity_state(*runtime, runtime->unseen_completion()),
+                    .waiting = thread_modals.waiting(tab.session_id),
                 });
-                thread_tab_session_ids.push_back(item.metadata.session_id);
+                thread_tab_session_ids.push_back(std::move(tab.session_id));
             }
         }
 
@@ -13394,7 +13363,7 @@ RunResult run(RunOptions opts) {
                 &reset_view,
                 &usage_resets.hitboxes());
         } else if (review_details_panel_visible) {
-            auto review_view = review_view_snapshot;
+            auto& review_view = review_view_snapshot;
             if (review_view.elapsed.empty()
                 && review_activity_started_at
                     != std::chrono::steady_clock::time_point::min()) {
@@ -13601,11 +13570,11 @@ RunResult run(RunOptions opts) {
                 session_picker_rename_buffer,
                 session_picker_status,
                 session_picker_running_ids);
-        } else if (prompts_picker_active) {
+        } else if (prompts_picker_snapshot.prompts) {
             bottom_el = render_prompts_picker_panel(
-                prompts_picker_prompts,
-                prompts_picker_selected,
-                prompts_picker_status);
+                *prompts_picker_snapshot.prompts,
+                prompts_picker_snapshot.selected,
+                prompts_picker_snapshot.status_message);
         } else if (provider_model_picker_active) {
             bottom_el = render_provider_model_picker_panel(
                 provider_model_picker_provider,

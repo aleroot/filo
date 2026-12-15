@@ -110,6 +110,11 @@ public:
                   std::shared_ptr<Messages> messages,
                   core::session::ActiveSessionLease::Ptr lease);
 
+    struct TabIdentity {
+        std::string session_id;
+        std::string label;
+    };
+    [[nodiscard]] TabIdentity tab_identity() const;
     [[nodiscard]] std::string session_id() const;
     [[nodiscard]] std::shared_ptr<core::agent::Agent> agent() const noexcept;
     [[nodiscard]] std::shared_ptr<Messages> messages() const noexcept;
@@ -131,6 +136,7 @@ public:
     void return_prompt(std::string text);
     [[nodiscard]] std::optional<std::string> take_returned_prompt();
 
+    [[nodiscard]] bool review_active() const;
     [[nodiscard]] ReviewActivity review_activity() const;
     void mutate_review_activity(const std::function<void(ReviewActivity&)>& mutation);
 
@@ -233,6 +239,7 @@ public:
     [[nodiscard]] std::vector<ThreadRuntime::Ptr> snapshot() const;
     /// Snapshot in queue order (oldest / primary first).
     [[nodiscard]] std::vector<ThreadRuntime::Ptr> ordered_snapshot() const;
+    [[nodiscard]] bool any_turn_active() const;
     [[nodiscard]] std::unordered_set<std::string> running_session_ids() const;
     [[nodiscard]] bool erase(std::string_view session_id);
 
