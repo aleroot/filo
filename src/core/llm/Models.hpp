@@ -549,6 +549,9 @@ struct StreamChunk {
     // writing. The turn can be continued from that prefix; the agent owns the
     // conversation and asks the model to resume.
     bool transport_cut = false;
+    // True when the provider refused the request as larger than the model's
+    // context window. The agent can compact the conversation and send again.
+    bool context_overflow = false;
 
     // Factory methods for common cases
     [[nodiscard]] static StreamChunk make_final(

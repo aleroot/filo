@@ -93,6 +93,8 @@ namespace {
 constexpr int kMaxOutputRecoveryLimit = 3;
 /// How many times one turn may resume a cut answer.
 constexpr int kMaxTransportCutRecoveryLimit = 3;
+/// A request still too large after one compaction will not fit after another.
+constexpr int kMaxContextOverflowRecoveryLimit = 1;
 /// How many times one turn may continue after the provider left it open.
 constexpr int kMaxTurnContinuationLimit = 5;
 /// How many times one turn may ask again after a content filter blocked the
@@ -4124,6 +4126,59 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             return;
         }
 
+        // The provider refused the request as larger than its context
+        // window, before any output. Compacting the conversation is what
+        // fixes that, so the turn compacts once and sends again instead of
+        // ending on the error, as MiniMax Code does. Nothing of the refused
+        // attempt is kept.
+        if (chunk.is_final && chunk.is_error && chunk.context_overflow
+            && assistant_response->empty() && reasoning_accum->empty()
+            && tool_calls_accum->empty()
+            && turn_state->context_overflow_recovery_count < kMaxContextOverflowRecoveryLimit
+            && !already_stopped->exchange(true, std::memory_order_acq_rel)) {
+            ++turn_state->context_overflow_recovery_count;
+            self->session_stats_registry_->record_api_call(step_session_context.session_id, false);
+            const std::string status = std::format(
+                "\n[{} refused the request as larger than its context window; compacting the "
+                "conversation and sending it again.]\n",
+                provider_notice_subject(provider_name_snapshot));
+            if (turn_callbacks.on_status_log) {
+                turn_callbacks.on_status_log(status);
+            } else {
+                text_callback(status);
+            }
+            const auto fail_turn = [self, text_callback, done_callback, turn_state,
+                                    error = chunk.content] {
+                text_callback(error);
+                self->turn_failed_.store(true, std::memory_order_release);
+                static_cast<void>(self->apply_to_history_if_turn_current(
+                    turn_state,
+                    [&](std::vector<core::llm::Message>& history) {
+                        history.push_back({"assistant", error, "", "", {}});
+                    }));
+                done_callback();
+            };
+            const bool compacting = self->check_auto_compact(
+                turn_callbacks.on_status_log ? turn_callbacks.on_status_log : text_callback,
+                [self, text_callback, tool_callback, done_callback, turn_callbacks,
+                 turn_state, fail_turn](bool compacted) {
+                    if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
+                        done_callback();
+                        return;
+                    }
+                    if (!compacted) {
+                        fail_turn();
+                        return;
+                    }
+                    turn_state->prompt_plan.reset();
+                    self->step(text_callback, tool_callback, done_callback,
+                               turn_callbacks, turn_state);
+                },
+                /*force=*/true);
+            if (!compacting) fail_turn();
+            return;
+        }
+
         // Accumulate actual response content
         if (!chunk.content.empty() && !chunk.transport_cut) {
             // A transport notice is not the answer: the turn continues from
@@ -5982,7 +6037,8 @@ void Agent::take_next_step(std::function<void(const std::string&)> text_callback
 }
 
 bool Agent::check_auto_compact(std::function<void(const std::string&)> status_log_callback,
-                               std::function<void(bool)> finished_callback) {
+                               std::function<void(bool)> finished_callback,
+                               bool force) {
     int threshold = 0;
     HistoryCompactionPlan plan;
     std::shared_ptr<core::llm::LLMProvider> provider;
@@ -5995,6 +6051,9 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
         std::lock_guard lock(history_mutex_);
         if (compaction_in_progress_) return false;
         threshold = auto_compact_policy_.configured_token_threshold;
+        // A refused request cannot go out until the conversation is
+        // smaller, whatever the trigger setting.
+        if (force) threshold = std::max(threshold, 1);
         provider = provider_;
         model = active_model_;
         compaction = core::context::ContextWindowTracker::compaction_decision(
@@ -6003,6 +6062,7 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
             model,
             auto_compact_policy_,
             context_calibration_unlocked());
+        if (force) compaction.should_compact = true;
         if (threshold > 0 && compaction.should_compact) {
             plan = HistoryCompactionPlanner::plan(
                 history_,

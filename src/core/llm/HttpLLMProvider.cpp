@@ -1,4 +1,5 @@
 #include "HttpLLMProvider.hpp"
+#include "ContextOverflow.hpp"
 #include "ModelMetadata.hpp"
 #include "ModelRegistry.hpp"
 #include "ReasoningEffortResolution.hpp"
@@ -1874,8 +1875,10 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                         + transport_message + "]"));
                 } else if (r.status_code != 200) {
                     core::logging::error("[HTTP] Error status={} url={}", r.status_code, url);
-                    callback(StreamChunk::make_error(
-                        "\n" + protocol->format_error_message(http_resp)));
+                    auto failure = StreamChunk::make_error(
+                        "\n" + protocol->format_error_message(http_resp));
+                    failure.context_overflow = is_context_overflow_error(http_resp.body);
+                    callback(std::move(failure));
                 } else if (!done_signalled) {
                     callback(StreamChunk::make_final());
                 }

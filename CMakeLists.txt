@@ -349,6 +349,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/ModelMetadata.cpp
     src/core/llm/ReasoningEffortResolution.cpp
     src/core/llm/ReplyLoopGuard.cpp
+    src/core/llm/ContextOverflow.cpp
     src/core/llm/catalog/AnthropicModelCatalogProvider.cpp
     src/core/llm/catalog/MiniMaxModelCatalogProvider.cpp
     src/core/llm/catalog/CodeAssistModelCatalogProvider.cpp

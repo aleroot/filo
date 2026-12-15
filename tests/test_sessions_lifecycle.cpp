@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/agent/Agent.hpp"
+#include "core/llm/ContextOverflow.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
 #include "core/session/SessionStore.hpp"
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <filesystem>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -158,6 +160,95 @@ TEST_CASE("Agent compacts before continuing a turn the provider left open",
     CHECK(normal_requests.load() == 2);
     CHECK(compacted.load());
     CHECK(continued_after_compaction.load());
+}
+
+TEST_CASE("Context overflow errors are recognized in each provider's wording",
+          "[agent][compaction][overflow]") {
+    using core::llm::is_context_overflow_error;
+    CHECK(is_context_overflow_error(
+        R"json({"type":"error","error":{"type":"invalid_request_error","message":"invalid params, context window exceeds limit (2013)"}})json"));
+    CHECK(is_context_overflow_error("prompt is too long: 210000 tokens > 200000 maximum"));
+    CHECK(is_context_overflow_error("This model's maximum context length is 128000 tokens."));
+    CHECK(is_context_overflow_error("Your input exceeds the context window of this model"));
+    CHECK(is_context_overflow_error("k3-256k supports only 256K context."));
+    CHECK(is_context_overflow_error("Prompt 超长"));
+    // MiniMax's bare invalid-params code says nothing about the context.
+    CHECK_FALSE(is_context_overflow_error("invalid params, unknown model 'X' (2013)"));
+    CHECK_FALSE(is_context_overflow_error("supports only 3 tools"));
+    CHECK_FALSE(is_context_overflow_error("rate limit exceeded"));
+}
+
+namespace {
+/// Runs one turn against a provider that refuses the first @p refusals
+/// normal requests as larger than the context window.
+struct OverflowRun {
+    int normal_requests = 0;
+    bool compacted = false;
+    std::string text;
+};
+OverflowRun run_overflow_turn(int refusals, int threshold) {
+    auto provider = std::make_shared<MockProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    agent->set_auto_compact_threshold(threshold);
+    std::atomic<int> normal_requests{0};
+    std::atomic<bool> compacted{false};
+    provider->on_stream = [&](const core::llm::ChatRequest& req, auto callback) {
+        if (is_compaction_request(req)) {
+            compacted.store(true);
+            callback(core::llm::StreamChunk::make_content("Checkpoint for continuing."));
+            callback(core::llm::StreamChunk::make_final());
+        } else if (normal_requests.fetch_add(1) < refusals) {
+            auto refusal = core::llm::StreamChunk::make_error(
+                "\nMiniMax error 2013: invalid params, context window exceeds limit");
+            refusal.context_overflow = true;
+            callback(refusal);
+        } else {
+            callback(core::llm::StreamChunk::make_content("Done."));
+            callback(core::llm::StreamChunk::make_final());
+        }
+    };
+    std::mutex text_mutex;
+    std::string text;
+    std::promise<void> done;
+    auto future = done.get_future();
+    agent->send_message(
+        "Summarize the repository.",
+        [&](const std::string& chunk) { std::lock_guard lock(text_mutex); text += chunk; },
+        [](const std::string&, const std::string&) {}, [&] { done.set_value(); });
+    REQUIRE(future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    std::lock_guard lock(text_mutex);
+    return {normal_requests.load(), compacted.load(), text};
+}
+} // namespace
+
+TEST_CASE("Agent compacts and sends again when the provider refuses an oversized request",
+          "[agent][session][compaction][overflow]") {
+    // Far below the trigger, without mid-turn compaction: only the refusal
+    // starts it.
+    const auto run = run_overflow_turn(1, 1'000'000);
+    CHECK(run.compacted);
+    CHECK(run.normal_requests == 2);
+    CHECK_THAT(run.text, Catch::Matchers::ContainsSubstring("Done."));
+    CHECK_THAT(run.text, !Catch::Matchers::ContainsSubstring("MiniMax error 2013"));
+}
+
+TEST_CASE("Agent gives up when a compacted request is still too large",
+          "[agent][session][compaction][overflow]") {
+    const auto run = run_overflow_turn(2, 1'000'000);
+    CHECK(run.compacted);
+    CHECK(run.normal_requests == 2);
+    CHECK_THAT(run.text, Catch::Matchers::ContainsSubstring("context window exceeds limit"));
+}
+
+TEST_CASE("Agent compacts an oversized request even with auto-compaction off",
+          "[agent][session][compaction][overflow]") {
+    // The refused request cannot be sent as it is; ending the turn is worse.
+    const auto run = run_overflow_turn(1, 0);
+    CHECK(run.compacted);
+    CHECK(run.normal_requests == 2);
+    CHECK_THAT(run.text, Catch::Matchers::ContainsSubstring("Done."));
 }
 
 TEST_CASE("Agent auto-compaction triggers when threshold exceeded", "[agent][session]") {

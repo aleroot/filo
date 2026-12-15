@@ -724,6 +724,9 @@ private:
         // How many times this turn asked again after a reply that announced
         // its next action and then ended.
         int unexpected_stop_retry_count = 0;
+        // How many times this turn compacted and sent again after the
+        // provider refused the request as larger than its context window.
+        int context_overflow_recovery_count = 0;
         std::string transport_turn_id;
         std::optional<core::context::PromptPlan> prompt_plan;
         ToolCallDeduplicator deduplicator;
@@ -991,8 +994,11 @@ private:
     // status_log_callback receives out-of-band lifecycle status (compaction
     // progress). It must be distinct from the streaming assistant chunk
     // callback so status text never lands in the assistant response body.
+    // @p force compacts whatever the trigger setting, even with auto-compact
+    // off: the provider refused the request as too large.
     bool check_auto_compact(std::function<void(const std::string&)> status_log_callback,
-                            std::function<void(bool)> finished_callback = {});
+                            std::function<void(bool)> finished_callback = {},
+                            bool force = false);
     void run_memory_background_review(
         core::llm::protocols::RateLimitInfo rate_limit,
         std::function<void(const std::string&)> status_log_callback);

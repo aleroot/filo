@@ -286,6 +286,9 @@ void RouterProvider::stream_response(
     // (once bytes are in flight we cannot cleanly restart the response).
     const auto guardrails = router_engine_->guardrails();
     std::string last_error;
+    // Whether last_error is a provider refusing the request as larger than
+    // its context window: the agent can compact and send again.
+    bool last_error_overflow = false;
     std::vector<std::string> guardrail_blocks;
     std::vector<std::string> cooldown_blocks;
 
@@ -296,6 +299,7 @@ void RouterProvider::stream_response(
             target_provider = provider_manager_.get_provider(decision.provider);
         } catch (const std::exception& e) {
             last_error = std::format("failed to resolve provider '{}': {}", decision.provider, e.what());
+            last_error_overflow = false;
             continue; // try next candidate
         }
         if (isolate_target_requests_) {
@@ -318,6 +322,7 @@ void RouterProvider::stream_response(
                 last_error = std::format(
                     "provider '{}' in cooldown ({}), available in {}",
                     decision.provider, snap.reason, format_wait_duration(remaining));
+                last_error_overflow = false;
                 cooldown_blocks.push_back(std::format(
                     "{}: {} (resumes in {})",
                     decision.provider, snap.reason, format_wait_duration(remaining)));
@@ -356,6 +361,7 @@ void RouterProvider::stream_response(
                 last_error = std::format("candidate '{}' blocked by guardrails: {}",
                                          decision.provider,
                                          *block_reason);
+                last_error_overflow = false;
                 {
                     std::lock_guard lock(state_mutex_);
                     last_route_summary_ = std::format("{} via policy '{}' (skipped: {})",
@@ -388,6 +394,7 @@ void RouterProvider::stream_response(
             bool rate_limited = false;
             bool auth_recovery = false;
             std::string terminal_error_text;
+            bool terminal_overflow = false;
             const auto started_at = std::chrono::steady_clock::now();
             std::optional<std::chrono::steady_clock::time_point> first_output_at;
 
@@ -428,6 +435,7 @@ void RouterProvider::stream_response(
                             // the next candidate cleanly.
                             set_last_rate_limit_info(tp->get_last_rate_limit_info());
                             terminal_error_text = inner_chunk.content;
+                            terminal_overflow = inner_chunk.context_overflow;
                             if (saw_output) callback(inner_chunk);
                             return;
                         }
@@ -499,12 +507,14 @@ void RouterProvider::stream_response(
                 last_error = std::format("provider '{}' attempt {}/{}: {}",
                                          decision.provider, attempt + 1, max_attempts,
                                          trim_leading_newline(terminal_error_text));
+                last_error_overflow = terminal_overflow;
                 non_retryable = !is_retryable_message(terminal_error_text);
 
             } catch (const std::exception& e) {
                 threw = true;
                 last_error = std::format("provider '{}' attempt {}/{}: {}",
                                          decision.provider, attempt + 1, max_attempts, e.what());
+                last_error_overflow = false;
                 non_retryable = !is_retryable_error(e);
             }
 
@@ -609,11 +619,13 @@ void RouterProvider::stream_response(
         // No scheduled reset to wait for — fall through to the terminal error.
     }
 
-    callback(StreamChunk::make_error(
+    auto exhausted = StreamChunk::make_error(
         std::format("\n[Router error: all candidates failed.{}{} Last error: {}]",
                     guardrail_note,
                     cooldown_note,
-                    last_error)));
+                    last_error));
+    exhausted.context_overflow = last_error_overflow;
+    callback(std::move(exhausted));
     return;
     } // wait/resume loop
 }
