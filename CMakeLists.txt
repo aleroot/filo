@@ -524,6 +524,7 @@ set(FILO_CORE_SOURCES
     src/core/utils/DeadlineScheduler.cpp
     src/core/utils/Gzip.cpp
     src/core/utils/Crypto.cpp
+    src/core/utils/Xxh64.cpp
     src/core/utils/InterprocessFile.cpp
     src/core/utils/FileClone.cpp
     src/core/utils/FileStamp.cpp
@@ -967,6 +968,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_read_resources.cpp
     tests/test_ascii_utils.cpp
     tests/test_base64_utils.cpp
+    tests/test_xxh64.cpp
+    tests/test_shared_string.cpp
     tests/test_gzip.cpp
     tests/test_client_platform.cpp
     tests/test_interrupt_signal.cpp
@@ -1332,6 +1335,8 @@ source_group(
         tests/test_read_resources.cpp
         tests/test_ascii_utils.cpp
         tests/test_base64_utils.cpp
+        tests/test_xxh64.cpp
+        tests/test_shared_string.cpp
         tests/test_gzip.cpp
         tests/test_client_platform.cpp
         tests/test_interrupt_signal.cpp

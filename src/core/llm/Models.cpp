@@ -91,11 +91,19 @@ std::optional<InlineDataUrl> decode_inline_data_url(
         return std::nullopt;
     }
 
+    // Runs for every inline image of every request: the payload is copied
+    // once, character by character only when it holds whitespace, and is
+    // checked without being decoded.
+    const std::string_view raw = url.substr(comma + 1);
     std::string payload;
-    payload.reserve(url.size() - comma - 1);
-    for (const char ch : url.substr(comma + 1)) {
-        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
-        payload.push_back(ch);
+    if (raw.find_first_of(" \n\r\t") == std::string_view::npos) {
+        payload.assign(raw);
+    } else {
+        payload.reserve(raw.size());
+        for (const char ch : raw) {
+            if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
+            payload.push_back(ch);
+        }
     }
     if (payload.empty() || payload.size() % 4 == 1) {
         return std::nullopt;
@@ -103,14 +111,14 @@ std::optional<InlineDataUrl> decode_inline_data_url(
     while (payload.size() % 4 != 0) {
         payload.push_back('=');
     }
-    const auto decoded = core::utils::Base64::decode(payload);
-    if (!decoded.has_value()) {
+    const auto decoded_size = core::utils::Base64::decoded_size(payload);
+    if (!decoded_size.has_value()) {
         return std::nullopt;
     }
     return InlineDataUrl{
         .mime_type = std::string(mime),
         .base64_data = std::move(payload),
-        .decoded_size = decoded->size(),
+        .decoded_size = *decoded_size,
     };
 }
 
@@ -216,7 +224,7 @@ std::optional<EncodedMediaPart> encode_media_part(
     return EncodedMediaPart{
         .type = part.type,
         .path = part.path,
-        .url = recovered_from_bad_data_url ? std::string{} : part.url,
+        .url = recovered_from_bad_data_url ? core::utils::SharedString{} : part.url,
         .media_id = part.media_id,
         .mime_type = std::move(mime_type),
         .base64_data = core::utils::Base64::encode(bytes),

@@ -11,6 +11,7 @@
 #include "PromptCacheProfile.hpp"
 #include "ReasoningCapabilities.hpp"
 #include "ResponseFormat.hpp"
+#include "../utils/SharedString.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -101,7 +102,9 @@ struct ContentPart {
     /// The file the user or tool named: what the part is called, and the
     /// source of its bytes only while nothing pinned them.
     std::string path = {};
-    std::string url = {};
+    /// Shared by copies: an inline data URL can hold megabytes, and every
+    /// request and save snapshots the conversation it sits in.
+    core::utils::SharedString url = {};
     std::string media_id = {};
     std::string mime_type = {};
     std::string detail = "auto";
@@ -304,7 +307,7 @@ struct ContentPart {
 struct EncodedMediaPart {
     ContentPartType type = ContentPartType::Image;
     std::string path = {};
-    std::string url = {};
+    core::utils::SharedString url = {};
     std::string media_id = {};
     std::string mime_type = {};
     std::string base64_data = {};

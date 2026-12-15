@@ -20,6 +20,9 @@ public:
 
     [[nodiscard]] static std::optional<std::string> decode(std::string_view input);
     [[nodiscard]] static std::optional<std::string> decode_url(std::string_view input);
+    /// The size decode() would return for @p input, checked by the same
+    /// rules but without decoding: nullopt exactly when decode() fails.
+    [[nodiscard]] static std::optional<std::size_t> decoded_size(std::string_view input) noexcept;
 };
 
 } // namespace core::utils

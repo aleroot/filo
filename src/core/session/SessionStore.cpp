@@ -13,8 +13,8 @@
 #include "core/utils/JsonUtils.hpp"
 #include "core/persistence/AmendedFile.hpp"
 #include "core/persistence/BundleFile.hpp"
-#include "core/utils/Crypto.hpp"
 #include "core/utils/FileStamp.hpp"
+#include "core/utils/Xxh64.hpp"
 #include <simdjson.h>
 #include <limits>
 #include <mutex>
@@ -142,8 +142,14 @@ constexpr std::uint64_t kMinSessionLogBytes = 256 * 1024;
 /// What a store last committed to each session file it saved, so the next
 /// save can append only the change (see save()).
 struct SessionStore::Log {
-    /// One message as saved: equal digests mean equal JSON.
-    using Digest = std::array<std::uint8_t, 32>;
+    /// One message as saved: equal digests mean equal JSON. Every save
+    /// digests the whole conversation, images included, so this is two
+    /// seeded XXH64 hashes (128 bits) rather than SHA-256, which spent
+    /// ~50 ms a save on a 22 MB conversation for no security it needs.
+    using Digest = std::array<std::uint64_t, 2>;
+    [[nodiscard]] static Digest digest(std::string_view json) noexcept {
+        return {core::utils::xxh64(json), core::utils::xxh64(json, 0x9E3779B97F4A7C15ULL)};
+    }
     struct Saved {
         core::persistence::BundleFile file;
         std::vector<Digest> messages;
@@ -161,7 +167,7 @@ struct SessionStore::Log {
         saved.file.adopt(std::move(*position));
         saved.messages.reserve(messages.size());
         for (const auto& message : messages)
-            saved.messages.push_back(core::utils::crypto::sha256(message_json(message)));
+            saved.messages.push_back(digest(message_json(message)));
         return saved;
     }
 };
@@ -763,7 +769,7 @@ namespace {
 /// The session document: the whole conversation, or, for a log record, the
 /// messages from @p first on. @p extra holds members written last, so that
 /// the document still opens with its version. @p messages, when given, are
-/// the messages already serialized.
+/// the messages from @p first on, already serialized.
 std::string encode_session(const SessionData& data, std::string_view extra = {},
                            std::size_t first = 0, const std::vector<std::string>* messages = nullptr) {
     std::string out;
@@ -772,7 +778,7 @@ std::string encode_session(const SessionData& data, std::string_view extra = {},
     // blocks stay resident in the allocator's cache.
     std::size_t estimate = 4096 + data.context_summary.size() + data.handoff_summary.size();
     for (std::size_t i = first; i < data.messages.size(); ++i) {
-        estimate += messages ? (*messages)[i].size() + 1
+        estimate += messages ? (*messages)[i - first].size() + 1
                              : 512 + core::llm::estimated_message_bytes(data.messages[i]) + data.messages[i].input_text.size();
     }
     out.reserve(estimate + estimate / 8);
@@ -815,7 +821,7 @@ std::string encode_session(const SessionData& data, std::string_view extra = {},
 
     for (std::size_t i = first; i < data.messages.size(); ++i) {
         if (i > first) out += ',';
-        if (messages) out += (*messages)[i];
+        if (messages) out += (*messages)[i - first];
         else append_message_json(out, data.messages[i]);
     }
 
@@ -1053,7 +1059,7 @@ std::optional<SessionData> SessionStore::from_json(std::string_view json, std::s
 // ---------------------------------------------------------------------------
 
 bool SessionStore::append(const std::filesystem::path& path, const SessionData& data,
-                          const std::vector<std::string>& messages) const {
+                          const std::function<std::string(std::size_t)>& message_json) const {
     std::lock_guard guard(log_->mutex);
     auto known = log_->files.find(path.string());
     if (known == log_->files.end()) {
@@ -1067,14 +1073,25 @@ bool SessionStore::append(const std::filesystem::path& path, const SessionData& 
     }
     auto& saved = known->second;
     // A record keeps the messages that did not change and carries the rest.
+    // The JSON of a kept message is dropped once digested, so a save holds
+    // only the changed tail, not a second copy of the conversation.
     std::size_t keep = 0;
-    while (keep < messages.size() && keep < saved.messages.size()
-           && saved.messages[keep] == core::utils::crypto::sha256(messages[keep])) ++keep;
-    if (!saved.file.amend(encode_session(data, std::format("\"keep\":{}", keep), keep, &messages)))
+    std::vector<std::string> changed;
+    std::vector<Log::Digest> changed_digests;
+    for (std::size_t i = 0; i < data.messages.size(); ++i) {
+        auto json = message_json(i);
+        const auto digest = Log::digest(json);
+        if (changed.empty() && i < saved.messages.size() && saved.messages[i] == digest) {
+            ++keep;
+            continue;
+        }
+        changed.push_back(std::move(json));
+        changed_digests.push_back(digest);
+    }
+    if (!saved.file.amend(encode_session(data, std::format("\"keep\":{}", keep), keep, &changed)))
         return false;
     saved.messages.resize(keep);
-    for (std::size_t i = keep; i < messages.size(); ++i)
-        saved.messages.push_back(core::utils::crypto::sha256(messages[i]));
+    saved.messages.insert(saved.messages.end(), changed_digests.begin(), changed_digests.end());
     return true;
 }
 
@@ -1100,18 +1117,17 @@ bool SessionStore::save(const SessionData& data, std::string* error) const {
             return media->owns(part);
         });
     };
-    std::vector<std::string> messages;
-    messages.reserve(data.messages.size());
-    for (const auto& message : data.messages) {
-        if (owns_media(message)) {
-            messages.push_back(message_json(message));
-            continue;
-        }
+    const auto saved_json = [&](std::size_t index) {
+        const auto& message = data.messages[index];
+        if (owns_media(message)) return message_json(message);
         auto owned = message;
         for (auto& part : owned.content_parts) media->adopt(part);
-        messages.push_back(message_json(owned));
-    }
-    if (!append(target_path, data, messages)) {
+        return message_json(owned);
+    };
+    if (!append(target_path, data, saved_json)) {
+        std::vector<std::string> messages;
+        messages.reserve(data.messages.size());
+        for (std::size_t i = 0; i < data.messages.size(); ++i) messages.push_back(saved_json(i));
         std::lock_guard guard(log_->mutex);
         log_->files.erase(target_path.string());
         core::persistence::BundleFile file(target_path, kSessionFormat, kMinSessionLogBytes);
@@ -1121,7 +1137,7 @@ bool SessionStore::save(const SessionData& data, std::string* error) const {
         }
         Log::Saved saved{.file = std::move(file)};
         saved.messages.reserve(messages.size());
-        for (const auto& json : messages) saved.messages.push_back(core::utils::crypto::sha256(json));
+        for (const auto& json : messages) saved.messages.push_back(Log::digest(json));
         log_->files.insert_or_assign(target_path.string(), std::move(saved));
     }
     // What an older build saved is this session's past: the bundle has it.

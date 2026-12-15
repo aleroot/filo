@@ -5,6 +5,7 @@
 #include "SessionData.hpp"
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -252,8 +253,10 @@ private:
     bool ensure_dir(std::string* error = nullptr) const;
     /// Appends what changed since this store's last save of the file at
     /// @p path; false when only a whole snapshot can commit @p data.
+    /// @p message_json gives the JSON message @p i is saved as; only the
+    /// messages from the first changed one on are kept while encoding.
     [[nodiscard]] bool append(const std::filesystem::path& path, const SessionData& data,
-                              const std::vector<std::string>& messages) const;
+                              const std::function<std::string(std::size_t)>& message_json) const;
 
     struct Log;
     std::filesystem::path sessions_dir_;

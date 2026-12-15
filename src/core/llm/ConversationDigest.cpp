@@ -1,5 +1,7 @@
 #include "ConversationDigest.hpp"
 
+#include "../utils/Xxh64.hpp"
+
 #include <string_view>
 
 namespace core::llm::conversation {
@@ -25,6 +27,14 @@ void mix_count(std::uint64_t& hash, std::size_t count) noexcept {
     mix(hash, std::string_view(reinterpret_cast<const char*>(&count), sizeof(count)));
 }
 
+/// One field of a message. The whole history, images included, is digested
+/// several times a step, so a field's bytes are read by XXH64 (its length
+/// is part of that hash) and only the 8-byte result is folded in.
+void mix_field(std::uint64_t& hash, std::string_view bytes) noexcept {
+    const std::uint64_t field = core::utils::xxh64(bytes);
+    mix(hash, std::string_view(reinterpret_cast<const char*>(&field), sizeof(field)));
+}
+
 [[nodiscard]] std::string_view trimmed(std::string_view text) noexcept {
     const auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) return {};
@@ -35,32 +45,32 @@ void mix_count(std::uint64_t& hash, std::size_t count) noexcept {
 
 std::uint64_t message_digest(const Message& message) noexcept {
     std::uint64_t hash = kOffset;
-    mix(hash, message.role);
-    mix(hash, message.content);
-    mix(hash, message.name);
-    mix(hash, message.tool_call_id);
-    mix(hash, message.reasoning_content);
-    mix(hash, message.reasoning_protocol);
+    mix_field(hash, message.role);
+    mix_field(hash, message.content);
+    mix_field(hash, message.name);
+    mix_field(hash, message.tool_call_id);
+    mix_field(hash, message.reasoning_content);
+    mix_field(hash, message.reasoning_protocol);
     mix_count(hash, message.tool_calls.size());
     for (const auto& call : message.tool_calls) {
-        mix(hash, call.id);
-        mix(hash, call.type);
-        mix(hash, call.function.name);
-        mix(hash, call.function.arguments);
+        mix_field(hash, call.id);
+        mix_field(hash, call.type);
+        mix_field(hash, call.function.name);
+        mix_field(hash, call.function.arguments);
     }
     mix_count(hash, message.continuation_items.size());
     for (const auto& item : message.continuation_items) {
-        mix(hash, item.provider);
-        mix(hash, item.kind);
-        mix(hash, item.payload);
+        mix_field(hash, item.provider);
+        mix_field(hash, item.kind);
+        mix_field(hash, item.payload);
     }
     mix_count(hash, message.content_parts.size());
     for (const auto& part : message.content_parts) {
         mix(hash, std::string_view(reinterpret_cast<const char*>(&part.type), sizeof(part.type)));
-        mix(hash, part.text);
-        mix(hash, part.url);
-        mix(hash, part.media_id);
-        mix(hash, part.media_file());
+        mix_field(hash, part.text);
+        mix_field(hash, part.url);
+        mix_field(hash, part.media_id);
+        mix_field(hash, part.media_file());
     }
     return hash;
 }

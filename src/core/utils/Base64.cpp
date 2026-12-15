@@ -66,12 +66,10 @@ constexpr auto kStandardDecodeTable = make_decode_table(kStandardAlphabet);
     return out;
 }
 
-[[nodiscard]] std::optional<std::string> decode_impl(
+/// The padding of @p input when it is valid base64 for @p table.
+[[nodiscard]] std::optional<std::size_t> valid_padding(
     std::string_view input,
-    const std::array<std::int8_t, 256>& table) {
-    if (input.empty()) {
-        return std::string{};
-    }
+    const std::array<std::int8_t, 256>& table) noexcept {
     if (input.size() % 4 != 0) {
         return std::nullopt;
     }
@@ -91,12 +89,20 @@ constexpr auto kStandardDecodeTable = make_decode_table(kStandardAlphabet);
             return std::nullopt;
         }
     }
-    for (std::size_t i = non_padding_length; i < input.size(); ++i) {
-        if (input[i] != '=') {
-            return std::nullopt;
-        }
-    }
+    return padding;
+}
 
+[[nodiscard]] std::optional<std::string> decode_impl(
+    std::string_view input,
+    const std::array<std::int8_t, 256>& table) {
+    if (input.empty()) {
+        return std::string{};
+    }
+    const auto valid = valid_padding(input, table);
+    if (!valid) {
+        return std::nullopt;
+    }
+    const std::size_t padding = *valid;
     std::string out;
     out.reserve((input.size() / 4) * 3 - padding);
 
@@ -158,6 +164,12 @@ std::string Base64::encode_url(std::span<const std::uint8_t> input,
 
 std::optional<std::string> Base64::decode(std::string_view input) {
     return decode_impl(input, kStandardDecodeTable);
+}
+
+std::optional<std::size_t> Base64::decoded_size(std::string_view input) noexcept {
+    const auto padding = valid_padding(input, kStandardDecodeTable);
+    if (!padding) return std::nullopt;
+    return input.empty() ? 0 : input.size() / 4 * 3 - *padding;
 }
 
 std::optional<std::string> Base64::decode_url(std::string_view input) {

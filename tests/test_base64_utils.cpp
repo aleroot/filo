@@ -62,3 +62,18 @@ TEST_CASE("Base64 handles binary round-trip", "[utils][base64]") {
     REQUIRE(*decoded == input);
 }
 
+
+TEST_CASE("Base64 decoded_size agrees with decode without decoding", "[utils][base64]") {
+    const std::array<std::string_view, 16> inputs{
+        "", "Zg==", "Zm8=", "Zm9v", "aGVsbG8gd29ybGQ=",  // valid
+        "Zg=", "Zm9", "Z===", "====", "Zg==Zg==", "Zm=v", "Zm9v!A==", "Z m9v", "Zg=A",
+        "QUJD", "Q===",
+    };
+    for (const auto input : inputs) {
+        INFO(input);
+        const auto decoded = core::utils::Base64::decode(input);
+        const auto size = core::utils::Base64::decoded_size(input);
+        REQUIRE(decoded.has_value() == size.has_value());
+        if (decoded) CHECK(*size == decoded->size());
+    }
+}
