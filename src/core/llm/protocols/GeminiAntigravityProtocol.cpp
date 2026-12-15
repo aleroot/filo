@@ -1,5 +1,6 @@
 #include "GeminiAntigravityProtocol.hpp"
 #include "GeminiProtocol.hpp"
+#include "SseUtils.hpp"
 #include "../AntigravityModelTraits.hpp"
 #include "../../logging/Logger.hpp"
 #include "../../utils/JsonUtils.hpp"
@@ -9,10 +10,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
 #include <optional>
 #include <string>
 #include <utility>
@@ -292,6 +295,10 @@ std::string trim_trailing_slashes(std::string_view url) {
     return std::string(url);
 }
 
+/// The `Credits.CreditType` of Google One AI credits, the only one the hub
+/// enables (`enabledCreditTypes`) and the one a response's balance names.
+constexpr std::string_view kGoogleOneAiCredits = "GOOGLE_ONE_AI";
+
 /// The model and system prompt of the hub's conversation-title request
 /// (`requestType:"checkpoint"`), sent once per new conversation; 2.40.1.
 constexpr std::string_view kTitleModel = "gemini-3.5-flash-lite";
@@ -357,8 +364,24 @@ antigravity_wire_profile(std::string_view model) {
     return std::nullopt;
 }
 
-GeminiAntigravityProtocol::GeminiAntigravityProtocol(std::shared_ptr<antigravity::IUsageSource> usage)
-    : usage_(usage ? std::move(usage) : antigravity::make_usage_source()) {}
+GeminiAntigravityProtocol::GeminiAntigravityProtocol(CreditSpending credits,
+                                                     std::shared_ptr<antigravity::IUsageSource> usage)
+    : credits_(credits),
+      usage_(usage ? std::move(usage) : antigravity::make_usage_source()) {}
+
+std::string GeminiAntigravityProtocol::envelope_tail(std::string_view request_type) const {
+    std::string tail = R"(","userAgent":"antigravity","requestType":")";
+    tail += request_type;
+    tail += '"';
+    // The hub's "Use AI credits" setting, on every generate call it makes.
+    if (credits_ == CreditSpending::AllowCredits) {
+        tail += R"(,"enabledCreditTypes":[")";
+        tail += kGoogleOneAiCredits;
+        tail += R"("])";
+    }
+    tail += '}';
+    return tail;
+}
 
 void GeminiAntigravityProtocol::prepare_request(ChatRequest& request) {
     GeminiCodeAssistProtocol::prepare_request(request);
@@ -434,7 +457,7 @@ void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::strin
     title += installation_session_id();
     title += R"("},"model":")";
     title += kTitleModel;
-    title += R"(","userAgent":"antigravity","requestType":"checkpoint"})";
+    title += envelope_tail("checkpoint");
     // Waited for, since the requester cannot outlive this call: a short bound
     // keeps a slow title (about a second in captures) from holding up the turn.
     call("streamGenerateContent?alt=sse", std::move(title), std::chrono::seconds(5), 64 * 1024);
@@ -554,7 +577,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     }
 
     // Envelope in the hub's own key order: project, requestId, request, model,
-    // userAgent, requestType.
+    // userAgent, requestType[, enabledCreditTypes].
     std::string payload = "{";
     if (const auto project = req.auth_properties.find("project_id");
         project != req.auth_properties.end() && !project->second.empty()) {
@@ -568,8 +591,60 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     payload += serialize_gemini_request(req, req.model, &extras);
     payload += R"(,"model":")";
     payload += core::utils::escape_json_string(model);
-    payload += R"(","userAgent":"antigravity","requestType":"agent"})";
+    payload += envelope_tail("agent");
     return payload;
+}
+
+ParseResult GeminiAntigravityProtocol::parse_event(std::string_view raw_event) {
+    ParseResult result = GeminiCodeAssistProtocol::parse_event(raw_event);
+    // Cheap gate: the field rides on few events, if any.
+    if (raw_event.find("\"remainingCredits\"") != std::string_view::npos) {
+        sse::ParsedEventView parsed;
+        if (sse::parse_event_payload(raw_event, parsed) && !parsed.is_done) {
+            if (auto credits = parse_remaining_ai_credits(parsed.data)) {
+                remaining_credits_ = std::move(credits);
+            }
+        }
+    }
+    return result;
+}
+
+std::optional<SupplementalCredits> parse_remaining_ai_credits(std::string_view response_json) {
+    simdjson::dom::parser parser;
+    const simdjson::padded_string padded(response_json);
+    simdjson::dom::array entries;
+    if (parser.parse(padded)["remainingCredits"].get(entries) != simdjson::SUCCESS) {
+        return std::nullopt;
+    }
+    // proto3 JSON writes an int64 as a string (a number is valid too), and
+    // leaves a zero out.
+    const auto amount = [](simdjson::dom::element entry,
+                           std::string_view key) -> std::optional<int64_t> {
+        simdjson::dom::element value;
+        if (entry[key].get(value) != simdjson::SUCCESS) return 0;
+        int64_t number = 0;
+        if (value.get(number) == simdjson::SUCCESS) return number;
+        std::string_view text;
+        if (value.get(text) != simdjson::SUCCESS) return std::nullopt;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+        if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
+        return number;
+    };
+    for (const auto entry : entries) {
+        std::string_view type;
+        if (entry["creditType"].get(type) != simdjson::SUCCESS || type != kGoogleOneAiCredits) {
+            continue;
+        }
+        const auto balance = amount(entry, "creditAmount");
+        const auto minimum = amount(entry, "minimumCreditAmountForUsage");
+        if (!balance || !minimum) return std::nullopt;
+        return SupplementalCredits{
+            .available = *balance > 0 && *balance >= *minimum,
+            .unlimited = false,
+            .balance = std::format("{} AI credits", *balance),
+        };
+    }
+    return std::nullopt;
 }
 
 cpr::Header GeminiAntigravityProtocol::build_headers(const core::auth::AuthInfo& auth) const {
@@ -655,6 +730,12 @@ bool GoogleErrorVerdict::terminal() const noexcept {
     return reason == "QUOTA_EXHAUSTED" || reason == "INSUFFICIENT_G1_CREDITS_BALANCE"
         || (retry_delay_seconds > kMaxHonouredRetryDelaySeconds
             && reason != "MODEL_CAPACITY_EXHAUSTED");
+}
+
+RateLimitInfo GeminiAntigravityProtocol::last_rate_limit() const noexcept {
+    RateLimitInfo info = rate_limit_;
+    if (remaining_credits_) info.subscription.supplemental_credits = remaining_credits_;
+    return info;
 }
 
 void GeminiAntigravityProtocol::on_response(const HttpResponse& response) {

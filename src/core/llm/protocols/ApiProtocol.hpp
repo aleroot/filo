@@ -135,6 +135,11 @@ struct SupplementalCredits {
     std::string balance = {};
 };
 
+/// Whether a request may draw on the account's SupplementalCredits once the
+/// plan's own quota is spent. Only a wire that asks per request needs telling;
+/// everywhere else the account setting decides.
+enum class CreditSpending : bool { PlanOnly, AllowCredits };
+
 /** Provider-neutral subscription details suitable for status presentation. */
 struct SubscriptionUsage {
     std::string tier_label;

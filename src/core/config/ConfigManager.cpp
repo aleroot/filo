@@ -408,6 +408,7 @@ ProviderConfig merge_provider(std::string_view name, const ProviderConfig& base,
     if (overlay.context_window > 0) merged.context_window = overlay.context_window;
     if (overlay.thinking_budget > 0)       merged.thinking_budget = overlay.thinking_budget;
     if (overlay.stream_usage)              merged.stream_usage = overlay.stream_usage;
+    if (overlay.use_credits.has_value())   merged.use_credits = overlay.use_credits;
     if (!overlay.auth_type.empty())        merged.auth_type = overlay.auth_type;
 
     if (overlay.local.has_value()) {
@@ -1000,6 +1001,10 @@ ProviderConfig parse_provider(simdjson::dom::object provider_obj, ProviderConfig
     bool stream_usage = false;
     if (!provider_obj["stream_usage"].get(stream_usage)) {
         provider.stream_usage = stream_usage;
+    }
+    bool use_credits = false;
+    if (!provider_obj["use_credits"].get(use_credits)) {
+        provider.use_credits = use_credits;
     }
 
     // Parse local-model settings.

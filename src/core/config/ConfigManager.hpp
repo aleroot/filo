@@ -272,6 +272,8 @@ struct LocalModelConfig {
 //   "service_tier": "priority"  → Responses API service tier override
 //   "prompt_cache_ttl": "1h"    → one-hour prompt cache (Anthropic; "5m" default)
 //   "message_threads": "off"    → never use Anthropic message threads ("auto" default)
+//   "use_credits": true        → spend the account's paid credits once the plan
+//                                 quota is spent, where requests opt in (Antigravity)
 // ---------------------------------------------------------------------------
 struct ProviderConfig {
     ApiType     api_type    = ApiType::Unknown;  ///< Inferred from name when Unknown
@@ -294,6 +296,10 @@ struct ProviderConfig {
     int         context_window    = 0;     ///< Explicit endpoint working limit; 0 uses vendor default
     int         thinking_budget   = 0;     ///< >0 enables extended thinking (Anthropic)
     bool        stream_usage      = false; ///< Append stream_options (OpenAI)
+    /// Let requests draw on the account's supplemental credits once the plan
+    /// quota is spent; only a wire with a per-request opt-in needs it. Unset
+    /// means off; an explicit false in an overlay turns a base's true off.
+    std::optional<bool> use_credits{};
 
     /// Populated only when api_type is LlamaCppLocal.
     std::optional<LocalModelConfig> local;

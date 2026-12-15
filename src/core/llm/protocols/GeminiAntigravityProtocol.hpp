@@ -105,7 +105,14 @@ struct GoogleErrorVerdict {
  *    a user-supplied CODE_ASSIST_ENDPOINT never rotates;
  *  - plan usage: after each response the 5-hour and weekly windows of the
  *    quota group the SKU belongs to are read (`retrieveUserQuota` and
- *    `retrieveUserQuotaSummary`, see AntigravityUsageClient) for the status bar.
+ *    `retrieveUserQuotaSummary`, see AntigravityUsageClient) for the status bar;
+ *  - AI credits: with CreditSpending::AllowCredits (the hub's "Use AI
+ *    credits" setting) every generate envelope, the title request included,
+ *    ends in `enabledCreditTypes:["GOOGLE_ONE_AI"]`, so the backend may bill
+ *    Google One AI credits once the plan quota is spent. The hub never
+ *    retries a spent quota with credits on its own, and neither does Filo.
+ *    The `remainingCredits` a response reports become the status bar's
+ *    supplemental credits.
  *
  * This is an unofficial, ToS-violating integration path. See
  * GoogleAntigravityOAuthFlow.hpp for details.
@@ -113,7 +120,8 @@ struct GoogleErrorVerdict {
 class GeminiAntigravityProtocol : public GeminiCodeAssistProtocol {
 public:
     /// `usage` defaults to the shared per-account quota reader.
-    explicit GeminiAntigravityProtocol(std::shared_ptr<antigravity::IUsageSource> usage = {});
+    explicit GeminiAntigravityProtocol(CreditSpending credits = CreditSpending::PlanOnly,
+                                       std::shared_ptr<antigravity::IUsageSource> usage = {});
 
     void prepare_request(ChatRequest& request) override;
     /// The hub's calls around generation, all best-effort: once per process
@@ -125,6 +133,8 @@ public:
                          const std::function<bool()>& cancelled,
                          const ProtocolRequester& requester) override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
+    /// Also keeps the AI credits balance a response reports.
+    [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
     /// The hub's own headers: unlike other catalogs, no `Accept`.
     [[nodiscard]] cpr::Header build_model_catalog_headers(
@@ -136,7 +146,7 @@ public:
     void on_response(const HttpResponse& response) override;
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
-    [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override { return rate_limit_; }
+    [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override;
     /// Transport errors, 408, and 429/5xx unless the body says the quota is
     /// spent (see GoogleErrorVerdict::terminal).
     [[nodiscard]] bool is_retryable(const HttpResponse& response) const noexcept override;
@@ -159,6 +169,11 @@ public:
     }
 
 private:
+    /// The envelope's closing fields after `model`: userAgent, requestType
+    /// and, when credits may be spent, enabledCreditTypes.
+    [[nodiscard]] std::string envelope_tail(std::string_view request_type) const;
+
+    CreditSpending credits_;
     /// Failed attempts seen by this per-stream clone; selects the host.
     int failed_attempts_ = 0;
     std::shared_ptr<antigravity::IUsageSource> usage_;
@@ -167,6 +182,16 @@ private:
     std::string wire_model_;
     std::string project_;
     RateLimitInfo rate_limit_;
+    /// The latest `remainingCredits` of this stream; kept apart from
+    /// rate_limit_, which each response and quota read replaces.
+    std::optional<SupplementalCredits> remaining_credits_;
 };
+
+/// The Google One AI credits a Code Assist response reports in
+/// `remainingCredits` (`[{creditType, creditAmount,
+/// minimumCreditAmountForUsage}]`, int64 as strings); nullopt when the body
+/// names none.
+[[nodiscard]] std::optional<SupplementalCredits> parse_remaining_ai_credits(
+    std::string_view response_json);
 
 } // namespace core::llm::protocols

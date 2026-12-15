@@ -382,6 +382,8 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
     }
     // Build protocol based on api_type (and provider-specific extensions).
     std::unique_ptr<protocols::ApiProtocolBase> protocol;
+    // Set by the wire that can opt a request in to credits.
+    bool credits_honoured = false;
     switch (api_type) {
     case ApiType::OpenAI: {
         const std::string inferred_wire_api = infer_openai_wire_api(
@@ -494,7 +496,10 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
             // individual / Google AI Pro / Ultra accounts was deprecated;
             // "oauth_google" now signs in via the (unofficial) Antigravity
             // client and needs its request/header shape to match.
-            protocol = std::make_unique<protocols::GeminiAntigravityProtocol>();
+            protocol = std::make_unique<protocols::GeminiAntigravityProtocol>(
+                config.use_credits.value_or(false) ? protocols::CreditSpending::AllowCredits
+                                   : protocols::CreditSpending::PlanOnly);
+            credits_honoured = true;
         } else {
             protocol = std::make_unique<protocols::GeminiProtocol>();
         }
@@ -507,6 +512,11 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
             "Provider '{}': unhandled api_type '{}'.", name,
             core::config::to_string(api_type));
         return nullptr;
+    }
+    if (config.use_credits.value_or(false) && !credits_honoured) {
+        core::logging::warn(
+            "Provider '{}': use_credits has no effect here; only Google Antigravity "
+            "(oauth_google) requests opt in to credits.", name);
     }
 
     std::string service_id(name);

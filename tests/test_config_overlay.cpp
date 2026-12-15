@@ -145,7 +145,7 @@ TEST_CASE("Config directory overrides only present fields including false zero a
     write(f.base / "model_defaults.json", R"({"providers":{"claude":{"model":"saved-personal"}}})");
     write(f.project / ".filo" / "settings.json", R"({"ui_footer":"hide"})");
     write(f.custom / "config.json", R"({"providers":{"claude":{"model":"work-model",
-        "auth_type":"","thinking_budget":0,"stream_usage":false}},"hooks":{"stop":[]},
+        "auth_type":"","thinking_budget":0,"stream_usage":false},"custom":{"use_credits":true}},"hooks":{"stop":[]},
         "tool_recovery":false,"strict_tool_schemas":true})");
     const auto before = read(f.base / "config.json");
     f.select(f.custom);
@@ -160,6 +160,8 @@ TEST_CASE("Config directory overrides only present fields including false zero a
     CHECK(config.providers.at("claude").thinking_budget == 0);
     CHECK_FALSE(config.providers.at("claude").stream_usage);
     CHECK(config.providers.at("custom").model == "local-model");
+    CHECK(config.providers.at("custom").use_credits == true);
+    CHECK_FALSE(config.providers.at("claude").use_credits.has_value());
     CHECK(config.hooks.stop.empty());
     CHECK_FALSE(config.tool_recovery);
     CHECK(config.strict_tool_schemas);
@@ -789,6 +791,10 @@ TEST_CASE("Config overrides reject malformed inputs without changing local confi
         write(f.custom / "config.json", R"({"providers":{"claude":{"stream_usage":"false"}}})");
         CHECK_THROWS(f.select(f.custom));
     }
+    SECTION("invalid credits switch") {
+        write(f.custom / "config.json", R"({"providers":{"gemini-oauth":{"use_credits":"true"}}})");
+        CHECK_THROWS(f.select(f.custom));
+    }
     SECTION("invalid nested local type") {
         write(f.custom / "config.json", R"({"providers":{"local":{"llamacpp":{"use_mmap":"false"}}}})");
         CHECK_THROWS(f.select(f.custom));
@@ -1264,6 +1270,19 @@ TEST_CASE("Concurrent instances of one login refresh it once, whatever config th
     // have been rejected by the provider.
     CHECK(read(log) == "refresh\n");
     if (inherited) CHECK(FileTokenStore(f.base.string()).load("claude")->access_token == "rotated");
+}
+
+TEST_CASE("A project can turn off credit spending its user config allows", "[config][config-overlay][credits]") {
+    Fixture f;
+    write(f.base / "config.json", R"({"providers":{"gemini-oauth":{"use_credits":true},
+        "claude":{"use_credits":true}}})");
+    write(f.project / ".filo/config.json", R"({"providers":{"gemini-oauth":{"use_credits":false},
+        "claude":{"model":"project-model"}}})");
+    f.manager.load(f.project);
+    const auto& providers = f.manager.get_config().providers;
+    CHECK(providers.at("gemini-oauth").use_credits == false);
+    // A project that does not mention it keeps the user's choice.
+    CHECK(providers.at("claude").use_credits == true);
 }
 
 TEST_CASE("An empty override preserves the normal configuration resolution", "[config][config-overlay]") {

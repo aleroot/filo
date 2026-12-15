@@ -1257,6 +1257,95 @@ TEST_CASE("Antigravity makes the hub's calls around a conversation's first reque
                                            auth, {}, {}));
 }
 
+TEST_CASE("Antigravity opts every generate call in to AI credits only when allowed",
+          "[gemini][antigravity][credits]") {
+    const auto keys_of = [](simdjson::dom::element doc) {
+        std::vector<std::string> keys;
+        for (const auto field : doc.get_object()) keys.emplace_back(field.key);
+        return keys;
+    };
+    const std::vector<std::string> plan_only{"project", "requestId", "request", "model",
+                                             "userAgent", "requestType"};
+    auto with_credits = plan_only;
+    with_credits.emplace_back("enabledCreditTypes");
+
+    core::auth::AuthInfo auth;
+    auth.headers["Authorization"] = "Bearer test-token";
+    for (const auto credits : {CreditSpending::PlanOnly, CreditSpending::AllowCredits}) {
+        const bool allowed = credits == CreditSpending::AllowCredits;
+        CAPTURE(allowed);
+        core::llm::protocols::antigravity_reset_startup_calls_for_testing();
+        GeminiAntigravityProtocol protocol(credits);
+        std::vector<std::string> titles;
+        const ProtocolRequester requester = [&](const ProtocolRequest& request) {
+            if (request.url.ends_with("streamGenerateContent?alt=sse")) titles.push_back(request.body);
+            return ProtocolResponse{.status_code = 200, .body = "{}"};
+        };
+        auto request = antigravity_request("gemini-3.8-flash-high", "Fix the bug");
+        request.auth_properties["project_id"] = "aicode-consumers";
+        request.continue_open_turns = true;
+        protocol.prepare_request(request);
+        protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", auth, {},
+                                 requester);
+        REQUIRE(titles.size() == 1);
+
+        // The hub's key order, the credit types last; the title request too.
+        simdjson::dom::parser parser;
+        const auto agent = parse_json(parser, protocol.serialize(request));
+        CHECK(keys_of(agent) == (allowed ? with_credits : plan_only));
+        simdjson::dom::parser title_parser;
+        const auto title = parse_json(title_parser, titles[0]);
+        CHECK(keys_of(title) == (allowed ? with_credits : plan_only));
+        if (allowed) {
+            for (const auto doc : {agent, title}) {
+                const auto types = doc["enabledCreditTypes"].get_array();
+                REQUIRE(types.size() == 1);
+                CHECK(types.at(0).get_string().value() == "GOOGLE_ONE_AI");
+            }
+        }
+        // A per-stream clone keeps the setting.
+        CHECK(protocol.clone()->serialize(request).contains("enabledCreditTypes") == allowed);
+    }
+}
+
+TEST_CASE("Antigravity shows the AI credits a response reports",
+          "[gemini][antigravity][credits]") {
+    SECTION("the balance of Google One AI credits, int64 as a string or a number") {
+        const auto credits = parse_remaining_ai_credits(
+            R"({"remainingCredits":[{"creditType":"OTHER","creditAmount":"7"},)"
+            R"({"creditType":"GOOGLE_ONE_AI","creditAmount":"2500",)"
+            R"("minimumCreditAmountForUsage":"10"}]})");
+        REQUIRE(credits);
+        CHECK(credits->available);
+        CHECK_FALSE(credits->unlimited);
+        CHECK(credits->balance == "2500 AI credits");
+        const auto number = parse_remaining_ai_credits(
+            R"({"remainingCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":42}]})");
+        REQUIRE(number);
+        CHECK(number->balance == "42 AI credits");
+    }
+    SECTION("a balance below the usable minimum, or zero, cannot be spent") {
+        const auto low = parse_remaining_ai_credits(
+            R"({"remainingCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"5",)"
+            R"("minimumCreditAmountForUsage":"10"}]})");
+        REQUIRE(low);
+        CHECK_FALSE(low->available);
+        // proto3 JSON leaves a zero amount out.
+        const auto empty = parse_remaining_ai_credits(
+            R"({"remainingCredits":[{"creditType":"GOOGLE_ONE_AI"}]})");
+        REQUIRE(empty);
+        CHECK_FALSE(empty->available);
+        CHECK(empty->balance == "0 AI credits");
+    }
+    SECTION("nothing to show without a readable balance") {
+        CHECK_FALSE(parse_remaining_ai_credits(R"({"response":{}})"));
+        CHECK_FALSE(parse_remaining_ai_credits(R"({"remainingCredits":[]})"));
+        CHECK_FALSE(parse_remaining_ai_credits(
+            R"({"remainingCredits":[{"creditType":"GOOGLE_ONE_AI","creditAmount":"many"}]})"));
+        CHECK_FALSE(parse_remaining_ai_credits("not json"));
+    }
+}
+
 TEST_CASE("Antigravity streams with the hub's transport headers", "[gemini][antigravity]") {
     GeminiAntigravityProtocol protocol;
     core::auth::AuthInfo auth;
@@ -1910,7 +1999,7 @@ TEST_CASE("Antigravity quota shows every limit of the SKU's group", "[gemini][an
 TEST_CASE("GeminiAntigravityProtocol reports the quota group of the request's SKU",
           "[gemini][antigravity][usage]") {
     FakeCodeAssist server;
-    GeminiAntigravityProtocol protocol(antigravity::make_usage_source(server.transport()));
+    GeminiAntigravityProtocol protocol(CreditSpending::PlanOnly, antigravity::make_usage_source(server.transport()));
     ChatRequest req;
     req.model = "gemini-3.8-flash-high";
     req.auth_properties["project_id"] = "project-123";
@@ -1965,13 +2054,44 @@ TEST_CASE("GeminiAntigravityProtocol reports the quota group of the request's SK
 
     // Nothing is read when the request never reached the host.
     FakeCodeAssist unreachable;
-    GeminiAntigravityProtocol offline(antigravity::make_usage_source(unreachable.transport()));
+    GeminiAntigravityProtocol offline(CreditSpending::PlanOnly, antigravity::make_usage_source(unreachable.transport()));
     offline.prepare_request(req);
     const HttpResponse no_response{0, "", no_headers};
     offline.on_response(no_response);
     offline.enrich_rate_limit(host, headers, no_response);
     CHECK(unreachable.calls.empty());
     CHECK(offline.last_rate_limit().usage_windows.empty());
+}
+
+TEST_CASE("Antigravity keeps a stream's AI credits balance past the response and quota reads",
+          "[gemini][antigravity][credits][usage]") {
+    FakeCodeAssist server;
+    GeminiAntigravityProtocol protocol(CreditSpending::AllowCredits,
+                                       antigravity::make_usage_source(server.transport()));
+    auto request = antigravity_request("gemini-3.8-flash-high");
+    request.auth_properties["project_id"] = "project-123";
+    protocol.prepare_request(request);
+    auto stream = protocol.clone();
+    const auto text = stream->parse_event(
+        "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\","
+        "\"parts\":[{\"text\":\"Hi\"}]}}]},\"traceId\":\"t\","
+        "\"consumedCredits\":[{\"creditType\":\"GOOGLE_ONE_AI\",\"creditAmount\":\"3\"}],"
+        "\"remainingCredits\":[{\"creditType\":\"GOOGLE_ONE_AI\",\"creditAmount\":\"997\"}]}");
+    // The text still streams.
+    REQUIRE_FALSE(text.chunks.empty());
+    CHECK(text.chunks.front().content == "Hi");
+
+    const cpr::Header no_headers;
+    const HttpResponse ok{200, "", no_headers};
+    stream->on_response(ok);
+    stream->enrich_rate_limit("https://daily-cloudcode-pa.googleapis.com",
+                              cpr::Header{{"Authorization", "Bearer token-a"}}, ok);
+    const auto info = stream->last_rate_limit();
+    CHECK(info.usage_windows.size() == 2);
+    REQUIRE(info.subscription.supplemental_credits);
+    CHECK(info.subscription.supplemental_credits->balance == "997 AI credits");
+    // A stream that reported none shows none.
+    CHECK_FALSE(protocol.clone()->last_rate_limit().subscription.supplemental_credits);
 }
 
 TEST_CASE("Antigravity usage shows what it could read", "[gemini][antigravity][usage]") {
