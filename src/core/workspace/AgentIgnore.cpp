@@ -3,6 +3,7 @@
 #include "SessionWorkspace.hpp"
 #include "../context/SessionContext.hpp"
 #include "../utils/JsonUtils.hpp"
+#include "../utils/PathUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -106,9 +107,24 @@ bool unescape_leading_marker(std::string& line) {
 
     std::replace(line.begin(), line.end(), '\\', '/');
     rule.pattern = std::move(line);
-    rule.basename_only = !had_leading_slash
-        && rule.pattern.find('/') == std::string::npos;
-    rule.segments = split_segments(rule.pattern);
+    using Match = detail::AgentIgnoreRule::Match;
+    if (!had_leading_slash && !rule.pattern.contains('/')) {
+        // Classify once when loading the rules, not for each path component.
+        const std::string_view pattern = rule.pattern;
+        if (pattern.find_first_of("*?[") == std::string_view::npos) {
+            rule.match = Match::Literal;
+        } else if (pattern.starts_with('*')
+                   && pattern.substr(1).find_first_of("*?[") == std::string_view::npos) {
+            rule.match = Match::Suffix;
+        } else {
+            rule.match = Match::BasenameGlob;
+        }
+    } else {
+        rule.segments = split_segments(rule.pattern);
+        if (rule.segments.empty()) return std::nullopt;
+        rule.match = std::ranges::contains(rule.segments, "**")
+            ? Match::RecursivePath : Match::Path;
+    }
     return rule;
 }
 
@@ -227,28 +243,10 @@ using Segments = std::span<const std::string_view>;
         && match_segments(pattern, pattern_index + 1, path, path_index + 1);
 }
 
-[[nodiscard]] bool match_rule_against_candidate(
-    const detail::AgentIgnoreRule& rule,
-    Segments candidate_segments,
-    bool candidate_is_directory) {
-    if (rule.directory_only && !candidate_is_directory) {
-        return false;
-    }
-
-    if (candidate_segments.empty()) {
-        return false;
-    }
-
-    if (rule.basename_only) {
-        return wildcard_match_segment(rule.pattern, candidate_segments.back());
-    }
-    return match_segments(rule.segments, 0, candidate_segments, 0);
-}
-
 [[nodiscard]] bool pattern_may_match_descendant_under(
     const std::vector<std::string>& pattern,
     std::size_t pattern_index,
-    const std::vector<std::string>& directory,
+    Segments directory,
     std::size_t directory_index) {
     if (directory_index == directory.size()) {
         if (pattern_index == pattern.size()) {
@@ -284,18 +282,14 @@ using Segments = std::span<const std::string_view>;
 
 [[nodiscard]] bool negated_rule_may_reinclude_descendant(
     const detail::AgentIgnoreRule& rule,
-    std::string_view directory) {
+    Segments directory) {
     if (!rule.negated) {
         return false;
     }
-    if (rule.basename_only) {
+    if (rule.segments.empty()) {
         return true;
     }
-    return pattern_may_match_descendant_under(
-        rule.segments,
-        0,
-        split_segments(directory),
-        0);
+    return pattern_may_match_descendant_under(rule.segments, 0, directory, 0);
 }
 
 /// Whether `rule` matches the path or any of its ancestors: candidate n is
@@ -303,37 +297,51 @@ using Segments = std::span<const std::string_view>;
 [[nodiscard]] bool rule_matches(const detail::AgentIgnoreRule& rule,
                                 Segments segments,
                                 AgentIgnorePathKind kind) {
-    for (std::size_t n = 1; n <= segments.size(); ++n) {
-        const bool directory = n < segments.size() || kind == AgentIgnorePathKind::Directory;
-        if (match_rule_against_candidate(rule, segments.first(n), directory)) {
-            return true;
+    if (segments.empty()) return false;
+    if (rule.directory_only && kind == AgentIgnorePathKind::File) {
+        segments = segments.first(segments.size() - 1);
+    }
+    using Match = detail::AgentIgnoreRule::Match;
+    switch (rule.match) {
+    case Match::Literal:
+        return std::ranges::contains(segments, std::string_view(rule.pattern));
+    case Match::Suffix: {
+        const auto suffix = std::string_view(rule.pattern).substr(1);
+        return std::ranges::any_of(segments, [suffix](auto name) { return name.ends_with(suffix); });
+    }
+    case Match::BasenameGlob:
+        return std::ranges::any_of(segments, [&](auto name) {
+            return wildcard_match_segment(rule.pattern, name);
+        });
+    case Match::Path:
+        // Without ** only one ancestor can have the matching depth.
+        return segments.size() >= rule.segments.size()
+            && match_segments(rule.segments, 0, segments.first(rule.segments.size()), 0);
+    case Match::RecursivePath:
+        for (std::size_t n = 1; n <= segments.size(); ++n) {
+            if (match_segments(rule.segments, 0, segments.first(n), 0)) return true;
         }
+        return false;
     }
     return false;
 }
 
-[[nodiscard]] bool path_has_prefix(std::filesystem::path root,
-                                   std::filesystem::path target) {
-    root = root.lexically_normal();
-    target = target.lexically_normal();
-
-    auto root_it = root.begin();
-    auto target_it = target.begin();
-
-    for (; root_it != root.end(); ++root_it, ++target_it) {
-        if (target_it == target.end() || *root_it != *target_it) {
-            return false;
-        }
-    }
-
-    return true;
+// The last matching rule wins. Pruning must also consider any later
+// exceptions that could match a descendant of this directory.
+[[nodiscard]] auto last_match(const std::vector<detail::AgentIgnoreRule>& rules,
+                              Segments segments, AgentIgnorePathKind kind) {
+    return std::ranges::find_if(rules | std::views::reverse, [&](const auto& rule) {
+        return rule_matches(rule, segments, kind);
+    });
 }
 
-/// Both paths are normalized already, so this is lexical: resolving them
-/// again would cost a realpath per checked path.
-[[nodiscard]] std::string relative_generic_path(const std::filesystem::path& file,
-                                                const std::filesystem::path& root) {
-    return file.lexically_normal().lexically_relative(root.lexically_normal()).generic_string();
+/// Both paths are normalized. Borrow the suffix instead of normalizing and
+/// splitting the absolute paths again for every entry in a directory walk.
+[[nodiscard]] std::string_view relative_path_view(const std::filesystem::path& path,
+                                                  const std::filesystem::path& root) {
+    auto relative = std::string_view(path.native()).substr(root.native().size());
+    if (relative.starts_with('/')) relative.remove_prefix(1);
+    return relative;
 }
 
 [[nodiscard]] std::vector<detail::AgentIgnoreRule> load_rules(
@@ -440,23 +448,18 @@ bool AgentIgnoreMatcher::is_ignored_normalized(const std::filesystem::path& norm
     }
 
     for (const auto& policy : policies_) {
-        if (!path_has_prefix(policy.root, normalized)) {
+        if (!core::utils::path::normalized_within(normalized, policy.root)) {
             continue;
         }
 
-        const std::string relative_path = relative_generic_path(normalized, policy.root);
+        const auto relative_path = relative_path_view(normalized, policy.root);
         if (relative_path.empty() || relative_path == ".") {
             return false;
         }
 
-        bool ignored = false;
         const auto segments = split_views(relative_path);
-        for (const auto& rule : policy.rules) {
-            if (rule_matches(rule, segments, kind)) {
-                ignored = !rule.negated;
-            }
-        }
-        return ignored;
+        const auto match = last_match(policy.rules, segments, kind);
+        return match != policy.rules.rend() && !match->negated;
     }
 
     return false;
@@ -476,35 +479,21 @@ bool AgentIgnoreMatcher::can_prune_normalized_directory(
         return false;
     }
     for (const auto& policy : policies_) {
-        if (!path_has_prefix(policy.root, normalized)) {
+        if (!core::utils::path::normalized_within(normalized, policy.root)) {
             continue;
         }
 
-        const std::string relative_path = relative_generic_path(normalized, policy.root);
+        const auto relative_path = relative_path_view(normalized, policy.root);
         if (relative_path.empty() || relative_path == ".") {
             return false;
         }
 
-        bool ignored = false;
-        std::optional<std::size_t> last_match;
         const auto segments = split_views(relative_path);
-        for (std::size_t i = 0; i < policy.rules.size(); ++i) {
-            const auto& rule = policy.rules[i];
-            if (rule_matches(rule, segments, AgentIgnorePathKind::Directory)) {
-                ignored = !rule.negated;
-                last_match = i;
-            }
-        }
-        if (!ignored || !last_match.has_value()) {
-            return false;
-        }
-
-        for (std::size_t i = *last_match + 1; i < policy.rules.size(); ++i) {
-            if (negated_rule_may_reinclude_descendant(policy.rules[i], relative_path)) {
-                return false;
-            }
-        }
-        return true;
+        const auto match = last_match(policy.rules, segments, AgentIgnorePathKind::Directory);
+        if (match == policy.rules.rend() || match->negated) return false;
+        return std::none_of(match.base(), policy.rules.end(), [&](const auto& rule) {
+            return negated_rule_may_reinclude_descendant(rule, segments);
+        });
     }
 
     return false;

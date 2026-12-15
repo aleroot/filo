@@ -175,6 +175,34 @@ docs/**/draft?.md
         core::workspace::AgentIgnorePathKind::File));
 }
 
+TEST_CASE("Ignore rules match ancestors at the correct depth and respect later exceptions",
+          "[agentignore]") {
+    TempDir tmp{"filo_agentignore_ancestors"};
+    write_text(tmp.path() / ".agentignore", R"(*.cache/
+!a.cache/keep
+a.cache/keep/private
+/root/*.bin
+logs/
+!logs/**/public.txt
+)");
+    using Kind = core::workspace::AgentIgnorePathKind;
+    const auto root = fs::canonical(tmp.path());
+    const auto matcher = core::workspace::AgentIgnoreMatcher::load_for_root(root);
+    const auto hidden = [&](std::string_view path) {
+        return matcher.is_ignored_normalized(root / path, Kind::File);
+    };
+    CHECK_FALSE(hidden("a.cache"));
+    CHECK(hidden("a.cache/file"));
+    CHECK_FALSE(hidden("a.cache/keep/child"));
+    CHECK(hidden("a.cache/keep/private/child"));
+    CHECK(hidden("root/data.bin/child"));
+    CHECK_FALSE(hidden("nested/root/data.bin/child"));
+    CHECK_FALSE(hidden("logs/deep/public.txt"));
+    CHECK_FALSE(matcher.can_prune_normalized_directory(root / "logs/deep"));
+    CHECK(matcher.can_prune_normalized_directory(root / "a.cache/keep/private"));
+    CHECK_FALSE(matcher.is_ignored_normalized(root.string() + "-other/logs/file", Kind::File));
+}
+
 TEST_CASE("ignore patterns honour bracket expressions as git does",
           "[agentignore][regression]") {
     TempDir tmp{"filo_agentignore_brackets"};

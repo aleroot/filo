@@ -23,7 +23,8 @@ struct AgentIgnoreRule {
     std::string pattern;
     bool negated = false;
     bool directory_only = false;
-    bool basename_only = false;
+    enum class Match { Literal, Suffix, BasenameGlob, Path, RecursivePath };
+    Match match = Match::Path;
     std::vector<std::string> segments;
 };
 
