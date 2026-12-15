@@ -1714,12 +1714,24 @@ constexpr std::string_view kContentFilterGuidance =
     return at.empty() ? " Try again later." : " Try again at " + at + ".";
 }
 
+/// codex-api error.rs STRONG_SESSION_REQUIRED (403, Daybreak Red).
+constexpr std::string_view kStrongSessionRequired = "daybreak_red_strong_session_required";
+
 /// The user-facing text of a ChatGPT plan-limit error, or nullopt when the
 /// error is not one. `headers` are the response (or wrapped event) headers.
 [[nodiscard]] std::optional<std::string> codex_usage_error_message(
     simdjson::dom::element doc, const cpr::Header& headers) {
     simdjson::dom::object error;
     if (doc["error"].get(error) != simdjson::SUCCESS) return std::nullopt;
+    // codex-api error.rs STRONG_SESSION_REQUIRED: the access program wants a
+    // stronger sign-in; the server's text, else what to do about it.
+    if (std::string_view code;
+        error["code"].get(code) == simdjson::SUCCESS && code == kStrongSessionRequired) {
+        std::string_view message;
+        if (error["message"].get(message) == simdjson::SUCCESS && !message.empty())
+            return std::string(message);
+        return std::string("Sign in again with a passkey or SSO, then reconnect the app and retry.");
+    }
     std::string_view type;
     if (error["type"].get(type) != simdjson::SUCCESS) return std::nullopt;
     if (type == "usage_not_included") {
@@ -1874,7 +1886,8 @@ constexpr std::string_view kContentFilterGuidance =
         || code == "context_length_exceeded" || code == "content_policy_violation"
         || code == "budget_reached" || code == "model_not_found"
         || code == "inference_hook_denied" || code == "access_program_not_enabled"
-        || code == "invalid_access_program" || code == "unsupported_access_program") {
+        || code == "invalid_access_program" || code == "unsupported_access_program"
+        || code == kStrongSessionRequired) {
         return true;
     }
     // codex-rs is_runtime_auth_denial: a runtime identity the backend
@@ -2729,6 +2742,9 @@ std::string CodexResponsesProtocol::client_metadata_member(
     {
         auto _metadata = metadata_writer.object();
         metadata_writer.kv_str("x-codex-installation-id", installation_id());
+        // The client that sent it, on HTTP and WebSocket alike (#68053).
+        metadata_writer.comma().kv_str(
+            "originator", std::string(core::auth::codex_cli::kOriginator));
         metadata_writer.comma().kv_str("session_id", session_id);
         metadata_writer.comma().kv_str("thread_id", thread_id);
         metadata_writer.comma().kv_str("x-codex-window-id", window_id);

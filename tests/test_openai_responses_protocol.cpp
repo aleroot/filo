@@ -2571,6 +2571,8 @@ TEST_CASE("Codex client metadata is a well formed object whatever it carries",
     CHECK(field("thread_id") == "worker:task_1");
     CHECK(field("session_id") == "session-parent");
     CHECK(field("x-codex-window-id") == "worker:task_1:0");
+    // codex-rs #68053: the originator travels in the metadata too.
+    CHECK(field("originator") == "codex_cli_rs");
 }
 
 TEST_CASE("Codex keeps the routing token the endpoint names",
@@ -2893,6 +2895,16 @@ TEST_CASE("ChatGPT plan limits named in error.type are final and worded like Cod
              "more credits or try again later.]");
     CHECK(protocol.format_error_message({429, not_included, none})
           == "[To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.]");
+    // codex-rs #67964: a stronger sign-in is required; the server's words,
+    // else what to do.
+    CHECK(protocol.format_error_message(
+              {403, R"({"error":{"code":"daybreak_red_strong_session_required"}})", none})
+          == "[Sign in again with a passkey or SSO, then reconnect the app and retry.]");
+    CHECK(protocol.format_error_message(
+              {403, R"({"error":{"code":"daybreak_red_strong_session_required","message":"Use SSO."}})", none})
+          == "[Use SSO.]");
+    CHECK_FALSE(protocol.is_retryable(
+        {403, R"({"error":{"code":"daybreak_red_strong_session_required"}})", none}));
     CHECK(protocol.format_error_message(
               {429, R"({"error":{"type":"usage_limit_reached","plan_type":"enterprise"}})", none})
           == "[You’ve hit your usage limit. Try again later.]");
@@ -3002,7 +3014,8 @@ TEST_CASE("A failed response is classified by the class the backend names",
     for (const auto* code : {"usage_limit_reached", "usage_not_included",
                               "insufficient_quota", "invalid_prompt",
                               "cyber_policy", "context_length_exceeded",
-                              "invalid_request_error", "content_filter"}) {
+                              "invalid_request_error", "content_filter",
+                              "daybreak_red_strong_session_required"}) {
         const auto terminal = codex.parse_event(std::string{
             R"({"type":"response.failed","response":{"error":{"code":")"
             + std::string(code) + R"(","message":"no"}}})"});
