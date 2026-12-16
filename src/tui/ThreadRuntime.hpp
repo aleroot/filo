@@ -2,6 +2,7 @@
 
 #include "ActivityTimer.hpp"
 #include "Conversation.hpp"
+#include "ErrorInbox.hpp"
 #include "ModelSelectionHistory.hpp"
 #include "core/agent/Agent.hpp"
 #include "core/session/ActiveSessionLease.hpp"
@@ -182,6 +183,7 @@ public:
     void wait_until_saved();
 
     ActivityTimerRegistry& activity_timers() noexcept;
+    ErrorInbox& errors() noexcept { return errors_; }
 
 private:
     mutable std::mutex metadata_mutex_;
@@ -203,6 +205,7 @@ private:
     std::size_t workers_in_flight_ = 0;
     std::condition_variable idle_cv_;
     ActivityTimerRegistry activity_timers_;
+    ErrorInbox errors_;
     std::atomic<std::chrono::system_clock::time_point> last_activity_{
         std::chrono::system_clock::now()};
 
@@ -222,6 +225,9 @@ class ThreadRuntimeRegistry final {
 public:
     [[nodiscard]] bool insert(ThreadRuntime::Ptr runtime);
     [[nodiscard]] ThreadRuntime::Ptr find(std::string_view session_id) const;
+    /// Includes provisional IDs retained for in-flight logging scopes.
+    [[nodiscard]] ThreadRuntime::Ptr find_for_log_routing(
+        std::string_view session_id) const;
     /// Shows @p session_id. Finished turns of the thread being left and of
     /// the thread being shown are acknowledged: both were (or are now) on
     /// screen, so neither needs the tab's attention marker.
@@ -255,9 +261,16 @@ public:
 private:
     mutable std::mutex mutex_;
     std::unordered_map<std::string, ThreadRuntime::Ptr> runtimes_;
+    // Provisional IDs stay routable while an in-flight turn crosses a rekey.
+    std::unordered_map<std::string, ThreadRuntime::Ptr> session_aliases_;
     std::vector<std::string> queue_;
     std::string current_session_id_;
 };
+
+/// Routes only owned errors to a runtime. Unknown nonempty owners have already
+/// closed and must not be promoted into the app-wide panel.
+void route_error_to_thread(ThreadRuntimeRegistry& runtimes, ErrorInbox& app_errors,
+                           std::string_view session_id, std::string line);
 
 /// Parks the visible composer onto `hiding` and loads `showing`'s parked draft.
 /// No-op when both arguments are the same runtime. The live PromptInput keeps

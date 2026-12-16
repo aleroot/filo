@@ -294,6 +294,16 @@ ThreadRuntime::Ptr ThreadRuntimeRegistry::find(std::string_view session_id) cons
     return it == runtimes_.end() ? nullptr : it->second;
 }
 
+ThreadRuntime::Ptr ThreadRuntimeRegistry::find_for_log_routing(
+    std::string_view session_id) const {
+    std::lock_guard lock(mutex_);
+    if (const auto it = runtimes_.find(std::string{session_id}); it != runtimes_.end()) {
+        return it->second;
+    }
+    const auto alias = session_aliases_.find(std::string{session_id});
+    return alias == session_aliases_.end() ? nullptr : alias->second;
+}
+
 ThreadRuntime::Ptr ThreadRuntimeRegistry::select(std::string_view session_id) {
     std::lock_guard lock(mutex_);
     const auto it = runtimes_.find(std::string{session_id});
@@ -325,6 +335,7 @@ bool ThreadRuntimeRegistry::rekey(std::string_view old_session_id,
     }
     auto runtime = std::move(old_it->second);
     runtimes_.erase(old_it);
+    session_aliases_.insert_or_assign(std::string{old_session_id}, runtime);
     runtimes_.emplace(std::string{new_session_id}, std::move(runtime));
     *queue_it = std::string{new_session_id};
     if (current_session_id_ == old_session_id) {
@@ -403,7 +414,10 @@ bool ThreadRuntimeRegistry::erase(std::string_view session_id) {
         return false;
     }
     const std::string erased{session_id};
+    const auto runtime = it->second;
     runtimes_.erase(it);
+    std::erase_if(session_aliases_,
+                  [&](const auto& entry) { return entry.second == runtime; });
     std::erase(queue_, erased);
     return true;
 }
@@ -442,6 +456,17 @@ void ThreadRuntimeRegistry::retitle_auto_named_thread(std::string_view session_i
     target->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
         metadata.thread_name = next_name;
     });
+}
+
+void route_error_to_thread(ThreadRuntimeRegistry& runtimes, ErrorInbox& app_errors,
+                           std::string_view session_id, std::string line) {
+    if (session_id.empty()) {
+        app_errors.push(std::move(line));
+        return;
+    }
+    if (const auto runtime = runtimes.find_for_log_routing(session_id)) {
+        runtime->errors().push(std::move(line));
+    }
 }
 
 void ThreadRuntimeRegistry::request_stop_all() {

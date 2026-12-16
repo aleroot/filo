@@ -1,9 +1,9 @@
 #include "MiniMaxRequestBudget.hpp"
 
+#include "core/llm/AnthropicNativeContent.hpp"
 #include "core/tools/ToolSchema.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace core::llm::providers {
 namespace {
@@ -20,6 +20,53 @@ constexpr int64_t kMinimumOutputRoom = 1024;
         || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)
         || (cp >= 0xFF00 && cp <= 0xFFEF) || (cp >= 0xAC00 && cp <= 0xD7AF)
         || (cp >= 0x20000 && cp <= 0x2FA1F);
+}
+
+std::size_t estimate_content_block(const AnthropicNativeBlock& block) {
+    using Kind = AnthropicNativeBlock::Kind;
+    switch (block.kind) {
+    case Kind::Text:
+    case Kind::Thinking:
+        return MiniMaxRequestBudget::estimate_text(block.text);
+    case Kind::RedactedThinking:
+        return 0;
+    case Kind::ToolUse:
+    case Kind::ServerToolUse:
+        return kToolCallOverhead + MiniMaxRequestBudget::estimate_text(block.name)
+            + MiniMaxRequestBudget::estimate_text(block.input);
+    case Kind::AdvisorToolResult:
+    case Kind::Fallback:
+        break;
+    }
+    return MiniMaxRequestBudget::estimate_text(block.serialized);
+}
+
+std::optional<std::size_t> estimate_native_assistant(const Message& message) noexcept {
+    try {
+        std::size_t tokens = 0;
+        if (!anthropic_native_assistant_blocks(
+                message, false, [&](const AnthropicNativeBlock& block) {
+                    tokens += estimate_content_block(block);
+                })) {
+            return std::nullopt;
+        }
+        return tokens;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::size_t estimate_continuation(const ContinuationItem& item) noexcept {
+    try {
+        std::size_t tokens = 0;
+        if (anthropic_continuation_block(item, [&](const AnthropicNativeBlock& block) {
+                tokens = estimate_content_block(block);
+            })) {
+            return tokens;
+        }
+    } catch (...) {
+    }
+    return MiniMaxRequestBudget::estimate_text(item.payload);
 }
 } // namespace
 
@@ -49,12 +96,21 @@ std::size_t MiniMaxRequestBudget::estimate_history(
     std::size_t tokens = 0;
     std::size_t media = 0;
     for (const auto& message : messages) {
-        tokens += estimate_text(message.content) + estimate_text(message.reasoning_content) + kMessageOverhead;
-        for (const auto& item : message.continuation_items) {
-            if (item.kind != "assistant_content" && (!carried || carried(item))) {
-                tokens += estimate_text(item.payload);
+        if (message.role == "assistant") {
+            if (const auto native = estimate_native_assistant(message)) {
+                tokens += *native + kMessageOverhead;
+                continue;
             }
         }
+        tokens += estimate_text(message.content) + kMessageOverhead;
+        bool replayed_reasoning = false;
+        for (const auto& item : message.continuation_items) {
+            if (item.kind != "assistant_content" && (!carried || carried(item))) {
+                replayed_reasoning |= item.kind == "thinking" || item.kind == "redacted_thinking";
+                tokens += estimate_continuation(item);
+            }
+        }
+        if (!replayed_reasoning) tokens += estimate_text(message.reasoning_content);
         for (const auto& tool : message.tool_calls) {
             tokens += estimate_text(tool.function.name) + estimate_text(tool.function.arguments) + kToolCallOverhead;
         }
@@ -87,12 +143,12 @@ void MiniMaxRequestBudget::prepare(ChatRequest& request, int context_window,
     const auto input = counted_input ? counted_input : estimate_request(request);
     const auto room = static_cast<int64_t>(context_window)
         - static_cast<int64_t>(input) - kAdmissionMargin;
-    if (room < kMinimumOutputRoom) {
-        throw std::invalid_argument(
-            "MiniMax context is full; compact the conversation before retrying.");
-    }
-    request.max_tokens = static_cast<int>(std::min<int64_t>(
-        std::clamp(request.max_tokens.value_or(kMiniMaxOutputLimit), 1, kMiniMaxOutputLimit), room));
+    const auto configured = std::clamp<int64_t>(
+        request.max_tokens.value_or(kMiniMaxOutputLimit), 1, kMiniMaxOutputLimit);
+    // An estimate cannot prove overflow. Keep a usable output floor and let a
+    // real provider overflow trigger Filo's normal compaction recovery.
+    const auto floor = std::min<int64_t>(configured, kMinimumOutputRoom);
+    request.max_tokens = static_cast<int>(std::clamp(room, floor, configured));
 }
 
 } // namespace core::llm::providers

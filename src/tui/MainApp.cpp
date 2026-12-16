@@ -212,7 +212,6 @@ constexpr std::string_view kDisableTerminalInputModes =
     "\x1B[>4;0m";
 
 constexpr auto kExitConfirmWindow = std::chrono::milliseconds(3000);
-constexpr std::size_t kMaxStderrPanelLines = 20;
 
 /// The /settings category that also shows what saved conversations occupy.
 constexpr std::string_view kStorageSettingsCategory = "Storage";
@@ -1068,11 +1067,8 @@ RunResult run(RunOptions opts) {
         bool quota_notified_critical = false;
     };
     RateLimitState rate_limit_state;
-    struct StderrPanelState {
-        bool active = false;
-        std::vector<std::string> lines;
-    };
-    StderrPanelState stderr_panel_state;
+    ErrorInbox app_error_inbox;
+    ThreadRuntimeRegistry thread_runtimes;
     struct RemoteActivityPanelState {
         bool active = false;
         std::size_t selected = 0;
@@ -1216,24 +1212,12 @@ RunResult run(RunOptions opts) {
     // popover, on its own workers.
     UsageResetController usage_resets({.wake_ui = [&wake_ui]() { wake_ui(); }});
     core::logging::Logger::get_instance().use_callback_sink(
-        [&ui_mutex, &stderr_panel_state, &wake_ui](core::logging::Level level,
-                                                  std::string line) {
-            if (level < core::logging::Level::Error) {
-                return;
-            }
-            {
-                std::lock_guard lock(ui_mutex);
-                stderr_panel_state.active = true;
-                stderr_panel_state.lines.push_back(std::move(line));
-                if (stderr_panel_state.lines.size() > kMaxStderrPanelLines) {
-                    const auto excess =
-                        stderr_panel_state.lines.size() - kMaxStderrPanelLines;
-                    stderr_panel_state.lines.erase(
-                        stderr_panel_state.lines.begin(),
-                        stderr_panel_state.lines.begin()
-                            + static_cast<std::vector<std::string>::difference_type>(excess));
-                }
-            }
+        [&thread_runtimes, &app_error_inbox, &wake_ui](core::logging::Level level,
+                                                       std::string line,
+                                                       std::string session_id) {
+            if (level < core::logging::Level::Error) return;
+            route_error_to_thread(thread_runtimes, app_error_inbox, session_id,
+                                  std::move(line));
             wake_ui();
         });
     TerminalInputModeGuard terminal_input_mode_guard;
@@ -2217,7 +2201,6 @@ RunResult run(RunOptions opts) {
     session_stats_registry->reset(session_id);
     agent->set_session_id(session_id);
 
-    ThreadRuntimeRegistry thread_runtimes;
     auto current_runtime = std::make_shared<ThreadRuntime>(
         ThreadRuntimeMetadata{
             .session_id = session_id,
@@ -9746,6 +9729,7 @@ RunResult run(RunOptions opts) {
                 ThreadRuntime::Ptr runtime;
                 ~WorkerCompletion() { runtime->finish_worker(); }
             } worker_completion{runtime};
+            const core::logging::LogSessionScope log_session(runtime->session_id());
             auto agent = runtime->agent();
 
             // Puts the prompt back in the composer instead of sending it.
@@ -11187,10 +11171,16 @@ RunResult run(RunOptions opts) {
             || event == Event::Character('x')
             || event == Event::Character('X')) {
             std::lock_guard lock(ui_mutex);
-            if (stderr_panel_state.active) {
-                stderr_panel_state.active = false;
-                return true;
+            bool dismissed = false;
+            if (current_runtime && !current_runtime->errors().empty()) {
+                current_runtime->errors().clear();
+                dismissed = true;
             }
+            if (!app_error_inbox.empty()) {
+                app_error_inbox.clear();
+                dismissed = true;
+            }
+            if (dismissed) return true;
         }
 
         const auto code_block_outcome = code_block_runner.handle(
@@ -13189,9 +13179,14 @@ RunResult run(RunOptions opts) {
             conversation_search_selected = conversation_search_state.selected;
             conversation_search_query = conversation_search_state.query;
             if (conversation_search_active) conversation_search_hits = conversation_search_state.hits;
-            stderr_panel_active = stderr_panel_state.active
-                && !stderr_panel_state.lines.empty();
-            if (stderr_panel_active) stderr_panel_lines = stderr_panel_state.lines;
+            stderr_panel_lines = app_error_inbox.snapshot();
+            if (current_runtime) {
+                auto thread_errors = current_runtime->errors().snapshot();
+                stderr_panel_lines.insert(stderr_panel_lines.end(),
+                    std::make_move_iterator(thread_errors.begin()),
+                    std::make_move_iterator(thread_errors.end()));
+            }
+            stderr_panel_active = !stderr_panel_lines.empty();
             remote_activity_panel_active = remote_activity_panel_state.active;
             remote_activity_panel_selected = remote_activity_panel_state.selected;
             usage_panel_visible = usage_details_panel_active;

@@ -3255,6 +3255,7 @@ void Agent::send_message(core::llm::Message user_message,
                          std::function<void(const std::string&, const std::string&)> tool_callback,
                          std::function<void()> done_callback,
                          TurnCallbacks turn_callbacks) {
+    const core::logging::LogSessionScope log_session(session_id());
     bool expected_idle = false;
     if (!turn_in_progress_.compare_exchange_strong(
             expected_idle,

@@ -1,5 +1,6 @@
 #include "AnthropicProtocol.hpp"
 #include "SseUtils.hpp"
+#include "../AnthropicNativeContent.hpp"
 #include "../Models.hpp"
 #include "../ModelRegistry.hpp"
 #include "../../logging/Logger.hpp"
@@ -159,51 +160,14 @@ namespace {
 // Session edits fall back to the normalized representation and binding controls.
 [[nodiscard]] std::optional<std::string> native_assistant_content(
     const Message& message, bool omit_thinking) {
-    for (const auto& item : message.continuation_items) {
-        if (item.provider != "anthropic" || item.kind != "assistant_content") continue;
-        simdjson::dom::parser parser;
-        simdjson::padded_string payload(item.payload);
-        simdjson::dom::element doc;
-        simdjson::dom::array blocks;
-        if (parser.parse(payload).get(doc) != simdjson::SUCCESS
-            || doc["content"].get(blocks) != simdjson::SUCCESS) continue;
-        std::string text;
-        std::string content = "[";
-        std::size_t tool_index = 0;
-        bool matches = true;
-        for (const auto block : blocks) {
-            std::string_view type;
-            if (block["type"].get(type) != simdjson::SUCCESS) { matches = false; break; }
-            if (type == "text") {
-                std::string_view value;
-                if (block["text"].get(value) != simdjson::SUCCESS) { matches = false; break; }
-                text += value;
-            } else if (type == "tool_use") {
-                if (tool_index >= message.tool_calls.size()) { matches = false; break; }
-                const auto& tool = message.tool_calls[tool_index++];
-                std::string_view id, name;
-                simdjson::dom::object input;
-                simdjson::dom::parser arguments_parser;
-                simdjson::padded_string arguments(tool.function.arguments.empty() ? "{}" : tool.function.arguments);
-                simdjson::dom::object expected;
-                if (block["id"].get(id) != simdjson::SUCCESS || id != tool.id
-                    || block["name"].get(name) != simdjson::SUCCESS || name != tool.function.name
-                    || block["input"].get(input) != simdjson::SUCCESS
-                    || arguments_parser.parse(arguments).get_object().get(expected) != simdjson::SUCCESS
-                    || simdjson::to_string(input) != simdjson::to_string(expected)) { matches = false; break; }
-            } else if (type != "thinking" && type != "redacted_thinking"
-                       && type != "server_tool_use" && type != "advisor_tool_result"
-                       && type != "fallback") {
-                matches = false; break;
-            }
-            if (omit_thinking && (type == "thinking" || type == "redacted_thinking")) continue;
+    std::string content = "[";
+    const bool selected = anthropic_native_assistant_blocks(
+        message, omit_thinking, [&](const AnthropicNativeBlock& block) {
             if (content.back() != '[') content += ',';
-            content += simdjson::to_string(block);
-        }
-        if (matches && text == message.content && tool_index == message.tool_calls.size()
-            && content.size() > 1) return content + "]";
-    }
-    return std::nullopt;
+            content += block.serialized;
+        });
+    if (!selected) return std::nullopt;
+    return content + "]";
 }
 
 } // namespace

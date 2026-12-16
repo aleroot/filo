@@ -33,6 +33,7 @@
 #include "core/auth/ApiKeyPromptStrategy.hpp"
 #include "core/auth/MiniMaxClientIdentity.hpp"
 #include "core/agent/PromptCacheGuard.hpp"
+#include "core/logging/Logger.hpp"
 
 using namespace core::llm;
 using namespace core::llm::protocols;
@@ -654,7 +655,7 @@ TEST_CASE("MiniMax sparse discovery preserves curated limits and separate plan i
           != provider_catalog_selection_key("minimax-m-plan", kMiniMaxDefaultModel));
 }
 
-TEST_CASE("MiniMax budgets complete context and refuses overfull history", "[minimax][budget]") {
+TEST_CASE("MiniMax budgets complete context without speculative overflow rejection", "[minimax][budget]") {
     MiniMaxProtocol protocol(true);
     auto req = request();
     req.max_tokens = 999999;
@@ -666,13 +667,84 @@ TEST_CASE("MiniMax budgets complete context and refuses overfull history", "[min
     REQUIRE(req.max_tokens.has_value());
     CHECK(*req.max_tokens < kMiniMaxOutputLimit);
     req.messages.back().content = std::string(3200000, 'a');
-    CHECK_THROWS(providers::MiniMaxRequestBudget::prepare(req, kMiniMaxContextWindow));
+    CHECK_NOTHROW(providers::MiniMaxRequestBudget::prepare(req, kMiniMaxContextWindow));
+    CHECK(req.max_tokens == 1024);
+    req.max_tokens = 256;
+    providers::MiniMaxRequestBudget::prepare(req, kMiniMaxContextWindow);
+    CHECK(req.max_tokens == 256);
     req = request(); req.response_format.type = ResponseFormat::Type::JsonSchema;
     CHECK_THROWS(protocol.prepare_request(req));
     // Reader and review turns ask for JSON objects and validate them locally.
     req = request(); req.response_format.type = ResponseFormat::Type::JsonObject;
     CHECK_NOTHROW(protocol.prepare_request(req));
     valid_json(protocol.serialize(req));
+}
+
+TEST_CASE("MiniMax estimates one logical native assistant reply without opaque signatures", "[minimax][budget]") {
+    const std::string signature(300000, 's');
+    Message normalized{
+        .role = "assistant",
+        .content = "Visible answer",
+        .tool_calls = {{.id = "call", .type = "function",
+                        .function = {.name = "read", .arguments = R"({"path":"a"})"}}},
+        .reasoning_content = "Reasoning text",
+    };
+    Message native = normalized;
+    native.continuation_items = {
+        {.provider = "anthropic", .kind = "thinking",
+         .payload = R"json({"type":"thinking","thinking":"Reasoning text","signature":")json"
+             + signature + R"json("})json"},
+        {.provider = "anthropic", .kind = "assistant_content",
+         .payload = R"json({"content":[{"type":"thinking","thinking":"Reasoning text","signature":")json"
+             + signature + R"json("},{"type":"text","text":"Visible answer"},{"type":"tool_use","id":"call","name":"read","input":{"path":"a"}}]})json"},
+    };
+
+    CHECK(providers::MiniMaxRequestBudget::estimate_history({&native, 1})
+          == providers::MiniMaxRequestBudget::estimate_history({&normalized, 1}));
+    Message replay = normalized;
+    replay.continuation_items = {native.continuation_items.front()};
+    CHECK(providers::MiniMaxRequestBudget::estimate_history({&replay, 1})
+          == providers::MiniMaxRequestBudget::estimate_history({&normalized, 1}));
+}
+
+TEST_CASE("MiniMax count failure keeps diagnostics and admits the fallback budget", "[minimax][budget]") {
+    auto& logger = core::logging::Logger::get_instance();
+    logger.set_min_level(core::logging::Level::Info);
+    logger.enable_timestamps(false);
+    std::vector<std::string> lines;
+    std::vector<std::string> owners;
+    logger.use_callback_sink(
+        [&](core::logging::Level, std::string line, std::string owner) {
+            lines.push_back(std::move(line));
+            owners.push_back(std::move(owner));
+        });
+
+    MiniMaxProtocol protocol(true);
+    auto req = request("MiniMax-M4");
+    req.messages.back().content = std::string(1300000, 'a');
+    protocol.prepare_request(req);
+    std::optional<ProtocolRequest> observed;
+    {
+        const core::logging::LogSessionScope session("minimax-session");
+        protocol.prepare_context(req, kMiniMaxBaseUrl, {}, [] { return false; },
+            [&](const ProtocolRequest& count_request) {
+                observed = count_request;
+                return ProtocolResponse{
+                    .status_code = 503,
+                    .body = R"({"base_resp":{"status_code":1039,"status_msg":"do not log this"}})",
+                };
+            });
+    }
+
+    logger.clear_callback_sink();
+    logger.enable_timestamps(true);
+    REQUIRE(observed.has_value());
+    CHECK(observed->timeout == std::chrono::milliseconds{3000});
+    CHECK(req.max_tokens == 1024);
+    REQUIRE(lines.size() == 1);
+    CHECK_THAT(lines.front(), ContainsSubstring("HTTP 503, error 1039"));
+    CHECK_THAT(lines.front(), !ContainsSubstring("do not log this"));
+    CHECK(owners.front() == "minimax-session");
 }
 
 TEST_CASE("MiniMax estimates CJK per character and other text per three characters", "[minimax][budget]") {

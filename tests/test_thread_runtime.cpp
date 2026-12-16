@@ -337,6 +337,46 @@ TEST_CASE("ThreadRuntimeRegistry rekey keeps queue position",
     CHECK(registry.ordered_snapshot()[1] == second);
 }
 
+TEST_CASE("Thread errors stay with their owner across rekey and dismissal",
+          "[tui][thread_runtime][errors]") {
+    tui::ThreadRuntimeRegistry registry;
+    tui::ErrorInbox app_errors;
+    auto first = make_runtime("old00001");
+    auto second = make_runtime("bbbb2222");
+    REQUIRE(registry.insert(first));
+    REQUIRE(registry.insert(second));
+
+    tui::route_error_to_thread(registry, app_errors, "old00001", "first error");
+    tui::route_error_to_thread(registry, app_errors, "bbbb2222", "second error");
+    tui::route_error_to_thread(registry, app_errors, "", "app error");
+    tui::route_error_to_thread(registry, app_errors, "closed99", "late error");
+    CHECK(first->errors().snapshot() == std::vector<std::string>{"first error"});
+    CHECK(second->errors().snapshot() == std::vector<std::string>{"second error"});
+    CHECK(app_errors.snapshot() == std::vector<std::string>{"app error"});
+
+    REQUIRE(registry.rekey("old00001", "new00001"));
+    CHECK(registry.find("old00001") == nullptr);
+    CHECK(registry.find_for_log_routing("old00001") == first);
+    tui::route_error_to_thread(registry, app_errors, "old00001", "after rekey");
+    CHECK(first->errors().snapshot()
+          == std::vector<std::string>{"first error", "after rekey"});
+    first->errors().clear();
+    CHECK(first->errors().empty());
+    CHECK(second->errors().snapshot() == std::vector<std::string>{"second error"});
+}
+
+TEST_CASE("Error inbox retains the newest bounded diagnostics",
+          "[tui][thread_runtime][errors]") {
+    tui::ErrorInbox errors;
+    for (int index = 0; index < 25; ++index) {
+        errors.push("error " + std::to_string(index));
+    }
+    const auto lines = errors.snapshot();
+    REQUIRE(lines.size() == 20);
+    CHECK(lines.front() == "error 5");
+    CHECK(lines.back() == "error 24");
+}
+
 TEST_CASE("workspace changes rename only the owning thread",
           "[tui][thread_runtime][workspace]") {
     tui::ThreadRuntimeRegistry registry;

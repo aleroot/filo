@@ -1,12 +1,53 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/logging/Logger.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+TEST_CASE("Logger session scopes restore and propagate through tracked work", "[logging]") {
+    auto& logger = core::logging::Logger::get_instance();
+    logger.set_min_level(core::logging::Level::Info);
+    logger.enable_timestamps(false);
+    std::vector<std::string> session_ids;
+    logger.use_callback_sink(
+        [&](core::logging::Level, std::string, std::string session_id) {
+            session_ids.push_back(std::move(session_id));
+        });
+
+    CHECK(core::logging::current_log_session_id().empty());
+    {
+        const core::logging::LogSessionScope outer("session-a");
+        core::logging::error("outer");
+        {
+            const core::logging::LogSessionScope nested("session-b");
+            core::logging::error("nested");
+        }
+        const core::logging::LogSessionScope delegated("");
+        core::logging::error("delegated");
+        std::thread tracked(core::utils::DetachedWorkTracker::track([] {
+            core::logging::error("tracked");
+        }));
+        tracked.join();
+    }
+    std::thread untracked([] { core::logging::error("untracked"); });
+    untracked.join();
+
+    logger.clear_callback_sink();
+    logger.enable_timestamps(true);
+    CHECK(core::logging::current_log_session_id().empty());
+    REQUIRE(session_ids.size() == 5);
+    CHECK(session_ids[0] == "session-a");
+    CHECK(session_ids[1] == "session-b");
+    CHECK(session_ids[2] == "session-a");
+    CHECK(session_ids[3] == "session-a");
+    CHECK(session_ids[4].empty());
+}
 
 TEST_CASE("Logger callback sink observes formatted lines", "[logging]") {
     auto& logger = core::logging::Logger::get_instance();
@@ -21,7 +62,7 @@ TEST_CASE("Logger callback sink observes formatted lines", "[logging]") {
     std::vector<std::string> lines;
     std::vector<core::logging::Level> levels;
     logger.use_callback_sink(
-        [&](core::logging::Level level, std::string line) {
+        [&](core::logging::Level level, std::string line, std::string) {
             levels.push_back(level);
             lines.push_back(std::move(line));
         });
@@ -52,7 +93,7 @@ TEST_CASE("Logger callback sink preserves file logging", "[logging]") {
 
     std::vector<std::string> lines;
     logger.use_callback_sink(
-        [&](core::logging::Level, std::string line) {
+        [&](core::logging::Level, std::string line, std::string) {
             lines.push_back(std::move(line));
         });
 
@@ -90,7 +131,7 @@ TEST_CASE("Logger default sink suppresses output sink but preserves callback", "
 
     std::vector<std::string> lines;
     logger.use_callback_sink(
-        [&](core::logging::Level, std::string line) {
+        [&](core::logging::Level, std::string line, std::string) {
             lines.push_back(std::move(line));
         });
 

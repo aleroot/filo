@@ -8,6 +8,7 @@
 #include "../transport/HttpHeaderUtils.hpp"
 #include "../providers/MiniMaxRequestBudget.hpp"
 #include "core/auth/MiniMaxClientIdentity.hpp"
+#include "core/logging/Logger.hpp"
 #include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/JsonUtils.hpp"
 #include "core/utils/StringUtils.hpp"
@@ -203,7 +204,7 @@ void MiniMaxProtocol::prepare_context(ChatRequest& req, std::string_view base_ur
                     .url = build_url(base_url, req.model) + "/count_tokens",
                     .headers = headers,
                     .body = std::move(body),
-                    .timeout = std::chrono::milliseconds{1500},
+                    .timeout = std::chrono::milliseconds{3000},
                     .connect_timeout = std::chrono::milliseconds{500},
                     .max_response_bytes = 16 * 1024,
                 });
@@ -212,10 +213,32 @@ void MiniMaxProtocol::prepare_context(ChatRequest& req, std::string_view base_ur
                     simdjson::dom::element value;
                     int64_t tokens = 0;
                     if (parser.parse(result).get(value) == simdjson::SUCCESS
-                        && value["input_tokens"].get(tokens) == simdjson::SUCCESS && tokens > 0) counted = static_cast<std::size_t>(tokens);
+                        && value["input_tokens"].get(tokens) == simdjson::SUCCESS && tokens > 0) {
+                        counted = static_cast<std::size_t>(tokens);
+                    } else {
+                        core::logging::warn(
+                            "[MiniMax] Token count response lacked positive input_tokens; using local estimate");
+                    }
+                } else if (!response.error.empty()) {
+                    core::logging::warn(
+                        "[MiniMax] Token count transport failed: {}; using local estimate",
+                        response.error);
+                } else if (const int code = minimax_error_code(response.body); code > 0) {
+                    // Provider messages can echo request content. Log only the
+                    // numeric diagnostics, never the response body.
+                    core::logging::warn(
+                        "[MiniMax] Token count failed (HTTP {}, error {}); using local estimate",
+                        response.status_code, code);
+                } else {
+                    core::logging::warn(
+                        "[MiniMax] Token count failed (HTTP {}); using local estimate",
+                        response.status_code);
                 }
             }
-        } catch (...) { /* Optional estimation must not make the model unavailable. */ }
+        } catch (...) {
+            core::logging::warn(
+                "[MiniMax] Token counting raised an exception; using local estimate");
+        }
     }
     if (cancelled && cancelled()) return;
     // Apply the budget once: exact counts must be able to admit histories that

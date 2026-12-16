@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../logging/Logger.hpp"
+
 /**
  * @file DetachedWorkTracker.hpp
  * @brief A bounded observation point for threads that are detached on purpose.
@@ -23,6 +25,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -56,15 +59,21 @@ public:
     template <typename Work>
     class Tracked {
     public:
-        Tracked(Ticket ticket, Work work)
-            : ticket_(std::move(ticket)), work_(std::move(work)) {}
+        Tracked(Ticket ticket, Work work, std::string session_id)
+            : ticket_(std::move(ticket))
+            , session_id_(std::move(session_id))
+            , work_(std::move(work)) {}
         Tracked(Tracked&&) = default;
         Tracked& operator=(Tracked&&) = delete;
 
-        decltype(auto) operator()() { return std::invoke(work_); }
+        decltype(auto) operator()() {
+            const core::logging::LogSessionScope session_scope(session_id_);
+            return std::invoke(work_);
+        }
 
     private:
         Ticket ticket_;
+        std::string session_id_;
         Work work_;
     };
 
@@ -79,7 +88,8 @@ public:
      */
     template <typename Work>
     [[nodiscard]] static auto track(Work&& work) {
-        return Tracked<std::decay_t<Work>>(Ticket(instance()), std::forward<Work>(work));
+        return Tracked<std::decay_t<Work>>(Ticket(instance()), std::forward<Work>(work),
+                                          core::logging::current_log_session_id());
     }
 
     /// Wait until all tracked work has ended, or @p timeout elapses.

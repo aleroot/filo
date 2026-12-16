@@ -21,6 +21,21 @@ enum class Level : int {
     Off   = 5,
 };
 
+/// Associates logs on this thread with a conversation. An empty nested scope
+/// inherits its parent, which lets delegated workers retain their owner.
+class LogSessionScope {
+public:
+    explicit LogSessionScope(std::string session_id);
+    ~LogSessionScope();
+    LogSessionScope(const LogSessionScope&) = delete;
+    LogSessionScope& operator=(const LogSessionScope&) = delete;
+
+private:
+    std::string previous_session_id_;
+};
+
+[[nodiscard]] std::string current_log_session_id();
+
 class Logger {
 public:
     static Logger& get_instance() noexcept;
@@ -35,7 +50,8 @@ public:
     bool use_file(const std::filesystem::path& path);
     /// Whether the logs go to a file the user named.
     [[nodiscard]] bool writes_to_file() const noexcept;
-    void use_callback_sink(std::function<void(Level, std::string)> callback) noexcept;
+    void use_callback_sink(
+        std::function<void(Level, std::string, std::string)> callback) noexcept;
     void clear_callback_sink() noexcept;
     void disable() noexcept;
 
@@ -82,7 +98,7 @@ private:
     bool timestamps_enabled_ = true;
     Sink sink_ = Sink::Null;
     std::unique_ptr<std::FILE, FileCloser> file_sink_{nullptr};
-    std::function<void(Level, std::string)> callback_sink_;
+    std::function<void(Level, std::string, std::string)> callback_sink_;
 };
 
 template <typename... Args>

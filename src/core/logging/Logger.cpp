@@ -10,6 +10,8 @@ namespace core::logging {
 
 namespace {
 
+thread_local std::string log_session_id;
+
 std::string normalize_token(std::string_view raw) {
     std::string normalized;
     normalized.reserve(raw.size());
@@ -23,6 +25,19 @@ std::string normalize_token(std::string_view raw) {
 }
 
 } // namespace
+
+LogSessionScope::LogSessionScope(std::string session_id)
+    : previous_session_id_(log_session_id) {
+    if (!session_id.empty()) log_session_id = std::move(session_id);
+}
+
+LogSessionScope::~LogSessionScope() {
+    log_session_id = std::move(previous_session_id_);
+}
+
+std::string current_log_session_id() {
+    return log_session_id;
+}
 
 Logger& Logger::get_instance() noexcept {
     static Logger instance;
@@ -83,7 +98,8 @@ bool Logger::use_file(const std::filesystem::path& path) {
     return true;
 }
 
-void Logger::use_callback_sink(std::function<void(Level, std::string)> callback) noexcept {
+void Logger::use_callback_sink(
+    std::function<void(Level, std::string, std::string)> callback) noexcept {
     std::scoped_lock lock(mutex_);
     callback_sink_ = std::move(callback);
 }
@@ -184,8 +200,9 @@ std::string Logger::timestamp_now() {
 
 void Logger::log_formatted(Level level, std::string_view message) noexcept {
     try {
-        std::function<void(Level, std::string)> callback;
+        std::function<void(Level, std::string, std::string)> callback;
         std::string callback_line;
+        std::string callback_session_id;
         {
             std::scoped_lock lock(mutex_);
 
@@ -202,6 +219,7 @@ void Logger::log_formatted(Level level, std::string_view message) noexcept {
 
             if (callback_sink_) {
                 callback = callback_sink_;
+                callback_session_id = current_log_session_id();
                 callback_line = timestamps_enabled_
                     ? std::format("[{}] [{}] {}", timestamp_now(), level_name(level), message)
                     : std::format("[{}] {}", level_name(level), message);
@@ -209,7 +227,7 @@ void Logger::log_formatted(Level level, std::string_view message) noexcept {
         }
 
         if (callback) {
-            callback(level, std::move(callback_line));
+            callback(level, std::move(callback_line), std::move(callback_session_id));
         }
     } catch (...) {
         // Logging must never throw.

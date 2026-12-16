@@ -330,6 +330,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/providers/QwenRequestBudget.cpp
     src/core/llm/providers/MiniMaxProvider.cpp
     src/core/llm/providers/MiniMaxRequestBudget.cpp
+    src/core/llm/AnthropicNativeContent.cpp
     src/core/llm/KimiModelTraits.cpp
     src/core/llm/AntigravityModelTraits.cpp
     src/core/llm/AntigravityUsageClient.cpp
