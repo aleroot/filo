@@ -56,7 +56,8 @@ constexpr std::string_view kUsage =
     "\nℹ  Usage:\n"
     "  /note                       Open the notes panel (Ctrl+Q)\n"
     "  /note <text>                Save a note; its first line is the title\n"
-    "  /note answer [n]            Save the latest answer (n: the n-th latest)\n"
+    "  /note answer [i]            Save an answer: -1 the latest (default), -2 the one before,\n"
+    "                              1 the first, 2 the second\n"
     "  /note import <path>         Copy a Markdown or text document into a note (or drag files in)\n"
     "  /note import --items <path> Collect the open items of a document or folder\n"
     "  /note list                  List this project's notes\n"
@@ -133,14 +134,19 @@ public:
                 ctx.append_history_fn("\nℹ  There is no answer to save yet.\n");
                 return;
             }
-            if (request.answer > answers.size()) {
+            // Indexed from either end, without 0: 1 the first, -1 the latest.
+            // answers is newest first, so -1 is its front.
+            const auto count = static_cast<long long>(answers.size());
+            if (request.answer == 0 || request.answer > count || request.answer < -count) {
                 ctx.append_history_fn(std::format(
-                    "\n✗  This conversation has {} answer{}; /note answer {} names none.\n",
-                    answers.size(), answers.size() == 1 ? "" : "s", request.answer));
+                    "\n✗  This conversation has {} answer{}; /note answer {} names none "
+                    "(1 to {} from the first, -1 to -{} from the latest).\n",
+                    count, count == 1 ? "" : "s", request.answer, count, count));
                 return;
             }
+            const auto newest_first = request.answer < 0 ? -request.answer - 1 : count - request.answer;
             report(ctx,
-                   store.create(core::notes::answer_note(answers[request.answer - 1],
+                   store.create(core::notes::answer_note(answers[static_cast<std::size_t>(newest_first)],
                                                          ctx.agent->session_id())),
                    "Saved the answer as");
             return;
@@ -227,10 +233,10 @@ NoteRequest parse_note_request(std::string_view arguments) {
         }
     }
     if (verb == "answer" || verb == "response") {
-        std::size_t index = 1;
-        if (rest.empty()) return {.kind = NoteRequest::Kind::Answer, .answer = 1};
+        long long index = -1;
+        if (rest.empty()) return {.kind = NoteRequest::Kind::Answer, .answer = -1};
         const auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), index);
-        if (error == std::errc{} && end == rest.data() + rest.size() && index >= 1) {
+        if (error == std::errc{} && end == rest.data() + rest.size()) {
             return {.kind = NoteRequest::Kind::Answer, .answer = index};
         }
     }

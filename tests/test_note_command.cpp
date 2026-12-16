@@ -64,14 +64,17 @@ TEST_CASE("Note requests: actions only when the words fit them", "[notes][comman
     CHECK(parse_note_request("").kind == NoteRequest::Kind::Panel);
     CHECK(parse_note_request("  help ").kind == NoteRequest::Kind::Help);
     CHECK(parse_note_request("list").kind == NoteRequest::Kind::List);
-    CHECK(parse_note_request("answer").answer == 1);
+    CHECK(parse_note_request("answer").answer == -1);
     CHECK(parse_note_request("answer").kind == NoteRequest::Kind::Answer);
     CHECK(parse_note_request("answer 3").answer == 3);
+    CHECK(parse_note_request("answer -2").answer == -2);
+    CHECK(parse_note_request("answer -2").kind == NoteRequest::Kind::Answer);
+    CHECK(parse_note_request("answer 0").kind == NoteRequest::Kind::Answer);
+    CHECK(parse_note_request("answer 0").answer == 0);
 
     const auto prose = parse_note_request("answer the vendor by Friday");
     CHECK(prose.kind == NoteRequest::Kind::Write);
     CHECK(prose.text == "answer the vendor by Friday");
-    CHECK(parse_note_request("answer 0").kind == NoteRequest::Kind::Write);
     CHECK(parse_note_request("list the risks").kind == NoteRequest::Kind::Write);
 
     const auto whole = parse_note_request("import \"~/My Notes/plan.md\"");
@@ -172,14 +175,25 @@ TEST_CASE("/note saves text, answers and documents into the project's notebook",
         REQUIRE(run("/note Ask about the quota windows\nwith details"));
         CHECK_THAT(*history, ContainsSubstring("Saved note “Ask about the quota windows”"));
         REQUIRE(run("/note answer"));
-        REQUIRE(run("/note answer 2"));
+        CHECK_THAT(*history, ContainsSubstring("Saved the answer as note “And the tests?”"));
+        // 1 the first answer, -2 the one before the latest; 0 names none.
+        REQUIRE(run("/note answer 1"));
         CHECK_THAT(*history, ContainsSubstring("Saved the answer as note “Grok adapter”"));
-        REQUIRE(run("/note answer 3"));
+        history->clear();
+        REQUIRE(run("/note answer -2"));
+        CHECK_THAT(*history, ContainsSubstring("Saved the answer as note “Grok adapter”"));
+        REQUIRE(run("/note answer -3"));
         CHECK_THAT(*history, ContainsSubstring("has 2 answers"));
+        history->clear();
+        REQUIRE(run("/note answer 3"));
+        CHECK_THAT(*history, ContainsSubstring("1 to 2 from the first"));
+        history->clear();
+        REQUIRE(run("/note answer 0"));
+        CHECK_THAT(*history, ContainsSubstring("/note answer 0 names none"));
 
         const auto notes = store.list();
         REQUIRE(notes.has_value());
-        REQUIRE(notes->size() == 3);
+        REQUIRE(notes->size() == 4);
         CHECK(store.directory() == canonical_root / ".filo" / "notes");
         const auto grok = std::ranges::find(*notes, std::string("Grok adapter"), &core::notes::Note::title);
         REQUIRE(grok != notes->end());

@@ -18,8 +18,9 @@ struct NoteRequest {
     Kind kind = Kind::Panel;
     /// Write: the note's text.
     std::string text = {};
-    /// Answer: 1 for the latest answer, 2 for the one before, …
-    std::size_t answer = 1;
+    /// Answer: an index into the conversation's answers from either end,
+    /// without 0: 1 the first, 2 the second; -1 the latest, -2 the one before.
+    long long answer = -1;
     /// Import: the documents or folders (several when files are dragged in),
     /// and whether to keep only open items.
     std::vector<std::filesystem::path> paths = {};
