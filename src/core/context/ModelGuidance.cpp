@@ -114,6 +114,26 @@ constexpr auto kOpenAIGpt6InstructionText = join(kOpenAIGptInstructionText, kGpt
 constexpr std::string_view kOpenAIGpt6Instructions(kOpenAIGpt6InstructionText.data(),
                                                    kOpenAIGpt6InstructionText.size() - 1);
 
+// ── Qwen4-Max ──────────────────────────────────────────────────────────────
+// Qwen Code gives qwen4-max one extra line in its main-session prompt
+// (prompts.ts QWEN4_MAX_PLAIN_LANGUAGE_GUIDANCE, #19084): left alone, the
+// model writes figurative progress updates and invents labels for things.
+
+/// qwen4-max under any vendor prefix, matched exactly like Qwen Code.
+[[nodiscard]] bool is_qwen4_max(std::string_view model_id) noexcept {
+    if (const auto slash = model_id.rfind('/'); slash != std::string_view::npos) {
+        model_id.remove_prefix(slash + 1);
+    }
+    return equals_ignoring_ascii_case(model_id, "qwen4-max");
+}
+
+constexpr std::string_view kQwen4MaxInstructions =
+    "\n\n[Model guidance]\n"
+    "- Plain language: use plain, literal language in replies and progress updates. State the "
+    "actual behavior, cause, or result in ordinary technical terms. Replace figurative "
+    "phrasing, personification, and invented labels with direct descriptions. Use metaphors "
+    "and analogies only when the user asks for them or the requested genre calls for them.";
+
 // ── Registry ───────────────────────────────────────────────────────────────
 // First match wins: list narrower profiles before broader ones.
 constexpr std::array kProfiles{
@@ -128,6 +148,12 @@ constexpr std::array kProfiles{
         .matches = is_openai_gpt_5_or_later,
         .rule_overrides = kOpenAIGptRules,
         .instructions = kOpenAIGptInstructions,
+    },
+    ModelGuidance{
+        .name = "qwen4_max",
+        .matches = is_qwen4_max,
+        .rule_overrides = {},
+        .instructions = kQwen4MaxInstructions,
     },
 };
 

@@ -367,6 +367,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/catalog/XaiModelCatalogProvider.cpp
     src/core/llm/MimoModelTraits.cpp
     src/core/llm/Models.cpp
+    src/core/llm/MediaRejection.cpp
     src/core/llm/Serializer.cpp
     src/core/llm/ModelRegistry.cpp
     src/core/llm/ProviderCatalogGrouping.cpp
@@ -391,6 +392,8 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/GrokProtocol.cpp
     src/core/llm/protocols/DashScopeProtocol.cpp
     src/core/llm/protocols/QwenSubscriptionProtocol.cpp
+    src/core/llm/protocols/QwenToolSchema.cpp
+    src/core/llm/protocols/ThinkingTagLeak.cpp
     src/core/llm/protocols/AnthropicProtocol.cpp
     src/core/llm/protocols/AnthropicAdvisor.cpp
     src/core/llm/advisor/AdvisorBriefing.cpp
@@ -1049,6 +1052,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_qwen_provider.cpp
     tests/test_qwen_oauth.cpp
     tests/test_qwen_subscription.cpp
+    tests/test_thinking_tag_leak.cpp
+    tests/test_media_rejection.cpp
     tests/test_xai_oauth.cpp
     tests/test_zai_provider.cpp
     tests/test_ollama_provider.cpp
@@ -1382,6 +1387,8 @@ source_group(
         tests/test_qwen_provider.cpp
         tests/test_qwen_oauth.cpp
         tests/test_qwen_subscription.cpp
+        tests/test_thinking_tag_leak.cpp
+        tests/test_media_rejection.cpp
         tests/test_zai_provider.cpp
         tests/test_ollama_provider.cpp
         tests/test_llamacpp_provider.cpp

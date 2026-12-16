@@ -25,8 +25,11 @@ namespace {
     info.capabilities = catalog::compatible_advertised_capabilities(
         info.canonical_id,
         model);
+    // vLLM serves `max_model_len`, LM Studio `max_context_length` and
+    // llama.cpp `n_ctx` (Qwen Code model-discovery extractServedContextWindow).
     info.context_window = model.first_integer(
-        {"context_window", "max_context_window", "context_length"});
+        {"context_window", "max_context_window", "context_length", "max_model_len",
+         "max_context_length", "n_ctx"});
     info.max_output_tokens = model.first_integer(
         {"max_output_tokens", "max_tokens"});
     info.max_reasoning_tokens = model.first_integer(

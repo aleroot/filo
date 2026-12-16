@@ -62,7 +62,15 @@ private:
         const Options& options, const std::shared_ptr<State>& state);
     [[nodiscard]] static std::size_t calibrated_estimate(
         const State& state, std::span<const Message> messages, std::size_t estimate) noexcept;
-    [[nodiscard]] bool repair_request(ChatRequest& request);
+    /// What a request has already been repaired for after a 400.
+    struct RequestRepair {
+        bool thinking = false;
+        enum class Media { None, Targeted, All };
+        Media media = Media::None;
+    };
+    /// Rewrites @p request after a 400 so it can be sent again; false when
+    /// nothing is left to repair.
+    [[nodiscard]] bool repair_request(ChatRequest& request, RequestRepair& repair);
     void record_context_usage();
 
     Options options_;

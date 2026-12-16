@@ -389,7 +389,10 @@ int HttpLLMProvider::max_context_size_for(std::string_view model) const noexcept
         info && info->resolved_context_window() > 0) {
         return info->resolved_context_window();
     }
-    return core::llm::get_max_context_size(card);
+    // A configured window replaces registry knowledge for models without a
+    // card too, as effective_model_info does for those with one.
+    if (context_window_limit_) return *context_window_limit_;
+    return core::llm::get_max_context_size(card, base_url_);
 }
 
 bool HttpLLMProvider::replays(const ContinuationItem& item, std::string_view model) const noexcept {
@@ -548,7 +551,7 @@ std::optional<ModelInfo> HttpLLMProvider::resolved_model_info(
     const ResolvedModelMetadata resolved = resolve_model_metadata(
         model,
         snapshot.models,
-        ModelRegistry::instance().lookup(model));
+        ModelRegistry::instance().lookup_served_at(model, base_url_));
     return effective_model_info(resolved.model);
 }
 

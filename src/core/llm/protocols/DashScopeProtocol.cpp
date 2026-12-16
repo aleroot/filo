@@ -1,6 +1,7 @@
 #include "DashScopeProtocol.hpp"
 #include "SseUtils.hpp"
 #include "OpenAIUsage.hpp"
+#include "QwenToolSchema.hpp"
 #include "../Models.hpp"
 #include "../ToolCallAssembly.hpp"
 #include "../QwenModelTraits.hpp"
@@ -58,7 +59,7 @@ struct ThinkingPolicy {
     // Qwen4 and the invite-only latest-series previews accept `high` as its
     // own tier. Qwen 3.8's ladder still folds `high` into `xhigh`.
     bool native_high = false;
-    // Qwen4-Max's declared ladder is low/high/xhigh; Qwen Code clamps a
+    // Qwen4-Max and Qwen4-35B declare low/high/xhigh; Qwen Code clamps a
     // legacy `medium` onto `high` instead of forwarding it.
     bool medium_maps_high = false;
     // Alibaba Model Studio declares qwen3.8-max/flash with all five tiers, so
@@ -84,7 +85,7 @@ struct ThinkingPolicy {
         // qwen3.8-max accepted it on Token Plan (live, 2026-11-30) and Qwen
         // Code's presets do not mark it thinkingMandatory.
         ThinkingPolicy policy{ThinkingMode::QwenEffort, false, true,
-                              false, native_high, qwen_model_is_qwen4_max(id)};
+                              false, native_high, qwen_model_has_qwen4_native_efforts(id)};
         policy.full_ladder = full_ladder
             && (id.starts_with("qwen3.8-max") || id.starts_with("qwen3.8-flash"));
         return policy;
@@ -225,8 +226,8 @@ struct ThinkingPolicy {
         // `max` and `minimal` are client names. Qwen4's native tiers are
         // low/high/xhigh (Qwen Code passes `high` through and clamps `max`
         // to `xhigh`). Qwen 3.8 still has no distinct `high` and folds it
-        // into `xhigh`. Qwen4-Max clamps `medium` to `high` like Qwen Code;
-        // other tiered routes forward it.
+        // into `xhigh`. Qwen4-Max and Qwen4-35B clamp `medium` to `high` like
+        // Qwen Code; other tiered routes forward it.
         if (effort == "minimal") return "low";
         if (policy.full_ladder) return effort;
         if (effort == "medium" && policy.medium_maps_high) return "high";
@@ -511,6 +512,7 @@ cpr::Header DashScopeProtocol::build_headers(const core::auth::AuthInfo& auth) c
 
 void DashScopeProtocol::prepare_request(ChatRequest& request) {
     if (lifecycle_.prepare) lifecycle_.prepare(request);
+    tag_guard_.configure(request.model, name());
 }
 
 ReasoningCapabilities DashScopeProtocol::reasoning_capabilities(std::string_view model) const noexcept {
@@ -524,6 +526,11 @@ std::string DashScopeProtocol::serialize(const ChatRequest& req) const {
     options.reasoning_content_policy =
         Serializer::ReasoningContentPolicy::NonEmptyOwned;
     options.reasoning_protocol = std::string(name());
+    // Qwen Code relaxes every DashScope tool schema and opens undeclared
+    // object levels there (pipeline.ts, isDashScopeProvider).
+    options.transform_tool_schema = [](std::string_view schema, bool) {
+        return relax_qwen_tool_schema(schema, {.open_undeclared_objects = true});
+    };
     // Qwen requires content to be an empty string, rather than null, for
     // tool-call-only assistant messages. This matters when history originated
     // from another provider (for example Claude), whose tool turn has no
@@ -941,6 +948,8 @@ ParseResult DashScopeProtocol::parse_event(
     auto result = OpenAIProtocol::parse_event(raw_event);
     collect_tool_calls(result, pending_tool_calls_);
     if (result.prompt_tokens > 0 && lifecycle_.prompt_usage) lifecycle_.prompt_usage(result.prompt_tokens);
+    tag_guard_.apply(result, !pending_tool_calls_.empty());
+    if (result.stream_error) return result;
     if (parsed.is_done) {
         result.stop_reason = stop_reason_;
         complete_tool_calls(result, pending_tool_calls_);
@@ -997,6 +1006,7 @@ RateLimitInfo DashScopeTokenPlanProtocol::last_rate_limit() const noexcept {
 void DashScopeTokenPlanProtocol::reset_state() { delegate_->reset_state(); }
 
 void DashScopeProtocol::reset_state() {
+    tag_guard_.reset_attempt();
     stop_reason_.clear();
     pending_tool_calls_.clear();
     stream_rate_limit_seen_ = false;

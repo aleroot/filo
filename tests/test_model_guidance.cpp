@@ -89,8 +89,26 @@ TEST_CASE("Model guidance recognizes GPT-5 and later under any vendor prefix",
     CHECK(gpt5->instructions.find("Work inline first") == std::string_view::npos);
     for (const std::string_view model :
          {"", "gpt-", "gpt-4o", "gpt-4.1-mini", "gpt-oss-120b", "o3", "chatgpt-4o-latest",
-          "router", "auto", "claude-opus-5-5", "gemini-4-hydrogen", "glm-5.3", "qwen4-max",
+          "router", "auto", "claude-opus-5-5", "gemini-4-hydrogen", "glm-5.3", "qwen3.8-max",
           "grok-4.7"}) {
+        CAPTURE(model);
+        CHECK(core::context::find_model_guidance(model) == nullptr);
+    }
+}
+
+TEST_CASE("Qwen4-Max hears Qwen Code's plain-language line and nothing else",
+          "[context][model_guidance][qwen]") {
+    for (const std::string_view model : {"qwen4-max", "QWEN4-MAX", "qwen/qwen4-max"}) {
+        CAPTURE(model);
+        const auto* profile = core::context::find_model_guidance(model);
+        REQUIRE(profile != nullptr);
+        CHECK(profile->name == "qwen4_max");
+        CHECK(profile->rule_overrides.empty());
+        CHECK_THAT(std::string(profile->instructions),
+                   Catch::Matchers::ContainsSubstring("use plain, literal language"));
+    }
+    // Qwen Code matches the id exactly: other qwen4 variants keep the shared doctrine.
+    for (const std::string_view model : {"qwen4-max-preview", "qwen4-35b-a3b", "qwen4"}) {
         CAPTURE(model);
         CHECK(core::context::find_model_guidance(model) == nullptr);
     }

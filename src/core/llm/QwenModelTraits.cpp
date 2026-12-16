@@ -177,6 +177,12 @@ bool qwen_model_is_qwen4_max(std::string_view model) {
     return wire_id(model).starts_with("qwen4-max");
 }
 
+bool qwen_model_has_qwen4_native_efforts(std::string_view model) {
+    // Matched on the raw id, as Qwen Code does: a vendor prefix is another route.
+    const std::string id = core::utils::str::to_lower_ascii_copy(core::utils::str::trim_ascii_view(model));
+    return id.starts_with("qwen4-max") || id.starts_with("qwen4-35b");
+}
+
 int qwen_endpoint_context_window(std::string_view model) {
     if (const auto* entry = hosted_entry(model)) return entry->context;
     const auto id = wire_id(model);
@@ -211,6 +217,40 @@ bool is_qwen_standard_endpoint(std::string_view url) {
     return matches_host(url, std::array<std::string_view, 5>{
         "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
         "maas.qwencloudapi.com", "maas.qianwenaiapi.com"});
+}
+
+bool qwen_model_window_is_commercial(std::string_view model) {
+    std::string id = wire_id(model);
+    // Ollama and LM Studio tags (`qwen3.6:35b`) follow the model name.
+    if (const auto colon = id.find(':'); colon != std::string::npos) id.resize(colon);
+    const bool qwen3_point = id.size() > 6 && id.starts_with("qwen3.")
+        && id[6] >= '0' && id[6] <= '9';
+    return qwen3_point || id.starts_with("qwen4") || id.starts_with("qwen3-coder-plus")
+        || id.starts_with("qwen3-coder-flash") || id == "qwen-plus-latest"
+        || id == "qwen-flash-latest" || id.starts_with("qwen-latest-series-")
+        || id == "coder-model";
+}
+
+bool is_qwen_commercial_endpoint(std::string_view url) {
+    if (core::utils::str::trim_ascii_view(url).empty()) return true;
+    const auto host = core::utils::uri::extract_http_host(url);
+    if (!host) return true;
+    const std::string lowered = core::utils::str::to_lower_ascii_copy(*host);
+    const auto at_or_under = [&](std::string_view domain) {
+        return lowered == domain
+            || (lowered.size() > domain.size() && lowered.ends_with(domain)
+                && lowered[lowered.size() - domain.size() - 1] == '.');
+    };
+    for (const std::string_view domain : {
+             "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+             "maas.qwencloudapi.com", "maas.qianwenaiapi.com", "qwen.ai"}) {
+        if (at_or_under(domain)) return true;
+    }
+    for (const std::string_view suffix : {
+             ".maas.aliyuncs.com", ".alibaba-inc.com", ".aliyun-inc.com", ".alicloudapi.com"}) {
+        if (lowered.ends_with(suffix)) return true;
+    }
+    return false;
 }
 
 bool is_dashscope_tool_stream_endpoint(std::string_view url) {

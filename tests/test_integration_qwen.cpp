@@ -14,6 +14,7 @@
 #include "TestSessionContext.hpp"
 
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <thread>
 
@@ -523,6 +524,167 @@ TEST_CASE("Qwen request repair cannot loop when the repaired request also fails"
     bool failed = false;
     provider->stream_response(request, [&](const auto& chunk) { failed = failed || chunk.is_error; });
     CHECK(failed);
+    CHECK(calls == 2);
+}
+
+TEST_CASE("Qwen omits only the rejected image, then every image, naming the provider's reason",
+          "[integration][qwen][regression][http][media]") {
+    QwenServer fixture;
+    std::vector<std::string> bodies;
+    std::mutex mutex;
+    fixture.server.Post("/compatible-mode/v1/chat/completions", [&](const auto& request, auto& response) {
+        std::size_t call = 0;
+        {
+            std::lock_guard lock(mutex);
+            bodies.push_back(request.body);
+            call = bodies.size();
+        }
+        if (call < 3) {
+            response.status = 400;
+            response.set_content(R"({"error":{"message":"unsupported media type: image/gif"}})", "application/json");
+            return;
+        }
+        response.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+                             "data: [DONE]\n\n", "text/event-stream");
+    });
+    const auto provider = make_provider(fixture);
+    core::llm::ChatRequest request;
+    request.model = "qwen4-max";
+    core::llm::Message user{.role = "user"};
+    user.content_parts.push_back(core::llm::ContentPart::make_text("Compare these."));
+    for (const auto& [name, mime] : {std::pair{"/tmp/photo.jpg", "image/jpeg"}, std::pair{"/tmp/anim.gif", "image/gif"}}) {
+        auto part = core::llm::ContentPart::make_image(name, mime);
+        part.url = core::llm::make_data_url(mime, "AAAA");
+        user.content_parts.push_back(std::move(part));
+    }
+    request.messages.push_back(std::move(user));
+    std::string text;
+    bool failed = false;
+    provider->stream_response(request, [&](const auto& chunk) {
+        failed = failed || chunk.is_error;
+        text += chunk.content;
+    });
+    CHECK_FALSE(failed);
+    CHECK(text == "OK");
+    REQUIRE(bodies.size() == 3);
+    // Second attempt: only the GIF named by the error is gone, with the reason.
+    CHECK(bodies[1].find("data:image/jpeg") != std::string::npos);
+    CHECK(bodies[1].find("data:image/gif") == std::string::npos);
+    CHECK_THAT(bodies[1], Catch::Matchers::ContainsSubstring(
+        R"([Omitted image file: \"anim.gif\". The model endpoint rejected the request with HTTP 400 (unsupported media type: image/gif))"));
+    // Third attempt: everything, the latest message included.
+    CHECK(bodies[2].find("data:image") == std::string::npos);
+    CHECK_THAT(bodies[2], Catch::Matchers::ContainsSubstring(R"([Omitted image file: \"photo.jpg\")"));
+}
+
+TEST_CASE("Qwen still omits a rejected image after a thinking repair",
+          "[integration][qwen][regression][http][media]") {
+    QwenServer fixture;
+    std::atomic<int> calls{0};
+    std::string last_body;
+    std::mutex mutex;
+    fixture.server.Post("/compatible-mode/v1/chat/completions", [&](const auto& request, auto& response) {
+        const int call = ++calls;
+        {
+            std::lock_guard lock(mutex);
+            last_body = request.body;
+        }
+        if (call == 1) {
+            response.status = 400;
+            response.set_content(R"({"error":{"message":"enable_thinking must be true"}})", "application/json");
+        } else if (request.body.find("data:image") != std::string::npos) {
+            response.status = 400;
+            response.set_content(R"({"error":{"message":"image too large"}})", "application/json");
+        } else {
+            response.set_content("data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+                                 "data: [DONE]\n\n", "text/event-stream");
+        }
+    });
+    const auto provider = make_provider(fixture);
+    core::llm::ChatRequest request;
+    request.model = "qwen3.7-plus";
+    request.effort = "none";
+    core::llm::Message user{.role = "user"};
+    auto part = core::llm::ContentPart::make_image("/tmp/shot.png", "image/png");
+    part.url = core::llm::make_data_url("image/png", "AAAA");
+    user.content_parts.push_back(std::move(part));
+    request.messages.push_back(std::move(user));
+    std::string text;
+    bool failed = false;
+    provider->stream_response(request, [&](const auto& chunk) {
+        failed = failed || chunk.is_error;
+        text += chunk.content;
+    });
+    CHECK_FALSE(failed);
+    CHECK(text == "OK");
+    CHECK(calls == 3);
+    CHECK_THAT(last_body, Catch::Matchers::ContainsSubstring("(image too large)"));
+}
+
+TEST_CASE("Qwen retracts a tagged thought that never closes and retries",
+          "[integration][qwen][regression][http][thinking_tags]") {
+    QwenServer fixture;
+    std::atomic<int> calls{0};
+    fixture.server.Post("/compatible-mode/v1/chat/completions", [&](const auto&, auto& response) {
+        const bool leak = ++calls == 1;
+        const std::string tagged = leak ? "<think>Second." : "<think>Second.</think>Answer";
+        response.set_content(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"First.\"}}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"" + tagged
+                + "\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "text/event-stream");
+    });
+    const auto provider = make_provider(fixture);
+    core::llm::ChatRequest request;
+    request.model = "qwen3.8-max";
+    request.messages.push_back({"user", "hi"});
+    std::string text, reasoning;
+    bool failed = false, retried = false;
+    provider->stream_response(request, [&](const auto& chunk) {
+        failed = failed || chunk.is_error;
+        if (chunk.reset_attempt) {
+            // What the agent does on a reset: drop what the attempt showed.
+            retried = true;
+            text.clear();
+            reasoning.clear();
+            return;
+        }
+        text += chunk.content;
+        reasoning += chunk.reasoning_content;
+    });
+    CHECK_FALSE(failed);
+    CHECK(retried);
+    CHECK(calls == 2);
+    CHECK(text == "Answer");
+    CHECK(reasoning == "First.Second.");
+}
+
+TEST_CASE("Qwen retries an answer that leaks its thinking as tags",
+          "[integration][qwen][regression][http][thinking_tags]") {
+    QwenServer fixture;
+    std::atomic<int> calls{0};
+    fixture.server.Post("/compatible-mode/v1/chat/completions", [&](const auto&, auto& response) {
+        const bool leak = ++calls == 1;
+        response.set_content(
+            std::string("data: {\"choices\":[{\"delta\":{\"content\":\"")
+                + (leak ? "<think>\\nThe user wants" : "Answer") + "\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n",
+            "text/event-stream");
+    });
+    const auto provider = make_provider(fixture);
+    core::llm::ChatRequest request;
+    request.model = "qwen4-max";
+    request.messages.push_back({"user", "hi"});
+    std::string text;
+    bool failed = false, retried = false;
+    provider->stream_response(request, [&](const auto& chunk) {
+        failed = failed || chunk.is_error;
+        retried = retried || chunk.reset_attempt;
+        if (!chunk.reset_attempt) text += chunk.content;
+    });
+    CHECK_FALSE(failed);
+    CHECK(retried);
+    CHECK(text == "Answer");
     CHECK(calls == 2);
 }
 

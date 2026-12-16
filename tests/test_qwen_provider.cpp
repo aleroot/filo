@@ -3,6 +3,8 @@
 
 #include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
+#include "core/llm/protocols/QwenSubscriptionProtocol.hpp"
+#include "core/llm/protocols/QwenToolSchema.hpp"
 #include "core/llm/HttpLLMProvider.hpp"
 #include "core/llm/ProviderFactory.hpp"
 #include "core/llm/ModelRegistry.hpp"
@@ -255,6 +257,140 @@ TEST_CASE("DashScope uses vendor thinking fields without forwarding Qwen metadat
     CHECK_THAT(protocol.serialize(request), !Catch::Matchers::ContainsSubstring("enable_thinking"));
     CHECK(resolve_reasoning_effort("high", protocol.reasoning_capabilities("qwen3.7-plus")).effective == "on");
     CHECK(resolve_reasoning_effort("max", protocol.reasoning_capabilities("qwen3.8-max")).effective == "xhigh");
+}
+
+TEST_CASE("DashScope relaxes tool schemas and opens undeclared objects like Qwen Code",
+          "[qwen][serializer][tools]") {
+    ChatRequest request;
+    request.model = "qwen4-max";
+    request.messages.push_back(Message{.role = "user", .content = "hi"});
+    core::tools::ToolDefinition def;
+    def.name = "edit";
+    def.description = "Edit a file";
+    def.input_schema = R"({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",)"
+        R"("properties":{"path":{"type":"string"},"limit":{"type":"integer"},)"
+        R"("range":{"type":"object","properties":{"from":{"type":"integer"}},"required":["from"],)"
+        R"("additionalProperties":false},)"
+        R"("meta":{"type":"object","properties":{"tag":{"type":"string"}}},)"
+        R"("blob":{"type":"object"},)"
+        R"("additionalProperties":{"type":"object","properties":{"x":{"type":"string"}}}},)"
+        R"("required":["path"],"additionalProperties":false})";
+    request.tools.push_back(Tool{.type = "function", .function = def});
+
+    simdjson::dom::parser parser;
+    const std::string payload = DashScopeProtocol{}.serialize(request);
+    simdjson::dom::element body;
+    REQUIRE(parser.parse(payload).get(body) == simdjson::SUCCESS);
+    const auto schema = body["tools"].at(0)["function"]["parameters"];
+    // The closed root has optional properties: relaxed, and not re-opened,
+    // because the source spelled additionalProperties out.
+    CHECK(schema["additionalProperties"].error() == simdjson::NO_SUCH_FIELD);
+    CHECK(schema["$schema"].error() == simdjson::NO_SUCH_FIELD);
+    // Every property required: the closure stays.
+    CHECK_FALSE(schema["properties"]["range"]["additionalProperties"].get_bool().value());
+    // Declared properties, additionalProperties unset: written open.
+    CHECK(schema["properties"]["meta"]["additionalProperties"].get_bool().value());
+    // No declared properties: nothing to open.
+    CHECK(schema["properties"]["blob"]["additionalProperties"].error() == simdjson::NO_SUCH_FIELD);
+    // A property named like a keyword is a schema of its own.
+    CHECK(schema["properties"]["additionalProperties"]["additionalProperties"].get_bool().value());
+}
+
+TEST_CASE("Qwen tool schemas that use unevaluatedProperties are never opened",
+          "[qwen][serializer][tools]") {
+    const std::string schema =
+        R"({"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string"}}}},)"
+        R"("unevaluatedProperties":false})";
+    const auto relaxed = relax_qwen_tool_schema(schema, {.open_undeclared_objects = true});
+    CHECK_THAT(relaxed, !Catch::Matchers::ContainsSubstring(R"("additionalProperties")"));
+    // The keyword inside a data value is not a keyword.
+    const std::string data =
+        R"({"type":"object","properties":{"b":{"type":"string","default":{"unevaluatedProperties":1}}}})";
+    CHECK_THAT(relax_qwen_tool_schema(data, {.open_undeclared_objects = true}),
+               Catch::Matchers::ContainsSubstring(R"("additionalProperties":true)"));
+    CHECK(relax_qwen_tool_schema(data) == data);
+    CHECK(relax_qwen_tool_schema("not json") == "not json");
+}
+
+TEST_CASE("Qwen's 1M windows stay with Alibaba's endpoints, as in Qwen Code",
+          "[qwen][context][regression]") {
+    CHECK(qwen_model_window_is_commercial("qwen3.6-35b-a3b"));
+    CHECK(qwen_model_window_is_commercial("qwen/qwen4-max"));
+    CHECK(qwen_model_window_is_commercial("qwen3.6:35b"));
+    CHECK(qwen_model_window_is_commercial("coder-model"));
+    CHECK_FALSE(qwen_model_window_is_commercial("qwen3-max"));
+    CHECK_FALSE(qwen_model_window_is_commercial("qwen3-coder-next"));
+    CHECK_FALSE(qwen_model_window_is_commercial("qwen2.5-coder-7b"));
+
+    CHECK(is_qwen_commercial_endpoint(""));
+    CHECK(is_qwen_commercial_endpoint("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"));
+    CHECK(is_qwen_commercial_endpoint("https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"));
+    CHECK(is_qwen_commercial_endpoint("https://api.qwen.ai/compatible-mode/v1"));
+    CHECK(is_qwen_commercial_endpoint("https://gw.example.alicloudapi.com/v1"));
+    CHECK_FALSE(is_qwen_commercial_endpoint("http://localhost:1234/v1"));
+    CHECK_FALSE(is_qwen_commercial_endpoint("https://openrouter.ai/api/v1"));
+    CHECK_FALSE(is_qwen_commercial_endpoint("https://notdashscope.aliyuncs.com.evil.example/v1"));
+
+    // The registry scopes the window; the provider only names its endpoint.
+    CHECK(get_max_context_size("qwen3.6-35b-a3b", "http://localhost:1234/v1") == kQwenOpenWeightsContextWindow);
+    CHECK(get_max_context_size("qwen3.6-35b-a3b", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+          == get_max_context_size("qwen3.6-35b-a3b"));
+    const auto card = ModelRegistry::instance().lookup("qwen4-max");
+    REQUIRE(card);
+    const auto served = ModelRegistry::instance().lookup_served_at("qwen4-max", "http://localhost:1234/v1");
+    REQUIRE(served);
+    CHECK(served->context_window == kQwenOpenWeightsContextWindow);
+    CHECK(ModelRegistry::instance().lookup_served_at("qwen4-max", "https://api.qwen.ai/v1") == card);
+
+    core::config::ProviderConfig local;
+    local.api_type = core::config::ApiType::OpenAI;
+    local.api_key = "fixture";
+    local.base_url = "http://localhost:1234/v1";
+    local.model = "qwen3.6-35b-a3b";
+    const auto served_locally = ProviderFactory::create_provider("lmstudio-qwen", local);
+    REQUIRE(served_locally);
+    CHECK(served_locally->max_context_size_for("qwen3.6-35b-a3b") == kQwenOpenWeightsContextWindow);
+    // Other families keep their windows on the same endpoint.
+    CHECK(served_locally->max_context_size_for("gpt-5.6-sol") == 1'050'000);
+
+    // A window the user states wins.
+    local.context_window = 1'000'000;
+    const auto stated = ProviderFactory::create_provider("lmstudio-qwen", local);
+    REQUIRE(stated);
+    CHECK(stated->max_context_size_for("qwen3.6-35b-a3b") == 1'000'000);
+}
+
+TEST_CASE("Qwen4-35B takes Qwen4-Max's native effort ladder on the DashScope route",
+          "[qwen][thinking][qwen4]") {
+    ChatRequest request;
+    request.messages.push_back(Message{.role = "user", .content = "hi"});
+    const DashScopeProtocol dashscope;
+    const auto sent_effort = [&](std::string model, std::string effort) {
+        request.model = std::move(model);
+        request.effort = std::move(effort);
+        const auto payload = dashscope.serialize(request);
+        const auto key = payload.find(R"("reasoning_effort":")");
+        if (key == std::string::npos) return std::string();
+        const auto start = key + 20;
+        return payload.substr(start, payload.find('"', start) - start);
+    };
+    for (const auto* model : {"qwen4-35b-a3b", "qwen4-max"}) {
+        CAPTURE(model);
+        CHECK(sent_effort(model, "medium") == "high");
+        CHECK(sent_effort(model, "high") == "high");
+        CHECK(sent_effort(model, "max") == "xhigh");
+        CHECK(sent_effort(model, "low") == "low");
+        CHECK(sent_effort(model, "none") == "none");
+    }
+    // Other Qwen 4 routes keep forwarding medium.
+    CHECK(sent_effort("qwen4-plus", "medium") == "medium");
+
+    // Qwen Subscription owns its own ladder and shares the same native set.
+    const QwenSubscriptionProtocol subscription;
+    for (const auto* model : {"qwen4-35b-a3b", "qwen4-max"}) {
+        CHECK(subscription.reasoning_capabilities(model).supports(ReasoningCapability::MapsMediumToHigh));
+    }
+    CHECK_FALSE(subscription.reasoning_capabilities("qwen3.8-max").supports(ReasoningCapability::MapsMediumToHigh));
 }
 
 TEST_CASE("Tiered Qwen models disable thinking with reasoning_effort",
@@ -1707,10 +1843,15 @@ TEST_CASE("DashScopeProtocol - parse_event emits reasoning chunk independent of 
     DashScopeProtocol proto{0};  // budget=0, but server may still send it
     const std::string event =
         R"(data: {"choices":[{"delta":{"reasoning_content":"<thinking>step</thinking>"},"index":0}]})";
-    auto result = proto.parse_event(event);
+    // Reasoning that carries thinking tags makes the turn untrusted until it
+    // finishes (Qwen Code holds it the same way), then it is released whole.
+    auto held = proto.parse_event(event);
+    CHECK(held.chunks.empty());
+    auto result = proto.parse_event(
+        R"(data: {"choices":[{"delta":{"content":"Done."},"finish_reason":"stop","index":0}]})");
     bool found = false;
     for (const auto& c : result.chunks)
-        if (!c.reasoning_content.empty()) found = true;
+        if (c.reasoning_content == "<thinking>step</thinking>") found = true;
     REQUIRE(found);
 }
 

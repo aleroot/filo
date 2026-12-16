@@ -34,12 +34,26 @@ namespace core::llm {
 [[nodiscard]] int qwen_non_thinking_output_limit(std::string_view model);
 /// Qwen4-Max takes its own effort ladder (low/high/xhigh) and budget table.
 [[nodiscard]] bool qwen_model_is_qwen4_max(std::string_view model);
+/// Qwen Code isQwen4NativeEffortModel: qwen4-max and qwen4-35b declare only
+/// low/high/xhigh, so `medium` is raised to `high` and `max` lowered to xhigh.
+[[nodiscard]] bool qwen_model_has_qwen4_native_efforts(std::string_view model);
 
 /// Match official URL hosts exactly, including regional and QwenCloud hosts.
 [[nodiscard]] bool is_qwen_token_plan_endpoint(std::string_view base_url);
 [[nodiscard]] bool is_qwen_coding_plan_endpoint(std::string_view base_url);
 [[nodiscard]] bool is_qwencloud_endpoint(std::string_view base_url);
 [[nodiscard]] bool is_qwen_standard_endpoint(std::string_view base_url);
+
+/// The open-weights Qwen family window (Qwen Code tokenLimits.ts `/^qwen/`).
+inline constexpr int kQwenOpenWeightsContextWindow = 262144;
+/// Ids whose 1M window belongs to Alibaba's commercial deployment (Qwen Code
+/// `commercialQwenOnly` rows: qwen3.x, qwen4*, qwen3-coder-plus/flash, the
+/// latest aliases and coder-model). The same weights served elsewhere get
+/// the open-weights window (Qwen Code #13415).
+[[nodiscard]] bool qwen_model_window_is_commercial(std::string_view model);
+/// Qwen Code isQwenCommercialBaseUrl: an empty URL, a value that is not a URL,
+/// a DashScope / Model Studio / QwenCloud / Alibaba gateway host, or qwen.ai.
+[[nodiscard]] bool is_qwen_commercial_endpoint(std::string_view base_url);
 
 /// Model Studio's OpenAI-compatible endpoints that stream tool arguments as
 /// they are generated when asked with `tool_stream:true`: an https regional

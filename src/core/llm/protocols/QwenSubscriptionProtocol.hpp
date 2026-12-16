@@ -13,10 +13,12 @@
  * unset effort is medium), with no competing `reasoning_effort`. Like Qwen
  * Code it also keeps prompt + max_tokens inside the window and relaxes tool
  * schemas so an `additionalProperties:false` level cannot make optional
- * arguments required.
+ * arguments required, and it retries an answer that leaks thinking as
+ * `<think>` tags (ThinkingTagLeakGuard).
  */
 
 #include "OpenAIProtocol.hpp"
+#include "ThinkingTagLeak.hpp"
 
 #include <string>
 
@@ -32,6 +34,8 @@ public:
         std::string_view model) const noexcept override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     void prepare_request(ChatRequest& request) override;
+    [[nodiscard]] ParseResult parse_event(std::string_view event) override;
+    void reset_state() override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
     [[nodiscard]] std::string format_error_message(const HttpResponse& response) const override;
     [[nodiscard]] std::unique_ptr<ModelCatalogProvider> model_catalog(
@@ -39,6 +43,10 @@ public:
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<QwenSubscriptionProtocol>();
     }
+
+private:
+    /// Thinking written into the answer as tags (Qwen Code PROTOCOL_TAG_LEAK).
+    ThinkingTagLeakGuard tag_guard_;
 };
 
 } // namespace core::llm::protocols

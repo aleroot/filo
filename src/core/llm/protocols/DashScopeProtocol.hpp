@@ -40,6 +40,7 @@
  */
 
 #include "OpenAIProtocol.hpp"
+#include "ThinkingTagLeak.hpp"
 #include "OpenAIResponsesProtocol.hpp"
 #include <functional>
 
@@ -190,6 +191,8 @@ protected:
 private:
     std::string stop_reason_;
     std::vector<ToolCall> pending_tool_calls_;
+    /// Thinking written into the answer as tags (Qwen Code PROTOCOL_TAG_LEAK).
+    ThinkingTagLeakGuard tag_guard_;
     bool stream_rate_limit_seen_ = false;
     int           thinking_budget_;  ///< 0 = provider default; >0 = thinking token budget
     std::string   default_effort_;   ///< Provider default used when the turn is auto.

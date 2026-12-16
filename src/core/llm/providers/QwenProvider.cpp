@@ -2,6 +2,7 @@
 #include "QwenRequestBudget.hpp"
 
 #include "core/llm/QwenModelTraits.hpp"
+#include "core/llm/MediaRejection.hpp"
 #include "core/llm/ModelMetadata.hpp"
 #include "core/llm/ModelRegistry.hpp"
 #include "core/llm/ReasoningEffortResolution.hpp"
@@ -152,7 +153,10 @@ void QwenProvider::stream_response(const ChatRequest& request,
         effective.max_tokens = cap;
     }
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    // A thinking repair, then Qwen Code's 400-media ladder (only the parts
+    // the error names, then every part): at most four sends.
+    RequestRepair repair;
+    for (int attempt = 0; attempt < 4; ++attempt) {
         if (cancelled_.load(std::memory_order_acquire)) {
             callback(StreamChunk::make_final());
             return;
@@ -189,33 +193,58 @@ void QwenProvider::stream_response(const ChatRequest& request,
             callback(chunk);
         });
         if (!error) return;
-        if (attempt == 0 && !cancelled_.load(std::memory_order_acquire) && repair_request(effective)) continue;
+        if (!cancelled_.load(std::memory_order_acquire) && repair_request(effective, repair)) continue;
         callback(*error);
         return;
     }
 }
 
-bool QwenProvider::repair_request(ChatRequest& request) {
-    std::string message;
+bool QwenProvider::repair_request(ChatRequest& request, RequestRepair& repair) {
+    std::string raw_message;
     {
         std::lock_guard lock(state_->mutex);
         if (state_->status != 400) return false;
-        message = core::utils::str::to_lower_ascii_copy(state_->error_message);
+        raw_message = state_->error_message;
         request.model = state_->model;
     }
-    if (is_reasoning_off_effort(request.effort.empty() ? configured_effort() : request.effort)
+    const std::string message = core::utils::str::to_lower_ascii_copy(raw_message);
+    if (!repair.thinking
+        && is_reasoning_off_effort(request.effort.empty() ? configured_effort() : request.effort)
         && !HttpLLMProvider::reasoning_capabilities(request.model).supports(ReasoningCapability::Required)
         && rejects_disabled_thinking(message)) {
         std::lock_guard lock(state_->mutex);
         state_->required_thinking_models.insert(request.model);
         request.effort = "low";
+        repair.thinking = true;
         return true;
     }
-    if (request_has_image_input(request) || request_has_video_input(request)) {
-        degrade_historical_media_inputs(request, {.images = true, .videos = true});
-        return true;
+    // A 400 on a request with media: omit only the parts the provider's
+    // message implicates, then, if it still fails, every part; each
+    // placeholder carries the provider's reason (Qwen Code #20115, #20170).
+    constexpr MediaDegradationOptions kinds{.images = true, .videos = true, .audio = false};
+    if (repair.media == RequestRepair::Media::All
+        || !(request_has_image_input(request) || request_has_video_input(request))) {
+        return false;
     }
-    return false;
+    std::vector<std::string> secrets;
+    try {
+        if (options_.credentials) {
+            for (auto& [_, value] : options_.credentials->get_auth().headers) secrets.push_back(std::move(value));
+        }
+    } catch (...) {
+        // The echoed-credential patterns still redact what they recognise.
+    }
+    const std::string reason = format_media_rejection_reason(raw_message, secrets);
+    if (repair.media == RequestRepair::Media::None) {
+        if (const auto parts = select_rejected_media_parts(request, raw_message, kinds)) {
+            omit_rejected_media(request, *parts, reason, kinds);
+            repair.media = RequestRepair::Media::Targeted;
+            return true;
+        }
+    }
+    omit_rejected_media(request, {}, reason, kinds);
+    repair.media = RequestRepair::Media::All;
+    return true;
 }
 
 void QwenProvider::record_context_usage() {

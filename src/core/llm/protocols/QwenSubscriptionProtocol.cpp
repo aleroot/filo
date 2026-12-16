@@ -7,141 +7,20 @@
 #include "core/llm/StrictToolPolicy.hpp"
 #include "core/llm/catalog/QwenSubscriptionModelCatalogProvider.hpp"
 #include "core/llm/providers/QwenRequestBudget.hpp"
-#include "core/utils/JsonWriter.hpp"
+#include "core/llm/protocols/QwenToolSchema.hpp"
 #include "core/version/Version.hpp"
 
-#include <simdjson.h>
-
-#include <algorithm>
 #include <chrono>
-#include <initializer_list>
-#include <vector>
 
 namespace core::llm::protocols {
 
 namespace subscription = core::llm::qwen_subscription;
 
-namespace {
-
-using core::utils::JsonWriter;
-
-void write_relaxed_schema(JsonWriter& writer, simdjson::dom::element element);
-
-[[nodiscard]] bool is_one_of(std::string_view key, std::initializer_list<std::string_view> keys) {
-    return std::ranges::find(keys, key) != keys.end();
-}
-
-void write_relaxed_object(JsonWriter& writer, simdjson::dom::object object) {
-    simdjson::dom::object properties;
-    const bool has_properties = object["properties"].get(properties) == simdjson::SUCCESS;
-    std::vector<std::string_view> required;
-    if (simdjson::dom::array list; object["required"].get(list) == simdjson::SUCCESS) {
-        for (const auto item : list) {
-            if (std::string_view name; item.get(name) == simdjson::SUCCESS) required.push_back(name);
-        }
-    }
-    bool has_optional = false;
-    bool has_empty_properties = has_properties;
-    if (has_properties) {
-        for (const auto field : properties) {
-            has_empty_properties = false;
-            has_optional = has_optional || std::ranges::find(required, field.key) == required.end();
-        }
-    }
-    bool can_be_object = true;
-    if (simdjson::dom::element type; object["type"].get(type) == simdjson::SUCCESS) {
-        std::string_view single;
-        simdjson::dom::array several;
-        if (type.get(single) == simdjson::SUCCESS) {
-            can_be_object = single == "object";
-        } else if (type.get(several) == simdjson::SUCCESS) {
-            can_be_object = std::ranges::any_of(several, [](simdjson::dom::element item) {
-                std::string_view name;
-                return item.get(name) == simdjson::SUCCESS && name == "object";
-            });
-        }
-    }
-    const bool has_no_declared_properties = has_empty_properties
-        || (can_be_object && object["properties"].error() == simdjson::NO_SUCH_FIELD);
-
-    auto scope = writer.object();
-    bool first = true;
-    for (const auto field : object) {
-        const std::string_view key = field.key;
-        if (is_one_of(key, {"$schema", "$id", "uniqueItems"})) continue;
-        if (key == "properties" && has_empty_properties) continue;
-        if (is_one_of(key, {"minLength", "maxLength", "minItems", "maxItems"})) {
-            double limit = 0;
-            if (field.value.get(limit) == simdjson::SUCCESS && limit >= 1999) continue;
-        }
-        if (key == "additionalProperties" && (has_optional || has_no_declared_properties)) {
-            if (bool open = true; field.value.get(open) == simdjson::SUCCESS && !open) continue;
-        }
-        if (!first) writer.comma();
-        first = false;
-        writer.key(key);
-        simdjson::dom::object map;
-        if (is_one_of(key, {"const", "default", "enum", "example", "examples"})) {
-            writer.raw(simdjson::to_string(field.value));
-        } else if (is_one_of(key, {"properties", "patternProperties", "$defs", "definitions",
-                                   "dependencies", "dependentSchemas", "dependentRequired"})
-                   && field.value.get(map) == simdjson::SUCCESS) {
-            // Name -> schema maps: a property literally named like a keyword survives.
-            auto entries = writer.object();
-            bool first_entry = true;
-            for (const auto entry : map) {
-                if (!first_entry) writer.comma();
-                first_entry = false;
-                writer.key(entry.key);
-                write_relaxed_schema(writer, entry.value);
-            }
-        } else {
-            write_relaxed_schema(writer, field.value);
-        }
-    }
-}
-
-void write_relaxed_schema(JsonWriter& writer, simdjson::dom::element element) {
-    simdjson::dom::object object;
-    simdjson::dom::array array;
-    if (element.get(object) == simdjson::SUCCESS) {
-        write_relaxed_object(writer, object);
-    } else if (element.get(array) == simdjson::SUCCESS) {
-        auto scope = writer.array();
-        bool first = true;
-        for (const auto item : array) {
-            if (!first) writer.comma();
-            first = false;
-            write_relaxed_schema(writer, item);
-        }
-    } else {
-        writer.raw(simdjson::to_string(element));
-    }
-}
-
-/// Qwen Code's wire relaxation for OpenAI-compatible tool schemas
-/// (schemaConverter.ts relaxSchemaForFunctionCalling, #7315). Gateways that
-/// enforce OpenAI's structured-output contract promote every property to
-/// required when a level says `additionalProperties:false`, which would force
-/// the model to fill every optional argument. Local validation still enforces
-/// the source schema.
-[[nodiscard]] std::string relax_tool_schema(std::string_view schema, bool /*root_is_property*/) {
-    simdjson::dom::parser parser;
-    simdjson::padded_string padded(schema);
-    simdjson::dom::element root;
-    if (parser.parse(padded).get(root) != simdjson::SUCCESS) return std::string(schema);
-    JsonWriter writer(schema.size());
-    write_relaxed_schema(writer, root);
-    return std::move(writer).take();
-}
-
-} // namespace
-
 ReasoningCapabilities QwenSubscriptionProtocol::reasoning_capabilities(
     std::string_view model) const noexcept {
-    // Qwen4-Max: low/high/xhigh budgets, medium shares the high budget and
-    // max falls back to xhigh.
-    if (qwen_model_is_qwen4_max(model)) {
+    // Qwen4-Max and Qwen4-35B: low/high/xhigh budgets, medium shares the high
+    // budget and max falls back to xhigh.
+    if (qwen_model_has_qwen4_native_efforts(model)) {
         return ReasoningCapability::Effort | ReasoningCapability::Disable
             | ReasoningCapability::MapsMinimalToLow | ReasoningCapability::MapsMediumToHigh
             | ReasoningCapability::XHighEffort;
@@ -155,7 +34,13 @@ ReasoningCapabilities QwenSubscriptionProtocol::reasoning_capabilities(
 std::string QwenSubscriptionProtocol::serialize(const ChatRequest& req) const {
     Serializer::Options options;
     options.strict_tools = configured_strict_tool_dialect(ToolSchemaWire::OpenAI, req.model);
-    if (!options.strict_tools) options.transform_tool_schema = relax_tool_schema;
+    // Qwen Code relaxes this route but leaves undeclared objects alone: its
+    // DashScope check does not match api.qwen.ai.
+    if (!options.strict_tools) {
+        options.transform_tool_schema = [](std::string_view schema, bool) {
+            return relax_qwen_tool_schema(schema);
+        };
+    }
     // Qwen replays its own thinking across tool turns and expects `content:""`
     // rather than null on a tool-call-only assistant turn.
     options.reasoning_content_policy = Serializer::ReasoningContentPolicy::NonEmptyOwned;
@@ -196,6 +81,18 @@ void QwenSubscriptionProtocol::prepare_request(ChatRequest& request) {
     ModelInfo model;
     model.context_window = request.catalog_context_window.value_or(0);
     providers::QwenRequestBudget::prepare(request, model.context_window > 0 ? &model : nullptr);
+    tag_guard_.configure(request.model, name());
+}
+
+ParseResult QwenSubscriptionProtocol::parse_event(std::string_view event) {
+    auto result = OpenAIProtocol::parse_event(event);
+    tag_guard_.apply(result);
+    return result;
+}
+
+void QwenSubscriptionProtocol::reset_state() {
+    OpenAIProtocol::reset_state();
+    tag_guard_.reset_attempt();
 }
 
 cpr::Header QwenSubscriptionProtocol::build_headers(const core::auth::AuthInfo& auth) const {

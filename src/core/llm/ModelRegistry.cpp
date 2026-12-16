@@ -3,6 +3,7 @@
 #include "ModelMetadata.hpp"
 #include "Models.hpp"
 #include "ClaudeModelTraits.hpp"
+#include "QwenModelTraits.hpp"
 #include "ReasoningEffortResolution.hpp"
 
 #include "../utils/JsonWriter.hpp"
@@ -2103,6 +2104,17 @@ std::shared_ptr<const ModelInfo> ModelRegistry::lookup(std::string_view model_id
     return nullptr;
 }
 
+std::shared_ptr<const ModelInfo> ModelRegistry::lookup_served_at(std::string_view model_id,
+                                                                 std::string_view endpoint) const {
+    auto info = lookup(model_id);
+    if (!info) return info;
+    const int window = served_context_window(model_id, endpoint, info->context_window);
+    if (window == info->context_window) return info;
+    auto served = std::make_shared<ModelInfo>(*info);
+    served->context_window = window;
+    return served;
+}
+
 bool ModelRegistry::has_model(std::string_view model_id) const {
     return lookup(model_id) != nullptr;
 }
@@ -2727,6 +2739,18 @@ std::string normalize_context_lookup_model(std::string_view model_id) {
 }
 
 } // namespace
+
+int served_context_window(std::string_view model_id, std::string_view endpoint, int window) {
+    if (window > kQwenOpenWeightsContextWindow && qwen_model_window_is_commercial(model_id)
+        && !is_qwen_commercial_endpoint(endpoint)) {
+        return kQwenOpenWeightsContextWindow;
+    }
+    return window;
+}
+
+int get_max_context_size(std::string_view model_id, std::string_view endpoint) {
+    return served_context_window(model_id, endpoint, get_max_context_size(model_id));
+}
 
 int get_max_context_size(std::string_view model_id) {
     if (model_id.empty()) return 0;

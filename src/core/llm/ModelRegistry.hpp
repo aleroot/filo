@@ -465,6 +465,11 @@ public:
      * @return Shared immutable model info, or nullptr if not found.
      */
     [[nodiscard]] std::shared_ptr<const ModelInfo> lookup(std::string_view model_id) const;
+    /// lookup() for the model as served at @p endpoint: a window a vendor
+    /// publishes for its own deployment does not carry over to another
+    /// server of the same weights (see served_context_window).
+    [[nodiscard]] std::shared_ptr<const ModelInfo> lookup_served_at(std::string_view model_id,
+                                                                    std::string_view endpoint) const;
     
     /**
      * @brief Check if a model is registered.
@@ -668,6 +673,19 @@ private:
  * but falls back to the original heuristic matching for unknown models.
  */
 [[nodiscard]] int get_max_context_size(std::string_view model_id);
+/// get_max_context_size() for the model as served at @p endpoint.
+[[nodiscard]] int get_max_context_size(std::string_view model_id, std::string_view endpoint);
+
+/**
+ * @brief The part of @p window that holds at @p endpoint.
+ *
+ * Some vendors publish a window that belongs to their own deployment rather
+ * than to the weights (Qwen's 1M windows are Alibaba's; the open weights run
+ * at 256K elsewhere, Qwen Code #13415). An endpoint that is not that
+ * deployment gets the weights' window. Windows the endpoint or the user
+ * states are not registry knowledge and never pass through here.
+ */
+[[nodiscard]] int served_context_window(std::string_view model_id, std::string_view endpoint, int window);
 
 /**
  * @brief Check if a model supports a capability.
