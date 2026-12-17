@@ -372,6 +372,20 @@ inline constexpr std::string_view kUnsupportedAudioFormatPlaceholder =
 /// and its `data` chunk size. nullopt for anything else.
 [[nodiscard]] std::optional<double> wav_duration_seconds(std::istream& input);
 
+/// How long an ISO base media file (MP4, MOV, M4V, 3GP) lasts and how many
+/// frames a second its video track shows.
+struct Mp4Timing {
+    /// The movie's length (`mvhd`).
+    double seconds = 0;
+    /// Frames of the first video track over its length (`stts` samples per
+    /// `mdhd` second); 0 when it has none or they cannot be read.
+    double frames_per_second = 0;
+};
+
+/// The timing of the ISO base media file @p input holds, read from the boxes
+/// inside `moov`, wherever in the file it lies. nullopt for anything else.
+[[nodiscard]] std::optional<Mp4Timing> mp4_timing(std::istream& input);
+
 /// Responses API audio understanding: about 600 context tokens a minute.
 inline constexpr std::size_t kAudioTokensPerSecond = 10;
 /// A recording whose length is unknown reserves the 20 minutes one

@@ -18,11 +18,13 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <initializer_list>
@@ -404,6 +406,56 @@ parse_optional_float_header(const cpr::Header& headers, std::string_view key) no
 
 constexpr int kVideoUploadTimeoutMs = 10 * 60 * 1000;
 constexpr std::size_t kVideoUploadCacheMaxEntries = 128;
+/// Media parts one request may carry once videos are sampled into frames.
+/// Measured live (2026-12-17): Kimi samples a video at its own frame rate,
+/// at most 8 a second, and refuses a request whose frames and images exceed
+/// this ("too many input media parts after video frame sampling: 1040
+/// exceeds the limit 1000"). The length of the videos alone is not limited:
+/// 510 s at 1 fps was accepted.
+constexpr std::size_t kMaxMediaPartsPerRequest = 1000;
+constexpr double kMaxSampledFramesPerSecond = 8;
+
+/// Frames Kimi samples from a video with @p timing; a frame rate that
+/// cannot be read is taken as the highest Kimi samples.
+[[nodiscard]] std::size_t sampled_frames(const core::llm::Mp4Timing& timing) noexcept {
+    const double fps = timing.frames_per_second > 0
+        ? std::min(timing.frames_per_second, kMaxSampledFramesPerSecond)
+        : kMaxSampledFramesPerSecond;
+    return static_cast<std::size_t>(std::max(1.0, std::ceil(timing.seconds * fps)));
+}
+
+/// Keeps a request within kMaxMediaPartsPerRequest: the oldest videos are
+/// omitted until the frames left and the images fit, each becoming a note
+/// naming the file, as kimi-code's media resolver omits videos past its
+/// duration budget. A video whose length cannot be read counts as none.
+void omit_videos_past_frame_limit(ChatRequest& request) {
+    std::vector<std::pair<ContentPart*, std::size_t>> videos;
+    std::size_t total = 0;
+    for (auto& msg : request.messages) {
+        for (auto& part : msg.content_parts) {
+            if (part.type == ContentPartType::Image) {
+                ++total;
+                continue;
+            }
+            const auto& file = part.media_file();
+            if (part.type != ContentPartType::Video || file.empty() || !part.url.empty()) continue;
+            std::ifstream input(file, std::ios::binary);
+            const auto timing = input ? core::llm::mp4_timing(input) : std::nullopt;
+            if (!timing) continue;
+            videos.emplace_back(&part, sampled_frames(*timing));
+            total += videos.back().second;
+        }
+    }
+    for (auto& [part, frames] : videos) {
+        if (total <= kMaxMediaPartsPerRequest) break;
+        total -= frames;
+        *part = ContentPart::make_text(std::format(
+            "[video omitted: the videos in this request exceed Kimi's limit of {} sampled frames "
+            "(up to 8 a second) and images. The video is saved at \"{}\". Trim or split it into "
+            "shorter clips (e.g. with ffmpeg -ss <start> -t <seconds>) before reading.]",
+            kMaxMediaPartsPerRequest, part->path));
+    }
+}
 
 [[nodiscard]] std::string append_path(std::string_view base_url, std::string_view path) {
     std::string out(base_url);
@@ -1055,6 +1107,7 @@ void KimiProtocol::prepare_media_uploads(ChatRequest& request,
                                          std::string_view base_url,
                                          const core::auth::AuthInfo& auth,
                                          const ProtocolRequester& requester) {
+    omit_videos_past_frame_limit(request);
     for (auto& msg : request.messages) {
         for (auto& part : msg.content_parts) {
             const auto& file = part.media_file();

@@ -7,6 +7,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 #include <fstream>
@@ -295,6 +296,118 @@ std::optional<double> wav_duration_seconds(std::istream& input) {
         if (!input) return std::nullopt;
     }
     return std::nullopt;
+}
+
+std::optional<Mp4Timing> mp4_timing(std::istream& input) {
+    const auto be = [](const unsigned char* p, int bytes) {
+        std::uint64_t value = 0;
+        for (int i = 0; i < bytes; ++i) value = value << 8 | p[i];
+        return value;
+    };
+    struct Box {
+        std::string type;
+        std::uint64_t payload;
+        std::uint64_t end;
+    };
+    // The box at @p at, inside an enclosing box that ends at @p limit;
+    // nullopt when its header does not read or its size cannot be.
+    const auto box_at = [&](std::uint64_t at, std::uint64_t limit) -> std::optional<Box> {
+        unsigned char header[16];
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(at));
+        if (at + 8 > limit || !input.read(reinterpret_cast<char*>(header), 8)) return std::nullopt;
+        std::uint64_t size = be(header, 4);
+        std::uint64_t payload = at + 8;
+        if (size == 1) {
+            if (at + 16 > limit || !input.read(reinterpret_cast<char*>(header + 8), 8)) return std::nullopt;
+            size = be(header + 8, 8);
+            payload = at + 16;
+        } else if (size == 0) {
+            size = limit - at;
+        }
+        if (size < payload - at || size > limit - at) return std::nullopt;
+        return Box{std::string(reinterpret_cast<const char*>(header) + 4, 4), payload, at + size};
+    };
+    // The children of @p parent (or of the file) named @p type, in order.
+    const auto children = [&](std::uint64_t from, std::uint64_t to, std::string_view type) {
+        std::vector<Box> found;
+        for (std::uint64_t at = from; at < to;) {
+            const auto box = box_at(at, to);
+            if (!box) break;
+            if (box->type == type) found.push_back(*box);
+            at = box->end;
+        }
+        return found;
+    };
+    const auto child = [&](const Box& parent, std::string_view type) -> std::optional<Box> {
+        auto found = children(parent.payload, parent.end, type);
+        if (found.empty()) return std::nullopt;
+        return found.front();
+    };
+    // `bytes` bytes of @p box's payload from @p offset, or empty.
+    const auto read_payload = [&](const Box& box, std::uint64_t offset, std::size_t bytes) {
+        std::string data(bytes, '\0');
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(box.payload + offset));
+        if (box.payload + offset + bytes > box.end || !input.read(data.data(), static_cast<std::streamsize>(bytes))) {
+            data.clear();
+        }
+        return data;
+    };
+    // Timescale and duration of an mvhd or mdhd box (same layout up to them).
+    const auto header_seconds = [&](const Box& box) -> std::optional<double> {
+        const auto version = read_payload(box, 0, 1);
+        if (version.empty()) return std::nullopt;
+        const bool wide = version[0] == 1;
+        const auto fields = read_payload(box, wide ? 20 : 12, wide ? 12 : 8);
+        if (fields.empty()) return std::nullopt;
+        const auto* p = reinterpret_cast<const unsigned char*>(fields.data());
+        const std::uint64_t timescale = be(p, 4);
+        const std::uint64_t duration = be(p + 4, wide ? 8 : 4);
+        // All ones: the duration is not known.
+        if (timescale == 0 || duration == 0 || duration == (wide ? UINT64_MAX : UINT32_MAX)) return std::nullopt;
+        return static_cast<double>(duration) / static_cast<double>(timescale);
+    };
+
+    input.clear();
+    input.seekg(0, std::ios::end);
+    const auto length = input.tellg();
+    if (length < 8) return std::nullopt;
+    const auto file_end = static_cast<std::uint64_t>(length);
+    // A file that does not open with one of these boxes is not ISO BMFF.
+    const auto first = box_at(0, file_end);
+    constexpr std::array<std::string_view, 6> kOpeners = {"ftyp", "moov", "wide", "free", "mdat", "skip"};
+    if (!first || std::ranges::find(kOpeners, first->type) == kOpeners.end()) return std::nullopt;
+    const auto moov = children(0, file_end, "moov");
+    if (moov.empty()) return std::nullopt;
+    const auto mvhd = child(moov.front(), "mvhd");
+    const auto seconds = mvhd ? header_seconds(*mvhd) : std::nullopt;
+    if (!seconds) return std::nullopt;
+
+    Mp4Timing timing{.seconds = *seconds};
+    for (const auto& trak : children(moov.front().payload, moov.front().end, "trak")) {
+        const auto mdia = child(trak, "mdia");
+        const auto hdlr = mdia ? child(*mdia, "hdlr") : std::nullopt;
+        if (!hdlr || read_payload(*hdlr, 8, 4) != "vide") continue;
+        const auto mdhd = child(*mdia, "mdhd");
+        const auto minf = child(*mdia, "minf");
+        const auto stbl = minf ? child(*minf, "stbl") : std::nullopt;
+        const auto stts = stbl ? child(*stbl, "stts") : std::nullopt;
+        const auto track_seconds = mdhd ? header_seconds(*mdhd) : std::nullopt;
+        if (!stts || !track_seconds) break;
+        const auto count = read_payload(*stts, 4, 4);
+        if (count.empty()) break;
+        const auto entries = be(reinterpret_cast<const unsigned char*>(count.data()), 4);
+        if (entries > (stts->end - stts->payload) / 8) break;
+        const auto table = read_payload(*stts, 8, static_cast<std::size_t>(entries * 8));
+        std::uint64_t frames = 0;
+        for (std::size_t i = 0; i + 8 <= table.size(); i += 8) {
+            frames += be(reinterpret_cast<const unsigned char*>(table.data()) + i, 4);
+        }
+        if (frames > 0) timing.frames_per_second = static_cast<double>(frames) / *track_seconds;
+        break;
+    }
+    return timing;
 }
 
 std::size_t estimated_audio_tokens(const ContentPart& part) noexcept {

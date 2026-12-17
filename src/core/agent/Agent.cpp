@@ -36,7 +36,9 @@
 #include "../tools/ReviewTool.hpp"
 #include "../tools/ToolArgumentUtils.hpp"
 #include "../tools/ToolPolicy.hpp"
+#include "../llm/MediaSnapshots.hpp"
 #include "../tools/read/ImageFile.hpp"
+#include "../tools/read/VideoFile.hpp"
 #include "../tools/ToolResultMedia.hpp"
 #include "../tools/read/ReadTypes.hpp"
 #include "../tools/ToolSchema.hpp"
@@ -261,13 +263,32 @@ using core::tools::is_tool_error;
     return parts;
 }
 
-// The media a tool result attaches to its message: the image a built-in
-// `read` opened, and the pictures and recordings any tool returns inline
-// (an MCP server's image and audio blocks). Which of them a model may see
-// is decided when the request is sent.
+// The video a built-in `read` opened, pinned for the reason the image is:
+// a snapshot in the session's media store, so every later request sends the
+// clip the model was shown, whatever the file becomes.
+[[nodiscard]] std::vector<core::llm::ContentPart> read_video_inputs(
+    std::string_view tool_name, std::string& result, std::string_view session_id) {
+    if (!core::tools::names::is_read_tool(tool_name)) return {};
+    auto video = core::tools::read::load_described_video(result);
+    if (!video) return {};
+    auto part = core::llm::ContentPart::make_video(std::move(video->path),
+                                                   std::move(video->mime_type));
+    if (auto directory = core::session::SessionStore::media_dir(
+            core::session::SessionStore::default_sessions_dir(), session_id);
+        !directory.empty()) {
+        core::llm::MediaSnapshots(std::move(directory)).pin(part);
+    }
+    return {std::move(part)};
+}
+
+// The media a tool result attaches to its message: the image or video a
+// built-in `read` opened, and the pictures and recordings any tool returns
+// inline (an MCP server's image and audio blocks). Which of them a model may
+// see is decided when the request is sent.
 [[nodiscard]] std::vector<core::llm::ContentPart> tool_result_media(
-    std::string_view tool_name, std::string& result) {
+    std::string_view tool_name, std::string& result, std::string_view session_id) {
     auto parts = read_image_inputs(tool_name, result);
+    std::ranges::move(read_video_inputs(tool_name, result, session_id), std::back_inserter(parts));
     std::ranges::move(core::tools::take_result_media(result, tool_name), std::back_inserter(parts));
     return parts;
 }
@@ -5256,7 +5277,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                         }
                         // Taken from the raw result: history compaction may
                         // rewrite the envelope that names the image.
-                        auto result_media = tool_result_media(tc.function.name, result);
+                        auto result_media = tool_result_media(tc.function.name, result, self->session_id());
                         self->journal_tool_event(
                             "tool_result",
                             core::llm::Message{.role = "tool", .content = result, .tool_call_id = tc.id});

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -113,6 +114,43 @@ fs::path make_temp_video_file(std::string_view filename = "filo-kimi-video.mp4")
     const auto path = fs::temp_directory_path() / filename;
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out << "fake-video";
+    return path;
+}
+
+/// A minimal ISO BMFF file lasting @p seconds: ftyp, an mdat (64-bit sized
+/// when @p wide), then moov holding an mvhd (version 1 when @p wide) and a
+/// video track of @p fps frames a second (none when 0).
+std::string mp4_bytes(double seconds, bool wide = false, std::uint32_t fps = 0) {
+    using namespace std::string_literals;
+    const auto be = [](std::uint64_t value, int bytes) {
+        std::string out;
+        for (int i = bytes - 1; i >= 0; --i) out += static_cast<char>((value >> (8 * i)) & 0xff);
+        return out;
+    };
+    const auto box = [&](std::string_view type, const std::string& payload) {
+        return be(8 + payload.size(), 4) + std::string(type) + payload;
+    };
+    constexpr std::uint32_t kTimescale = 600;
+    const auto duration = static_cast<std::uint64_t>(seconds * kTimescale);
+    // mvhd and mdhd share their layout up to the duration.
+    const auto header = [&](std::size_t trailing) {
+        return (wide ? "\x01\0\0\0"s : "\0\0\0\0"s) + std::string(wide ? 16 : 8, '\0')
+            + be(kTimescale, 4) + be(duration, wide ? 8 : 4) + std::string(trailing, '\0');
+    };
+    std::string moov = box("mvhd", header(80));
+    if (fps > 0) {
+        const auto frames = static_cast<std::uint64_t>(seconds * fps);
+        const std::string stts = "\0\0\0\0"s + be(1, 4) + be(frames, 4) + be(kTimescale / fps, 4);
+        const std::string hdlr = std::string(8, '\0') + "vide" + std::string(12, '\0') + "VideoHandler\0"s;
+        moov += box("trak", box("mdia", box("mdhd", header(4)) + box("hdlr", hdlr)
+                                            + box("minf", box("stbl", box("stts", stts)))));
+    }
+    const std::string mdat = wide ? be(1, 4) + "mdat" + be(16 + 4, 8) + "data" : box("mdat", "data");
+    return box("ftyp", "isom\0\0\0\0isom"s) + mdat + box("moov", moov);
+}
+
+fs::path write_mp4(const fs::path& path, double seconds, std::uint32_t fps = 0) {
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << mp4_bytes(seconds, false, fps);
     return path;
 }
 
@@ -1834,7 +1872,7 @@ TEST_CASE("KimiOAuthFlow - common headers match managed Kimi Code platform",
     const auto headers = core::auth::KimiOAuthFlow::getCommonHeaders(session.device_id());
 
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
-    REQUIRE(headers.at("X-Msh-Version") == "2.10.0");
+    REQUIRE(headers.at("X-Msh-Version") == "2.10.1");
     REQUIRE_FALSE(headers.at("X-Msh-Device-Name").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Device-Model").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Os-Version").empty());
@@ -1875,7 +1913,7 @@ TEST_CASE("KimiProtocol - headers identify Kimi CLI and preserve OAuth device id
 
     const auto headers = protocol.build_headers(auth);
 
-    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.10.0");
+    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.10.1");
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
     REQUIRE(headers.at("X-Msh-Device-Id") == "device-from-jwt");
     REQUIRE(headers.at("Authorization") == "Bearer token");
@@ -2416,4 +2454,90 @@ TEST_CASE("KimiProtocol - retry budget matches kimi-code", "[kimi][retry]") {
     CHECK(policy.initial_backoff == std::chrono::milliseconds(500));
     CHECK(policy.maximum_backoff == std::chrono::seconds(32));
     CHECK(policy.jitter_ratio == Catch::Approx(0.25));
+}
+
+TEST_CASE("mp4_timing reads the length and the video frame rate wherever moov lies",
+          "[kimi][video][media]") {
+    {
+        std::istringstream mp4(mp4_bytes(12.5, false, 30));
+        const auto timing = mp4_timing(mp4);
+        REQUIRE(timing.has_value());
+        CHECK(timing->seconds == Catch::Approx(12.5));
+        CHECK(timing->frames_per_second == Catch::Approx(30).epsilon(0.01));
+    }
+    {
+        // A 64-bit sized mdat ahead of moov, version 1 headers, no video track.
+        std::istringstream mp4(mp4_bytes(631, /*wide=*/true));
+        const auto timing = mp4_timing(mp4);
+        REQUIRE(timing.has_value());
+        CHECK(timing->seconds == Catch::Approx(631));
+        CHECK(timing->frames_per_second == 0);
+    }
+    {
+        std::istringstream text("hello, this is not a video at all");
+        CHECK_FALSE(mp4_timing(text).has_value());
+    }
+    {
+        auto bytes = mp4_bytes(30);
+        bytes.resize(bytes.size() - 60);  // moov cut short
+        std::istringstream truncated(bytes);
+        CHECK_FALSE(mp4_timing(truncated).has_value());
+    }
+}
+
+TEST_CASE("KimiProtocol omits the oldest videos past 1000 sampled frames per request",
+          "[kimi][video][regression]") {
+    // Live: Kimi samples up to 8 frames a second and refuses "too many input
+    // media parts after video frame sampling: 1040 exceeds the limit 1000";
+    // images count one each.
+    const auto dir = make_temp_dir("filo_kimi_video_budget");
+    const auto oldest = write_mp4(dir / "oldest.mp4", 300, 1);   // 300 frames
+    const auto middle = write_mp4(dir / "middle.mp4", 60, 30);   // 480 frames
+    const auto newest = write_mp4(dir / "newest.mp4", 50, 30);   // 400 frames
+    const auto unknown = dir / "unknown-length.mp4";
+    std::ofstream(unknown, std::ios::binary) << "fake-video";
+
+    const auto request = [&](std::size_t images) {
+        ChatRequest req;
+        req.model = "k3.1-pro";
+        for (const auto& path : {oldest, middle, unknown, newest}) {
+            req.messages.push_back(Message{
+                .role = "user",
+                .content_parts = {ContentPart::make_video(path.string(), "video/mp4")},
+            });
+        }
+        Message pictures{.role = "user"};
+        for (std::size_t i = 0; i < images; ++i) {
+            pictures.content_parts.push_back(ContentPart::make_image_url("data:image/png;base64,iVBORw0KGgo="));
+        }
+        req.messages.push_back(std::move(pictures));
+        return req;
+    };
+    int uploads = 0;
+    const auto requester = [&uploads](const core::llm::protocols::ProtocolRequest&) {
+        ++uploads;
+        return core::llm::protocols::ProtocolResponse{
+            .status_code = 200, .body = std::format(R"({{"id":"file_{}"}})", uploads)};
+    };
+    KimiProtocol protocol;
+
+    auto req = request(0);
+    protocol.prepare_media_uploads(req, "https://kimi.invalid/coding/v1", {}, requester);
+    const auto& omitted = req.messages[0].content_parts[0];
+    CHECK(omitted.type == ContentPartType::Text);
+    CHECK_THAT(omitted.text, Catch::Matchers::ContainsSubstring("limit of 1000 sampled frames"));
+    CHECK_THAT(omitted.text, Catch::Matchers::ContainsSubstring(oldest.string()));
+    CHECK(req.messages[1].content_parts[0].type == ContentPartType::Video);
+    // A length that cannot be read counts as none, so it is sent.
+    CHECK(req.messages[2].content_parts[0].type == ContentPartType::Video);
+    CHECK(req.messages[3].content_parts[0].type == ContentPartType::Video);
+
+    // 880 frames and 121 images: the middle video goes too.
+    req = request(121);
+    protocol.prepare_media_uploads(req, "https://kimi.invalid/coding/v1", {}, requester);
+    CHECK(req.messages[0].content_parts[0].type == ContentPartType::Text);
+    CHECK(req.messages[1].content_parts[0].type == ContentPartType::Text);
+    CHECK(req.messages[3].content_parts[0].type == ContentPartType::Video);
+    CHECK(req.messages[4].content_parts.size() == 121);
+    fs::remove_all(dir);
 }

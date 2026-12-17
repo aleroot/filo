@@ -6,6 +6,7 @@
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/tools/ReadTool.hpp"
 #include "core/tools/read/ImageFile.hpp"
+#include "core/tools/read/VideoFile.hpp"
 #include "core/utils/Base64.hpp"
 #include "core/utils/ImageHeader.hpp"
 #include "TestSessionContext.hpp"
@@ -410,4 +411,41 @@ TEST_CASE("Pinned tool-result images cost their own bytes, not the file's",
     core::llm::bound_tool_result_media(req);
     CHECK(req.messages[0].content_parts.empty());
     CHECK(req.messages[1].content_parts.size() == 1);
+}
+
+TEST_CASE("read returns a video as a video attachment descriptor", "[read][video]") {
+    // kimi-code's ReadMediaFile reads videos for the models that accept them.
+    const auto be32 = [](std::uint32_t value) {
+        std::string out;
+        for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<char>(value >> shift & 0xFF));
+        return out;
+    };
+    const auto box = [&](std::string_view type, const std::string& payload) {
+        return be32(static_cast<std::uint32_t>(8 + payload.size())) + std::string(type) + payload;
+    };
+    // mvhd version 0: flags, two times, timescale 1000, duration 42.4 s.
+    const std::string mvhd = std::string(12, '\0') + be32(1000) + be32(42400) + std::string(80, '\0');
+    Fixture fixture;
+    fixture.write("clip.MP4", box("ftyp", std::string("isom\0\0\0\0", 8)) + box("moov", box("mvhd", mvhd)));
+    fixture.write("empty.mov", "");
+    ReadTool tool;
+    simdjson::dom::parser parser;
+
+    auto result = tool.execute(R"({"path":"clip.MP4"})", fixture.context());
+    auto doc = parse(parser, result);
+    CHECK(std::string_view(doc["kind"].get_string().value()) == "video");
+    CHECK(std::string_view(doc["mime_type"].get_string().value()) == "video/mp4");
+    CHECK(doc["duration_seconds"].get_uint64().value() == 42);
+    CHECK_THAT(std::string(doc["content"].get_string().value()), ContainsSubstring("attached to this result as video input"));
+
+    auto described = core::tools::read::load_described_video(result);
+    REQUIRE(described.has_value());
+    CHECK(described->path == (fixture.root / "clip.MP4").string());
+
+    // A file that changed since it was described is not sent.
+    fixture.write("clip.MP4", "rewritten");
+    CHECK_FALSE(core::tools::read::load_described_video(result).has_value());
+    CHECK_THAT(result, ContainsSubstring("changed while it was being read"));
+
+    CHECK_THAT(tool.execute(R"({"path":"empty.mov"})", fixture.context()), ContainsSubstring("empty"));
 }

@@ -1,6 +1,7 @@
 #include "ReadTool.hpp"
 #include "ToolNames.hpp"
 #include "read/ImageFile.hpp"
+#include "read/VideoFile.hpp"
 #include "read/SerializedPathRecovery.hpp"
 #include "ToolArgumentUtils.hpp"
 #include "../logging/Logger.hpp"
@@ -107,6 +108,17 @@ std::optional<std::string> read_image(const read::Options& options,
     }
     return image_batch_result(images);
 }
+/// A local video is returned as a video input, one path at a time. Anything
+/// that does not resolve falls through, so the text path reports the error.
+std::optional<std::string> read_video(const read::Options& options,
+                                      const core::context::SessionContext& context) {
+    if (options.paths.size() != 1 || !options.cell.empty()) return std::nullopt;
+    const auto& path = options.paths.front();
+    if (path.contains("://") || !read::has_video_extension(path)) return std::nullopt;
+    std::filesystem::path resolved;
+    if (detail::check_workspace_access(path, path, context, &resolved, names::kRead)) return std::nullopt;
+    return read::read_video_file(path, resolved);
+}
 }
 ToolDefinition ReadTool::get_definition() const {
     // `question` is offered only while a reader model is configured: an
@@ -116,8 +128,8 @@ ToolDefinition ReadTool::get_definition() const {
         .name = std::string(names::kRead),
         .title = "Read",
         .description = reader
-            ? "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views; question answers via a reader model with validated citations. Recover evidence with exact, line ranges and select."
-            : "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views. Recover evidence with exact, line ranges and select.",
+            ? "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), videos (MP4/MOV/WebM, attached as video input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views; question answers via a reader model with validated citations. Recover evidence with exact, line ranges and select."
+            : "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), videos (MP4/MOV/WebM, attached as video input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views. Recover evidence with exact, line ranges and select.",
         .input_schema = std::string(R"({"type":"object","properties":{"path":{"description":"A non-empty local path, HTTP(S) URL, or result:// reference.","oneOf":[{"type":"string","minLength":1,"maxLength":1024},{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":8}]},"view":{"type":"string","enum":["exact","auto","outline"]},)")
             + (reader ? R"("question":{"type":"string","maxLength":8192},)" : "")
             + R"("offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":10000},"select":{"type":"object","minProperties":1,"maxProperties":1,"properties":{"cell":{"type":"string"}},"additionalProperties":false},"expected_digest":{"type":"string"}},"required":["path"],"additionalProperties":false})",
@@ -139,6 +151,7 @@ std::string ReadTool::execute(const std::string& args, const ToolInvocationConte
     const auto& options = *parsed;
     if (invocation.cancellation_requested && invocation.cancellation_requested()) return error_json("Read cancelled.");
     if (auto image = read_image(options, invocation.session_context)) return std::move(*image);
+    if (auto video = read_video(options, invocation.session_context)) return std::move(*video);
     if (uses_legacy_text_path(options))
         return read::read_text_file(options, invocation.session_context);
 
