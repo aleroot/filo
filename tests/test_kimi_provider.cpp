@@ -711,6 +711,29 @@ TEST_CASE("KimiSerializer - assistant message with tool_calls uses null content"
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring("reasoning_content"));
 }
 
+TEST_CASE("KimiSerializer - a Responses custom tool call is replayed as a function call",
+          "[kimi][serializer][regression]") {
+    // Switching from Codex (freeform `exec` call kept as type "custom") to
+    // Kimi made every request fail with 400 "tokenization failed".
+    ChatRequest req;
+    req.model = "k3.1-pro";
+    req.stream = true;
+    Message assistant_msg;
+    assistant_msg.role = "assistant";
+    ToolCall tc;
+    tc.id = "call_exec";
+    tc.type = "custom";
+    tc.function.name = "exec";
+    tc.function.arguments = R"({"source":"await tools.read"})";
+    assistant_msg.tool_calls = {tc};
+    req.messages.push_back(assistant_msg);
+
+    const auto payload = KimiProtocol{}.serialize(req);
+    REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
+        R"({"id":"call_exec","type":"function","function":{"name":"exec")"));
+    REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("type":"custom")"));
+}
+
 TEST_CASE("KimiSerializer - assistant tool_calls message with reasoning_content includes it", "[kimi][serializer]") {
     // For kimi-k2-5-thinking: the model returns reasoning_content alongside tool_calls.
     // It must be echoed back in the next request so Kimi can correlate the reasoning.

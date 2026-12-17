@@ -116,8 +116,10 @@ std::string tool_calls_chunk(
                         if (!tool_call.id.empty()) {
                             writer.comma().kv_str("id", tool_call.id);
                         }
+                        // Always "function": this shape carries a `function`
+                        // object, even for a Responses custom call.
                         if (!tool_call.type.empty()) {
-                            writer.comma().kv_str("type", tool_call.type);
+                            writer.comma().kv_str("type", "function");
                         }
                         writer.comma().key("function");
                         {

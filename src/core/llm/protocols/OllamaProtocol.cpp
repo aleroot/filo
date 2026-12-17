@@ -182,9 +182,8 @@ std::string OllamaProtocol::serialize(const ChatRequest& req) const {
                 const auto& tc = msg.tool_calls[j];
                 payload += R"({"id":")";
                 payload += core::utils::escape_json_string(tc.id);
-                payload += R"(","type":")";
-                payload += core::utils::escape_json_string(tc.type);
-                payload += R"(","function":{"name":")";
+                // Always "function": a Responses custom call keeps type "custom".
+                payload += R"(","type":"function","function":{"name":")";
                 payload += core::utils::escape_json_string(tc.function.name);
                 payload += R"(","arguments":")";
                 payload += core::utils::escape_json_string(tc.function.arguments);

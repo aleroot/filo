@@ -151,6 +151,12 @@ protected:
         return false;
     }
 
+    /// Whether a custom (freeform) tool call is replayed as a
+    /// `custom_tool_call` item. OpenAI's backends define them; a
+    /// Responses-compatible endpoint of another vendor gets a function call
+    /// (xAI refuses the item: "missing field `id`").
+    [[nodiscard]] virtual bool replays_custom_tool_calls() const noexcept { return false; }
+
     /// Whether @p request's system prompt opens `input` as one developer
     /// message instead of riding in `instructions`: a replayed request for a
     /// model that never caches `instructions` (ModelWireConstraints::
@@ -312,6 +318,7 @@ public:
     [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {
         return ToolResultMediaPlacement::native;
     }
+    [[nodiscard]] bool replays_custom_tool_calls() const noexcept override { return true; }
     /// codex-rs ModelInfo::effective_context_window_percent's default: 95%
     /// of the window is usable, the rest stays headroom.
     [[nodiscard]] int usable_context_percent() const noexcept override { return 95; }

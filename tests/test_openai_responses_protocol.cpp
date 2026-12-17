@@ -3179,6 +3179,35 @@ TEST_CASE("An exec call is parsed as a custom call and replayed with its output"
     CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("type":"function_call_output","call_id":"call_9")"));
 }
 
+TEST_CASE("Another vendor's Responses endpoint gets a custom call back as a function call",
+          "[openai][responses][serializer][exec][regression]") {
+    // A Codex session switched to Grok failed with xAI 422: invalid
+    // "custom_tool_call" item: missing field `id`.
+    ChatRequest req;
+    req.model = "grok-4.7";
+    req.messages.push_back(Message{.role = "user", .content = "go"});
+    req.messages.push_back(Message{
+        .role = "assistant",
+        .tool_calls = {ToolCall{.id = "call_9", .type = "custom",
+                                .function = {.name = "exec", .arguments = R"({"source":"go"})"}}},
+    });
+    req.messages.push_back(
+        Message{.role = "tool", .content = "done", .name = "exec", .tool_call_id = "call_9"});
+
+    const auto vendor = OpenAIResponsesProtocol{}.serialize(req);
+    CHECK_THAT(vendor, Catch::Matchers::ContainsSubstring(
+        R"({"type":"function_call","call_id":"call_9","name":"exec","arguments":"{\"source\":\"go\"}"})"));
+    CHECK_THAT(vendor, Catch::Matchers::ContainsSubstring(
+        R"({"type":"function_call_output","call_id":"call_9","output":"done"})"));
+    CHECK_FALSE(vendor.contains("custom_tool_call"));
+
+    const auto openai = OfficialOpenAIResponsesProtocol(true).serialize(req);
+    CHECK_THAT(openai, Catch::Matchers::ContainsSubstring(
+        R"({"type":"custom_tool_call","call_id":"call_9","name":"exec","input":"go"})"));
+    CHECK_THAT(openai, Catch::Matchers::ContainsSubstring(
+        R"({"type":"custom_tool_call_output","call_id":"call_9","output":"done"})"));
+}
+
 #ifdef FILO_ENABLE_JAVASCRIPT
 TEST_CASE("A script model asks the user through Codex's request_user_input",
           "[openai][responses][serializer][exec]") {

@@ -323,7 +323,10 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
             payload += R"(,"tool_calls":[)";
             for (size_t j = 0; j < req.messages[i].tool_calls.size(); ++j) {
                 const auto& tc = req.messages[i].tool_calls[j];
-                payload += R"({"id":")" + core::utils::escape_json_string(tc.id) + R"(","type":")" + core::utils::escape_json_string(tc.type) + R"(","function":{"name":")" + core::utils::escape_json_string(tc.function.name) + R"(","arguments":")" + core::utils::escape_json_string(tc.function.arguments) + R"("}})";
+                // Always "function": this shape carries a `function` object, and a
+                // Responses custom (freeform) call kept as type "custom" makes
+                // Kimi refuse the whole request ("tokenization failed").
+                payload += R"({"id":")" + core::utils::escape_json_string(tc.id) + R"(","type":"function","function":{"name":")" + core::utils::escape_json_string(tc.function.name) + R"(","arguments":")" + core::utils::escape_json_string(tc.function.arguments) + R"("}})";
                 if (j < req.messages[i].tool_calls.size() - 1) payload += ",";
             }
             payload += "]";

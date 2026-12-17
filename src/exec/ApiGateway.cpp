@@ -1351,7 +1351,7 @@ void write_openai_usage(JsonWriter& writer, const core::llm::TokenUsage& usage) 
                                 auto _tool = writer.object();
                                 const std::string fallback_id = std::format("call_{}", i + 1);
                                 writer.kv_str("id", tool_call.id.empty() ? fallback_id : tool_call.id).comma()
-                                    .kv_str("type", tool_call.type.empty() ? "function" : tool_call.type).comma()
+                                    .kv_str("type", "function").comma()
                                     .key("function");
                                 {
                                     auto _function = writer.object();

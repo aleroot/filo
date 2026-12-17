@@ -607,12 +607,16 @@ void append_function_call_item(std::string& payload,
     payload += R"("})";
 }
 
+/// `custom_calls`: whether a custom call goes out as one
+/// (OpenAIResponsesProtocol::replays_custom_tool_calls); else as a function
+/// call.
 void append_tool_call_item(std::string& payload,
                            const ToolCall& call,
                            std::size_t fallback_idx,
                            bool namespaced,
-                           bool codex_tool_names) {
-    if (call.type == "custom") {
+                           bool codex_tool_names,
+                           bool custom_calls) {
+    if (call.type == "custom" && custom_calls) {
         append_custom_tool_call_item(payload, call, fallback_idx, namespaced);
         return;
     }
@@ -673,7 +677,7 @@ constexpr std::string_view kServerItemKind = "server_item";
 // reasoning. Only replay them when they still describe the current history:
 // tool normalization or a history edit must not resurrect stale output.
 [[nodiscard]] std::optional<std::vector<std::string>> native_response_items(
-    const Message& message, bool namespaced, bool codex_tool_names) {
+    const Message& message, bool namespaced, bool codex_tool_names, bool custom_calls) {
     std::vector<std::string> items;
     std::string text;
     std::size_t tool_index = 0;
@@ -706,7 +710,8 @@ constexpr std::string_view kServerItemKind = "server_item";
             // Argument coercion may update a call after generation. Preserve
             // its surrounding message phases while replaying the current call.
             std::string serialized;
-            append_tool_call_item(serialized, call, tool_index, namespaced, codex_tool_names);
+            append_tool_call_item(serialized, call, tool_index, namespaced, codex_tool_names,
+                                  custom_calls);
             items.push_back(std::move(serialized));
             continue;
         } else if (type != "reasoning") {
@@ -724,7 +729,8 @@ constexpr std::string_view kServerItemKind = "server_item";
     bool namespaced = false,
     std::string_view image_detail = {},
     bool include_reasoning_effort_updates = false,
-    bool codex_tool_names = false) {
+    bool codex_tool_names = false,
+    bool custom_calls = true) {
     std::vector<std::string> items;
     std::size_t fallback_idx = 0;
     const AudioRefusals audio_refusals = refuse_audio_over_limits(messages);
@@ -743,17 +749,19 @@ constexpr std::string_view kServerItemKind = "server_item";
                 && continuation.kind == kReasoningEffortContinuationKind;
         };
 
-    // A custom call's result is replayed as custom_tool_call_output. Calls
-    // precede their results, so the ids are collected on the way.
+    // A custom call's result is replayed as custom_tool_call_output where the
+    // call itself is (append_tool_call_item). Calls precede their results, so
+    // the ids are collected on the way.
     std::unordered_set<std::string_view> custom_call_ids;
     for (const auto& msg : messages) {
         if (msg.role == "system" && !include_system_messages) continue;
 
         if (msg.role == "assistant") {
             for (const auto& call : msg.tool_calls) {
-                if (call.type == "custom" && !call.id.empty()) custom_call_ids.insert(call.id);
+                if (call.type == "custom" && custom_calls && !call.id.empty())
+                    custom_call_ids.insert(call.id);
             }
-            if (auto native = native_response_items(msg, namespaced, codex_tool_names)) {
+            if (auto native = native_response_items(msg, namespaced, codex_tool_names, custom_calls)) {
                 items.insert(items.end(), native->begin(), native->end());
                 continue;
             }
@@ -811,7 +819,8 @@ constexpr std::string_view kServerItemKind = "server_item";
             for (const auto& tc : msg.tool_calls) {
                 if (tc.function.name.empty()) continue;
                 std::string item;
-                append_tool_call_item(item, tc, ++fallback_idx, namespaced, codex_tool_names);
+                append_tool_call_item(item, tc, ++fallback_idx, namespaced, codex_tool_names,
+                                      custom_calls);
                 items.push_back(std::move(item));
             }
         }
@@ -1135,7 +1144,8 @@ void append_input_items(std::string& payload, const std::vector<std::string>& in
         // The model's own output keeps the name and namespace it used.
         const bool codex_tool_names = item["name"].get(wire_name) == simdjson::SUCCESS
             && codex_tool_by_wire_name(ns, wire_name) != nullptr;
-        append_tool_call_item(serialized, call, 0, ns == "functions", codex_tool_names);
+        append_tool_call_item(serialized, call, 0, ns == "functions", codex_tool_names,
+                              /*custom_calls=*/true);
         return serialized;
     }
 
@@ -2447,7 +2457,9 @@ std::string OpenAIResponsesProtocol::serialize_with_options(
             /*namespaced=*/false,
             /*image_detail=*/{},
             /*include_reasoning_effort_updates=*/false,
-            uses_tool_script(req)),
+            uses_tool_script(req),
+            // A request that declares `exec` takes its calls back as declared.
+            replays_custom_tool_calls() || uses_tool_script(req)),
         std::nullopt,
         options);
 }
