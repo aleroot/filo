@@ -21,7 +21,8 @@
 namespace core::llm {
 namespace {
 
-// Ids the real hub client keeps out of its model picker: retired preview
+// For a catalog without `agentModelSorts` (the list the hub's picker shows):
+// ids the real hub client keeps out of its model picker: retired preview
 // chat builds, the superseded Gemini 2.5 Pro route, the Hydrogen worker
 // the Argon orchestrator offloads to (it is listed as "Gemini 4 Hydrogen
 // (Orchestrator)" but never offered for selection), the 2.33.0 SKUs the hub
@@ -74,17 +75,74 @@ constexpr std::string_view kDeniedModelIds[] = {
     return false;
 }
 
-/// Folds the per-level SKUs of every family sold at more than one thinking
-/// level into a single model, so the picker lists `claude-opus-5-5` once and
-/// the session's reasoning effort selects the SKU (see AntigravityModelTraits).
-/// The family takes the place of its first SKU; the SKU ids stay reachable as
-/// aliases, so a configured `claude-opus-5-5-high` still resolves to it. Limits
-/// and capabilities are the ones every level shares.
-[[nodiscard]] std::vector<ModelInfo> fold_thinking_variants(std::vector<ModelInfo> skus) {
-    std::map<std::string, std::vector<std::size_t>, std::less<>> families;
+/// The SKUs one model folds: their indexes in catalog order, and the family's
+/// display name when the catalog names it.
+struct ThinkingFamily {
+    std::string display_name;
+    std::vector<std::size_t> members;
+};
+using ThinkingFamilies = std::map<std::string, ThinkingFamily, std::less<>>;
+
+/// Families read off the SKU ids, for a catalog without `groupedModels`: every
+/// id that ends in a thinking level belongs to the family its prefix names.
+[[nodiscard]] ThinkingFamilies inferred_thinking_families(const std::vector<ModelInfo>& skus) {
+    ThinkingFamilies families;
     for (std::size_t i = 0; i < skus.size(); ++i) {
         if (const auto variant = antigravity::split_thinking_variant(skus[i].canonical_id)) {
-            families[std::string(variant->family)].push_back(i);
+            families[std::string(variant->family)].members.push_back(i);
+        }
+    }
+    return families;
+}
+
+/// The families the hub's picker groups (`groupedModels`): `<family>` with the
+/// `<family>-<thinkingSuffix>` SKUs it lists. A suffix that is not a thinking
+/// level Filo can map an effort to, or a SKU the account cannot use, is left
+/// out of its family.
+[[nodiscard]] ThinkingFamilies grouped_thinking_families(simdjson::dom::object grouped,
+                                                         const std::vector<ModelInfo>& skus) {
+    ThinkingFamilies families;
+    for (auto field : grouped) {
+        const std::string_view family_id = field.key;
+        ThinkingFamily family;
+        if (std::string_view name; field.value["displayName"].get(name) == simdjson::SUCCESS) {
+            family.display_name = std::string(name);
+        }
+        simdjson::dom::array levels;
+        if (field.value["supportedThinkingLevels"].get(levels) != simdjson::SUCCESS) continue;
+        for (const auto level : levels) {
+            std::string_view suffix;
+            if (level["thinkingSuffix"].get(suffix) != simdjson::SUCCESS) continue;
+            const std::string id = antigravity::thinking_variant_id(family_id, suffix);
+            const auto variant = antigravity::split_thinking_variant(id);
+            if (!variant || variant->family != family_id || variant->level != suffix) continue;
+            const auto sku = std::ranges::find(skus, id, &ModelInfo::canonical_id);
+            if (sku != skus.end()) {
+                family.members.push_back(static_cast<std::size_t>(sku - skus.begin()));
+            }
+        }
+        std::ranges::sort(family.members);
+        family.members.erase(std::ranges::unique(family.members).begin(), family.members.end());
+        families.emplace(std::string(family_id), std::move(family));
+    }
+    return families;
+}
+
+/// Folds the per-level SKUs of every family sold at more than one thinking
+/// level into a single model, so the picker lists `gemini-4-hydrogen` once and
+/// the session's reasoning effort selects the SKU (see AntigravityModelTraits).
+/// The family takes the place of its first SKU; the SKU ids stay reachable as
+/// aliases, so a configured `gemini-4-hydrogen-high` still resolves to it.
+/// Limits and capabilities are the ones every level shares.
+[[nodiscard]] std::vector<ModelInfo> fold_thinking_variants(std::vector<ModelInfo> skus,
+                                                            const ThinkingFamilies& families) {
+    std::vector<const ThinkingFamily*> family_of(skus.size(), nullptr);
+    std::vector<std::string_view> family_id_of(skus.size());
+    for (const auto& [id, family] : families) {
+        if (family.members.size() < 2) continue;
+        for (const std::size_t index : family.members) {
+            family_of[index] = &family;
+            family_id_of[index] = id;
         }
     }
 
@@ -93,26 +151,29 @@ constexpr std::string_view kDeniedModelIds[] = {
     std::vector<bool> folded(skus.size(), false);
     for (std::size_t i = 0; i < skus.size(); ++i) {
         if (folded[i]) continue;
-        const auto variant = antigravity::split_thinking_variant(skus[i].canonical_id);
-        const auto family = variant ? families.find(variant->family) : families.end();
-        if (family == families.end() || family->second.size() < 2) {
+        const ThinkingFamily* family = family_of[i];
+        if (family == nullptr) {
             models.push_back(std::move(skus[i]));
             continue;
         }
 
         ModelInfo merged;
-        merged.canonical_id = family->first;
+        merged.canonical_id = std::string(family_id_of[i]);
         merged.provider = skus[i].provider;
-        merged.display_name = skus[i].display_name == skus[i].canonical_id
-            ? family->first
-            : antigravity::family_display_name(skus[i].display_name);
+        if (!family->display_name.empty()) {
+            merged.display_name = family->display_name;
+        } else {
+            merged.display_name = skus[i].display_name == skus[i].canonical_id
+                ? merged.canonical_id
+                : antigravity::family_display_name(skus[i].display_name);
+        }
         merged.capabilities = skus[i].capabilities;
         const auto shared_limit = [](int32_t current, int32_t sku) {
             if (sku <= 0) return current;
             return current <= 0 ? sku : std::min(current, sku);
         };
         std::vector<std::string_view> levels;
-        for (const std::size_t index : family->second) {
+        for (const std::size_t index : family->members) {
             ModelInfo& sku = skus[index];
             folded[index] = true;
             // A view into the level table, not into the id moved below.
@@ -133,6 +194,49 @@ constexpr std::string_view kDeniedModelIds[] = {
         models.push_back(std::move(merged));
     }
     return models;
+}
+
+/// The ids of the hub's agent picker (`agentModelSorts[].groups[].modelIds`),
+/// in its order and without repeats. Empty when the catalog has none.
+[[nodiscard]] std::vector<std::string_view> agent_model_order(simdjson::dom::element document) {
+    std::vector<std::string_view> order;
+    simdjson::dom::array sorts;
+    if (document["agentModelSorts"].get(sorts) != simdjson::SUCCESS) return order;
+    for (const auto sort : sorts) {
+        simdjson::dom::array groups;
+        if (sort["groups"].get(groups) != simdjson::SUCCESS) continue;
+        for (const auto group : groups) {
+            simdjson::dom::array ids;
+            if (group["modelIds"].get(ids) != simdjson::SUCCESS) continue;
+            for (const auto id : ids) {
+                std::string_view value;
+                if (id.get(value) == simdjson::SUCCESS && !value.empty()
+                    && std::ranges::find(order, value) == order.end()) {
+                    order.push_back(value);
+                }
+            }
+        }
+    }
+    return order;
+}
+
+/// Puts the hub's default agent model (`defaultAgentModelId`) first, where the
+/// provider's implicit default is taken from. When the default is one level of
+/// a folded family, that level becomes the family's default effort.
+void apply_default_agent_model(std::vector<ModelInfo>& models, std::string_view id) {
+    if (id.empty()) return;
+    const auto model = std::ranges::find_if(models, [&](const ModelInfo& info) {
+        return info.canonical_id == id || std::ranges::find(info.aliases, id) != info.aliases.end();
+    });
+    if (model == models.end()) return;
+    if (model->canonical_id != id) {
+        const auto variant = antigravity::split_thinking_variant(id);
+        const auto& offered = model->reasoning.supported_efforts;
+        if (variant && std::ranges::find(offered, variant->level) != offered.end()) {
+            model->reasoning.catalog_default_effort = std::string(variant->level);
+        }
+    }
+    std::rotate(models.begin(), model, std::next(model));
 }
 
 } // namespace
@@ -194,6 +298,10 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         }
     }
 
+    // The hub's picker lists exactly the ids of `agentModelSorts`; a catalog
+    // without one falls back to the deny list.
+    const std::vector<std::string_view> picker_order = agent_model_order(document);
+
     for (auto field : models) {
         simdjson::dom::object model_object;
         if (field.value.get(model_object) != simdjson::SUCCESS) continue;
@@ -206,9 +314,10 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         // A SKU the account's plan does not include (e.g. Gemini 4 Carbon
         // outside Ultra): listed for upsell, answered 404 when called.
         if (model.optional_boolean("disabled").value_or(false)) continue;
-        if (is_denied_model_id(id) || std::ranges::find(media_models, id) != media_models.end()) {
-            continue;
-        }
+        const bool listed = picker_order.empty()
+            ? !is_denied_model_id(id)
+            : std::ranges::find(picker_order, id) != picker_order.end();
+        if (!listed || std::ranges::find(media_models, id) != media_models.end()) continue;
 
         ModelInfo info;
         info.canonical_id = std::string(id);
@@ -248,7 +357,25 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         result.models.push_back(std::move(info));
     }
 
-    result.models = fold_thinking_variants(std::move(result.models));
+    if (!picker_order.empty()) {
+        const auto rank = [&](const ModelInfo& info) {
+            return std::ranges::find(picker_order, info.canonical_id) - picker_order.begin();
+        };
+        std::ranges::stable_sort(result.models, {}, rank);
+    }
+
+    // The hub groups thinking levels as `groupedModels` says; only a catalog
+    // without that map has its families read off the SKU ids.
+    simdjson::dom::object grouped;
+    const ThinkingFamilies families = document["groupedModels"].get(grouped) == simdjson::SUCCESS
+        ? grouped_thinking_families(grouped, result.models)
+        : inferred_thinking_families(result.models);
+    result.models = fold_thinking_variants(std::move(result.models), families);
+
+    std::string_view default_model;
+    if (document["defaultAgentModelId"].get(default_model) == simdjson::SUCCESS) {
+        apply_default_agent_model(result.models, default_model);
+    }
     return result;
 }
 

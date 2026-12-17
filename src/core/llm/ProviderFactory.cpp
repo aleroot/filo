@@ -8,6 +8,7 @@
 #include "ProviderDefinition.hpp"
 #include "ProviderClientIdentity.hpp"
 #include "QwenSubscription.hpp"
+#include "providers/AntigravityModelCatalogSelector.hpp"
 #include "providers/QwenModelCatalogSelector.hpp"
 #include "providers/QwenProvider.hpp"
 #ifdef FILO_ENABLE_LLAMACPP
@@ -265,6 +266,11 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
         // "oauth_google" is the Antigravity client, which uses the daily host.
         base_url = core::auth::google_code_assist::code_assist_endpoint("ANTIGRAVITY");
         core::logging::debug("Using Gemini Code Assist endpoint: {}", base_url);
+        // Without a configured model, the account's default agent model, as
+        // the hub picks it.
+        if (config.model.empty()) {
+            model_catalog_selector = providers::make_antigravity_model_catalog_selector();
+        }
     }
 
     const bool is_qwen_subscription = canonical_type == qwen_subscription::kProviderName;

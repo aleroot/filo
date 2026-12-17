@@ -267,18 +267,43 @@ struct WireModel {
 /// Resolves the requested model to the SKU on the wire. A family sold at
 /// several thinking levels (`claude-opus-5-5`, or a configured variant id such
 /// as `claude-opus-5-5-high`) becomes the SKU of the level the request's effort
-/// selects, so the id, its `model_enum` and `thinkingLevel` always agree. The
-/// levels come from the live catalog when it described the family, else from
-/// the wire-profile snapshot. Any other id is a single SKU and is sent as is.
+/// selects, so the id, its `model_enum` and `thinkingLevel` always agree. When
+/// the live catalog described the model, its SKUs alone decide: a family is
+/// split only into the levels it lists, and an id it lists as one SKU (a plan's
+/// `claude-opus-5-5`) goes out as is, whatever an older snapshot or another
+/// vendor's registry card says about levels. Without the catalog, the levels
+/// come from the request's reasoning profile, else from the wire-profile
+/// snapshot. Any other id is a single SKU and is sent as is.
 [[nodiscard]] WireModel resolve_wire_model(const ChatRequest& req) {
     const std::string model = normalize_requested_gemini_model(req.model);
     const auto variant = antigravity::split_thinking_variant(model);
     const std::string_view family = variant ? variant->family : std::string_view(model);
 
-    const ModelReasoningProfile profile =
-        req.catalog_reasoning && req.catalog_reasoning->supported_efforts.size() >= 2
-        ? *req.catalog_reasoning
-        : snapshot_family_profile(family);
+    std::vector<std::string_view> catalog_levels;
+    for (const std::string_view level : antigravity::kThinkingLevels) {
+        if (find_catalog_sku(req.catalog_skus, antigravity::thinking_variant_id(family, level))) {
+            catalog_levels.push_back(level);
+        }
+    }
+
+    ModelReasoningProfile profile;
+    if (catalog_levels.size() >= 2) {
+        profile = antigravity::thinking_family_profile(catalog_levels);
+        // The catalog's default level (`defaultAgentModelId`) travels on the
+        // request's profile.
+        const auto& requested = req.catalog_reasoning;
+        if (requested && requested->catalog_default_effort
+            && std::ranges::find(catalog_levels, *requested->catalog_default_effort)
+                   != catalog_levels.end()) {
+            profile.catalog_default_effort = requested->catalog_default_effort;
+        }
+    } else if (find_catalog_sku(req.catalog_skus, model) != nullptr) {
+        // One SKU in the live catalog: no level to choose.
+    } else if (req.catalog_reasoning && req.catalog_reasoning->supported_efforts.size() >= 2) {
+        profile = *req.catalog_reasoning;
+    } else {
+        profile = snapshot_family_profile(family);
+    }
     if (profile.supported_efforts.empty()) {
         return {model, thinking_level_for(req, model, req.effort)};
     }

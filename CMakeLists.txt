@@ -325,6 +325,7 @@ set(FILO_CORE_SOURCES
     src/core/config/ModelDefaultsPersistence.cpp
     src/core/config/SessionModelOverride.cpp
     src/core/llm/providers/RouterProvider.cpp
+    src/core/llm/providers/AntigravityModelCatalogSelector.cpp
     src/core/llm/providers/QwenModelCatalogSelector.cpp
     src/core/llm/providers/QwenProvider.cpp
     src/core/llm/providers/QwenRequestBudget.cpp

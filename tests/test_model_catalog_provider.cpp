@@ -20,6 +20,7 @@
 #include "core/llm/protocols/KimiProtocol.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
+#include "core/llm/providers/AntigravityModelCatalogSelector.hpp"
 #include "core/auth/ApiKeyCredentialSource.hpp"
 
 #include <simdjson.h>
@@ -2519,6 +2520,120 @@ TEST_CASE("CodeAssistModelCatalogProvider folds thinking-level SKUs into one mod
     const auto legacy = resolve_model_metadata("claude-opus-5-5-high", result.models, nullptr);
     REQUIRE(legacy.model.has_value());
     CHECK(legacy.model->canonical_id == "claude-opus-5-5");
+}
+
+TEST_CASE("CodeAssistModelCatalogProvider lists what the hub's picker lists",
+          "[llm][model-catalog][antigravity]") {
+    // The free-tier catalog served to 2.41.1 on 2026-12-17, trimmed: the
+    // picker (`agentModelSorts`) holds the Hydrogen levels and the plan's
+    // disabled upsells; everything else is a model the hub runs on its own.
+    const auto result = CodeAssistModelCatalogProvider().parse_models_response(R"JSON({
+      "models": {
+        "gemini-2.5-flash": {"displayName": "Gemini 3.5 Flash Lite", "maxTokens": 1048576},
+        "gemini-3.8-flash-tiered": {"supportsThinking": true, "maxTokens": 1048576},
+        "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)", "supportsThinking": true,
+                                  "model": "MODEL_PLACEHOLDER_M527", "thinkingLevel": 1,
+                                  "maxTokens": 1048576, "maxOutputTokens": 262144},
+        "gemini-4-hydrogen-medium": {"displayName": "Gemini 4 Hydrogen (Medium)", "supportsThinking": true,
+                                     "model": "MODEL_PLACEHOLDER_M526", "thinkingLevel": 2,
+                                     "maxTokens": 1048576, "maxOutputTokens": 262144},
+        "gemini-4-hydrogen-high": {"displayName": "Gemini 4 Hydrogen (High)", "supportsThinking": true,
+                                   "model": "MODEL_PLACEHOLDER_M525", "thinkingLevel": 3,
+                                   "maxTokens": 1048576, "maxOutputTokens": 262144},
+        "gemini-4-hydrogen-xhigh": {"displayName": "Gemini 4 Hydrogen (Extra High)", "supportsThinking": true,
+                                    "model": "MODEL_PLACEHOLDER_M528", "thinkingLevel": 100,
+                                    "maxTokens": 1048576, "maxOutputTokens": 262144},
+        "gemini-4-hydrogen-tiered-high": {"displayName": "Gemini 4 Hydrogen (High)"},
+        "gemini-3-flash": {"displayName": "Gemini 3 Flash", "supportsThinking": true},
+        "gemini-4-neon-disabled": {"displayName": "Gemini 4 Neon", "disabled": true},
+        "claude-opus-5-5-disabled": {"displayName": "Claude Opus 5.5", "disabled": true,
+                                     "model": "MODEL_PLACEHOLDER_M538", "thinkingLevel": 2}
+      },
+      "agentModelSorts": [{"displayName": "Recommended", "groups": [{"modelIds": [
+        "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low", "gemini-4-neon-disabled", "claude-opus-5-5-disabled"]}]}],
+      "defaultAgentModelId": "gemini-4-hydrogen-high",
+      "groupedModels": {"gemini-4-hydrogen": {"displayName": "Gemini 4 Hydrogen",
+        "supportedThinkingLevels": [
+          {"thinkingSuffix": "low", "thinkingDisplayName": "Low"},
+          {"thinkingSuffix": "medium", "thinkingDisplayName": "Medium"},
+          {"thinkingSuffix": "high", "thinkingDisplayName": "High"},
+          {"thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High"}]}},
+      "commandModelIds": ["gemini-3-flash"]
+    })JSON");
+
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 1);
+    const auto& hydrogen = result.models.front();
+    CHECK(hydrogen.canonical_id == "gemini-4-hydrogen");
+    CHECK(hydrogen.display_name == "Gemini 4 Hydrogen");
+    CHECK(hydrogen.max_output_tokens == 262144);
+    CHECK(hydrogen.reasoning.supported_efforts
+          == std::vector<std::string>{"low", "medium", "high", "xhigh"});
+    CHECK(hydrogen.reasoning.catalog_default_effort == "high");
+    CHECK(hydrogen.catalog_skus.size() == 4);
+    // The family takes the place of its first SKU in the picker.
+    CHECK(hydrogen.aliases.front() == "gemini-4-hydrogen-high");
+
+    // The implicit default is the catalog's; without a live catalog it is
+    // Hydrogen, never a card from the public Gemini registry.
+    const auto selector = providers::make_antigravity_model_catalog_selector();
+    CHECK(selector->select(result.models).model == "gemini-4-hydrogen");
+    const std::vector<ModelInfo> registry{ModelInfo{.canonical_id = "gemini-2.5-flash"}};
+    CHECK(selector->select(registry).model == providers::kAntigravityFallbackModel);
+    CHECK(selector->select({}).model == providers::kAntigravityFallbackModel);
+}
+
+TEST_CASE("CodeAssistModelCatalogProvider follows the plan's picker, groups and default",
+          "[llm][model-catalog][antigravity][effort]") {
+    // A paid-plan shape: Claude as one SKU, Neon grouped at three levels and
+    // the default, and a SKU whose suffix names a level but that the hub does
+    // not group (it stays a single model).
+    const auto result = CodeAssistModelCatalogProvider().parse_models_response(R"JSON({
+      "models": {
+        "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)"},
+        "gemini-4-hydrogen-high": {"displayName": "Gemini 4 Hydrogen (High)"},
+        "claude-opus-5-5": {"displayName": "Claude Opus 5.5", "model": "MODEL_PLACEHOLDER_M538",
+                            "thinkingLevel": 2, "maxOutputTokens": 128000},
+        "gemini-4-neon-low": {"displayName": "Gemini 4 Neon (Low)"},
+        "gemini-4-neon-medium": {"displayName": "Gemini 4 Neon (Medium)"},
+        "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+        "gemini-4-carbon-high": {"displayName": "Gemini 4 Carbon"},
+        "gemini-flash-worker-agy": {"displayName": "Gemini 4 Hydrogen (Orchestrator)"}
+      },
+      "agentModelSorts": [{"groups": [
+        {"modelIds": ["gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]},
+        {"modelIds": ["gemini-4-carbon-high", "claude-opus-5-5", "gemini-4-neon-high",
+                      "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-unknown-high"]}]}],
+      "defaultAgentModelId": "gemini-4-neon-medium",
+      "groupedModels": {
+        "gemini-4-hydrogen": {"displayName": "Gemini 4 Hydrogen", "supportedThinkingLevels": [
+          {"thinkingSuffix": "low"}, {"thinkingSuffix": "high"}]},
+        "gemini-4-neon": {"displayName": "Gemini 4 Neon", "supportedThinkingLevels": [
+          {"thinkingSuffix": "low"}, {"thinkingSuffix": "medium"}, {"thinkingSuffix": "high"},
+          {"thinkingSuffix": "turbo"}]}}
+    })JSON");
+
+    REQUIRE(result.ok());
+    std::vector<std::string> ids;
+    for (const auto& model : result.models) ids.push_back(model.canonical_id);
+    // Picker order, the default first; the worker the hub runs on its own is
+    // not listed.
+    REQUIRE(ids == std::vector<std::string>{
+        "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon-high", "claude-opus-5-5"});
+
+    const auto& neon = result.models[0];
+    CHECK(neon.display_name == "Gemini 4 Neon");
+    CHECK(neon.reasoning.supported_efforts == std::vector<std::string>{"low", "medium", "high"});
+    CHECK(neon.reasoning.catalog_default_effort == "medium");
+
+    const auto& claude = result.models[3];
+    CHECK(claude.reasoning.supported_efforts.empty());
+    REQUIRE(claude.catalog_skus.size() == 1);
+    CHECK(claude.catalog_skus[0].wire_label == "MODEL_PLACEHOLDER_M538");
+
+    CHECK(providers::make_antigravity_model_catalog_selector()->select(result.models).model
+          == "gemini-4-neon");
 }
 
 TEST_CASE("CodeAssistModelCatalogProvider compacts where the hub's checkpointer does",

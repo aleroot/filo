@@ -1677,6 +1677,54 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         CHECK(level == "HIGH");
     }
 
+    SECTION("an id the live catalog lists as one SKU is not split into levels") {
+        // A plan may sell Claude as one SKU (2.41.1 lists `claude-opus-5-5-disabled`
+        // as M538), while the snapshot and Anthropic's registry card both know
+        // levels: neither may turn the id into `claude-opus-5-5-high`.
+        auto req = with_effort("claude-opus-5-5", "high");
+        req.catalog_reasoning = ModelReasoningProfile{
+            .effort = ReasoningCapabilities{ReasoningCapability::Effort},
+            .complete = true,
+            .supported_efforts = {"low", "medium", "high", "max"},
+        };
+        req.catalog_skus = {CatalogSku{.id = "claude-opus-5-5",
+                                       .wire_label = "MODEL_PLACEHOLDER_M538",
+                                       .max_output_tokens = 128000, .thinking_level = 2}};
+        simdjson::dom::parser parser;
+        const auto doc = parse_json(parser, protocol.serialize(req));
+        std::string_view model, model_enum;
+        REQUIRE(doc["model"].get(model) == simdjson::SUCCESS);
+        CHECK(model == "claude-opus-5-5");
+        REQUIRE(doc["request"]["labels"]["model_enum"].get(model_enum) == simdjson::SUCCESS);
+        CHECK(model_enum == "MODEL_PLACEHOLDER_M538");
+
+        // Without the catalog, the snapshot still splits the family.
+        req.catalog_skus.clear();
+        req.catalog_reasoning.reset();
+        simdjson::dom::parser snapshot_parser;
+        const auto split = parse_json(snapshot_parser, protocol.serialize(req));
+        REQUIRE(split["model"].get(model) == simdjson::SUCCESS);
+        CHECK(model == "claude-opus-5-5-high");
+    }
+
+    SECTION("the catalog's default level runs when no effort is asked for") {
+        auto req = with_effort("gemini-4-neon", "");
+        req.catalog_reasoning = ModelReasoningProfile{
+            .effort = ReasoningCapabilities{ReasoningCapability::Effort},
+            .complete = true,
+            .catalog_default_effort = "medium",
+            .supported_efforts = {"low", "medium", "high"},
+        };
+        req.catalog_skus = {CatalogSku{.id = "gemini-4-neon-low"},
+                            CatalogSku{.id = "gemini-4-neon-medium"},
+                            CatalogSku{.id = "gemini-4-neon-high"}};
+        simdjson::dom::parser parser;
+        const auto doc = parse_json(parser, protocol.serialize(req));
+        std::string_view model;
+        REQUIRE(doc["model"].get(model) == simdjson::SUCCESS);
+        CHECK(model == "gemini-4-neon-medium");
+    }
+
     SECTION("single SKUs are sent unchanged") {
         simdjson::dom::parser parser;
         const auto doc = parse_json(
