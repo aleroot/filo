@@ -284,6 +284,7 @@ set(FILO_CORE_SOURCES
     src/tui/KeyInput.cpp
     src/tui/SessionPicker.cpp
     src/tui/NotesPanel.cpp
+    src/tui/PromptsPicker.cpp
     src/tui/WorkActivity.cpp
     src/tui/ThreadRuntime.cpp
     src/tui/ThreadForker.cpp
@@ -743,6 +744,7 @@ set(FILO_CORE_SOURCES
     src/core/task/TaskService.cpp
     src/core/task/WorkStore.cpp
     src/core/history/PromptHistoryStore.cpp
+    src/core/history/PromptTree.cpp
     src/core/permissions/PermissionSystem.cpp
     src/core/permissions/ShellCommandParser.cpp
     src/core/permissions/CommandPolicy.cpp
@@ -1004,6 +1006,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_review_tool.cpp
     tests/test_review_card.cpp
     tests/test_history.cpp
+    tests/test_prompt_tree.cpp
     tests/test_history_compaction_planner.cpp
     tests/test_config_manager.cpp
     tests/test_config_overlay.cpp
@@ -1091,6 +1094,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_thread_catalog.cpp
     tests/test_session_picker.cpp
     tests/test_notes_panel.cpp
+    tests/test_prompts_picker.cpp
     tests/test_thread_runtime.cpp
     tests/test_model_selection_history.cpp
     tests/test_ctrl_c_policy.cpp
@@ -1362,6 +1366,7 @@ source_group(
         tests/test_review_tool.cpp
         tests/test_review_card.cpp
         tests/test_history.cpp
+        tests/test_prompt_tree.cpp
         tests/test_config_manager.cpp
         tests/test_model_chain.cpp
         tests/test_model_defaults_persistence.cpp
@@ -1415,6 +1420,7 @@ source_group(
         tests/test_thread_catalog.cpp
         tests/test_session_picker.cpp
         tests/test_notes_panel.cpp
+        tests/test_prompts_picker.cpp
         tests/test_thread_runtime.cpp
         tests/test_model_selection_history.cpp
         tests/test_ctrl_c_policy.cpp

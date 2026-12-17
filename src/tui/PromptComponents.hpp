@@ -318,10 +318,6 @@ ftxui::Element render_session_picker_panel(
     std::string_view status_message = {},
     const std::unordered_set<std::string>& running_session_ids = {});
 
-ftxui::Element render_prompts_picker_panel(const std::vector<std::string>& prompts,
-                                           int selected_index,
-                                           std::string_view status_message);
-
 ftxui::Element render_review_picker_panel(ReviewPickerMode mode,
                                           int selected_index,
                                           std::string_view input_text,

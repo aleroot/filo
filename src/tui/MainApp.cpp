@@ -34,6 +34,7 @@
 #include "editor/ExternalEditorController.hpp"
 #include "viewer/ExternalDiffViewerController.hpp"
 #include "PromptInput.hpp"
+#include "PromptsPicker.hpp"
 #include "PromptComponents.hpp"
 #include "PromptHighlights.hpp"
 #include "QuestionDialogController.hpp"
@@ -1459,22 +1460,7 @@ RunResult run(RunOptions opts) {
     // The project's notebook (/note, Ctrl+Q).
     NotesPanelState notes_panel_state;
 
-    struct PromptsPickerState {
-        // Immutable while open so redraws share the same history snapshot.
-        std::shared_ptr<const std::vector<std::string>> prompts;
-        int selected = 0;
-        std::string status_message;
-
-        void populate(std::vector<std::string> newest_first) {
-            if (newest_first.empty()) {
-                *this = {};
-                return;
-            }
-            prompts = std::make_shared<const std::vector<std::string>>(std::move(newest_first));
-            selected = std::min(selected, static_cast<int>(prompts->size()) - 1);
-            status_message.clear();
-        }
-    };
+    // The prompt history as threads (/prompts, Ctrl+T).
     PromptsPickerState prompts_picker_state;
 
     RewindPickerState rewind_picker_state;
@@ -2324,11 +2310,15 @@ RunResult run(RunOptions opts) {
     // ── Helper lambdas ───────────────────────────────────────────────────────
 
     // Prompt history is scoped to the visible thread: Up prefers what this
-    // thread sent, then the rest of its workspace, then everything else.
+    // thread sent, then the rest of its workspace, then everything else. A
+    // fork names its parent, so /prompts lists it under the parent's thread.
     auto prompt_history_scope = [&]() {
+        const auto metadata = current_runtime->metadata();
         return core::history::PromptHistoryScope{
             .session_id = session_id,
             .workspace = agent->workspace_snapshot().primary().string(),
+            .parent_session_id = metadata.forks.origin ? metadata.forks.origin->parent_id
+                                                       : std::string{},
         };
     };
 
@@ -3284,12 +3274,13 @@ RunResult run(RunOptions opts) {
     };
 
     auto open_prompts_picker = [&]() -> bool {
+        auto scope = prompt_history_scope();
         {
             std::lock_guard lock(ui_mutex);
             static_cast<void>(history_store->load());
-            prompts_picker_state.selected = 0;
-            prompts_picker_state.populate(history_store->entries_newest_first());
-            if (!prompts_picker_state.prompts) return false;
+            if (history_store->empty()) return false;
+            tui::open_prompts_picker(prompts_picker_state, history_store->records(),
+                                     std::move(scope.session_id), std::move(scope.workspace));
         }
         prompt_history.reload();
         wake_ui();
@@ -10281,7 +10272,7 @@ RunResult run(RunOptions opts) {
                 || conversation_search_state.active
                 || settings_panel_state.active
                 || remote_activity_panel_state.active
-                || prompts_picker_state.prompts
+                || prompts_picker_state.active
                 || file_picker_state.active
                 || session_picker_state.active
                 || notes_panel_state.active) return;
@@ -12028,90 +12019,46 @@ RunResult run(RunOptions opts) {
             return true;
         }
 
-        bool prompts_picker_was_active = false;
-        std::optional<int> prompts_delete_idx;
-        bool prompts_copy_requested = false;
+        std::optional<PromptsPickerEventResult> prompts_event;
         {
             std::lock_guard lock(ui_mutex);
-            if (prompts_picker_state.prompts) {
-                prompts_picker_was_active = true;
-                const int count = static_cast<int>(prompts_picker_state.prompts->size());
-                if (event == Event::ArrowUp) {
-                    if (count > 0) {
-                        prompts_picker_state.selected = (prompts_picker_state.selected + count - 1) % count;
-                        prompts_picker_state.status_message.clear();
-                    }
-                } else if (event == Event::ArrowDown) {
-                    if (count > 0) {
-                        prompts_picker_state.selected = (prompts_picker_state.selected + 1) % count;
-                        prompts_picker_state.status_message.clear();
-                    }
-                } else if (event == Event::Return) {
-                    if (count > 0) {
-                        input_text = (*prompts_picker_state.prompts)[
-                            static_cast<std::size_t>(prompts_picker_state.selected)];
-                        input_cursor_position = static_cast<int>(input_text.size());
-                        prompts_picker_state = {};
-                    }
-                } else if (tui::is_ctrl_enter_event(event)) {
-                    if (count > 0) {
-                        prompts_copy_requested = true;
-                    }
-                } else if (event == Event::Backspace || event == Event::Delete) {
-                    if (count > 0) {
-                        prompts_delete_idx = prompts_picker_state.selected;
-                    }
-                } else if (event == Event::Escape) {
+            if (prompts_picker_state.active) {
+                prompts_event = handle_prompts_picker_event(prompts_picker_state, event);
+                if (prompts_event->action == PromptsPickerAction::Use) {
+                    input_text = prompts_event->entry->text;
+                    input_cursor_position = static_cast<int>(input_text.size());
+                }
+                if (prompts_event->action == PromptsPickerAction::Use
+                    || prompts_event->action == PromptsPickerAction::Close) {
                     prompts_picker_state = {};
                 }
             }
         }
-        if (prompts_picker_was_active) {
-            if (prompts_copy_requested) {
-                std::string prompt_text;
+        if (prompts_event) {
+            // The clipboard and the store are used outside ui_mutex: the
+            // store takes its own cross-process lock.
+            if (prompts_event->action == PromptsPickerAction::Copy) {
+                const auto err = core::commands::copy_text_to_clipboard(prompts_event->entry->text);
+                std::lock_guard lock(ui_mutex);
+                prompts_picker_state.status_message =
+                    err ? std::format("\xe2\x9c\x97 Copy failed: {}", *err)
+                        : std::string("\xe2\x9c\x93 Copied to clipboard");
+            } else if (prompts_event->action == PromptsPickerAction::Delete) {
+                std::string error;
+                const bool removed =
+                    history_store->remove_and_save(*prompts_event->entry, prompts_event->index, &error);
                 {
                     std::lock_guard lock(ui_mutex);
-                    prompt_text = (*prompts_picker_state.prompts)[
-                        static_cast<size_t>(prompts_picker_state.selected)];
-                }
-                if (const auto err = core::commands::copy_text_to_clipboard(prompt_text);
-                    !err.has_value()) {
-                    std::lock_guard lock(ui_mutex);
-                    prompts_picker_state.status_message =
-                        "\xe2\x9c\x93 Copied to clipboard";
-                } else {
-                    std::lock_guard lock(ui_mutex);
-                    prompts_picker_state.status_message =
-                        std::format("\xe2\x9c\x97 Copy failed: {}", *err);
-                }
-                return true;
-            }
-            if (prompts_delete_idx.has_value()) {
-                std::string error;
-                const int picker_idx = *prompts_delete_idx;
-                // Reload the store to compute the correct store-side index.
-                // The store uses its own cross-process lock, not ui_mutex, so
-                // this is safe outside the render lock.  All append_history
-                // calls must also happen outside the lock to avoid a deadlock
-                // (append_history itself acquires ui_mutex).
-                static_cast<void>(history_store->load());
-                const std::size_t store_size = history_store->size();
-                // Picker is newest-first (index 0 = newest); store is
-                // oldest-first (index 0 = oldest).
-                const std::size_t store_idx =
-                    store_size > static_cast<std::size_t>(picker_idx)
-                        ? store_size - 1 - static_cast<std::size_t>(picker_idx)
-                        : 0;
-                if (history_store->remove_at_and_save(store_idx, &error)) {
-                    std::lock_guard lock(ui_mutex);
-                    prompts_picker_state.populate(history_store->entries_newest_first());
-                } else {
-                    append_history(std::format(
-                        "\n\xe2\x9c\x97  Failed to delete prompt: {}\n", error));
+                    if (removed) {
+                        reload_prompts_picker(prompts_picker_state, history_store->records());
+                        prompts_picker_state.status_message = "\xe2\x9c\x93 Deleted from history";
+                    } else {
+                        prompts_picker_state.status_message =
+                            std::format("\xe2\x9c\x97 Failed to delete prompt: {}", error);
+                    }
                 }
                 prompt_history.reload();
                 wake_ui();
-                return true;
             }
             return true;
         }
@@ -12755,7 +12702,8 @@ RunResult run(RunOptions opts) {
             mention_picker.selected = 0;
 
             if (!input_text.empty()) {
-                prompt_history.save(prompt_history_scope(), input_text);
+                prompt_history.save(prompt_history_scope(), input_text,
+                                    core::history::PromptKind::Draft);
                 input_text.clear();
                 input_cursor_position = 0;
                 append_history("\n↶  Draft cleared. Press Up to restore it.\n");
@@ -13565,11 +13513,8 @@ RunResult run(RunOptions opts) {
                 session_picker_rename_buffer,
                 session_picker_status,
                 session_picker_running_ids);
-        } else if (prompts_picker_snapshot.prompts) {
-            bottom_el = render_prompts_picker_panel(
-                *prompts_picker_snapshot.prompts,
-                prompts_picker_snapshot.selected,
-                prompts_picker_snapshot.status_message);
+        } else if (prompts_picker_snapshot.active) {
+            bottom_el = render_prompts_picker(prompts_picker_snapshot);
         } else if (provider_model_picker_active) {
             bottom_el = render_provider_model_picker_panel(
                 provider_model_picker_provider,

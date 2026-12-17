@@ -4,6 +4,7 @@
 #include "core/utils/JsonUtils.hpp"
 #include <simdjson.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <format>
@@ -116,30 +117,56 @@ simdjson::error_code read_entries(array entries, std::size_t depth,
     return simdjson::SUCCESS;
 }
 
-struct EntryScope {
-    std::string session_id;
-    std::string workspace;
+/// The keys of a `meta` item. One table, so writing and reading agree.
+enum MetaField : std::size_t { kSession, kWorkspace, kParent, kRecordedAt, kKind, kMetaFieldCount };
+constexpr std::array<std::string_view, kMetaFieldCount> kMetaKeys = {
+    "session", "workspace", "parent", "at", "kind",
 };
+/// `kind` of a draft; a sent prompt, the default, writes none.
+constexpr std::string_view kDraftKind = "draft";
 
-/// One `meta` item (at @p depth): the first `session` and `workspace` keys
-/// of an object.
-simdjson::error_code read_scope(value item, std::size_t depth, EntryScope& scope) {
+/// A `meta` item's values, by MetaField; empty ones are not written.
+using EntryMeta = std::array<std::string, kMetaFieldCount>;
+
+std::array<std::string_view, kMetaFieldCount> meta_values(const PromptHistoryEntry& entry) {
+    return {
+        entry.session_id,
+        entry.workspace,
+        entry.parent_session_id,
+        entry.recorded_at,
+        entry.kind == PromptKind::Draft ? kDraftKind : std::string_view{},
+    };
+}
+
+void apply_meta(PromptHistoryEntry& entry, EntryMeta& meta) {
+    entry.session_id = std::move(meta[kSession]);
+    entry.workspace = std::move(meta[kWorkspace]);
+    entry.parent_session_id = std::move(meta[kParent]);
+    entry.recorded_at = std::move(meta[kRecordedAt]);
+    entry.kind = meta[kKind] == kDraftKind ? PromptKind::Draft : PromptKind::Sent;
+}
+
+/// One `meta` item (at @p depth): the first of each known key of an object.
+simdjson::error_code read_meta_item(value item, std::size_t depth, EntryMeta& meta) {
     json_type type{};
     if (const auto error = item.type().get(type)) return error;
     if (type != json_type::object) return consume(item, depth);
     if (depth >= kMaxDepth) return simdjson::DEPTH_ERROR;
     object fields;
     if (const auto error = item.get_object().get(fields)) return error;
-    bool seen_session = false;
-    bool seen_workspace = false;
+    std::array<bool, kMetaFieldCount> seen{};
     for (auto field : fields) {
         std::string_view key;
         value child;
         if (const auto error = field.unescaped_key().get(key)) return error;
         // Decided before the value is read: that may reuse the key's buffer.
         std::string* target = nullptr;
-        if (key == "session" && !std::exchange(seen_session, true)) target = &scope.session_id;
-        else if (key == "workspace" && !std::exchange(seen_workspace, true)) target = &scope.workspace;
+        for (std::size_t i = 0; i < kMetaFieldCount; ++i) {
+            if (key == kMetaKeys[i]) {
+                if (!std::exchange(seen[i], true)) target = &meta[i];
+                break;
+            }
+        }
         if (const auto error = field.value().get(child)) return error;
         std::optional<std::string_view> text;
         if (const auto error = optional_string(child, depth + 1, text)) return error;
@@ -148,11 +175,11 @@ simdjson::error_code read_scope(value item, std::size_t depth, EntryScope& scope
     return simdjson::SUCCESS;
 }
 
-simdjson::error_code read_meta(array meta, std::size_t depth, std::vector<EntryScope>& scopes) {
+simdjson::error_code read_meta(array meta, std::size_t depth, std::vector<EntryMeta>& metas) {
     for (auto element : meta) {
         value item;
         if (const auto error = element.get(item)) return error;
-        if (const auto error = read_scope(item, depth + 1, scopes.emplace_back())) return error;
+        if (const auto error = read_meta_item(item, depth + 1, metas.emplace_back())) return error;
     }
     return simdjson::SUCCESS;
 }
@@ -315,11 +342,7 @@ bool PromptHistoryStore::append_and_save(PromptHistoryEntry entry, std::string* 
         return false;
     }
     if (!refresh_unlocked(error)) return false;
-    // A repeat of the newest prompt of the same session is not added.
-    if (!entries_.empty() && entries_.back().text == entry.text
-        && entries_.back().session_id == entry.session_id) {
-        return true;
-    }
+    if (!entries_.empty() && repeats(entries_.back(), entry)) return true;
     const std::string record = to_json({entry});
     // Kept as reading the record back gives it (text that is not UTF-8 is
     // stored repaired), so memory still matches the file after the write.
@@ -354,9 +377,11 @@ bool PromptHistoryStore::rename_session_and_save(std::string_view from,
     if (!refresh_unlocked(error)) return false;
     bool changed = false;
     for (auto& entry : entries_) {
-        if (entry.session_id == from) {
-            entry.session_id = std::string(to);
-            changed = true;
+        for (auto* id : {&entry.session_id, &entry.parent_session_id}) {
+            if (*id == from) {
+                *id = std::string(to);
+                changed = true;
+            }
         }
     }
     return !changed || commit_unlocked(error);
@@ -374,7 +399,8 @@ bool PromptHistoryStore::clear_and_save(std::string* error) {
     return commit_unlocked(error);
 }
 
-bool PromptHistoryStore::remove_at_and_save(std::size_t index, std::string* error) {
+bool PromptHistoryStore::remove_and_save(PromptHistoryEntry entry,
+                                         std::size_t index_hint, std::string* error) {
     std::string lock_error;
     auto file_lock = core::utils::InterprocessFileLock::acquire(
         core::utils::lock_path_for(history_file_), &lock_error);
@@ -383,15 +409,27 @@ bool PromptHistoryStore::remove_at_and_save(std::size_t index, std::string* erro
         return false;
     }
     if (!refresh_unlocked(error)) return false;
-    if (index >= entries_.size()) {
-        if (error) {
-            *error = std::format("history index {} out of range (have {})",
-                                 index, entries_.size());
-        }
+    auto target = entries_.end();
+    if (index_hint < entries_.size() && entries_[index_hint] == entry) {
+        target = entries_.begin() + static_cast<std::ptrdiff_t>(index_hint);
+    } else if (const auto newest = std::find(entries_.rbegin(), entries_.rend(), entry);
+               newest != entries_.rend()) {
+        target = std::prev(newest.base());
+    }
+    if (target == entries_.end()) {
+        if (error) *error = "the prompt is no longer in the history";
         return false;
     }
-    entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(index));
+    entries_.erase(target);
     return commit_unlocked(error);
+}
+
+bool PromptHistoryStore::repeats(const PromptHistoryEntry& newest,
+                                 const PromptHistoryEntry& entry) noexcept {
+    // A draft and the prompt later sent from it are both kept: one is
+    // listed as sent, the other only among drafts.
+    return newest.text == entry.text && newest.session_id == entry.session_id
+        && newest.kind == entry.kind;
 }
 
 void PromptHistoryStore::add(std::string_view text) {
@@ -404,13 +442,8 @@ void PromptHistoryStore::add(PromptHistoryEntry entry) {
     }
     synced_.reset();  // The file no longer says what memory holds.
 
-    // Collapse a repeat of the newest entry from the same session. A repeat
-    // from another thread is kept: that thread's own history needs it.
-    if (!entries_.empty()
-        && entries_.back().text == entry.text
-        && entries_.back().session_id == entry.session_id) {
-        return;
-    }
+    // A repeat from another thread is kept: that thread's own history needs it.
+    if (!entries_.empty() && repeats(entries_.back(), entry)) return;
 
     entries_.push_back(std::move(entry));
     enforce_size_limit();
@@ -421,15 +454,6 @@ std::vector<std::string> PromptHistoryStore::entries() const {
     result.reserve(entries_.size());
     for (const auto& entry : entries_) {
         result.push_back(entry.text);
-    }
-    return result;
-}
-
-std::vector<std::string> PromptHistoryStore::entries_newest_first() const {
-    std::vector<std::string> result;
-    result.reserve(entries_.size());
-    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-        result.push_back(it->text);
     }
     return result;
 }
@@ -469,18 +493,17 @@ std::string PromptHistoryStore::to_json(const std::vector<PromptHistoryEntry>& e
         if (i > 0) out += ',';
         out += '{';
         bool first = true;
-        const auto field = [&](std::string_view name, std::string_view value) {
-            if (value.empty()) return;
+        const auto values = meta_values(entries[i]);
+        for (std::size_t field = 0; field < kMetaFieldCount; ++field) {
+            if (values[field].empty()) continue;
             if (!first) out += ',';
             first = false;
             out += '"';
-            out += name;
+            out += kMetaKeys[field];
             out += "\":\"";
-            core::utils::append_escaped(out, value);
+            core::utils::append_escaped(out, values[field]);
             out += '"';
-        };
-        field("session", entries[i].session_id);
-        field("workspace", entries[i].workspace);
+        }
         out += '}';
     }
     out += "]}";
@@ -502,7 +525,7 @@ std::optional<std::vector<PromptHistoryEntry>> PromptHistoryStore::from_json(
         std::vector<PromptHistoryEntry> result;
         std::vector<std::size_t> source_index;
         std::size_t count = 0;
-        std::vector<EntryScope> scopes;
+        std::vector<EntryMeta> metas;
         bool meta_found = false;
         if (type == json_type::array) {
             // Legacy format: a plain array of texts.
@@ -532,7 +555,7 @@ std::optional<std::vector<PromptHistoryEntry>> PromptHistoryStore::from_json(
                 if (item.get_array().get(items)) return std::nullopt;
                 meta_found |= meta_key;
                 const auto error = entries_key ? read_entries(items, 2, result, source_index, count)
-                                               : read_meta(items, 2, scopes);
+                                               : read_meta(items, 2, metas);
                 if (error) return std::nullopt;
             }
         } else {
@@ -544,11 +567,9 @@ std::optional<std::vector<PromptHistoryEntry>> PromptHistoryStore::from_json(
 
         // `meta` parallels `entries`, non-strings included; one that does
         // not line up was rewritten by an older build and is ignored.
-        if (meta_found && scopes.size() == count) {
+        if (meta_found && metas.size() == count) {
             for (std::size_t i = 0; i < result.size(); ++i) {
-                auto& scope = scopes[source_index[i]];
-                result[i].session_id = std::move(scope.session_id);
-                result[i].workspace = std::move(scope.workspace);
+                apply_meta(result[i], metas[source_index[i]]);
             }
         }
         return result;
@@ -679,7 +700,8 @@ bool PersistentPromptHistory::navigate_next(const PromptHistoryScope& scope,
     return true;
 }
 
-void PersistentPromptHistory::save(const PromptHistoryScope& scope, std::string_view text) {
+void PersistentPromptHistory::save(const PromptHistoryScope& scope, std::string_view text,
+                                   PromptKind kind) {
     if (!store_) {
         return;
     }
@@ -691,6 +713,9 @@ void PersistentPromptHistory::save(const PromptHistoryScope& scope, std::string_
             .text = std::string(text),
             .session_id = scope.session_id,
             .workspace = scope.workspace,
+            .parent_session_id = scope.parent_session_id,
+            .recorded_at = PromptHistoryStore::now_iso8601(),
+            .kind = kind,
         },
         nullptr));
 }

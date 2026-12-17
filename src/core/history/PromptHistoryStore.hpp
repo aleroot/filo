@@ -3,6 +3,7 @@
 #include "core/persistence/AmendedFile.hpp"
 #include "core/utils/FileStamp.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -18,12 +19,15 @@ namespace core::history {
 // -----------------------------------------------------------------------------
 // PromptHistoryStore — persists command-line input history across sessions.
 //
-// Storage format: {"version":2,"entries":[text...],"meta":[{session,workspace}...]}.
+// Storage format: {"version":2,"entries":[text...],
+//                  "meta":[{session,workspace,parent,at,kind}...]}.
 //                 `entries` stays a plain string array so older builds keep
 //                 reading (and, at worst, drop `meta` — scoping degrades, no
 //                 prompt is lost). `meta` is parallel to `entries`; a length
 //                 mismatch means an older build rewrote the file, so it is
-//                 ignored as a whole.
+//                 ignored as a whole. Every meta key is optional and
+//                 unknown keys are skipped, so keys are added without a new
+//                 version.
 // File location:  $XDG_DATA_HOME/filo/history.json
 //                 (or ~/.local/share/filo/history.json)
 //
@@ -36,19 +40,30 @@ namespace core::history {
 //   - Cross-process-safe append and clear operations
 // -----------------------------------------------------------------------------
 
+// How a prompt came to be recorded.
+enum class PromptKind : std::uint8_t {
+    Sent,   // submitted to the thread (slash commands included)
+    Draft,  // stashed when Esc cleared the composer
+};
+
 struct PromptHistoryEntry {
     std::string text;
-    std::string session_id = {};  // empty for legacy entries
-    std::string workspace = {};   // primary workspace root; empty for legacy
+    std::string session_id = {};         // empty for legacy entries
+    std::string workspace = {};          // primary workspace root; empty for legacy
+    std::string parent_session_id = {};  // the thread this one was forked from
+    std::string recorded_at = {};        // ISO 8601; empty for legacy entries
+    PromptKind kind = PromptKind::Sent;
 
     bool operator==(const PromptHistoryEntry&) const = default;
 };
 
-// Where a prompt is being typed: the visible thread's session and its primary
-// workspace root. Empty fields match nothing.
+// Where a prompt is being typed: the visible thread's session, its primary
+// workspace root and, for a fork, the thread it was forked from. Empty fields
+// match nothing.
 struct PromptHistoryScope {
     std::string session_id;
     std::string workspace;
+    std::string parent_session_id = {};
 };
 
 class PromptHistoryStore {
@@ -71,7 +86,8 @@ public:
 
     // Reload, relabel every entry of session @p from as @p to, and save as one
     // cross-process transaction. A thread whose session id changes (/clear,
-    // branch, rotation) keeps its own prompt history this way.
+    // branch, rotation) keeps its own prompt history, and its forks their
+    // parent, this way.
     [[nodiscard]] bool rename_session_and_save(std::string_view from,
                                                std::string_view to,
                                                std::string* error = nullptr);
@@ -79,14 +95,17 @@ public:
     // Clear in-memory and on-disk history as one cross-process transaction.
     [[nodiscard]] bool clear_and_save(std::string* error = nullptr);
 
-    // Reload, remove the entry at @p index (0-based, oldest first), and save
-    // as one cross-process transaction. Returns false if @p index is out of
-    // range or the save fails; sets @p error when provided.
-    [[nodiscard]] bool remove_at_and_save(std::size_t index,
-                                          std::string* error = nullptr);
+    // Reload and remove @p entry as one cross-process transaction: the one
+    // at @p index_hint (oldest first) when it still matches, else its newest
+    // copy, so a history another process changed meanwhile loses the right
+    // prompt. Returns false (and sets @p error) when it is gone. By value:
+    // the reload replaces records(), which @p entry may come from.
+    [[nodiscard]] bool remove_and_save(PromptHistoryEntry entry,
+                                       std::size_t index_hint,
+                                       std::string* error = nullptr);
 
     // Add a new entry. Empty text is ignored. A repeat of the newest entry
-    // from the same session is collapsed.
+    // from the same session, of the same kind, is collapsed.
     void add(PromptHistoryEntry entry);
     void add(std::string_view text);
 
@@ -97,9 +116,6 @@ public:
     [[nodiscard]] const std::vector<PromptHistoryEntry>& records() const noexcept {
         return entries_;
     }
-
-    // Get entries in reverse order (newest first) for navigation.
-    [[nodiscard]] std::vector<std::string> entries_newest_first() const;
 
     // Clear all history.
     void clear();
@@ -145,6 +161,9 @@ private:
         bool operator==(const DiskState&) const = default;
     };
 
+    /// Whether @p entry only repeats @p newest, so recording it adds nothing.
+    [[nodiscard]] static bool repeats(const PromptHistoryEntry& newest,
+                                      const PromptHistoryEntry& entry) noexcept;
     void enforce_size_limit();
     [[nodiscard]] DiskState disk_state() const;
     [[nodiscard]] bool load_unlocked(std::string* error = nullptr);
@@ -201,7 +220,8 @@ public:
                                      std::string& input, int& cursor);
 
     // Record a sent (or stashed) prompt for @p scope and persist it.
-    void save(const PromptHistoryScope& scope, std::string_view text);
+    void save(const PromptHistoryScope& scope, std::string_view text,
+              PromptKind kind = PromptKind::Sent);
 
     // A thread's session id changed from @p from to @p to. Safe from any
     // thread: applied by the next UI-thread call.

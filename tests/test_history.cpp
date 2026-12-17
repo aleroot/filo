@@ -139,67 +139,6 @@ TEST_CASE("PromptHistoryStore clear removes all entries", "[history]") {
     std::filesystem::remove(temp_path);
 }
 
-TEST_CASE("PromptHistoryStore entries_newest_first returns reversed order", "[history]") {
-    PromptHistoryStore store(std::filesystem::path("/dev/null"));
-    
-    store.add("oldest");
-    store.add("middle");
-    store.add("newest");
-    
-    auto newest_first = store.entries_newest_first();
-    REQUIRE(newest_first.size() == 3);
-    CHECK(newest_first[0] == "newest");
-    CHECK(newest_first[1] == "middle");
-    CHECK(newest_first[2] == "oldest");
-}
-
-TEST_CASE("PromptHistoryStore remove_at_and_save removes by index", "[history]") {
-    auto temp_path = std::filesystem::temp_directory_path() / "filo_test_history_remove.json";
-    std::filesystem::remove(temp_path);
-
-    {
-        PromptHistoryStore store(temp_path);
-        REQUIRE(store.load());
-        store.add("alpha");
-        store.add("beta");
-        store.add("gamma");
-        REQUIRE(store.save());
-    }
-
-    {
-        PromptHistoryStore store(temp_path);
-        REQUIRE(store.load());
-        REQUIRE(store.size() == 3);
-
-        // Remove index 1 ("beta") — oldest-first ordering.
-        REQUIRE(store.remove_at_and_save(1));
-
-        REQUIRE(store.load());
-        REQUIRE(store.size() == 2);
-        const auto& entries = store.entries();
-        CHECK(entries[0] == "alpha");
-        CHECK(entries[1] == "gamma");
-    }
-
-    std::filesystem::remove(temp_path);
-}
-
-TEST_CASE("PromptHistoryStore remove_at_and_save rejects out-of-range index", "[history]") {
-    auto temp_path = std::filesystem::temp_directory_path() / "filo_test_history_remove_oor.json";
-    std::filesystem::remove(temp_path);
-
-    PromptHistoryStore store(temp_path);
-    REQUIRE(store.load());
-    store.add("only");
-
-    std::string error;
-    REQUIRE_FALSE(store.remove_at_and_save(99, &error));
-    REQUIRE_FALSE(error.empty());
-    REQUIRE(store.size() == 1);
-
-    std::filesystem::remove(temp_path);
-}
-
 TEST_CASE("PersistentPromptHistory navigation", "[history]") {
     auto temp_path = std::filesystem::temp_directory_path() / "filo_test_history_nav.json";
     std::filesystem::remove(temp_path);
@@ -602,7 +541,7 @@ TEST_CASE("Sending a prompt records it instead of rewriting the history", "[hist
     REQUIRE(loaded.load());
     CHECK(loaded.entries() == std::vector<std::string>{"second", "third", "fourth"});
 
-    REQUIRE(loaded.remove_at_and_save(0));
+    REQUIRE(loaded.remove_and_save(loaded.records()[0], 0));
     CHECK_FALSE(std::filesystem::exists(file.log_path()));
     PromptHistoryStore after(file.path);
     REQUIRE(after.load());
@@ -623,7 +562,7 @@ TEST_CASE("Prompt history reads the file again whenever another writer changed i
 
     // A rewrite replaces the snapshot and drops the log.
     REQUIRE(second.load());
-    REQUIRE(second.remove_at_and_save(0));
+    REQUIRE(second.remove_and_save(second.records()[0], 0));
     REQUIRE(first.append_and_save("first-3"));
     CHECK(first.entries() == std::vector<std::string>{"second-1", "first-2", "first-3"});
 
@@ -751,4 +690,67 @@ TEST_CASE("now_iso8601 returns valid format", "[history]") {
     CHECK(timestamp[13] == ':');
     CHECK(timestamp[16] == ':');
     CHECK(timestamp[19] == 'Z');
+}
+
+TEST_CASE("PromptHistoryStore persists fork parent, time and kind", "[history][tree]") {
+    TempHistoryFile file("filo_test_history_tree_meta");
+    const PromptHistoryEntry fork_draft{
+        .text = "half a thought",
+        .session_id = "fork",
+        .workspace = "/w",
+        .parent_session_id = "parent",
+        .recorded_at = "2026-12-14T04:00:00Z",
+        .kind = PromptKind::Draft,
+    };
+    {
+        PromptHistoryStore store(file.path);
+        REQUIRE(store.append_and_save(fork_draft));
+        REQUIRE(store.save());  // Through the snapshot as well as the log.
+    }
+    PromptHistoryStore store(file.path);
+    REQUIRE(store.load());
+    REQUIRE(store.records().size() == 1);
+    CHECK(store.records()[0] == fork_draft);
+}
+
+TEST_CASE("PromptHistoryStore keeps a prompt sent after its draft", "[history][tree]") {
+    PromptHistoryStore store(std::filesystem::path("/dev/null"));
+    store.add(PromptHistoryEntry{.text = "same", .session_id = "a", .kind = PromptKind::Draft});
+    store.add(PromptHistoryEntry{.text = "same", .session_id = "a"});
+    CHECK(store.size() == 2);
+}
+
+TEST_CASE("PromptHistoryStore renames a fork's parent with its session", "[history][tree]") {
+    TempHistoryFile file("filo_test_history_tree_rename");
+    PromptHistoryStore store(file.path);
+    REQUIRE(store.append_and_save(PromptHistoryEntry{.text = "p", .session_id = "old"}));
+    REQUIRE(store.append_and_save(
+        PromptHistoryEntry{.text = "f", .session_id = "fork", .parent_session_id = "old"}));
+    REQUIRE(store.rename_session_and_save("old", "new"));
+    CHECK(store.records()[0].session_id == "new");
+    CHECK(store.records()[1].parent_session_id == "new");
+}
+
+TEST_CASE("PromptHistoryStore remove_and_save removes the prompt it was shown", "[history][tree]") {
+    TempHistoryFile file("filo_test_history_tree_remove");
+    PromptHistoryStore store(file.path);
+    const PromptHistoryEntry repeated{.text = "again", .session_id = "a"};
+    REQUIRE(store.append_and_save(repeated));
+    REQUIRE(store.append_and_save(PromptHistoryEntry{.text = "between", .session_id = "a"}));
+    REQUIRE(store.append_and_save(repeated));
+
+    SECTION("at the index it was shown at") {
+        REQUIRE(store.remove_and_save(repeated, 0));
+        CHECK(store.entries() == std::vector<std::string>{"between", "again"});
+    }
+    SECTION("its newest copy when the index moved") {
+        REQUIRE(store.remove_and_save(repeated, 1));
+        CHECK(store.entries() == std::vector<std::string>{"again", "between"});
+    }
+    SECTION("nothing when it is gone") {
+        std::string error;
+        CHECK_FALSE(store.remove_and_save(PromptHistoryEntry{.text = "never"}, 0, &error));
+        CHECK_FALSE(error.empty());
+        CHECK(store.size() == 3);
+    }
 }
