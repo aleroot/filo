@@ -47,12 +47,28 @@ struct PopoverPlacement {
                                              int content_height,
                                              const PopoverPlacement& placement = {});
 
+/// The mirror of `place_popover_below`: the popover rises from `anchor`, its
+/// bottom edge one row above the anchor's top, height cut to the room above.
+/// Horizontal placement is identical. An empty anchor centres it at the bottom
+/// of the bounds. This is what a status-bar trigger uses, with no room below.
+[[nodiscard]] ftxui::Box place_popover_above(const ftxui::Box& anchor,
+                                             const ftxui::Box& bounds,
+                                             int content_height,
+                                             const PopoverPlacement& placement = {});
+
 /// Overlays `popover` on `base`, dropping down from `*anchor`. The anchor is
 /// read during layout, after `base` has been laid out, so a trigger reflected
 /// inside `base` positions the popover in the same frame — no stale box after
 /// a resize. The popover clears the cells beneath it and takes no layout space.
 /// `popover_box`, when given, receives where the popover was drawn.
 [[nodiscard]] ftxui::Element overlay_popover_below(ftxui::Element base,
+                                                   ftxui::Element popover,
+                                                   const ftxui::Box* anchor,
+                                                   PopoverPlacement placement = {},
+                                                   ftxui::Box* popover_box = nullptr);
+
+/// Like `overlay_popover_below`, but the popover rises above its anchor.
+[[nodiscard]] ftxui::Element overlay_popover_above(ftxui::Element base,
                                                    ftxui::Element popover,
                                                    const ftxui::Box* anchor,
                                                    PopoverPlacement placement = {},

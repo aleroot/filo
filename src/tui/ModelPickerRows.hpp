@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -26,6 +27,15 @@ using ModelIdEquivalence =
 [[nodiscard]] std::size_t focus_model_row(std::vector<ModelPickerRow>& rows,
                                           const ModelSelectionSnapshot& selection,
                                           const ModelIdEquivalence& equivalent);
+
+/// The endpoint serving `row`: its own source, else the page's provider.
+[[nodiscard]] std::string model_row_provider(const ModelPickerRow& row,
+                                             std::string_view provider_name);
+
+/// What `/model` receives to switch to `row`: the endpoint alone for the
+/// provider default, else endpoint and model.
+[[nodiscard]] std::string model_row_selector(const ModelPickerRow& row,
+                                             std::string_view provider_name);
 
 /// Marks the row of the current selection as active and the row Ctrl+P
 /// would land on first as previous.

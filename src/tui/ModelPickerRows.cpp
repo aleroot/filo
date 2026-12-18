@@ -36,6 +36,15 @@ std::size_t focus_model_row(std::vector<ModelPickerRow>& rows,
     return 0;
 }
 
+std::string model_row_provider(const ModelPickerRow& row, std::string_view provider_name) {
+    return row.source_provider.empty() ? std::string(provider_name) : row.source_provider;
+}
+
+std::string model_row_selector(const ModelPickerRow& row, std::string_view provider_name) {
+    const std::string provider = model_row_provider(row, provider_name);
+    return row.selector.empty() ? provider : provider + " " + row.selector;
+}
+
 void mark_model_rows(std::vector<ModelPickerRow>& rows,
                      const ModelSelectionSnapshot& current,
                      std::span<const ModelSelectionSnapshot> recent,

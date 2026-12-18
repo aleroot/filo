@@ -1,4 +1,5 @@
 #include "PromptComponents.hpp"
+#include "KeyInput.hpp"
 #include "SessionPicker.hpp"
 #include "Constants.hpp"
 #include "Conversation.hpp"
@@ -737,21 +738,230 @@ std::string format_runtime_status_summary(std::string_view provider_name,
     return prefix + format_mcp_status_label(mcp_server_count);
 }
 
+namespace {
+
+/// The badge's model cell: an unnamed model reads as the provider default.
+std::string badge_model_label(std::string_view model_name) {
+    return model_name.empty() ? std::string("<provider default>") : std::string(model_name);
+}
+
+/// `/effort off` is stored as `none` for the wire layer; the badge shows the
+/// command name so the footer matches what the user typed.
+std::string badge_effort_label(std::string_view effort_level) {
+    return effort_level == "none" ? std::string("off") : std::string(effort_level);
+}
+
+} // namespace
+
 std::string format_model_status_badge(std::string_view provider_name,
                                       std::string_view model_name,
                                       std::string_view effort_level) {
-    std::string label(model_name.empty() ? "<provider default>" : model_name);
+    std::string label = badge_model_label(model_name);
     if (!provider_name.empty()) {
         label = std::format("{} · {}", provider_name, label);
     }
     if (!effort_level.empty()) {
-        // `/effort off` is stored as `none` for the wire layer; show the user-
-        // facing command name so the footer matches what they typed.
-        const std::string_view effort_display =
-            (effort_level == "none") ? "off" : effort_level;
-        label += std::format(" · {}", effort_display);
+        label += std::format(" · {}", badge_effort_label(effort_level));
     }
     return " " + label + " ";
+}
+
+namespace {
+
+/// One badge segment: its label plus a trailing padding cell that becomes the
+/// chevron on hover/open. The cell is always present, so the badge's width
+/// never changes and the footer's density choice cannot oscillate.
+Element model_badge_segment(std::string_view label, const ModelBadgeSegment& segment) {
+    const std::string slot = segment.open ? "▴" : (segment.hovered ? "▾" : " ");
+    auto element = hbox({text(std::string(label)), text(slot)});
+    if (segment.open) {
+        element = element | bgcolor(Color::Black) | color(ColorYellowBright) | ftxui::bold;
+    } else if (segment.hovered) {
+        element = element | bgcolor(FillYellowBright);
+    }
+    if (segment.hitbox) element = element | reflect(*segment.hitbox);
+    return element;
+}
+
+} // namespace
+
+Element render_model_status_badge(std::string_view provider_name,
+                                  std::string_view model_name,
+                                  std::string_view effort_level,
+                                  bool show_provider,
+                                  bool show_effort,
+                                  const ModelBadgeSegment& provider,
+                                  const ModelBadgeSegment& model,
+                                  const ModelBadgeSegment& effort) {
+    Elements parts;
+    parts.push_back(text(" "));
+    if (show_provider && !provider_name.empty()) {
+        parts.push_back(model_badge_segment(provider_name, provider));
+        parts.push_back(text("· "));
+    }
+    parts.push_back(model_badge_segment(badge_model_label(model_name), model));
+    if (show_effort && !effort_level.empty()) {
+        parts.push_back(text("· "));
+        parts.push_back(model_badge_segment(badge_effort_label(effort_level), effort));
+    }
+    return hbox(std::move(parts)) | bgcolor(FillYellowDark) | color(Color::Black) | xflex_shrink;
+}
+
+void StatusQuickPickState::focus(std::string_view value) {
+    auto choice = rows.end();
+    for (auto row = rows.begin(); row != rows.end(); ++row) {
+        if (row->disabled) continue;
+        if (!value.empty() && row->value == value) {
+            choice = row;
+            break;
+        }
+        if (choice == rows.end() || row->active) choice = row;
+    }
+    selected = choice == rows.end() ? 0 : static_cast<int>(choice - rows.begin());
+}
+
+namespace {
+
+Element model_catalog_status_chip(const ModelCatalogStatus& status, bool animate, std::size_t tick);
+
+Element status_quick_pick_row(const StatusQuickPickRow& row, int index, bool selected) {
+    Elements chunks;
+    chunks.push_back(text(index < 9 && !row.disabled
+        ? std::format("[{}] ", index + 1) : std::string("    ")));
+    if (row.active) {
+        chunks.push_back(text("✓ ")
+            | color(selected ? Color{Color::Black} : Color{ColorDiffAdd}));
+    }
+    chunks.push_back(text(row.label) | ftxui::bold);
+    if (!row.hint.empty()) {
+        chunks.push_back(text("  · ") | dim);
+        // The hint takes the width left over and elides to it, so a long
+        // cache cost never draws past the popover's border.
+        chunks.push_back(elided_text(row.hint) | dim | xflex);
+    }
+    auto element = hbox(std::move(chunks)) | xflex;
+    if (row.disabled) return element | color(ColorTextMuted) | dim;
+    if (selected) return element | bgcolor(FillYellowDark) | color(Color::Black);
+    return element | color(ColorText);
+}
+
+} // namespace
+
+Element render_status_quick_pick(const StatusQuickPickState& state,
+                                 int max_visible_rows,
+                                 std::vector<Box>* row_boxes,
+                                 bool animate,
+                                 std::size_t tick) {
+    const int total = static_cast<int>(state.rows.size());
+    const auto [first, last] = picker_visible_range(total, state.selected, max_visible_rows);
+    if (row_boxes) {
+        row_boxes->assign(static_cast<std::size_t>(std::max(0, total)), kEmptyBox);
+    }
+    Elements rows;
+    if (first > 0) rows.push_back(text(std::format("↑ {} more above", first)) | dim);
+    for (int i = first; i < last; ++i) {
+        auto row = status_quick_pick_row(state.rows[static_cast<std::size_t>(i)],
+                                         i, i == state.selected && !state.rows[static_cast<std::size_t>(i)].disabled);
+        if (row_boxes) row = row | reflect((*row_boxes)[static_cast<std::size_t>(i)]);
+        rows.push_back(std::move(row));
+    }
+    if (last < total) rows.push_back(text(std::format("↓ {} more below", total - last)) | dim);
+    if (rows.empty()) rows.push_back(text(" Nothing to choose.") | color(ColorTextMuted));
+
+    const std::string_view tag = state.kind == StatusBadgeKind::Provider ? " PROVIDER "
+        : state.kind == StatusBadgeKind::Effort ? " EFFORT "
+        : " MODEL ";
+    return vbox({
+        hbox({
+            text(tag) | ftxui::bold | color(Color::Black) | bgcolor(FillYellowBright),
+            text("  " + state.title) | ftxui::bold | color(ColorYellowBright),
+            filler(),
+            text("Enter: apply") | color(ColorTextMuted),
+        }),
+        separator(),
+        vbox(std::move(rows)),
+        separator(),
+        hbox({
+            text("↑↓: move  ·  Esc: close") | dim,
+            filler(),
+            model_catalog_status_chip(state.catalog_status, animate, tick) | xflex_shrink,
+        }),
+    }) | UiBorder(ColorYellowBright);
+}
+
+bool handle_status_quick_pick_event(StatusQuickPickState& state,
+                                    Event event,
+                                    const Box& popover_box,
+                                    std::span<const Box> row_boxes,
+                                    std::optional<std::string>& apply_value) {
+    if (!state.active) return false;
+    const int total = static_cast<int>(state.rows.size());
+    if (total > 0) state.selected = std::clamp(state.selected, 0, total - 1);
+    const auto enabled = [&](int i) { return !state.rows[static_cast<std::size_t>(i)].disabled; };
+    const auto step = [&](int dir) {
+        for (int n = 0; n < total; ++n) {
+            state.selected = (state.selected + dir + total) % total;
+            if (enabled(state.selected)) break;
+        }
+    };
+    const auto apply = [&](int i) {
+        if (i >= 0 && i < total && enabled(i)) {
+            state.selected = i;
+            apply_value = state.rows[static_cast<std::size_t>(i)].value;
+            state.active = false;
+        }
+    };
+
+    if (event.is_mouse()) {
+        auto& mouse = event.mouse();
+        if (!popover_box.Contain(mouse.x, mouse.y)) {
+            // A press elsewhere dismisses and still lands where it was aimed.
+            if (mouse.button == Mouse::Left && mouse.motion == Mouse::Pressed) {
+                state.active = false;
+            }
+            return false;
+        }
+        if (mouse.button == Mouse::WheelUp) step(-1);
+        if (mouse.button == Mouse::WheelDown) step(1);
+        if (mouse.button == Mouse::Left && mouse.motion == Mouse::Pressed) {
+            for (std::size_t i = 0; i < row_boxes.size(); ++i) {
+                if (row_boxes[i].Contain(mouse.x, mouse.y)) {
+                    apply(static_cast<int>(i));
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    if (is_panel_dismiss_event(event)) {
+        state.active = false;
+    } else if (total == 0) {
+        return event != Event::Custom && !is_ctrl_c_event(event);
+    } else if (event == Event::Home) {
+        state.selected = 0;
+        if (!enabled(0)) step(1);
+    } else if (event == Event::End) {
+        state.selected = total - 1;
+        if (!enabled(state.selected)) step(-1);
+    } else if (event == Event::ArrowUp || event == Event::Character('k')) {
+        step(-1);
+    } else if (event == Event::ArrowDown || event == Event::Character('j')) {
+        step(1);
+    } else if (event == Event::Return) {
+        apply(state.selected);
+    } else {
+        for (int n = 1; n <= std::min(total, 9); ++n) {
+            if (event == Event::Character(static_cast<char>('0' + n))) {
+                apply(n - 1);
+                break;
+            }
+        }
+        // Keep Ctrl+C and app events, but keep other keystrokes out of the
+        // prompt while the popover holds the keyboard.
+        return event != Event::Custom && !is_ctrl_c_event(event);
+    }
+    return true;
 }
 
 std::string format_provider_setup_hint(std::string_view provider_name,

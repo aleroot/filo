@@ -14,6 +14,8 @@
 #include "core/session/SessionStore.hpp"
 #include <ftxui/dom/elements.hpp>
 #include <filesystem>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -59,6 +61,8 @@ struct ModelProviderPickerRow {
     bool active = false;
     /// No usable credential was found for any service in this provider group.
     bool credentials_missing = false;
+    /// Configured endpoint to use when switching directly to this group.
+    std::string endpoint = {};
 };
 
 struct ModelPickerRow {
@@ -139,6 +143,80 @@ enum class ReviewPickerMode {
     std::string_view provider_name,
     std::string_view model_name,
     std::string_view effort_level = {});
+
+/// Which status-badge segment a quick-pick popover serves.
+enum class StatusBadgeKind { Provider, Model, Effort };
+
+/// One clickable segment of the status badge. `hitbox` receives its cells
+/// during layout (reset it to kEmptyBox each frame); `hovered`/`open` draw a
+/// chevron (▾ on hover, ▴ while open) in the segment's trailing padding cell
+/// and lift its fill, without changing the badge's width.
+struct ModelBadgeSegment {
+    ftxui::Box* hitbox = nullptr;
+    bool hovered = false;
+    bool open = false;
+};
+
+/// The status badge split into clickable provider/model/effort segments. At
+/// rest it reads exactly as `format_model_status_badge`; an empty label (or a
+/// false `show_*`) drops that segment. Each segment reflects its own hitbox so
+/// a click can open the matching quick-pick popover.
+[[nodiscard]] ftxui::Element render_model_status_badge(
+    std::string_view provider_name,
+    std::string_view model_name,
+    std::string_view effort_level,
+    bool show_provider,
+    bool show_effort,
+    const ModelBadgeSegment& provider,
+    const ModelBadgeSegment& model,
+    const ModelBadgeSegment& effort);
+
+/// One row of a status quick-pick popover.
+struct StatusQuickPickRow {
+    std::string label;
+    /// Dimmed secondary text: a cache cost, a default model, an effort note.
+    std::string hint;
+    /// What applying this row passes back to the caller.
+    std::string value;
+    /// The current selection.
+    bool active = false;
+    /// Drawn dimmed and skipped: the model cannot run it, or no credential.
+    bool disabled = false;
+};
+
+/// The quick-pick popover that rises from a status-badge segment: a titled,
+/// bordered list that applies a choice on Enter or a row click.
+struct StatusQuickPickState {
+    bool active = false;
+    StatusBadgeKind kind = StatusBadgeKind::Model;
+    std::string title;
+    std::vector<StatusQuickPickRow> rows;
+    int selected = 0;
+    ModelCatalogStatus catalog_status;
+
+    /// Preserve a highlighted value on refresh, else prefer the current choice.
+    void focus(std::string_view value = {});
+};
+
+/// Renders the popover body, windowed to `max_visible_rows`. When `row_boxes`
+/// is given it is resized to the row count and each visible row's cells are
+/// reflected into its slot (the rest stay empty), so a click maps to a row.
+[[nodiscard]] ftxui::Element render_status_quick_pick(
+    const StatusQuickPickState& state,
+    int max_visible_rows,
+    std::vector<ftxui::Box>* row_boxes = nullptr,
+    bool animate = false,
+    std::size_t tick = 0);
+
+/// The popover's keyboard/mouse contract, mirroring the MCP popover: arrows /
+/// j/k / wheel move (skipping disabled rows), Home/End jump, Return or a row
+/// click applies (setting `apply_value` to the chosen row's value and closing),
+/// Esc/q or an outside left-press dismisses. Returns true when consumed.
+bool handle_status_quick_pick_event(StatusQuickPickState& state,
+                                    ftxui::Event event,
+                                    const ftxui::Box& popover_box,
+                                    std::span<const ftxui::Box> row_boxes,
+                                    std::optional<std::string>& apply_value);
 
 /// Return setup guidance only when the selected provider has no usable
 /// configured credential. OAuth-backed Grok profiles are already ready even

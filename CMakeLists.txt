@@ -1109,6 +1109,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_thread_runtime.cpp
     tests/test_model_selection_history.cpp
     tests/test_model_catalog_status.cpp
+    tests/test_status_quick_pick.cpp
     tests/test_ctrl_c_policy.cpp
     tests/test_thread_modal_host.cpp
     tests/test_prompt_cache_guard.cpp
@@ -1296,6 +1297,9 @@ if(UNIX AND FILO_BUILD_INTEGRATION_TESTS)
     if(FILO_TEST_PYTHON)
         add_test(NAME network_policy_cli_integration
             COMMAND ${FILO_TEST_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_network_policy_cli.py $<TARGET_FILE:filo>)
+        add_test(NAME status_quick_pick_integration
+            COMMAND ${FILO_TEST_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_status_quick_pick.py $<TARGET_FILE:filo>)
+        set_tests_properties(status_quick_pick_integration PROPERTIES TIMEOUT 45 LABELS integration)
         set_tests_properties(network_policy_cli_integration PROPERTIES
             SKIP_RETURN_CODE 77 TIMEOUT 45 LABELS integration)
     endif()
@@ -1438,6 +1442,7 @@ source_group(
         tests/test_thread_runtime.cpp
         tests/test_model_selection_history.cpp
         tests/test_model_catalog_status.cpp
+        tests/test_status_quick_pick.cpp
         tests/test_ctrl_c_policy.cpp
         tests/test_thread_modal_host.cpp
         tests/test_prompt_cache_guard.cpp

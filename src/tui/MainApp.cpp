@@ -1103,6 +1103,17 @@ RunResult run(RunOptions opts) {
     std::vector<Box> agents_tab_hitboxes;
     // Lines of the selected file the popover showed in the last frame.
     int agents_visualizer_page = 1;
+    // The status badge's provider/model/effort segments are clickable: each
+    // reflects its own hitbox, and a press opens a quick-pick popover that
+    // rises from it (the status bar has no room below). Hover lifts a segment
+    // and shows its chevron; the open one inverts. Guarded by ui_mutex.
+    Box provider_badge_box = kEmptyBox;
+    Box model_badge_box = kEmptyBox;
+    Box effort_badge_box = kEmptyBox;
+    Box status_quick_pick_box = kEmptyBox;
+    std::vector<Box> status_quick_pick_row_boxes;
+    tui::StatusQuickPickState status_quick_pick_state;
+    std::optional<tui::StatusBadgeKind> hovered_badge_segment;
     // Files opened from a link, a command, or the turn's changes, beside the
     // transcript. Touched only on the UI thread; the flag tells the animation
     // thread to keep a slow redraw going so a file edited on disk refreshes.
@@ -2560,8 +2571,9 @@ RunResult run(RunOptions opts) {
             && thread_runtimes.any_turn_active();
         // The model picker's freshness chip spins while a catalog fetch is
         // in flight, so the page redraws until the list settles.
-        const bool picker_catalog_refreshing = provider_model_picker_state.active
-            && provider_model_picker_state.catalog_status.refreshing;
+        const bool picker_catalog_refreshing =
+            (provider_model_picker_state.active && provider_model_picker_state.catalog_status.refreshing)
+            || (status_quick_pick_state.active && status_quick_pick_state.catalog_status.refreshing);
         bool fallback_animation_active =
             conversation_animation_active || thread_tabs_animating
             || picker_catalog_refreshing;
@@ -3163,6 +3175,8 @@ RunResult run(RunOptions opts) {
         const auto outgoing_runtime = current_runtime;
         {
             std::lock_guard lock(ui_mutex);
+            status_quick_pick_state = {};
+            hovered_badge_segment.reset();
             adopt_thread_composer(outgoing_runtime, target_runtime);
             current_runtime = target_runtime;
             agent = target_runtime->agent();
@@ -4715,10 +4729,10 @@ RunResult run(RunOptions opts) {
     // source from saved/active configuration before building rows.
     const std::string auth_default_provider =
         config_manager.get_auth_default_provider();
-    const std::array<std::string_view, 3> preferred_sources{
-        auth_default_provider,
-        manual_provider_name,
-        config.default_provider,
+    // A model or thread switch can replace the strings these views point to.
+    const auto preferred_sources = [&] {
+        return std::array<std::string_view, 3>{
+            auth_default_provider, manual_provider_name, config.default_provider};
     };
 
     // Never waits for the network: a catalog not fetched yet leaves the
@@ -4726,6 +4740,7 @@ RunResult run(RunOptions opts) {
     // once and is rebuilt when the fetch lands. `catalog_status` reports what
     // the snapshots say about the list's freshness, for the page's chip.
     auto provider_model_rows = [&](std::string_view provider_name,
+                                   std::span<const std::string_view> preferences,
                                    std::vector<std::string>& loading_catalogs,
                                    tui::ModelCatalogStatus& catalog_status) {
         std::vector<tui::ModelPickerRow> rows;
@@ -4736,9 +4751,8 @@ RunResult run(RunOptions opts) {
         bool live_list_empty = false;
 
         auto catalog_group = core::llm::provider_catalog_group_for(
-            provider_name, sorted_provider_names, preferred_sources);
-        core::llm::retain_preferred_provider_catalog_source(
-            catalog_group, preferred_sources);
+            provider_name, sorted_provider_names, preferences);
+        core::llm::retain_preferred_provider_catalog_source(catalog_group, preferences);
 
         if (catalog_group.sources.empty()) {
             return rows;
@@ -4989,7 +5003,7 @@ RunResult run(RunOptions opts) {
     auto model_provider_rows = [&]() {
         std::vector<tui::ModelProviderPickerRow> rows;
         const auto catalog_groups = core::llm::provider_catalog_groups(
-            sorted_provider_names, preferred_sources);
+            sorted_provider_names, preferred_sources());
         rows.reserve(catalog_groups.size());
         for (const auto& catalog_group : catalog_groups) {
             if (catalog_group.sources.empty()) {
@@ -5002,7 +5016,9 @@ RunResult run(RunOptions opts) {
             // A group is usable as soon as one of its endpoints can
             // authenticate, and only counts as unauthenticated when every
             // endpoint explicitly reports a missing credential.
-            bool group_has_usable_source = false;
+            const auto preferences = preferred_sources();
+            auto best = preferences.end();
+            std::string endpoint;
             for (const auto& source : catalog_group.sources) {
                 const auto& source_provider = source.provider_name;
                 const auto provider_it = config.providers.find(source_provider);
@@ -5019,7 +5035,11 @@ RunResult run(RunOptions opts) {
                     const auto provider = provider_manager.get_provider(source_provider);
                     if (!core::llm::credentials_missing(
                             core::llm::provider_credential_state(provider))) {
-                        group_has_usable_source = true;
+                        const auto rank = std::ranges::find(preferences, source_provider);
+                        if (endpoint.empty() || rank < best) {
+                            endpoint = source_provider;
+                            best = rank;
+                        }
                     }
                     if (const auto metadata = provider->metadata();
                         metadata && !metadata->service_id.empty()) {
@@ -5065,7 +5085,7 @@ RunResult run(RunOptions opts) {
             if (known_count > 0) {
                 description += std::format(" · {} known model{}", known_count, known_count == 1 ? "" : "s");
             }
-            if (!group_has_usable_source) {
+            if (endpoint.empty()) {
                 description += std::format(
                     " · {}",
                     core::llm::credential_state_note(
@@ -5076,7 +5096,8 @@ RunResult run(RunOptions opts) {
                 .description = std::move(description),
                 .active = model_selection_mode == ModelSelectionMode::Manual
                     && catalog_group.contains_source_provider(manual_provider_name),
-                .credentials_missing = !group_has_usable_source,
+                .credentials_missing = endpoint.empty(),
+                .endpoint = std::move(endpoint),
             });
         }
 
@@ -5575,8 +5596,61 @@ RunResult run(RunOptions opts) {
     };
 
     // Rebuilds a model page once the catalogs it opened without arrive.
-    tui::ModelCatalogWatch model_catalog_watch;
     std::function<void(const std::string&)> reload_provider_model_page;
+    std::function<void()> reload_quick_models;
+    tui::ModelCatalogWatch model_catalog_watch;
+
+    // Beside each model row: what the switch does to the prompt cache, priced
+    // for the endpoint that serves it. Returns whether some switch rewrites
+    // the cache (Ctrl+P offers compact-then-switch for those). Shared by the
+    // Ctrl+P model page and the status badge's quick-pick so both agree.
+    auto decorate_model_switch_hints = [&](std::vector<tui::ModelPickerRow>& rows,
+                                           std::string_view provider_name) -> bool {
+        if (!agent) return false;
+        // Plan credits per provider: only a ChatGPT Codex endpoint has them.
+        const auto credits_for = [&](const std::shared_ptr<core::llm::LLMProvider>& llm,
+                                     std::string_view provider, std::string_view model)
+            -> std::optional<core::llm::PlanCreditRates> {
+            const auto endpoint = llm ? llm->metadata() : std::nullopt;
+            if (!endpoint) return std::nullopt;
+            const auto configured = config.providers.find(std::string(provider));
+            return core::llm::plan_credit_rates(
+                *endpoint,
+                configured == config.providers.end() ? std::string_view{}
+                                                     : configured->second.service_tier,
+                model);
+        };
+        const auto current_credits = credits_for(
+            agent->get_provider(), agent->get_active_provider_name(),
+            agent->get_active_model_name());
+        bool some_switch_rewrites = false;
+        for (auto& row : rows) {
+            if (row.active || row.id.empty() || row.id.front() == '<') continue;
+            const std::string source = row.source_provider.empty()
+                ? std::string(provider_name) : row.source_provider;
+            const auto estimate = agent->switch_cache_estimate(source, row.id);
+            tui::prompt_cache::SwitchPrice price;
+            try {
+                if (const auto llm = provider_manager.get_provider(source)) {
+                    price.plan_quota = !llm->should_estimate_cost();
+                    price.target_credits = credits_for(llm, source, row.id);
+                    price.current_credits = current_credits;
+                }
+            } catch (const std::exception&) {
+                // Unpriced: the hint names the tokens only.
+            }
+            if (const auto info = core::llm::ModelRegistry::instance().lookup(row.id);
+                info && info->pricing.input_per_mtok > 0) {
+                price.usd_per_million = info->pricing.has_prompt_caching()
+                    ? info->pricing.prompt_caching_write_per_mtok
+                    : info->pricing.input_per_mtok;
+            }
+            row.cache_hint = tui::prompt_cache::switch_hint(estimate, price);
+            some_switch_rewrites = some_switch_rewrites
+                || estimate.cost == core::agent::SwitchCacheCost::Rewrite;
+        }
+        return some_switch_rewrites;
+    };
 
     // One provider's models with the row that switches to `focus` selected.
     // Without a focus it is the active model when that belongs to this
@@ -5589,7 +5663,8 @@ RunResult run(RunOptions opts) {
                                         std::optional<std::size_t> history_position) -> bool {
         std::vector<std::string> loading_catalogs;
         tui::ModelCatalogStatus catalog_status;
-        auto rows = provider_model_rows(provider_name, loading_catalogs, catalog_status);
+        auto rows = provider_model_rows(
+            provider_name, preferred_sources(), loading_catalogs, catalog_status);
         if (rows.empty()) {
             return false;
         }
@@ -5609,50 +5684,8 @@ RunResult run(RunOptions opts) {
         mark_model_rows(rows, current, recent, models_equivalent);
         // Beside each other model: what the switch does to the prompt cache.
         // A sink chooses for another target, whose cache this is not.
-        bool some_switch_rewrites = false;
-        if (!target && agent) {
-            // Plan credits per provider: only a ChatGPT Codex endpoint has them.
-            const auto credits_for = [&](const std::shared_ptr<core::llm::LLMProvider>& llm,
-                                         std::string_view provider, std::string_view model)
-                -> std::optional<core::llm::PlanCreditRates> {
-                const auto endpoint = llm ? llm->metadata() : std::nullopt;
-                if (!endpoint) return std::nullopt;
-                const auto configured = config.providers.find(std::string(provider));
-                return core::llm::plan_credit_rates(
-                    *endpoint,
-                    configured == config.providers.end() ? std::string_view{}
-                                                         : configured->second.service_tier,
-                    model);
-            };
-            const auto current_credits = credits_for(
-                agent->get_provider(), agent->get_active_provider_name(),
-                agent->get_active_model_name());
-            for (auto& row : rows) {
-                if (row.active || row.id.empty() || row.id.front() == '<') continue;
-                const std::string source = row.source_provider.empty()
-                    ? provider_name : row.source_provider;
-                const auto estimate = agent->switch_cache_estimate(source, row.id);
-                tui::prompt_cache::SwitchPrice price;
-                try {
-                    if (const auto llm = provider_manager.get_provider(source)) {
-                        price.plan_quota = !llm->should_estimate_cost();
-                        price.target_credits = credits_for(llm, source, row.id);
-                        price.current_credits = current_credits;
-                    }
-                } catch (const std::exception&) {
-                    // Unpriced: the hint names the tokens only.
-                }
-                if (const auto info = core::llm::ModelRegistry::instance().lookup(row.id);
-                    info && info->pricing.input_per_mtok > 0) {
-                    price.usd_per_million = info->pricing.has_prompt_caching()
-                        ? info->pricing.prompt_caching_write_per_mtok
-                        : info->pricing.input_per_mtok;
-                }
-                row.cache_hint = tui::prompt_cache::switch_hint(estimate, price);
-                some_switch_rewrites = some_switch_rewrites
-                    || estimate.cost == core::agent::SwitchCacheCost::Rewrite;
-            }
-        }
+        const bool some_switch_rewrites =
+            !target && decorate_model_switch_hints(rows, provider_name);
         const tui::ProviderModelPickerKeys keys{
             .escape_returns_to_providers = opened_from_providers,
             .older_model =
@@ -5704,6 +5737,137 @@ RunResult run(RunOptions opts) {
             history_position = page.history_position;
         }
         open_provider_model_page(provider_name, focus, opened_from_providers, history_position);
+    };
+
+    // One builder per badge segment. Provider and model rows come from the
+    // same builders as the picker pages, so both lists agree; the effort
+    // ladder is its own, read through the shared effort resolution.
+    auto fill_quick_pick_providers = [&](tui::StatusQuickPickState& next) {
+        next.title = "Switch provider";
+        for (const auto& row : model_provider_rows()) {
+            next.rows.push_back(tui::StatusQuickPickRow{
+                .label = std::string(core::llm::provider_display_name(row.name)),
+                .hint = row.description,
+                .value = row.endpoint,
+                .active = row.active,
+                .disabled = row.credentials_missing,
+            });
+        }
+    };
+    auto fill_quick_pick_models = [&](tui::StatusQuickPickState& next) {
+        // Router and Auto have no catalog of their own. Offer the thread's
+        // manual provider, as choosing a specific model returns to manual.
+        const auto current = current_model_selection_snapshot();
+        const auto group = core::llm::provider_catalog_group_name(current.manual_provider_name);
+        next.title = std::string(core::llm::provider_display_name(group));
+        std::vector<std::string> loading_catalogs;
+        // Stay on the endpoint the badge names, even when the saved login
+        // default is another service in the same provider group.
+        const std::array<std::string_view, 1> endpoint{current.manual_provider_name};
+        auto rows = provider_model_rows(group, endpoint, loading_catalogs, next.catalog_status);
+        if (is_model_selection(current)) {
+            (void)focus_model_row(rows, current, models_equivalent);
+            mark_model_rows(rows, current, {}, models_equivalent);
+        }
+        decorate_model_switch_hints(rows, group);
+        model_catalog_watch.watch(std::move(loading_catalogs), [&] {
+            post_ui_task(reload_quick_models);
+        });
+        for (const auto& row : rows) {
+            next.rows.push_back(tui::StatusQuickPickRow{
+                .label = row.id,
+                .hint = row.cache_hint.empty() ? row.description : row.cache_hint,
+                .value = model_row_selector(row, group),
+                .active = row.active,
+                .disabled = row.credentials_missing,
+            });
+        }
+    };
+    auto fill_quick_pick_efforts = [&](tui::StatusQuickPickState& next) {
+        next.title = "Reasoning effort";
+        const auto target = active_effort_target();
+        const auto add = [&](std::string label, std::string value, std::string note, bool active) {
+            bool disabled = false;
+            // What the model would actually run: a level it cannot honour is
+            // dimmed out, a mapped one says what it becomes.
+            if (value != "auto") {
+                const auto effort = resolve_effective_effort(value, target);
+                using Kind = core::llm::ReasoningEffortResolutionKind;
+                switch (effort.resolution) {
+                    case Kind::UnsupportedFallback:
+                        disabled = true;
+                        note = "not supported · runs as " + effort.runs_as;
+                        break;
+                    case Kind::UnsupportedProviderDefault:
+                        disabled = true;
+                        note = "not supported here";
+                        break;
+                    case Kind::Mapped:
+                    case Kind::RequiredMinimum:
+                        note = "runs as " + effort.runs_as;
+                        break;
+                    case Kind::ProviderDefault:
+                    case Kind::Exact:
+                        break;
+                }
+            }
+            next.rows.push_back(tui::StatusQuickPickRow{
+                .label = std::move(label),
+                .hint = std::move(note),
+                .value = std::move(value),
+                .active = active,
+                .disabled = disabled,
+            });
+        };
+        add("Auto", "auto", describe_effort_default(target), session_effort_value.empty());
+        add("Off", "off", "", session_effort_value == "none");
+        for (const auto level : core::llm::kEffortLevels) {
+            add(std::string(tui::effort_level_label(level)), std::string(level),
+                "", session_effort_value == level);
+        }
+        add("Persistent", std::string(core::llm::kPersistentEffort),
+            "one request, until its time budget runs out",
+            session_effort_value == core::llm::kPersistentEffort);
+    };
+
+    // The status badge's quick-pick: a lightweight sibling of Ctrl+P that
+    // applies on Enter or a row click; the deep picker keeps the history walk
+    // and compact-then-switch. Opens over the transcript, rising from the
+    // clicked segment, and closes every sibling popover.
+    auto open_status_quick_pick = [&](tui::StatusBadgeKind kind, std::string_view focus = {}) {
+        tui::StatusQuickPickState next{.active = true, .kind = kind};
+        switch (kind) {
+            case tui::StatusBadgeKind::Provider: fill_quick_pick_providers(next); break;
+            case tui::StatusBadgeKind::Model: fill_quick_pick_models(next); break;
+            case tui::StatusBadgeKind::Effort: fill_quick_pick_efforts(next); break;
+        }
+        next.focus(focus);
+        bool close_usage = false;
+        {
+            std::lock_guard lock(ui_mutex);
+            status_quick_pick_state = std::move(next);
+            status_quick_pick_row_boxes.clear();
+            close_usage = usage_details_panel_active;
+            mcp_servers_panel_state.active = false;
+            agents_visualizer_panel_state.active = false;
+            workspace_details_panel_state.active = false;
+            usage_details_panel_active = false;
+            review_details_panel_active = false;
+            remote_activity_panel_state.active = false;
+        }
+        if (close_usage) usage_resets.close();
+        wake_ui();
+    };
+
+    reload_quick_models = [&] {
+        std::string focus;
+        {
+            std::lock_guard lock(ui_mutex);
+            const auto& page = status_quick_pick_state;
+            if (!page.active || page.kind != tui::StatusBadgeKind::Model) return;
+            if (!page.rows.empty()) focus = page.rows[page.selected].value;
+        }
+        open_status_quick_pick(tui::StatusBadgeKind::Model, focus);
     };
 
     // The model page of `selection`'s provider, with its row selected.
@@ -6243,7 +6407,7 @@ RunResult run(RunOptions opts) {
         };
         add(active_provider, false);
         for (const auto& group :
-             core::llm::provider_catalog_groups(sorted_provider_names, preferred_sources)) {
+             core::llm::provider_catalog_groups(sorted_provider_names, preferred_sources())) {
             for (const auto& source : group.sources) {
                 add(source.provider_name, true);
             }
@@ -7022,6 +7186,7 @@ RunResult run(RunOptions opts) {
                 agents_visualizer_panel_state.active = true;
                 agents_visualizer_panel_state.scroll_offset = 0;
                 mcp_servers_panel_state.active = false;
+                status_quick_pick_state.active = false;
                 return {};
             }
             apply_steering_policy(cur_policy);
@@ -10416,6 +10581,7 @@ RunResult run(RunOptions opts) {
                 || conversation_search_state.active
                 || settings_panel_state.active
                 || remote_activity_panel_state.active
+                || status_quick_pick_state.active
                 || prompts_picker_state.active
                 || file_picker_state.active
                 || session_picker_state.active
@@ -10436,6 +10602,7 @@ RunResult run(RunOptions opts) {
                 std::lock_guard lock(ui_mutex);
                 remote_activity_panel_state.active = true;
                 remote_activity_panel_state.selected = 0;
+                status_quick_pick_state.active = false;
             }
             wake_ui();
             return;
@@ -10679,8 +10846,7 @@ RunResult run(RunOptions opts) {
 
     // True while a dialog or picker owns the screen, so a global shortcut must
     // not launch something behind it.
-    auto modal_owns_screen = [&]() {
-        std::lock_guard lock(ui_mutex);
+    auto modal_owns_screen_locked = [&]() {
         return thread_modals.question_visible(session_id)
             || thread_modals.permission_visible(session_id)
             || model_picker_state.active
@@ -10695,6 +10861,16 @@ RunResult run(RunOptions opts) {
             || conversation_search_state.active
             || file_picker_state.active
             || settings_panel_state.active;
+    };
+    auto modal_owns_screen = [&]() {
+        std::lock_guard lock(ui_mutex);
+        return modal_owns_screen_locked();
+    };
+    auto blocks_status_quick_pick_locked = [&]() {
+        return modal_owns_screen_locked() || session_picker_state.active
+            || notes_panel_state.active || prompts_picker_state.active
+            || (authentication_recovery_state.active
+                && authentication_recovery_state.active->runtime == current_runtime);
     };
 
     auto open_external_editor = [&]() -> bool {
@@ -10877,10 +11053,11 @@ RunResult run(RunOptions opts) {
     // the wheel over the prompt is the prompt's.
     // Boxes are reset every frame, so a closed popover covers nothing.
     history_component->SetPointerCover(
-        [&mcp_servers_popover_box, &agents_visualizer_popover_box, &document_pane,
-         &prompt_input_box](int x, int y) {
+        [&mcp_servers_popover_box, &agents_visualizer_popover_box, &status_quick_pick_box,
+         &document_pane, &prompt_input_box](int x, int y) {
             return mcp_servers_popover_box.Contain(x, y)
                 || agents_visualizer_popover_box.Contain(x, y)
+                || status_quick_pick_box.Contain(x, y)
                 || (document_pane.open && document_pane.pane_box.Contain(x, y))
                 || prompt_input_box.Contain(x, y);
         });
@@ -10918,6 +11095,9 @@ RunResult run(RunOptions opts) {
         reset_double_escape_on_non_escape(double_escape_state, event);
         if (event == Event::Special("\x1B[200~")) {
             bracketed_paste_open = true;
+            // Pasted digits belong to the composer, never to a quick-pick.
+            std::lock_guard lock(ui_mutex);
+            status_quick_pick_state.active = false;
         } else if (event == Event::Special("\x1B[201~")) {
             bracketed_paste_open = false;
         }
@@ -10975,6 +11155,62 @@ RunResult run(RunOptions opts) {
         if (is_refresh_notification(event)) {
             return false;
         }
+
+        // The topmost popover gets the event before the document pane and
+        // controls under it. An outside press dismisses it and passes through.
+        const auto badge_at = [&](int x, int y) -> std::optional<tui::StatusBadgeKind> {
+            if (provider_badge_box.Contain(x, y)) return tui::StatusBadgeKind::Provider;
+            if (model_badge_box.Contain(x, y)) return tui::StatusBadgeKind::Model;
+            if (effort_badge_box.Contain(x, y)) return tui::StatusBadgeKind::Effort;
+            return std::nullopt;
+        };
+        std::optional<tui::StatusBadgeKind> open_badge;
+        std::optional<std::string> apply_value;
+        bool apply_effort = false;
+        bool consumed = false;
+        bool redraw = false;
+        {
+            std::lock_guard lock(ui_mutex);
+            const bool blocked = (status_quick_pick_state.active || event.is_mouse())
+                && blocks_status_quick_pick_locked();
+            if (blocked) {
+                status_quick_pick_state.active = false;
+                hovered_badge_segment.reset();
+            } else if (event.is_mouse()) {
+                const auto& mouse = event.mouse();
+                const auto over = badge_at(mouse.x, mouse.y);
+                redraw = hovered_badge_segment != over;
+                hovered_badge_segment = over;
+                if (over && mouse.button == Mouse::Left && mouse.motion == Mouse::Pressed) {
+                    if (status_quick_pick_state.active && status_quick_pick_state.kind == *over) {
+                        status_quick_pick_state.active = false;
+                    } else {
+                        open_badge = over;
+                    }
+                    consumed = true;
+                }
+            }
+            if (!consumed && status_quick_pick_state.active) {
+                apply_effort = status_quick_pick_state.kind == tui::StatusBadgeKind::Effort;
+                consumed = tui::handle_status_quick_pick_event(
+                    status_quick_pick_state, event, status_quick_pick_box,
+                    status_quick_pick_row_boxes, apply_value);
+                redraw = redraw || !status_quick_pick_state.active;
+            }
+        }
+        if (open_badge) {
+            open_status_quick_pick(*open_badge);
+            return true;
+        }
+        if (apply_value) {
+            if (apply_effort) {
+                append_history("\n" + switch_effort(*apply_value) + "\n");
+            } else {
+                append_model_switch_result(apply_model_selector(*apply_value, true));
+            }
+        }
+        if (redraw || consumed) wake_ui();
+        if (consumed) return true;
 
         if (event.is_mouse()
             && event.mouse().button == Mouse::Left
@@ -12305,16 +12541,13 @@ RunResult run(RunOptions opts) {
             if (provider_model_choice.has_value()
                 && static_cast<std::size_t>(*provider_model_choice) < provider_model_rows_snapshot.size()) {
                 const auto& row = provider_model_rows_snapshot[static_cast<std::size_t>(*provider_model_choice)];
-                const std::string effective_provider = row.source_provider.empty()
-                    ? provider_model_provider_name
-                    : row.source_provider;
+                const std::string effective_provider =
+                    model_row_provider(row, provider_model_provider_name);
                 if (auto sink = take_model_picker_sink()) {
                     sink->choose(effective_provider, row.selector);
                     return true;
                 }
-                const std::string selector = row.selector.empty()
-                    ? effective_provider
-                    : effective_provider + " " + row.selector;
+                const std::string selector = model_row_selector(row, provider_model_provider_name);
                 if (compact_before_switch && !row.active && agent) {
                     // Summarise on the current model while its cache is warm
                     // (a cache read), so the new model receives the summary
@@ -13216,6 +13449,8 @@ RunResult run(RunOptions opts) {
         WorkspaceDetailsPanelState      workspace_panel_snapshot;
         McpServersPanelState            mcp_servers_panel_snapshot;
         AgentsVisualizerPanelState      agents_visualizer_snapshot;
+        tui::StatusQuickPickState       status_quick_pick_render;
+        std::optional<tui::StatusBadgeKind> hovered_badge_render;
         std::size_t                     queued_steering_count = 0;
         std::string                     external_session_status;
         const int mcp_server_count = static_cast<int>(
@@ -13341,6 +13576,13 @@ RunResult run(RunOptions opts) {
                 mcp_servers_panel_snapshot.active = false;
             }
             agents_visualizer_snapshot = agents_visualizer_panel_state;
+            if ((status_quick_pick_state.active || hovered_badge_segment)
+                && blocks_status_quick_pick_locked()) {
+                status_quick_pick_state.active = false;
+                hovered_badge_segment.reset();
+            }
+            if (status_quick_pick_state.active) status_quick_pick_render = status_quick_pick_state;
+            hovered_badge_render = hovered_badge_segment;
             queued_steering_count = current_runtime->queued_turn_count();
         }
         auto remote_activity_snapshot = opts.remote_mcp_server_enabled
@@ -14056,6 +14298,7 @@ RunResult run(RunOptions opts) {
         const bool show_status_footer =
             ui_show_footer
             || usage_panel_visible
+            || status_quick_pick_render.active
             || workspace_panel_snapshot.active
             || response_in_progress
             || review_activity_active
@@ -14071,16 +14314,26 @@ RunResult run(RunOptions opts) {
                 Elements left_items;
                 left_items.push_back(mode_el);
                 if (ui_show_model_info) {
-                    left_items.push_back(
-                        text(format_model_status_badge(
-                            density.show_provider
-                                ? core::llm::provider_display_name(active_provider_name)
-                                : std::string_view{},
-                            active_model_name,
-                            density.show_effort ? std::string_view(effort_badge())
-                                                : std::string_view{}))
-                            | bgcolor(FillYellowDark) | color(Color::Black)
-                            | xflex_shrink);
+                    const auto badge_segment = [&](Box& box, tui::StatusBadgeKind kind) {
+                        return tui::ModelBadgeSegment{
+                            .hitbox = &box,
+                            .hovered = hovered_badge_render == kind,
+                            .open = status_quick_pick_render.active
+                                && status_quick_pick_render.kind == kind,
+                        };
+                    };
+                    left_items.push_back(render_model_status_badge(
+                        density.show_provider
+                            ? core::llm::provider_display_name(active_provider_name)
+                            : std::string_view{},
+                        active_model_name,
+                        density.show_effort ? std::string_view(effort_badge())
+                                            : std::string_view{},
+                        density.show_provider,
+                        density.show_effort,
+                        badge_segment(provider_badge_box, tui::StatusBadgeKind::Provider),
+                        badge_segment(model_badge_box, tui::StatusBadgeKind::Model),
+                        badge_segment(effort_badge_box, tui::StatusBadgeKind::Effort)));
                 }
                 left_items.push_back(usage_dashboard_el);
                 left_items.push_back(density.show_usage_totals ? budget_el : text(""));
@@ -14135,12 +14388,16 @@ RunResult run(RunOptions opts) {
             text(std::format(" {} ", kAppVersion)) | color(ColorYellowBright) | ftxui::bold,
             vbox(std::move(window_rows)) | color(ColorYellowBright)
         ) | color(graphic(ColorYellowBright));
-        // Banner labels open popovers that drop down from the label, over the
-        // transcript, instead of replacing the prompt like the footer panels.
-        // At most one is open; the boxes of closed ones stay empty so they
-        // claim no clicks. Sizes come from the previous frame's anchor box.
+        // Banner popovers drop down and status popovers rise above the
+        // footer. Only the open popover should intercept transcript clicks.
         mcp_servers_popover_box = kEmptyBox;
         agents_visualizer_popover_box = kEmptyBox;
+        status_quick_pick_box = kEmptyBox;
+        // Only the density that fits lays its badge out (FirstThatFits), so
+        // the segments start empty each frame and hidden ones claim no clicks.
+        provider_badge_box = kEmptyBox;
+        model_badge_box = kEmptyBox;
+        effort_badge_box = kEmptyBox;
         const auto rows_below = [&](const Box& anchor) {
             return Terminal::Size().dimy - std::max(0, anchor.y_max) - 2;
         };
@@ -14178,6 +14435,26 @@ RunResult run(RunOptions opts) {
                                  .min_width = 72,
                                  .align = PopoverAlign::end},
                 &agents_visualizer_popover_box);
+        }
+        if (status_quick_pick_render.active) {
+            // The status bar has no room below: the quick-pick rises from its
+            // segment, over the transcript. Chrome takes 6 rows and the two
+            // overflow notes up to 2 more; the rest goes to the rows.
+            const Box* anchor = &model_badge_box;
+            if (status_quick_pick_render.kind == tui::StatusBadgeKind::Provider) {
+                anchor = &provider_badge_box;
+            } else if (status_quick_pick_render.kind == tui::StatusBadgeKind::Effort) {
+                anchor = &effort_badge_box;
+            }
+            const int body_rows = std::clamp(Terminal::Size().dimy - 11, 1, 10);
+            app_window = overlay_popover_above(
+                std::move(app_window),
+                render_status_quick_pick(status_quick_pick_render, body_rows,
+                                         &status_quick_pick_row_boxes,
+                                         ui_show_spinner.load(std::memory_order_relaxed), tick),
+                anchor,
+                PopoverPlacement{.preferred_width = 76, .min_width = 56},
+                &status_quick_pick_box);
         }
         return with_terminal_images(std::move(app_window));
     }));

@@ -155,6 +155,19 @@ TEST_CASE("Model rows mark the active and the previous model",
     CHECK_FALSE(rows[1].active);
 }
 
+TEST_CASE("A model row's switch identity names its endpoint and selector",
+          "[tui][model][history]") {
+    const auto named = row("claude-sub", "sonnet");
+    CHECK(tui::model_row_provider(named, "claude") == "claude-sub");
+    CHECK(tui::model_row_selector(named, "claude") == "claude-sub sonnet");
+
+    // A row without its own source belongs to the page's provider; an empty
+    // selector switches to that provider's configured default.
+    const tui::ModelPickerRow fallback{.id = "<provider default>"};
+    CHECK(tui::model_row_provider(fallback, "claude") == "claude");
+    CHECK(tui::model_row_selector(fallback, "claude") == "claude");
+}
+
 TEST_CASE("The model page footer advertises only the keys that act",
           "[tui][picker][model][history]") {
     std::vector rows{row("claude", "opus"), row("claude", "sonnet")};
