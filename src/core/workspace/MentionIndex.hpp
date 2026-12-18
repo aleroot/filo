@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -33,6 +34,20 @@ std::vector<MentionSuggestion> build_mention_index(const std::filesystem::path& 
 std::vector<MentionSuggestion> search_mention_index(const std::vector<MentionSuggestion>& index,
                                                     std::string_view query,
                                                     std::size_t max_results);
+
+/// One match of ``search_mention_indexes``: the position of its index and its entry.
+struct MentionMatch {
+    std::size_t index = 0;
+    const MentionSuggestion* suggestion = nullptr;
+};
+
+/// Ranks several indexes as one, with the rules of ``search_mention_index``.
+/// A better match wins in any index; an equal match keeps the order of `indexes`.
+/// Each match points into its index, so the indexes must outlive the result.
+std::vector<MentionMatch> search_mention_indexes(
+    std::span<const std::vector<MentionSuggestion>* const> indexes,
+    std::string_view query,
+    std::size_t max_results);
 
 /// Thread-safe, TTL-bounded cache of per-root mention indexes.
 ///

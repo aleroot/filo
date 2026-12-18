@@ -694,10 +694,14 @@ struct CompletionWorkspace {
     }
 };
 
-std::string completion_request(std::string_view value) {
+std::string completion_request(std::string_view value, std::string_view workspace = {}) {
+    std::string context;
+    if (!workspace.empty()) {
+        context = R"(,"context":{"arguments":{"workspace":")" + std::string(workspace) + R"("}})";
+    }
     return std::string(R"({"jsonrpc":"2.0","method":"completion/complete","params":{)")
          + R"("ref":{"type":"ref/resource","uri":"file:///{+path}"},)"
-         + R"("argument":{"name":"path","value":")" + std::string(value) + R"("}},"id":40})";
+         + R"("argument":{"name":"path","value":")" + std::string(value) + R"("})" + context + R"(},"id":40})";
 }
 
 std::vector<std::string> completion_values(const std::string& response,
@@ -755,6 +759,59 @@ TEST_CASE("MCP completion/complete de-duplicates repeated workspace roots",
     const auto values = completion_values(disp().dispatch(completion_request("Widget")), parser);
 
     REQUIRE(values.size() == 1);
+}
+
+TEST_CASE("MCP completion/complete ranks every workspace root as one list",
+          "[mcp][completion]") {
+    WorkspaceResetToDefault workspace_reset;
+    CompletionWorkspace workspace;
+    CompletionWorkspace additional;
+    std::ofstream{additional.root / "Widget.hpp"} << "// widget\n";
+    core::workspace::Workspace::get_instance().initialize(
+        workspace.root, {additional.root}, true);
+
+    simdjson::dom::parser parser;
+    const auto values = completion_values(disp().dispatch(completion_request("Widget")), parser);
+
+    REQUIRE(values.size() == 3);
+    CHECK("/" + values[0] == (additional.root / "Widget.hpp").generic_string());
+    CHECK("/" + values[1] == (workspace.root / "src/core/Widget.cpp").generic_string());
+    CHECK("/" + values[2] == (additional.root / "src/core/Widget.cpp").generic_string());
+}
+
+TEST_CASE("MCP completion/complete searches only the workspace root the client names",
+          "[mcp][completion]") {
+    WorkspaceResetToDefault workspace_reset;
+    CompletionWorkspace workspace;
+    CompletionWorkspace additional;
+    core::workspace::Workspace::get_instance().initialize(
+        workspace.root, {additional.root}, true);
+
+    simdjson::dom::parser parser;
+    const auto scoped = completion_values(
+        disp().dispatch(completion_request("Widget", additional.root.generic_string() + "/")), parser);
+    REQUIRE(scoped.size() == 1);
+    CHECK("/" + scoped.front() == (additional.root / "src/core/Widget.cpp").generic_string());
+
+    const auto outside = completion_values(
+        disp().dispatch(completion_request("Widget", (workspace.root / "src").generic_string())), parser);
+    CHECK(outside.size() == 2);
+}
+
+TEST_CASE("MCP completion/complete leaves out SwiftPM and Xcode build products",
+          "[mcp][completion]") {
+    WorkspaceResetToDefault workspace_reset;
+    CompletionWorkspace workspace;
+    for (const auto* directory : {".build", "DerivedData"}) {
+        std::filesystem::create_directories(workspace.root / directory);
+        std::ofstream{workspace.root / directory / "Widget.o"} << "";
+    }
+
+    simdjson::dom::parser parser;
+    const auto values = completion_values(disp().dispatch(completion_request("Widget")), parser);
+
+    REQUIRE(values.size() == 1);
+    CHECK_THAT(values.front(), EndsWith("src/core/Widget.cpp"));
 }
 
 TEST_CASE("MCP completion/complete rejects unknown references", "[mcp][completion]") {

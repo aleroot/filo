@@ -392,6 +392,8 @@ constexpr std::size_t kMaxDirectoryEntries = 4096;
 /// because completion values are absolute paths and must keep their separators.
 constexpr std::string_view kFileResourceTemplate = "file:///{+path}";
 constexpr std::string_view kFileResourceTemplateArgument = "path";
+/// Optional `context.arguments` key that limits completion to one workspace root.
+constexpr std::string_view kFileResourceWorkspaceArgument = "workspace";
 /// MCP caps a completion result at 100 values.
 constexpr std::size_t kMaxCompletionValues = 100;
 constexpr int kResourceNotFoundCode = -32002;
@@ -1611,7 +1613,13 @@ private:
 }
 
 /// Partial `path` value a client wants completed for the workspace file template.
-[[nodiscard]] RpcExpected<std::string> parse_completion_query(
+struct CompletionQuery {
+    std::string value;
+    /// Root named by the client, from `context.arguments.workspace`. Empty: every root.
+    std::string workspace;
+};
+
+[[nodiscard]] RpcExpected<CompletionQuery> parse_completion_query(
     simdjson::ondemand::object& root)
 {
     simdjson::ondemand::object params;
@@ -1651,7 +1659,14 @@ private:
     if (argument["value"].get_string().get(argument_value) != simdjson::SUCCESS) {
         return std::unexpected(RpcError{-32602, "Invalid params: missing 'argument.value'"});
     }
-    return std::string(argument_value);
+
+    CompletionQuery query{.value = std::string(argument_value)};
+    std::string_view workspace;
+    if (params["context"]["arguments"][kFileResourceWorkspaceArgument].get_string().get(workspace)
+        == simdjson::SUCCESS) {
+        query.workspace = std::string(workspace);
+    }
+    return query;
 }
 
 /// Completion values are substituted into `file:///{+path}`, so each one is an
@@ -1667,7 +1682,7 @@ private:
 }
 
 [[nodiscard]] std::string build_completion_result(
-    std::string_view query,
+    const CompletionQuery& query,
     const core::context::SessionContext& context)
 {
     const auto& workspace = context.workspace_view();
@@ -1679,23 +1694,40 @@ private:
     // and the values they produce are de-duplicated.
     std::unordered_set<std::string> seen_roots;
     std::unordered_set<std::string> seen_values;
+    std::vector<std::filesystem::path> roots;
+    std::vector<std::shared_ptr<const core::workspace::MentionIndexCache::Index>> held;
+    std::vector<const core::workspace::MentionIndexCache::Index*> indexes;
 
-    auto append_root = [&](const std::filesystem::path& root) {
-        if (root.empty() || values.size() >= kMaxCompletionValues) return;
+    // A client can name one root to search only it. A path that is not a root
+    // is ignored, so a request never makes filo index a directory outside them.
+    const auto root_key = [](const std::filesystem::path& path) {
+        auto key = path.lexically_normal().generic_string();
+        if (key.size() > 1 && key.back() == '/') key.pop_back();
+        return key;
+    };
+    const std::string requested = query.workspace.empty() ? std::string{} : root_key(query.workspace);
+    const auto is_requested = [&](const std::filesystem::path& root) { return root_key(root) == requested; };
+    const bool scoped = !requested.empty()
+        && (is_requested(workspace.primary()) || std::ranges::any_of(workspace.additional(), is_requested));
+
+    auto add_root = [&](const std::filesystem::path& root) {
+        if (root.empty() || (scoped && !is_requested(root))) return;
         if (!seen_roots.insert(root.generic_string()).second) return;
-
-        const auto index = mention_index_cache().index_for(root);
-        for (const auto& suggestion :
-             core::workspace::search_mention_index(*index, query, kMaxCompletionValues - values.size())) {
-            auto value = to_template_value(root, suggestion.display_path);
-            if (!seen_values.insert(value).second) continue;
-            values.push_back(std::move(value));
-        }
+        roots.push_back(root);
+        indexes.push_back(held.emplace_back(mention_index_cache().index_for(root)).get());
     };
 
-    append_root(workspace.primary());
+    add_root(workspace.primary());
     for (const auto& additional : workspace.additional()) {
-        append_root(additional);
+        add_root(additional);
+    }
+
+    // One ranking across the roots: a basename match in an additional root
+    // must not lose to a substring match in the primary one.
+    for (const auto& match : core::workspace::search_mention_indexes(indexes, query.value, kMaxCompletionValues)) {
+        auto value = to_template_value(roots[match.index], match.suggestion->display_path);
+        if (!seen_values.insert(value).second) continue;
+        values.push_back(std::move(value));
     }
 
     JsonWriter rw(2048);

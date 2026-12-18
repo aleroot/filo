@@ -16,6 +16,11 @@ namespace {
 constexpr std::array kSkippedDirectories = {
     std::string_view{".git"},
     std::string_view{"build"},
+    std::string_view{".build"},
+    std::string_view{"DerivedData"},
+    std::string_view{".cache"},
+    std::string_view{"__pycache__"},
+    std::string_view{".gradle"},
     std::string_view{".idea"},
     std::string_view{".vscode"},
     std::string_view{"node_modules"},
@@ -80,12 +85,9 @@ std::vector<MentionSuggestion> build_mention_index(const std::filesystem::path& 
             continue;
         }
 
-        const auto rel = std::filesystem::relative(it->path(), root, ec);
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-
+        // The iterator yields `root/...`, so a lexical strip is exact and
+        // avoids the canonicalising syscalls of std::filesystem::relative.
+        const auto rel = it->path().lexically_relative(root);
         std::string rel_path = rel.generic_string();
         if (rel_path.empty()) {
             continue;
@@ -118,24 +120,42 @@ std::vector<MentionSuggestion> build_mention_index(const std::filesystem::path& 
 std::vector<MentionSuggestion> search_mention_index(const std::vector<MentionSuggestion>& index,
                                                     std::string_view query,
                                                     std::size_t max_results) {
-    if (index.empty() || max_results == 0) {
-        return {};
+    const std::array indexes{&index};
+    std::vector<MentionSuggestion> out;
+    for (const auto& match : search_mention_indexes(indexes, query, max_results)) {
+        out.push_back(*match.suggestion);
+    }
+    return out;
+}
+
+std::vector<MentionMatch> search_mention_indexes(
+    std::span<const std::vector<MentionSuggestion>* const> indexes,
+    std::string_view query,
+    std::size_t max_results) {
+    std::vector<MentionMatch> out;
+    if (max_results == 0) {
+        return out;
     }
 
     if (query.empty()) {
-        return std::vector<MentionSuggestion>(
-            index.begin(),
-            index.begin() + std::min(max_results, index.size()));
+        for (std::size_t position = 0; position < indexes.size(); ++position) {
+            for (const auto& suggestion : *indexes[position]) {
+                if (out.size() == max_results) return out;
+                out.push_back(MentionMatch{.index = position, .suggestion = &suggestion});
+            }
+        }
+        return out;
     }
 
     struct ScoredEntry {
         int score = 0;
         int depth = 0;
         std::size_t length = 0;
-        const MentionSuggestion* suggestion = nullptr;
+        MentionMatch match;
     };
 
     const std::string lower_query = core::utils::str::to_lower_ascii_copy(query);
+    const std::string segment_query = "/" + lower_query;
     std::vector<ScoredEntry> matches;
     matches.reserve(max_results);
 
@@ -143,61 +163,65 @@ std::vector<MentionSuggestion> search_mention_index(const std::vector<MentionSug
         if (lhs.score != rhs.score) return lhs.score < rhs.score;
         if (lhs.depth != rhs.depth) return lhs.depth < rhs.depth;
         if (lhs.length != rhs.length) return lhs.length < rhs.length;
-        return lhs.suggestion->display_path < rhs.suggestion->display_path;
+        if (const auto order = lhs.match.suggestion->display_path <=> rhs.match.suggestion->display_path; order != 0) {
+            return order < 0;
+        }
+        return lhs.match.index < rhs.match.index;
     };
 
-    for (const auto& suggestion : index) {
-        const std::optional<std::string> fallback_path = suggestion.search_path.empty()
-            ? std::optional<std::string>{core::utils::str::to_lower_ascii_copy(suggestion.display_path)}
-            : std::nullopt;
-        const std::string_view lower_path = suggestion.search_path.empty()
-            ? std::string_view{*fallback_path}
-            : std::string_view{suggestion.search_path};
+    for (std::size_t position = 0; position < indexes.size(); ++position) {
+        for (const auto& suggestion : *indexes[position]) {
+            const std::optional<std::string> fallback_path = suggestion.search_path.empty()
+                ? std::optional<std::string>{core::utils::str::to_lower_ascii_copy(suggestion.display_path)}
+                : std::nullopt;
+            const std::string_view lower_path = suggestion.search_path.empty()
+                ? std::string_view{*fallback_path}
+                : std::string_view{suggestion.search_path};
 
-        const std::optional<std::string> fallback_base = suggestion.search_basename.empty()
-            ? std::optional<std::string>{core::utils::str::to_lower_ascii_copy(basename_view(suggestion.display_path))}
-            : std::nullopt;
-        const std::string_view lower_base = suggestion.search_basename.empty()
-            ? std::string_view{*fallback_base}
-            : std::string_view{suggestion.search_basename};
+            const std::optional<std::string> fallback_base = suggestion.search_basename.empty()
+                ? std::optional<std::string>{core::utils::str::to_lower_ascii_copy(basename_view(suggestion.display_path))}
+                : std::nullopt;
+            const std::string_view lower_base = suggestion.search_basename.empty()
+                ? std::string_view{*fallback_base}
+                : std::string_view{suggestion.search_basename};
 
-        int score = 4;
-        if (lower_path.starts_with(lower_query)) {
-            score = 0;
-        } else if (lower_base.starts_with(lower_query)) {
-            score = 1;
-        } else if (lower_path.find("/" + lower_query) != std::string::npos) {
-            score = 2;
-        } else if (lower_path.find(lower_query) != std::string::npos) {
-            score = 3;
-        } else {
-            continue;
-        }
+            int score = 4;
+            if (lower_path.starts_with(lower_query)) {
+                score = 0;
+            } else if (lower_base.starts_with(lower_query)) {
+                score = 1;
+            } else if (lower_path.find(segment_query) != std::string::npos) {
+                score = 2;
+            } else if (lower_path.find(lower_query) != std::string::npos) {
+                score = 3;
+            } else {
+                continue;
+            }
 
-        ScoredEntry entry{
-            .score = score,
-            .depth = suggestion.depth != 0 ? suggestion.depth : path_depth(suggestion.display_path),
-            .length = suggestion.display_path.size(),
-            .suggestion = &suggestion,
-        };
+            ScoredEntry entry{
+                .score = score,
+                .depth = suggestion.depth != 0 ? suggestion.depth : path_depth(suggestion.display_path),
+                .length = suggestion.display_path.size(),
+                .match = MentionMatch{.index = position, .suggestion = &suggestion},
+            };
 
-        if (matches.size() < max_results) {
-            matches.push_back(entry);
-            continue;
-        }
+            if (matches.size() < max_results) {
+                matches.push_back(entry);
+                continue;
+            }
 
-        auto worst = std::ranges::max_element(matches, better);
-        if (worst != matches.end() && better(entry, *worst)) {
-            *worst = entry;
+            auto worst = std::ranges::max_element(matches, better);
+            if (worst != matches.end() && better(entry, *worst)) {
+                *worst = entry;
+            }
         }
     }
 
     std::ranges::sort(matches, better);
 
-    std::vector<MentionSuggestion> out;
     out.reserve(matches.size());
-    for (std::size_t i = 0; i < matches.size(); ++i) {
-        out.push_back(*matches[i].suggestion);
+    for (const auto& entry : matches) {
+        out.push_back(entry.match);
     }
     return out;
 }
