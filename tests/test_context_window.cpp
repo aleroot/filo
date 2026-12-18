@@ -60,6 +60,24 @@ TEST_CASE("Context compaction respects a provider catalog limit", "[context][win
     CHECK_FALSE(disabled.should_compact);
 }
 
+TEST_CASE("An incoming prompt counts toward compaction unless it alone fills the threshold",
+          "[context][window]") {
+    // codex-rs #68618: pre-turn compaction reserves the prompt's tokens.
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 100000;
+    provider->compact_limit = 20000;
+    const std::vector<core::llm::Message> history{message_with_chars(4 * 15000)};
+    using core::context::ContextWindowTracker;
+    CHECK_FALSE(ContextWindowTracker::compaction_decision(history, provider, "model", {})
+                    .should_compact);
+    CHECK(ContextWindowTracker::compaction_decision(history, provider, "model", {}, nullptr, 6000)
+              .should_compact);
+    // Summarizing the rest could not make room for a prompt this large.
+    CHECK_FALSE(
+        ContextWindowTracker::compaction_decision(history, provider, "model", {}, nullptr, 20000)
+            .should_compact);
+}
+
 TEST_CASE("A provider limit replaces the default share but only caps a configured one",
           "[context][window]") {
     // codex-rs ModelInfo::auto_compact_token_limit: 90% of a 272k window.

@@ -162,6 +162,58 @@ TEST_CASE("Agent compacts before continuing a turn the provider left open",
     CHECK(continued_after_compaction.load());
 }
 
+TEST_CASE("Agent compacts before a prompt that would push the conversation past the threshold",
+          "[agent][session][compaction]") {
+    // codex-rs #68618: the incoming prompt counts, but is not summarized.
+    auto provider = std::make_shared<MockProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    agent->set_auto_compact_threshold(0);
+    const std::string prompt = "LARGE-PROMPT " + long_answer(4000);
+    std::mutex mutex;
+    std::vector<std::string> events;
+    provider->on_stream = [&](const core::llm::ChatRequest& req, auto callback) {
+        {
+            std::lock_guard lock(mutex);
+            if (is_compaction_request(req)) {
+                const bool summarized = std::ranges::any_of(req.messages, [](const auto& message) {
+                    return message.content.contains("LARGE-PROMPT");
+                });
+                events.push_back(summarized ? "compaction with prompt" : "compaction");
+            } else {
+                const bool carries = !req.messages.empty()
+                    && req.messages.back().content.contains("LARGE-PROMPT");
+                events.push_back(carries ? "request with prompt" : "request");
+            }
+        }
+        if (is_compaction_request(req)) {
+            agent->set_auto_compact_threshold(0);
+            callback(core::llm::StreamChunk::make_content("Checkpoint for continuing."));
+        } else {
+            callback(core::llm::StreamChunk::make_content("ok"));
+        }
+        callback(core::llm::StreamChunk::make_final());
+    };
+    const auto send = [&](const std::string& text) {
+        std::promise<void> done;
+        auto future = done.get_future();
+        agent->send_message(text, [](const std::string&) {},
+                            [](const std::string&, const std::string&) {},
+                            [&] { done.set_value(); });
+        REQUIRE(future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    };
+
+    send("hi");
+    const auto before = agent->context_window_snapshot().estimated_context_tokens;
+    // The history alone stays below the threshold; with the prompt it is past it.
+    agent->set_auto_compact_threshold(static_cast<int>(before) + 300);
+    send(prompt);
+
+    std::lock_guard lock(mutex);
+    CHECK(events == std::vector<std::string>{"request", "compaction", "request with prompt"});
+}
+
 TEST_CASE("Context overflow errors are recognized in each provider's wording",
           "[agent][compaction][overflow]") {
     using core::llm::is_context_overflow_error;

@@ -388,6 +388,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/ReasoningEffortRejection.cpp
     src/core/llm/protocols/OpenAIResponsesProtocol.cpp
     src/core/llm/protocols/CodexPersistentMode.cpp
+    src/core/llm/protocols/CodexToolUpdates.cpp
     src/core/llm/protocols/ResponseItemIds.cpp
     src/core/llm/protocols/MistralProtocol.cpp
     src/core/llm/protocols/MimoProtocol.cpp

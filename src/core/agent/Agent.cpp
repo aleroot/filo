@@ -3412,139 +3412,180 @@ void Agent::send_message(core::llm::Message user_message,
     std::optional<AutoModeContext> auto_context;
     bool steerable = false;
     prepare_turn_model_metadata(turn_callbacks);
+    const bool boost_requested = boost_task.has_value();
+
+    // The prompt about to join a conversation counts toward compaction, so a
+    // request it would push past the threshold is compacted first, without
+    // summarizing the prompt itself. A first prompt has nothing to compact.
+    std::size_t incoming_tokens = 0;
     {
         std::lock_guard lock(history_mutex_);
-        append_project_facts_update_unlocked(std::move(project_facts));
-        append_session_update_unlocked();
-        append_task_state_update_unlocked();
-        mode_snapshot = std::string(to_string(current_mode_));
-        capture_turn_provider_snapshot_unlocked(*turn_state, turn_callbacks);
-        // The advisor this turn declares, decided once: a turn keeps one tool
-        // list for every step it takes.
-        resolve_turn_advisor(*turn_state, turn_callbacks, history_);
-        if (is_auto_mode(current_mode_) || boost_task.has_value()) {
-          const auto user_count = std::ranges::count_if(
-              history_, [](const core::llm::Message &message) {
-                return message.role == "user" && !message.synthetic;
-              });
-          const bool has_tool_history = std::ranges::any_of(
-              history_, [](const core::llm::Message &message) {
-                return message.role == "tool";
-              });
-          auto_context = AutoModeContext{
-              .history_tokens = context_window_snapshot_.estimated_context_tokens,
-              .turn_count = static_cast<int>(user_count),
-              .has_tool_history = has_tool_history,
-              .boost_requested = boost_task.has_value(),
-          };
-        }
-        // The cached prefix ranks memories against the prompt that opens the
-        // conversation, so that prompt invalidates it exactly once. Later prompts
-        // must not: re-ranking every turn would rewrite the prefix and cost the
-        // provider's prompt cache.
-        const bool opens_conversation = !std::ranges::any_of(
+        const bool continues = std::ranges::any_of(
             history_, [](const core::llm::Message& message) {
                 return message.role == "user" && !message.synthetic;
             });
-        if (execution_journal_) {
-            core::utils::JsonWriter context;
-            {
-                auto object = context.object();
-                context.kv_str("working_dir", session_context_.workspace_view().primary().string()).comma();
-                context.kv_str("provider", turn_state->provider_name).comma();
-                context.kv_str("model", turn_state->model).comma();
-                context.kv_str("mode", mode_snapshot);
-            }
-            journal_unlocked("turn_start", context.view());
-            journal_tool_results_.clear();
-            journal_tool_arguments_.clear();
+        if (continues) {
+            incoming_tokens = core::context::ContextWindowTracker::estimate_for(
+                {user_message}, provider_, active_model_);
         }
-        journal_message_unlocked(user_message);
-        history_.push_back(std::move(user_message));
-        steerable = prompt_framing_ && prompt_framing_->describes_mid_turn_messages();
-        // After the prompt joins history: the memory block in the stable prefix
-        // is ranked against the conversation, and this prompt is the one that
-        // opens it. Everything above reads history as it stood before the turn.
-        if (opens_conversation) {
-            mark_stable_prompt_prefix_dirty();
-        }
-        ensure_system_prompt();
-        refresh_context_window_snapshot_unlocked();
-        consecutive_failure_rounds_ = 0;  // reset loop breaker on new user input
-        turn_state->max_steps = sanitize_max_steps_per_turn(
-            turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
     }
-    open_steering(steerable);
-    // Until its first request the turn re-reads the cache the previous turn
-    // left, and planning, hooks and an auto graph may take a while. Only the
-    // user's own conversation is kept warm: a delegated worker's requests
-    // ask for the short auxiliary lifetime, which its profile does not
-    // describe.
-    if (holds_user_conversation_ && session_context.delegation_depth == 0) {
-        turn_cache_keeper().wait_began(turn_callbacks.on_status_log);
-    }
-    if (auto_context.has_value()) {
-      turn_state->auto_turn = auto_turn_coordinator_.start(
-          objective,
-          *auto_context,
-          session_context.workspace_view().primary());
-    }
-    core::hooks::dispatch(
-        core::hooks::HookEvent::UserPromptSubmit,
-        build_user_prompt_hook_payload(hook_message, mode_snapshot),
-        session_context, {}, turn_state->change_tracker);
-    if (turn_state->auto_turn &&
-        turn_callbacks.on_status_log) {
-      turn_callbacks.on_status_log(std::format(
-          "\n[AUTO · {}]\n",
-          auto_turn_coordinator_.decision(*turn_state->auto_turn).reason));
-    }
-    if (turn_state->auto_turn) {
-      const bool orchestrated =
-          auto_turn_coordinator_.decision(*turn_state->auto_turn).path ==
-          AutoExecutionPath::Orchestrated;
-      if (orchestrated && turn_state->provider &&
-          turn_callbacks.on_status_log) {
-        turn_callbacks.on_status_log(
-            "\n[AUTO · compiling goal graph and running read-only frontier]\n");
-      }
-      auto provider = turn_state->provider;
-      const std::string provider_name = turn_state->provider_name;
-      const std::string model = turn_state->model;
+    // Lifecycle status, never the answer the turn is about to stream.
+    auto compaction_status = turn_callbacks.on_status_log;
 
-      const auto findings = auto_turn_coordinator_.prepare(
-          *turn_state->auto_turn,
-          objective,
-          auto_repository_context,
-          session_context.workspace_view().primary(),
-          make_auto_graph_hooks(
-              std::move(provider), provider_name, model, session_context,
-              turn_callbacks.on_subagent_event,
-              auto_turn_coordinator_.decision(*turn_state->auto_turn).boost,
-              turn_callbacks.allowed_tools,
-              turn_effort(get_effort_level(), turn_callbacks)));
-      if (orchestrated && turn_state->provider &&
-          turn_callbacks.on_status_log) {
-        const auto &decision =
-            auto_turn_coordinator_.decision(*turn_state->auto_turn);
-        turn_callbacks.on_status_log(
-            decision.boost
-                ? std::format("\n[BOOST · {} · {} investigation(s) and {} isolated "
-                              "candidate(s) completed]\n",
-                              decision.reason, findings,
-                              auto_turn_coordinator_.candidate_count(
-                                  *turn_state->auto_turn))
-                : std::format(
-                      "\n[AUTO · graph ready; {} read-only node(s) completed]\n",
-                      findings));
-      }
+    // Stopped while compacting: the prompt still joins the conversation, as
+    // it does for any stopped turn, but the turn does not start.
+    auto begin_turn = std::make_shared<std::function<void(bool)>>(
+        [this, self = shared_from_this(), user_message = std::move(user_message), hook_message,
+         objective, mode_snapshot = std::move(mode_snapshot), session_context,
+         project_facts = std::move(project_facts), auto_repository_context,
+         auto_context = std::move(auto_context), steerable, boost_requested, turn_state,
+         turn_callbacks, text_callback = std::move(text_callback),
+         tool_callback = std::move(tool_callback),
+         finish_turn = std::move(finish_turn)](bool stopped) mutable {
+        {
+            std::lock_guard lock(history_mutex_);
+            append_project_facts_update_unlocked(std::move(project_facts));
+            append_session_update_unlocked();
+            append_task_state_update_unlocked();
+            mode_snapshot = std::string(to_string(current_mode_));
+            capture_turn_provider_snapshot_unlocked(*turn_state, turn_callbacks);
+            // The advisor this turn declares, decided once: a turn keeps one tool
+            // list for every step it takes.
+            resolve_turn_advisor(*turn_state, turn_callbacks, history_);
+            if (is_auto_mode(current_mode_) || boost_requested) {
+              const auto user_count = std::ranges::count_if(
+                  history_, [](const core::llm::Message &message) {
+                    return message.role == "user" && !message.synthetic;
+                  });
+              const bool has_tool_history = std::ranges::any_of(
+                  history_, [](const core::llm::Message &message) {
+                    return message.role == "tool";
+                  });
+              auto_context = AutoModeContext{
+                  .history_tokens = context_window_snapshot_.estimated_context_tokens,
+                  .turn_count = static_cast<int>(user_count),
+                  .has_tool_history = has_tool_history,
+                  .boost_requested = boost_requested,
+              };
+            }
+            // The cached prefix ranks memories against the prompt that opens the
+            // conversation, so that prompt invalidates it exactly once. Later prompts
+            // must not: re-ranking every turn would rewrite the prefix and cost the
+            // provider's prompt cache.
+            const bool opens_conversation = !std::ranges::any_of(
+                history_, [](const core::llm::Message& message) {
+                    return message.role == "user" && !message.synthetic;
+                });
+            if (execution_journal_) {
+                core::utils::JsonWriter context;
+                {
+                    auto object = context.object();
+                    context.kv_str("working_dir", session_context_.workspace_view().primary().string()).comma();
+                    context.kv_str("provider", turn_state->provider_name).comma();
+                    context.kv_str("model", turn_state->model).comma();
+                    context.kv_str("mode", mode_snapshot);
+                }
+                journal_unlocked("turn_start", context.view());
+                journal_tool_results_.clear();
+                journal_tool_arguments_.clear();
+            }
+            journal_message_unlocked(user_message);
+            history_.push_back(std::move(user_message));
+            steerable = prompt_framing_ && prompt_framing_->describes_mid_turn_messages();
+            // After the prompt joins history: the memory block in the stable prefix
+            // is ranked against the conversation, and this prompt is the one that
+            // opens it. Everything above reads history as it stood before the turn.
+            if (opens_conversation) {
+                mark_stable_prompt_prefix_dirty();
+            }
+            ensure_system_prompt();
+            refresh_context_window_snapshot_unlocked();
+            consecutive_failure_rounds_ = 0;  // reset loop breaker on new user input
+            turn_state->max_steps = sanitize_max_steps_per_turn(
+                turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
+        }
+        if (stopped) {
+            finish_turn();
+            return;
+        }
+        open_steering(steerable);
+        // Until its first request the turn re-reads the cache the previous turn
+        // left, and planning, hooks and an auto graph may take a while. Only the
+        // user's own conversation is kept warm: a delegated worker's requests
+        // ask for the short auxiliary lifetime, which its profile does not
+        // describe.
+        if (holds_user_conversation_ && session_context.delegation_depth == 0) {
+            turn_cache_keeper().wait_began(turn_callbacks.on_status_log);
+        }
+        if (auto_context.has_value()) {
+          turn_state->auto_turn = auto_turn_coordinator_.start(
+              objective,
+              *auto_context,
+              session_context.workspace_view().primary());
+        }
+        core::hooks::dispatch(
+            core::hooks::HookEvent::UserPromptSubmit,
+            build_user_prompt_hook_payload(hook_message, mode_snapshot),
+            session_context, {}, turn_state->change_tracker);
+        if (turn_state->auto_turn &&
+            turn_callbacks.on_status_log) {
+          turn_callbacks.on_status_log(std::format(
+              "\n[AUTO · {}]\n",
+              auto_turn_coordinator_.decision(*turn_state->auto_turn).reason));
+        }
+        if (turn_state->auto_turn) {
+          const bool orchestrated =
+              auto_turn_coordinator_.decision(*turn_state->auto_turn).path ==
+              AutoExecutionPath::Orchestrated;
+          if (orchestrated && turn_state->provider &&
+              turn_callbacks.on_status_log) {
+            turn_callbacks.on_status_log(
+                "\n[AUTO · compiling goal graph and running read-only frontier]\n");
+          }
+          auto provider = turn_state->provider;
+          const std::string provider_name = turn_state->provider_name;
+          const std::string model = turn_state->model;
+
+          const auto findings = auto_turn_coordinator_.prepare(
+              *turn_state->auto_turn,
+              objective,
+              auto_repository_context,
+              session_context.workspace_view().primary(),
+              make_auto_graph_hooks(
+                  std::move(provider), provider_name, model, session_context,
+                  turn_callbacks.on_subagent_event,
+                  auto_turn_coordinator_.decision(*turn_state->auto_turn).boost,
+                  turn_callbacks.allowed_tools,
+                  turn_effort(get_effort_level(), turn_callbacks)));
+          if (orchestrated && turn_state->provider &&
+              turn_callbacks.on_status_log) {
+            const auto &decision =
+                auto_turn_coordinator_.decision(*turn_state->auto_turn);
+            turn_callbacks.on_status_log(
+                decision.boost
+                    ? std::format("\n[BOOST · {} · {} investigation(s) and {} isolated "
+                                  "candidate(s) completed]\n",
+                                  decision.reason, findings,
+                                  auto_turn_coordinator_.candidate_count(
+                                      *turn_state->auto_turn))
+                    : std::format(
+                          "\n[AUTO · graph ready; {} read-only node(s) completed]\n",
+                          findings));
+          }
+        }
+        step(
+            std::move(text_callback),
+            std::move(tool_callback),
+            std::move(finish_turn),
+            std::move(turn_callbacks),
+            std::move(turn_state));
+    });
+    if (incoming_tokens == 0
+        || !check_auto_compact(std::move(compaction_status),
+                               [this, begin_turn](bool) { (*begin_turn)(is_stop_requested()); },
+                               CompactionTrigger::WhenDue, incoming_tokens)) {
+        (*begin_turn)(false);
     }
-    step(
-        std::move(text_callback),
-        std::move(tool_callback),
-        std::move(finish_turn),
-        std::move(turn_callbacks),
-        std::move(turn_state));
 }
 
 // ---------------------------------------------------------------------------
@@ -3576,12 +3617,20 @@ bool Agent::record_conversation_control_items(
     std::vector<core::llm::ContinuationItem> pending;
     const bool current = apply_to_history_if_turn_current(
         turn_state, [&](std::vector<core::llm::Message>& history) {
+            // Before the first reply, the request's own parameters are the
+            // conversation's starting settings.
+            const bool unanswered = std::ranges::none_of(
+                history, [](const core::llm::Message& message) {
+                    return message.role == "assistant";
+                });
             for (const auto& item : items) {
                 const auto* recorded = latest_control_item(history, item);
                 if (recorded && recorded->payload == item.payload) continue;
                 // Nothing to retire.
                 if (item.retraction && !recorded) continue;
-                pending.push_back(item);
+                auto& added = pending.emplace_back(item);
+                added.baseline = item.restates_request && !recorded && unanswered;
+                added.restates_request = false;
             }
             if (pending.empty()) return;
             // The change rides on the message the selection was made for,
@@ -6114,7 +6163,8 @@ bool Agent::compact_then_step(CompactionTrigger trigger,
 
 bool Agent::check_auto_compact(std::function<void(const std::string&)> status_log_callback,
                                std::function<void(bool)> finished_callback,
-                               CompactionTrigger trigger) {
+                               CompactionTrigger trigger,
+                               std::size_t incoming_tokens) {
     int threshold = 0;
     HistoryCompactionPlan plan;
     std::shared_ptr<core::llm::LLMProvider> provider;
@@ -6137,7 +6187,8 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
             provider,
             model,
             auto_compact_policy_,
-            context_calibration_unlocked());
+            context_calibration_unlocked(),
+            incoming_tokens);
         if (trigger == CompactionTrigger::Now) compaction.should_compact = true;
         if (threshold > 0 && compaction.should_compact) {
             plan = HistoryCompactionPlanner::plan(

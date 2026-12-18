@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <ranges>
+#include <utility>
 
 namespace core::llm {
 
@@ -65,8 +66,13 @@ namespace {
 bool same_tool_declaration(const Tool& a, const Tool& b) {
     return a.type == b.type && a.function.name == b.function.name
         && a.function.description == b.function.description
-        && core::tools::schema::canonical_input_schema(a.function)
-            == core::tools::schema::canonical_input_schema(b.function);
+        && a.function.output_schema == b.function.output_schema
+        && a.function.verbatim_input_schema == b.function.verbatim_input_schema
+        // A verbatim schema is sent as written, so it compares as written.
+        && (a.function.verbatim_input_schema
+                ? a.function.input_schema == b.function.input_schema
+                : core::tools::schema::canonical_input_schema(a.function)
+                    == core::tools::schema::canonical_input_schema(b.function));
 }
 
 std::optional<std::vector<Tool>> declared_tools(std::span<const Message> messages) {
@@ -121,7 +127,16 @@ bool apply_tool_declarations(ChatRequest& request, bool declares_in_messages) {
             declared && same_tool_set(*declared, request.tools)) {
             const std::size_t start = *latest_baseline(request.messages);
             for (std::size_t i = 0; i < start; ++i) request.messages[i].tool_declarations = {};
-            request.tools = request.messages[start].tool_declarations.declared;
+            // A baseline tool still offered unchanged is sent as offered: a
+            // record read back from a session keeps only the declaration.
+            std::vector<Tool> baseline = request.messages[start].tool_declarations.declared;
+            for (auto& tool : baseline) {
+                if (const Tool* offered = find_tool(std::as_const(request.tools), tool.function.name);
+                    offered && same_tool_declaration(tool, *offered)) {
+                    tool = *offered;
+                }
+            }
+            request.tools = std::move(baseline);
             request.tool_declarations_replayed = true;
             return true;
         }
@@ -152,7 +167,13 @@ void append_tool_declarations_json(std::string& out, const ToolDeclarationChange
             writer.kv_str("type", tool.type).comma()
                 .kv_str("name", tool.function.name).comma()
                 .kv_str("description", tool.function.description).comma()
-                .kv_str("input_schema", core::tools::schema::canonical_input_schema(tool.function));
+                .kv_str("input_schema", tool.function.verbatim_input_schema
+                                            ? tool.function.input_schema
+                                            : core::tools::schema::canonical_input_schema(tool.function));
+            if (tool.function.verbatim_input_schema) writer.comma().kv_bool("verbatim", true);
+            if (!tool.function.output_schema.empty()) {
+                writer.comma().kv_str("output_schema", tool.function.output_schema);
+            }
         }
     }
     out += std::move(writer).take();
@@ -177,6 +198,12 @@ ToolDeclarationChange parse_tool_declarations_json(simdjson::dom::object object)
             if (entry["name"].get(sv) == simdjson::SUCCESS) tool.function.name = std::string(sv);
             if (entry["description"].get(sv) == simdjson::SUCCESS) tool.function.description = std::string(sv);
             if (entry["input_schema"].get(sv) == simdjson::SUCCESS) tool.function.input_schema = std::string(sv);
+            if (bool verbatim = false; entry["verbatim"].get(verbatim) == simdjson::SUCCESS) {
+                tool.function.verbatim_input_schema = verbatim;
+            }
+            if (entry["output_schema"].get(sv) == simdjson::SUCCESS) {
+                tool.function.output_schema = std::string(sv);
+            }
             if (!tool.function.name.empty()) change.declared.push_back(std::move(tool));
         }
     }

@@ -478,6 +478,13 @@ struct ContinuationItem {
     /// Retires the latest item of the same kind: recorded only when one
     /// precedes it. Never stored; a recorded item is matched by payload.
     bool retraction = false;
+    /// The request's own parameters carry the same setting, so the first such
+    /// item of a conversation that has no reply yet is recorded as its
+    /// baseline. Never stored.
+    bool restates_request = false;
+    /// A new conversation's starting setting: later items of the same kind
+    /// compare against it, but no wire sends it. Stored.
+    bool baseline = false;
 
     /// Whether a request for @p model on @p service carries this item.
     /// Items recorded before provenance existed go where @p legacy allows.

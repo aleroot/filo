@@ -255,6 +255,30 @@ TEST_CASE("SessionStore round-trips reasoning and opaque continuation state",
     CHECK(loaded->messages[2].continuation_items[0].origin_service == "zai-coding|https://api.z.ai/api/anthropic");
     CHECK(loaded->messages[2].continuation_items[0].payload
           == R"({"type":"reasoning","encrypted_content":"secret"})");
+    CHECK_FALSE(loaded->messages[2].continuation_items[0].baseline);
+}
+
+TEST_CASE("SessionStore keeps a conversation's baseline control item a baseline",
+          "[session][json][continuation]") {
+    TempDir tmp{std::filesystem::temp_directory_path() / "filo_test_session_baseline"};
+    core::session::SessionStore store{tmp.path};
+    auto data = make_test_session("baseline01");
+    data.messages.push_back(core::llm::Message{
+        .role = "user",
+        .content = "hello",
+        .continuation_items = {{
+            .provider = "openai",
+            .kind = std::string(core::llm::kReasoningEffortContinuationKind),
+            .payload = R"({"type":"configuration_update","reasoning":{"effort":"high"}})",
+            .baseline = true,
+        }},
+    });
+
+    REQUIRE(store.save(data));
+    const auto loaded = store.load_by_id("baseline01");
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->messages.back().continuation_items.size() == 1);
+    CHECK(loaded->messages.back().continuation_items[0].baseline);
 }
 
 TEST_CASE("SessionStore round-trips an assistant message's display sections",

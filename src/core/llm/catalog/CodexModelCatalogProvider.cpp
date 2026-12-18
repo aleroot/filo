@@ -197,7 +197,12 @@ namespace {
         {"max_reasoning_tokens", "reasoning_max_tokens"});
     info.reasoning = catalog::compatible_reasoning_profile(model);
     if (codex_controls) {
-        if (model.boolean("use_responses_lite")) info.wire_protocol = "responses_lite";
+        if (model.boolean("use_responses_lite")) {
+            info.wire_protocol = "responses_lite";
+            // codex-rs incremental_tools: a Lite conversation keeps the tools
+            // it first declared and receives later changes as items.
+            info.declares_tools_in_messages = true;
+        }
         info.reasoning.summary_supported = model.optional_boolean("supports_reasoning_summary_parameter");
         std::string summary;
         if (model.string("default_reasoning_summary", summary)) {

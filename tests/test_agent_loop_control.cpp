@@ -322,6 +322,9 @@ private:
 // conversation, the way the ChatGPT Codex subscription does.
 class EffortUpdateProvider final : public core::llm::LLMProvider {
 public:
+    explicit EffortUpdateProvider(bool restates_request = false)
+        : restates_request_(restates_request) {}
+
     void stream_response(
         const core::llm::ChatRequest& request,
         std::function<void(const core::llm::StreamChunk&)> callback) override {
@@ -342,6 +345,7 @@ public:
                 + request.effort + R"("}})",
             .origin_model = "gpt-6.1-sol",
             .origin_service = "openai-codex|https://chatgpt.com/backend-api/codex",
+            .restates_request = restates_request_,
         }};
     }
 
@@ -351,6 +355,7 @@ public:
     }
 
 private:
+    bool restates_request_;
     mutable std::mutex mutex_;
     std::vector<core::llm::ChatRequest> requests_;
 };
@@ -4476,6 +4481,44 @@ TEST_CASE("Agent records the provider's conversation control items once per chan
     REQUIRE(efforts.size() == 2);
     CHECK(efforts[0].contains(R"("effort":"high")"));
     CHECK(efforts[1].contains(R"("effort":"low")"));
+}
+
+TEST_CASE("A new conversation's first control item is a baseline the wire does not send",
+          "[agent][effort][continuity]") {
+    // codex-rs #68979: the first request of a new thread establishes the
+    // effort; only a later change is an update.
+    auto provider = std::make_shared<EffortUpdateProvider>(/*restates_request=*/true);
+    core::tools::ToolManager tools;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+    agent->set_effort_level("high");
+
+    send_and_wait(agent, "first question");
+    send_and_wait(agent, "second question");
+    agent->set_effort_level("low");
+    send_and_wait(agent, "third question");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 3);
+    const auto items_of = [](const core::llm::ChatRequest& request) {
+        std::vector<core::llm::ContinuationItem> items;
+        for (const auto& message : request.messages) {
+            for (const auto& item : message.continuation_items) {
+                if (item.kind == core::llm::kReasoningEffortContinuationKind) items.push_back(item);
+            }
+        }
+        return items;
+    };
+    auto first = items_of(requests[0]);
+    REQUIRE(first.size() == 1);
+    CHECK(first[0].baseline);
+    CHECK_FALSE(first[0].restates_request);
+    CHECK(items_of(requests[1]).size() == 1);
+    auto third = items_of(requests[2]);
+    REQUIRE(third.size() == 2);
+    CHECK(third[0].baseline);
+    CHECK_FALSE(third[1].baseline);
+    CHECK(third[1].payload.contains(R"("effort":"low")"));
 }
 
 // A provider whose endpoint takes tool changes as conversation messages, the

@@ -160,7 +160,8 @@ CompactionDecision ContextWindowTracker::compaction_decision(
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model,
     const CompactionTriggerPolicy& policy,
-    const ContextCalibration* calibration) noexcept {
+    const ContextCalibration* calibration,
+    std::size_t incoming_tokens) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
     const std::size_t estimated_context_tokens =
@@ -173,9 +174,12 @@ CompactionDecision ContextWindowTracker::compaction_decision(
         }
     }
 
+    const auto threshold = static_cast<std::size_t>(std::max(effective_threshold, 0));
+    const std::size_t counted = incoming_tokens < threshold
+        ? estimated_context_tokens + incoming_tokens
+        : estimated_context_tokens;
     return CompactionDecision{
-        .should_compact = effective_threshold > 0
-            && estimated_context_tokens >= static_cast<std::size_t>(effective_threshold),
+        .should_compact = effective_threshold > 0 && counted >= threshold,
         .estimated_context_tokens = estimated_context_tokens,
         .effective_token_threshold = effective_threshold,
         .max_context_tokens = max_context_tokens,

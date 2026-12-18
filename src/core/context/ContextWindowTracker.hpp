@@ -103,12 +103,16 @@ public:
         const CompactionTriggerPolicy& policy,
         int32_t max_context_tokens) noexcept;
 
+    /// Whether @p history is due for compaction. @p incoming_tokens is a
+    /// prompt about to join it: it counts toward the threshold unless it alone
+    /// reaches it, since summarizing the rest could not make room for it.
     [[nodiscard]] static CompactionDecision compaction_decision(
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model,
         const CompactionTriggerPolicy& policy,
-        const ContextCalibration* calibration = nullptr) noexcept;
+        const ContextCalibration* calibration = nullptr,
+        std::size_t incoming_tokens = 0) noexcept;
 };
 
 } // namespace core::context

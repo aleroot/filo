@@ -450,6 +450,7 @@ void append_message_json(std::string& out, const core::llm::Message& msg) {
                 core::utils::append_escaped(out, item.origin_service);
                 out += '\"';
             }
+            if (item.baseline) out += ",\"baseline\":true";
             out += '}';
         }
         out += ']';
@@ -640,6 +641,9 @@ void append_goal_graph_json(std::string& out,
             }
             if (item_el["origin_model"].get(sv) == simdjson::SUCCESS) item.origin_model = std::string(sv);
             if (item_el["origin_service"].get(sv) == simdjson::SUCCESS) item.origin_service = std::string(sv);
+            if (bool baseline = false; item_el["baseline"].get(baseline) == simdjson::SUCCESS) {
+                item.baseline = baseline;
+            }
             if (!item.payload.empty()) {
                 msg.continuation_items.push_back(std::move(item));
             }

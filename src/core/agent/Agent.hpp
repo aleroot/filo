@@ -1038,9 +1038,12 @@ private:
     // status_log_callback receives out-of-band lifecycle status (compaction
     // progress). It must be distinct from the streaming assistant chunk
     // callback so status text never lands in the assistant response body.
+    // @p incoming_tokens is a prompt about to join the history: it counts
+    // toward the threshold but is not summarized.
     bool check_auto_compact(std::function<void(const std::string&)> status_log_callback,
                             std::function<void(bool)> finished_callback = {},
-                            CompactionTrigger trigger = CompactionTrigger::WhenDue);
+                            CompactionTrigger trigger = CompactionTrigger::WhenDue,
+                            std::size_t incoming_tokens = 0);
     void run_memory_background_review(
         core::llm::protocols::RateLimitInfo rate_limit,
         std::function<void(const std::string&)> status_log_callback);

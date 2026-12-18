@@ -435,6 +435,9 @@ public:
     /// the prompt cache intact.
     [[nodiscard]] std::vector<ContinuationItem>
     conversation_control_items(const ChatRequest& request) const override;
+    /// Responses Lite models take tool changes as conversation items
+    /// (codex-rs incremental_tools); the catalog says which models are Lite.
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(std::string_view model) const noexcept override;
     /// codex-rs codex-api/src/endpoint/responses_websocket.rs: the frame that
     /// asks the endpoint to stop the response it is serving.
     [[nodiscard]] std::optional<std::string>

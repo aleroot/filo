@@ -2845,6 +2845,13 @@ TEST_CASE("Codex replays a durable effort update where the change happened",
     CHECK_THAT(protocol.serialize(req),
         !Catch::Matchers::ContainsSubstring("configuration_update"));
 
+    // codex-rs #68979: a new conversation's baseline is never sent.
+    req.catalog_supports_reasoning_effort_updates = true;
+    req.messages.front().continuation_items.front().baseline = true;
+    CHECK_THAT(protocol.serialize(req),
+        !Catch::Matchers::ContainsSubstring("configuration_update"));
+    req.messages.front().continuation_items.front().baseline = false;
+
     // codex-rs core/src/client.rs build_responses_request: consecutive
     // updates collapse to the last one.
     req.catalog_supports_reasoning_effort_updates = true;
@@ -3149,6 +3156,82 @@ TEST_CASE("Responses Lite carries exec and wait in the functions namespace",
     simdjson::dom::array nested;
     REQUIRE(first["tools"].at(0)["tools"].get(nested) == simdjson::SUCCESS);
     CHECK(tool_names(nested) == std::vector<std::string>{"custom/exec", "function/wait"});
+}
+
+TEST_CASE("Responses Lite keeps the first exec declaration and sends catalog changes as items",
+          "[openai][responses][codex][serializer][exec][tool-declarations]") {
+    // codex-rs incremental_exec_tools (#68665): `functions.exec` stays as
+    // first declared; changed entries and removals follow the message where
+    // the catalog changed.
+    CodexResponsesProtocol protocol;
+    const Tool read{.function = {.name = "read", .description = "Read a file.",
+                                 .parameters = {{"path", "string", "File path.", true}}}};
+    const Tool grep{.function = {.name = "grep_search", .description = "Search files.",
+                                 .parameters = {{"pattern", "string", "Pattern.", true}}}};
+    const Tool lookup{.function = {.name = "mcp__docs__lookup", .description = "Look up docs.",
+                                   .parameters = {{"topic", "string", "Topic.", true}}}};
+    ChatRequest req = code_mode_request();
+    req.catalog_wire_protocol = "responses_lite";
+    req.tools = {read, grep};
+    req.messages.front().tool_declarations = {.baseline = true, .declared = {read, grep}};
+    const auto front = [&](const ChatRequest& request) {
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc;
+        REQUIRE(parser.parse(simdjson::padded_string(protocol.serialize(request))).get(doc)
+                == simdjson::SUCCESS);
+        return std::string(simdjson::to_string(doc["input"].at(0)));
+    };
+    req.tool_declarations_replayed = true;
+    const std::string first_declaration = front(req);
+
+    req.messages.push_back(Message{.role = "assistant", .content = "Looked."});
+    req.messages.push_back(Message{.role = "user", .content = "Now the docs."});
+    req.messages.back().tool_declarations = {.removed = {"grep_search"}, .declared = {lookup}};
+    const std::string payload = protocol.serialize(req);
+
+    // The cached front is the same request after request.
+    CHECK(front(req) == first_declaration);
+    CHECK_THAT(first_declaration, !Catch::Matchers::ContainsSubstring("mcp__docs__lookup"));
+    const auto prompt = payload.find("Now the docs.");
+    const auto update = payload.find("Use these definitions and namespace instructions with `functions.exec`.");
+    const auto removal = payload.find("- Tool: tools.grep_search");
+    REQUIRE(prompt != std::string::npos);
+    REQUIRE(update != std::string::npos);
+    REQUIRE(removal != std::string::npos);
+    CHECK(prompt < update);
+    CHECK(update < removal);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("## Namespace: functions\\n### `mcp__docs__lookup`"));
+    // An unchanged tool is not declared again.
+    CHECK_THAT(payload.substr(update), !Catch::Matchers::ContainsSubstring("### `read`"));
+
+    // Without a confirmed record the request declares its tools as before.
+    req.tool_declarations_replayed = false;
+    CHECK_THAT(protocol.serialize(req), !Catch::Matchers::ContainsSubstring("## Namespace: functions"));
+}
+
+TEST_CASE("Responses Lite declares a changed direct tool in an additional_tools item",
+          "[openai][responses][codex][serializer][tool-declarations]") {
+    // codex-rs incremental_tools: the hint, then only the changed tools.
+    CodexResponsesProtocol protocol;
+    const Tool read{.function = {.name = "read", .description = "Read a file."}};
+    const Tool lookup{.function = {.name = "lookup", .description = "Look up docs."}};
+    ChatRequest req = code_mode_request();
+    req.catalog_wire_protocol = "responses_lite";
+    req.catalog_tool_mode = CatalogToolMode::Direct;
+    req.tools = {read};
+    req.tool_declarations_replayed = true;
+    req.messages.front().tool_declarations = {.baseline = true, .declared = {read}};
+    req.messages.push_back(Message{.role = "assistant", .content = "Read."});
+    req.messages.push_back(Message{.role = "user", .content = "Look it up."});
+    req.messages.back().tool_declarations = {.removed = {"read"}, .declared = {lookup}};
+    const std::string payload = protocol.serialize(req);
+    const auto hint = payload.find("This is an incremental tools update.");
+    REQUIRE(hint != std::string::npos);
+    const auto declared = payload.find(R"("type":"additional_tools")", hint);
+    REQUIRE(declared != std::string::npos);
+    CHECK(payload.find(R"("name":"lookup")", declared) != std::string::npos);
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
+        "The following tools are no longer available. Do not call them:\\n- functions.read"));
 }
 
 #endif

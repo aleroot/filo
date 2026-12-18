@@ -329,7 +329,11 @@ TEST_CASE("Each protocol reports the cache it asks for", "[prompt-cache][protoco
     const auto openai = PromptCacheProfile::estimated(core::llm::kEstimatedPromptCacheTtl);
     CHECK(OpenAIProtocol{}.prompt_cache_profile("gpt-5") == openai);
     CHECK(OpenAIResponsesProtocol{}.prompt_cache_profile("gpt-5") == openai);
-    CHECK(CodexResponsesProtocol{}.prompt_cache_profile("gpt-5-codex") == openai);
+    // The ChatGPT backend takes Responses Lite tool changes as items; its
+    // catalog says which models are Lite.
+    auto codex = openai;
+    codex.tool_changes_in_conversation = true;
+    CHECK(CodexResponsesProtocol{}.prompt_cache_profile("gpt-5-codex") == codex);
     CHECK_FALSE(PromptCacheGuard::can_keep_warm(openai));
     CHECK(PromptCacheGuard::can_keep_warm(claude));
 

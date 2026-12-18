@@ -474,6 +474,10 @@ TEST_CASE("CodexModelCatalogProvider parses the subscription model catalog", "[l
     CHECK(codex.reasoning.default_summary == "detailed");
     CHECK(codex.auto_compact_token_limit == 120000);
     CHECK(codex.wire_protocol == "responses_lite");
+    // codex-rs incremental_tools: Lite takes tool changes as items.
+    CHECK(codex.declares_tools_in_messages);
+    CHECK(result.models[1].declares_tools_in_messages
+          == (result.models[1].wire_protocol == "responses_lite"));
     CHECK(codex.tier == ModelTier::Reasoning);
     CHECK(codex.supports(ModelCapability::FunctionCalling));
     CHECK(codex.supports(ModelCapability::ParallelToolCalls));

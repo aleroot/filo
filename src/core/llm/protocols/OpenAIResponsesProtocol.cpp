@@ -3,6 +3,7 @@
 #include "OpenAIUsage.hpp"
 #include "ReasoningEffortRejection.hpp"
 #include "CodexPersistentMode.hpp"
+#include "CodexToolUpdates.hpp"
 #include "../ReasoningEffortResolution.hpp"
 #include "SseUtils.hpp"
 #include "OpenAIProtocol.hpp"
@@ -182,6 +183,8 @@ void append_function_tool(
     const core::tools::ToolDefinition& def,
     std::optional<core::tools::schema::StrictDialect> strict_dialect);
 
+void append_direct_tools(std::string& payload, std::span<const Tool> tools, bool first);
+
 void append_tool_script(std::string& payload, const std::vector<Tool>& tools) {
     payload += R"({"type":"custom","name":")";
     payload += core::tools::names::kExec;
@@ -199,13 +202,26 @@ void append_tool_script(std::string& payload, const std::vector<Tool>& tools) {
                R"("max_tokens":{"type":"number","description":"Output token budget for this wait call. Defaults to 10000 tokens."},)"
                R"("terminate":{"type":"boolean","description":"True stops the running exec cell; false or omitted waits for output."}},)"
                R"("required":["cell_id"],"additionalProperties":false}})";
-    // The tools that talk to the user stay beside exec, as Codex exposes them
-    // (ToolExposure::DirectModelOnly). AskUserQuestion goes out as Codex's
-    // request_user_input with Codex's schema.
+    append_direct_tools(payload, tools, /*first=*/false);
+}
+
+/// Whether a script model declares @p tool beside `exec`, in the default
+/// namespace or one of Codex's own, instead of inside it.
+[[nodiscard]] bool declared_beside_script(const Tool& tool) {
+    return core::tools::is_direct_only_tool(tool.function.name)
+        || !wire_tool_namespace(tool.function.name, false, true).empty();
+}
+
+/// The tools that talk to the user stay beside exec, as Codex exposes them
+/// (ToolExposure::DirectModelOnly). AskUserQuestion goes out as Codex's
+/// request_user_input with Codex's schema. Comma-separated, after a comma
+/// unless @p first.
+void append_direct_tools(std::string& payload, std::span<const Tool> tools, bool first) {
     for (const auto& tool : tools) {
         if (!core::tools::is_direct_only_tool(tool.function.name)) continue;
         if (!wire_tool_namespace(tool.function.name, false, true).empty()) continue;
-        payload += ',';
+        if (!first) payload += ',';
+        first = false;
         if (tool.function.name != core::tools::names::kAskUserQuestion) {
             append_function_tool(payload, tool.function, std::nullopt);
             continue;
@@ -289,10 +305,11 @@ void append_default_namespace_tools(
 /// For a script model, each namespace of its own the offered tools live in
 /// (`clock`), as `,{"type":"namespace",...}` elements beside the default
 /// tools, with the names the model was trained on.
-void append_codex_namespaces(std::string& payload, const ChatRequest& request) {
+void append_codex_namespaces(std::string& payload, const ChatRequest& request,
+                             std::span<const Tool> tools) {
     if (!uses_tool_script(request)) return;
     std::vector<std::string_view> namespaces;
-    for (const auto& tool : request.tools) {
+    for (const auto& tool : tools) {
         const auto ns = wire_tool_namespace(tool.function.name, false, true);
         if (!ns.empty() && std::ranges::find(namespaces, ns) == namespaces.end()) namespaces.push_back(ns);
     }
@@ -303,7 +320,7 @@ void append_codex_namespaces(std::string& payload, const ChatRequest& request) {
         payload += core::utils::escape_json_string(codex_namespace_description(ns));
         payload += R"(","tools":[)";
         bool first = true;
-        for (const auto& tool : request.tools) {
+        for (const auto& tool : tools) {
             if (wire_tool_namespace(tool.function.name, false, true) != ns) continue;
             if (!first) payload += ',';
             first = false;
@@ -324,7 +341,7 @@ void append_tool_array(
     std::optional<core::tools::schema::StrictDialect> strict_dialect = std::nullopt) {
     payload += '[';
     append_default_namespace_tools(payload, request, hosted_tool_types, strict_dialect);
-    append_codex_namespaces(payload, request);
+    append_codex_namespaces(payload, request, request.tools);
     payload += "]";
 }
 
@@ -708,9 +725,10 @@ constexpr std::string_view kServerItemKind = "server_item";
 
     // A durable effort change is a provider control item: it is replayed
     // only by a wire that accepts one, and only where the change happened.
+    // A conversation's baseline is no change and is never replayed.
     const auto is_replayable_control =
         [](const ContinuationItem& continuation, bool effort_updates) {
-            if (continuation.provider != "openai") return false;
+            if (continuation.provider != "openai" || continuation.baseline) return false;
             if (continuation.kind == kCheckpointContinuationKind
                 || continuation.kind == kPersistentModeContinuationKind
                 || continuation.kind == kPersistentBudgetContinuationKind) {
@@ -906,15 +924,60 @@ constexpr std::string_view kServerItemKind = "server_item";
         tools);
 }
 
+constexpr std::string_view kLiteToolsPrefix =
+    R"({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[)";
+
 [[nodiscard]] std::string lite_tools_item(const ChatRequest& request) {
     if (request.tools.empty()) return {};
-    std::string item = R"({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[)";
+    std::string item(kLiteToolsPrefix);
     append_default_namespace_tools(item, request, {},
         configured_strict_tool_dialect(ToolSchemaWire::OpenAI, request.model));
     item += "]}";
-    append_codex_namespaces(item, request);
+    append_codex_namespaces(item, request, request.tools);
     item += "]}";
     return item;
+}
+
+/// The `additional_tools` item that declares @p tools after the
+/// conversation's first declaration: a script model's `exec` stays as first
+/// declared, so only the tools beside it are declared again.
+[[nodiscard]] std::string lite_tools_update_item(const ChatRequest& request,
+                                                 std::span<const Tool> tools) {
+    std::string item(kLiteToolsPrefix);
+    if (uses_tool_script(request)) {
+        append_direct_tools(item, tools, /*first=*/true);
+    } else {
+        const auto dialect = configured_strict_tool_dialect(ToolSchemaWire::OpenAI, request.model);
+        bool first = true;
+        for (const auto& tool : tools) {
+            if (!first) item += ',';
+            first = false;
+            append_function_tool(item, tool.function, dialect);
+        }
+    }
+    item += "]}";
+    append_codex_namespaces(item, request, tools);
+    item += "]}";
+    return item;
+}
+
+/// The conversation a Responses Lite request sends: where the record of its
+/// tools changed, items telling the model so (CodexToolUpdates).
+[[nodiscard]] std::vector<Message> lite_messages_with_tool_updates(const ChatRequest& request) {
+    const bool script = uses_tool_script(request);
+    return codex_tool_updates::with_tool_updates(
+        request.messages, request.tools,
+        codex_tool_updates::Layout{
+            .script = script,
+            .top_level = declared_beside_script,
+            .declarations_item = [&](std::span<const Tool> tools) {
+                return lite_tools_update_item(request, tools);
+            },
+            .qualified_name = [script](const Tool& tool) {
+                const auto ns = wire_tool_namespace(tool.function.name, true, script);
+                return std::format("{}.{}", ns, wire_tool_name(tool.function.name, script));
+            },
+        });
 }
 
 // codex-rs core/src/client.rs build_responses_request: consecutive effort
@@ -999,7 +1062,14 @@ void collapse_adjacent_effort_updates(std::vector<std::string>& items) {
                                                         const AudioInputPolicy& audio) {
     // codex-rs protocol/src/models.rs DEFAULT_IMAGE_DETAIL is `high`;
     // client_common.rs normalize_image_detail clears it for Responses Lite.
-    auto items = build_input_items(request.messages, audio, false, responses_lite(request),
+    // Recorded tool changes reach the model as items, while the tools first
+    // declared stay at the front (codex-rs incremental_tools).
+    const bool tool_updates = responses_lite(request) && request.tool_declarations_replayed
+        && codex_tool_updates::has_tool_changes(request.messages);
+    const auto updated = tool_updates ? lite_messages_with_tool_updates(request)
+                                      : std::vector<Message>{};
+    auto items = build_input_items(tool_updates ? updated : request.messages, audio, false,
+                                   responses_lite(request),
                                    responses_lite(request) ? std::string_view{} : "high",
                                    request.catalog_supports_reasoning_effort_updates,
                                    uses_tool_script(request));
@@ -2606,6 +2676,12 @@ void CodexResponsesProtocol::prepare_request(ChatRequest& request) {
     OpenAIResponsesProtocol::prepare_request(request);
 }
 
+PromptCacheProfile CodexResponsesProtocol::prompt_cache_profile(std::string_view model) const noexcept {
+    auto profile = OfficialOpenAIResponsesProtocol::prompt_cache_profile(model);
+    profile.tool_changes_in_conversation = true;
+    return profile;
+}
+
 std::vector<ContinuationItem> CodexResponsesProtocol::conversation_control_items(
     const ChatRequest& request) const {
     // codex-rs ModelInfo::supports_reasoning_effort_updates gates the whole
@@ -2620,10 +2696,13 @@ std::vector<ContinuationItem> CodexResponsesProtocol::conversation_control_items
         std::string payload = R"({"type":"configuration_update","reasoning":{"effort":")";
         payload += core::utils::escape_json_string(resolved.effort);
         payload += R"("}})";
+        // codex-rs #68979: a new thread's first request establishes the
+        // effort the updates compare against; it sends no update.
         items.push_back(ContinuationItem{
             .provider = "openai",
             .kind = std::string(kReasoningEffortContinuationKind),
             .payload = std::move(payload),
+            .restates_request = true,
         });
     }
     auto persistent = persistent_control_items(effective, resolved.persistent);

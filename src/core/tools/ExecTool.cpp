@@ -1183,11 +1183,22 @@ std::string tool_script_description(const std::vector<core::llm::Tool>& tools) {
         kDefaultExecYieldMs,
         withholds ? std::string_view(kDeferredNestedToolsGuidance) : std::string_view{},
         kMcpTypescriptPreamble);
-    for (const auto& tool : surface) {
+    for (const auto& entry : tool_script_entries(tools)) {
         description += "\n\n";
-        description += render_tool_section(tool.function);
+        description += entry.description;
     }
     return description;
+}
+
+std::vector<ToolScriptEntry> tool_script_entries(const std::vector<core::llm::Tool>& tools) {
+    std::vector<ToolScriptEntry> entries;
+    for (const auto& tool : script_tool_surface(tools)) {
+        entries.push_back(ToolScriptEntry{
+            .key = "Tool: tools." + script_identifier(tool.function.name),
+            .description = render_tool_section(tool.function),
+        });
+    }
+    return entries;
 }
 
 std::string wait_tool_description() {

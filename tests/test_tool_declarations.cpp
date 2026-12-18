@@ -251,3 +251,42 @@ TEST_CASE("Tool declarations survive session persistence byte for byte",
     CHECK(Serializer::serialize_tool(restored.declared[0], {})
           == Serializer::serialize_tool(change.declared[0], {}));
 }
+
+TEST_CASE("A recorded declaration keeps an output type and a verbatim schema",
+          "[tool-declarations][session]") {
+    // An exec declaration types results from output schemas, and the ChatGPT
+    // backend accepts web.run only with its schema as written.
+    ToolDeclarationChange change;
+    change.declared = {make_tool("web_run", "Search.")};
+    auto& tool = change.declared[0].function;
+    tool.input_schema = R"({"type":"object","properties":{"q":{"type":"string"}}})";
+    tool.verbatim_input_schema = true;
+    tool.output_schema = R"({"type":"object"})";
+
+    std::string json;
+    append_tool_declarations_json(json, change);
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(json);
+    simdjson::dom::object object;
+    REQUIRE(parser.parse(padded).get(object) == simdjson::SUCCESS);
+    const auto restored = parse_tool_declarations_json(object);
+    REQUIRE(restored.declared.size() == 1);
+    CHECK(restored.declared[0].function.verbatim_input_schema);
+    CHECK(restored.declared[0].function.input_schema == tool.input_schema);
+    CHECK(restored.declared[0].function.output_schema == tool.output_schema);
+    CHECK(same_tool_declaration(restored.declared[0], change.declared[0]));
+}
+
+TEST_CASE("A replayed baseline sends an unchanged tool as it is offered",
+          "[tool-declarations]") {
+    ChatRequest request;
+    request.messages = {user_message("one")};
+    Tool offered = make_tool("read");
+    offered.function.annotations.read_only_hint = true;
+    // A record read back from a session keeps the declaration only.
+    request.messages[0].tool_declarations = {.baseline = true, .declared = {make_tool("read")}};
+    request.tools = {offered};
+    REQUIRE(apply_tool_declarations(request, true));
+    REQUIRE(request.tools.size() == 1);
+    CHECK(request.tools[0].function.annotations.read_only_hint);
+}

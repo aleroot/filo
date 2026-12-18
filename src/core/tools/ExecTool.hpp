@@ -62,6 +62,19 @@ inline constexpr std::uint64_t kDefaultExecYieldMs = 10'000;
 /// TypeScript declaration of every tool in @p tools.
 [[nodiscard]] std::string tool_script_description(const std::vector<core::llm::Tool>& tools);
 
+/// One tool a script can call, as the `exec` description declares it.
+struct ToolScriptEntry {
+    /// Stable identity across catalogs: `Tool: tools.<identifier>` (codex-rs ExecDefinition).
+    std::string key;
+    /// The complete section: heading, description and TypeScript declaration.
+    std::string description;
+};
+
+/// The tools of @p tools a script can call, in the order the `exec`
+/// description declares them.
+[[nodiscard]] std::vector<ToolScriptEntry> tool_script_entries(
+    const std::vector<core::llm::Tool>& tools);
+
 /// What the model reads about `wait`: resume a cell `exec` yielded.
 [[nodiscard]] std::string wait_tool_description();
 
