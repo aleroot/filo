@@ -1,6 +1,7 @@
 #include "WorkRunner.hpp"
 
 #include "core/fork/ForkLedger.hpp"
+#include "core/fork/ForkMessages.hpp"
 #include "core/scm/WorktreeSupport.hpp"
 #include "core/utils/StringUtils.hpp"
 #include "core/utils/TimeUtils.hpp"
@@ -144,9 +145,7 @@ std::string nudge_prompt() {
 }
 
 std::string resume_prompt() {
-    return "Your previous turn ended on an error (often a usage limit). Read git log and the working "
-           "tree, then continue the assignment from where it stopped; do not start over. When it is done, "
-           "deliver with the fork tool.";
+    return core::fork::resume_prompt();
 }
 
 std::string_view to_string(WorkForkState state) noexcept {

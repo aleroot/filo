@@ -84,6 +84,13 @@ struct ForkView {
     std::string thread;
     /// A turn of the fork runs right now.
     bool running = false;
+    /// Why a fork without a delivery is not running; nullopt while it runs
+    /// or once it delivers. Lets the parent tell a failed fork from one
+    /// waiting on a prompt, and know to resume it.
+    std::optional<Halt> halt = std::nullopt;
+    /// Completes the halt's phrase (a quota's reset time, …); empty when
+    /// there is nothing to add.
+    std::string halt_detail = {};
 };
 
 struct StatusReport {
@@ -111,6 +118,32 @@ struct WaitResult {
     std::vector<ForkView> forks;
     /// The report the forks' deliveries make; empty unless complete.
     std::string report;
+};
+
+/// `fork resume`: a group, some forks, or (both empty) every fork of the
+/// caller that halted without delivering.
+struct ResumeOrder {
+    std::string group = {};
+    std::vector<std::string> forks = {};
+};
+
+/// One fork a resume reached, and what became of it.
+struct ResumedFork {
+    std::string fork_id;
+    std::string title;
+    /// A turn was started (or queued) for it.
+    bool resumed = false;
+    /// It was already running; there was nothing to do.
+    bool running = false;
+    /// It already delivered; there is nothing to resume.
+    bool delivered = false;
+    /// Why it could not be resumed; empty when it was.
+    std::string error = {};
+};
+
+struct Resumed {
+    /// In the order they were reached.
+    std::vector<ResumedFork> forks;
 };
 
 /// `fork deliver`, validated.
@@ -185,6 +218,15 @@ public:
     /// Records the delivery of fork @p caller and tells its parent.
     [[nodiscard]] virtual std::expected<Delivered, std::string> deliver(
         std::string_view caller, const DeliverOrder& order) = 0;
+
+    /// Resumes forks of @p caller that halted without delivering, reopening
+    /// a closed thread from its saved session so it can be continued. Only
+    /// an interactive host with threads can; the default refuses.
+    [[nodiscard]] virtual std::expected<Resumed, std::string> resume(
+        std::string_view /*caller*/, const ResumeOrder& /*order*/) {
+        return std::unexpected("Resuming forks needs Filo's interactive threads, which this "
+                               "session does not have.");
+    }
 
     /// Brings the work of forks @p caller started in worktrees into the
     /// checkout each stands in for, then removes the worktree and branch.

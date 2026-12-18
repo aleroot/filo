@@ -81,6 +81,11 @@ public:
     std::optional<forks::WaitOrder> waited;
     std::optional<forks::DeliverOrder> delivered;
     std::optional<forks::LandOrder> landed;
+    std::optional<forks::ResumeOrder> resumed_order;
+    /// What status reports; the liveness tests fill it.
+    forks::StatusReport status_report;
+    /// When set, wait returns this instead of a completed join.
+    std::optional<forks::WaitResult> wait_result;
     std::string caller;
     /// The turn whose thread waits, and whether it read as waiting on delegates.
     std::shared_ptr<core::power::WakeHold> turn;
@@ -95,12 +100,13 @@ public:
     }
     std::expected<forks::StatusReport, std::string> status(std::string_view,
                                                           std::string_view) override {
-        return forks::StatusReport{};
+        return status_report;
     }
     std::expected<forks::WaitResult, std::string> wait(std::string_view, const forks::WaitOrder& order,
                                                       const std::function<bool()>&) override {
         waited = order;
         turn_waited_on_delegates = turn && turn->waiting_on_delegates();
+        if (wait_result) return *wait_result;
         return forks::WaitResult{
             .complete = true,
             .forks = {forks::ForkView{.member = forks::Member{
@@ -115,6 +121,16 @@ public:
                                                         const forks::DeliverOrder& order) override {
         delivered = order;
         return forks::Delivered{.parent_id = "p1", .parent_present = true};
+    }
+    std::expected<forks::Resumed, std::string> resume(std::string_view,
+                                                     const forks::ResumeOrder& order) override {
+        resumed_order = order;
+        return forks::Resumed{
+            .forks = {forks::ResumedFork{.fork_id = "a", .title = "a", .resumed = true},
+                      forks::ResumedFork{.fork_id = "b", .title = "b", .running = true},
+                      forks::ResumedFork{.fork_id = "c", .title = "c", .delivered = true},
+                      forks::ResumedFork{.fork_id = "d", .title = "d", .error = "its thread is not open"}},
+        };
     }
     std::expected<forks::LandReport, std::string> land(std::string_view,
                                                       const forks::LandOrder& order) override {
@@ -887,11 +903,11 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK_THAT(tool.execute(R"({"action":"deliver","outcome":"abandoned","summary":"s"})", context),
                ContainsSubstring("done or blocked"));
     CHECK_THAT(tool.execute(R"({"action":"merge"})", context),
-               ContainsSubstring("start, status, wait, deliver or land"));
+               ContainsSubstring("start, status, wait, deliver, resume or land"));
     // Only the exact spelling the permission gate asks about starts a fork.
     host->started.reset();
     CHECK_THAT(tool.execute(R"({"action":"start ","title":"t","task":"x"})", context),
-               ContainsSubstring("start, status, wait, deliver or land"));
+               ContainsSubstring("start, status, wait, deliver, resume or land"));
     CHECK_FALSE(host->started.has_value());
     CHECK_THAT(tool.execute(R"({"action":"start","title":"t","task":"x","model":"m"})", context),
                ContainsSubstring("Unknown argument"));
@@ -936,6 +952,97 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK(host->delivered->outcome == forks::Outcome::blocked);
     CHECK(host->delivered->artifacts == "branch x");
     CHECK_THAT(delivered, ContainsSubstring(R"("delivered":true)"));
+}
+
+TEST_CASE("fork resume continues halted forks and reports each", "[fork][tool][resume]") {
+    auto host = std::make_shared<RecordingHost>();
+    core::tools::ForkTool tool;
+    tool.set_host(host);
+    const auto context = test_support::make_session_context(
+        {.primary = fs::temp_directory_path()}, core::context::SessionTransport::cli, "parent01");
+
+    const auto out = tool.execute(R"({"action":"resume","forks":["a","d"]})", context);
+    REQUIRE(host->resumed_order.has_value());
+    CHECK(host->resumed_order->forks == std::vector<std::string>{"a", "d"});
+    CHECK_THAT(out, ContainsSubstring(R"("action":"resume")"));
+    CHECK_THAT(out, ContainsSubstring(R"("fork_id":"a","title":"a","resumed":true)"));
+    CHECK_THAT(out, ContainsSubstring(R"("fork_id":"b","title":"b","state":"running")"));
+    CHECK_THAT(out, ContainsSubstring(R"("fork_id":"c","title":"c","state":"delivered")"));
+    CHECK_THAT(out, ContainsSubstring("its thread is not open"));
+    CHECK_THAT(out, ContainsSubstring("continue their assignment"));
+
+    // A group selection reaches the host too; both empty resumes every halt.
+    std::ignore = tool.execute(R"({"action":"resume","group":"g"})", context);
+    CHECK(host->resumed_order->group == "g");
+    std::ignore = tool.execute(R"({"action":"resume"})", context);
+    CHECK(host->resumed_order->group.empty());
+    CHECK(host->resumed_order->forks.empty());
+
+    // group and forks together are refused, as for wait and land.
+    CHECK_THAT(tool.execute(R"({"action":"resume","group":"g","forks":["a"]})", context),
+               ContainsSubstring("not both"));
+}
+
+TEST_CASE("A halted fork's state says why it stopped", "[fork][tool][liveness]") {
+    auto host = std::make_shared<RecordingHost>();
+    core::tools::ForkTool tool;
+    tool.set_host(host);
+    const auto context = test_support::make_session_context(
+        {.primary = fs::temp_directory_path()}, core::context::SessionTransport::cli, "parent01");
+
+    const auto view = [](forks::Halt halt, std::string detail) {
+        return forks::ForkView{
+            .member = forks::Member{.child = forks::Child{.session_id = "a", .title = "a", .group = "g"}},
+            .halt = halt,
+            .halt_detail = std::move(detail),
+        };
+    };
+    host->status_report.forks = {view(forks::Halt::quota, "back 15:30"),
+                                 view(forks::Halt::asking, {}),
+                                 view(forks::Halt::failed, {})};
+    const auto status = tool.execute(R"({"action":"status"})", context);
+    CHECK_THAT(status, ContainsSubstring(R"("state":"quota","halt_detail":"back 15:30")"));
+    CHECK_THAT(status, ContainsSubstring(R"("state":"asking")"));
+    CHECK_THAT(status, ContainsSubstring(R"("state":"failed")"));
+
+    // A stopped wait names the reasons and points at resume.
+    host->wait_result = forks::WaitResult{
+        .stopped = true,
+        .forks = {view(forks::Halt::failed, {})},
+    };
+    const auto waited = tool.execute(R"({"action":"wait"})", context);
+    CHECK_THAT(waited, ContainsSubstring(R"("stopped":true)"));
+    CHECK_THAT(waited, ContainsSubstring("resume"));
+    CHECK_THAT(waited, ContainsSubstring("failed, quota, asking, idle or closed"));
+}
+
+TEST_CASE("Halt notices read as one line and a report the parent can act on", "[fork][messages][halt]") {
+    const auto view = [](std::string title, forks::Halt halt, std::string detail) {
+        return forks::ForkView{
+            .member = forks::Member{.child = forks::Child{.session_id = "a", .title = std::move(title)}},
+            .halt = halt,
+            .halt_detail = std::move(detail),
+        };
+    };
+    CHECK(forks::halt_phrase(view("x", forks::Halt::failed, {})) == "its turn ended on an error");
+    CHECK_THAT(forks::halt_phrase(view("x", forks::Halt::quota, "back 15:30")),
+               ContainsSubstring("back 15:30"));
+    CHECK_THAT(forks::halt_phrase(view("x", forks::Halt::asking, {})), ContainsSubstring("waits for the user"));
+    CHECK(forks::halt_phrase(forks::ForkView{}).empty());  // running or delivered
+
+    const std::vector<forks::ForkView> halted = {view("video", forks::Halt::quota, "back 15:30"),
+                                                 view("audio", forks::Halt::failed, {})};
+    const auto report = forks::halt_report_text(halted);
+    CHECK_THAT(report, ContainsSubstring("[Fork notice]"));
+    CHECK_THAT(report, ContainsSubstring("not from the user"));
+    CHECK_THAT(report, ContainsSubstring("\"video\""));
+    CHECK_THAT(report, ContainsSubstring("\"audio\""));
+    CHECK_THAT(report, ContainsSubstring("resume"));
+    const auto notice = forks::halt_notice(halted);
+    CHECK_THAT(notice, ContainsSubstring("Forks stopped:"));
+    CHECK_THAT(notice, ContainsSubstring("video (quota)"));
+    CHECK_THAT(notice, ContainsSubstring("audio (failed)"));
+    CHECK_THAT(forks::resume_prompt(), ContainsSubstring("continue the assignment"));
 }
 
 TEST_CASE("Starting or landing a fork asks the user", "[fork][tool][permissions]") {

@@ -7,6 +7,7 @@
 // session layer can persist them (SessionData::forks) and the tool, the
 // ledger and the host can share them without depending on each other.
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -44,6 +45,37 @@ enum class Outcome {
     blocked,
     /// The fork's conversation no longer exists, so it can never deliver.
     abandoned,
+};
+
+/// Why a fork that has not delivered is not running a turn. A fork runs
+/// while a turn of it runs; once that turn ends without a delivery it has
+/// halted, and the reason tells the parent what to do about it. Without this
+/// a stopped fork is a black hole: the parent cannot tell a failed fork from
+/// one waiting on a permission prompt, and has no way to continue it.
+enum class Halt {
+    /// The turn ended without a delivery and without an error: it forgot to
+    /// deliver, or the user stopped it. Resume to continue.
+    idle,
+    /// The turn ended on an error. Resume to retry.
+    failed,
+    /// The turn ended on a usage limit; the quota comes back at a known time.
+    quota,
+    /// The turn waits for the user: a tool approval or a question.
+    asking,
+    /// The fork's thread is not open in this Filo.
+    closed,
+};
+
+/// What a fork's agent says about its last turn, for liveness. The host
+/// combines it with whether the thread is open and a turn runs to name the
+/// halt. Work mode reads the same signals (WorkHost::Turn).
+struct TurnSignals {
+    /// The last turn ended on an error.
+    bool failed = false;
+    /// The turn waits for the user: an approval or a question.
+    bool waiting_for_user = false;
+    /// When a usage limit lifts; set only when it failed on a quota.
+    std::optional<std::chrono::system_clock::time_point> quota_back = std::nullopt;
 };
 
 /// How a fork's work joins the checkout its worktree stands in for.
@@ -156,6 +188,17 @@ struct Lineage {
         case Outcome::abandoned: return "abandoned";
     }
     return "done";
+}
+
+[[nodiscard]] constexpr std::string_view to_string(Halt value) noexcept {
+    switch (value) {
+        case Halt::idle:    return "idle";
+        case Halt::failed:  return "failed";
+        case Halt::quota:   return "quota";
+        case Halt::asking:  return "asking";
+        case Halt::closed:  return "closed";
+    }
+    return "idle";
 }
 
 [[nodiscard]] constexpr std::string_view to_string(Landing value) noexcept {

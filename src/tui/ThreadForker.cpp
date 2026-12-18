@@ -6,6 +6,7 @@
 #include "core/scm/BranchWorktree.hpp"
 #include "core/scm/MainCheckout.hpp"
 #include "core/scm/WorktreeSupport.hpp"
+#include "core/utils/TimeUtils.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -421,6 +422,7 @@ std::expected<fork::Delivered, std::string> ThreadForker::deliver(
         };
     });
     port_.save(runtime);
+    halt_notified_.erase(std::string(caller));  // a delivery supersedes any halt
 
     const auto parent = parent_of(runtime, *origin);
     port_.notify(runtime, transcript_line(std::format(
@@ -435,6 +437,78 @@ std::expected<fork::Delivered, std::string> ThreadForker::deliver(
         .group = origin->group,
         .parent_present = parent != nullptr,
     };
+}
+
+std::expected<fork::Resumed, std::string> ThreadForker::resume(std::string_view caller,
+                                                               const fork::ResumeOrder& order) {
+    std::lock_guard lock(mutex_);
+    if (closed_) return std::unexpected("Filo is closing; resume the forks when it is open.");
+    const auto parent = threads_.find(caller);
+    if (!parent) return std::unexpected("Only a conversation open as a thread has forks.");
+    auto metadata = parent->metadata();
+    fork::ForkLedger ledger(metadata.forks);
+    const auto deliveries = lookup();
+
+    std::vector<fork::Member> targets;
+    if (!order.group.empty()) {
+        if (ledger.group(order.group) == nullptr) {
+            return std::unexpected(std::format("This conversation has no group '{}'.", order.group));
+        }
+        targets = ledger.members(order.group, deliveries);
+    } else if (!order.forks.empty()) {
+        for (const auto& id : order.forks) {
+            if (!std::ranges::contains(metadata.forks.children, id, &fork::Child::session_id)) {
+                return std::unexpected(std::format("'{}' is not a fork of this conversation.", id));
+            }
+        }
+        for (const auto& member : ledger.members({}, deliveries)) {
+            if (std::ranges::contains(order.forks, member.child.session_id)) {
+                targets.push_back(member);
+            }
+        }
+    } else {
+        // Every fork that halted without delivering; a running one is left.
+        for (const auto& member : ledger.members({}, deliveries)) {
+            if (!member.delivery) targets.push_back(member);
+        }
+    }
+
+    fork::Resumed report;
+    for (const auto& member : targets) {
+        const auto& child = member.child;
+        fork::ResumedFork entry{.fork_id = child.session_id, .title = child.title};
+        if (member.delivery) {
+            entry.delivered = true;
+        } else if (const auto running = threads_.find(child.session_id);
+                   running && running->turn_active()) {
+            entry.running = true;
+        } else {
+            auto runtime = threads_.find(child.session_id);
+            // A closed fork is reopened from its saved session so it can go on.
+            if (!runtime && port_.reopen) {
+                if (auto reopened = port_.reopen(child.session_id, parent); reopened) {
+                    runtime = *reopened;
+                } else {
+                    entry.error = std::format("its thread could not open: {}", reopened.error());
+                }
+            }
+            if (!runtime) {
+                if (entry.error.empty()) entry.error = "its thread is not open";
+            } else {
+                // Continue on this conversation's current provider: the one
+                // known to work after a switch, not the one that failed.
+                if (port_.adopt_model) port_.adopt_model(parent, runtime);
+                halt_notified_.erase(child.session_id);
+                port_.submit(runtime, fork::resume_prompt());
+                entry.resumed = true;
+            }
+        }
+        report.forks.push_back(std::move(entry));
+    }
+    if (report.forks.empty()) {
+        return std::unexpected("No fork of this conversation is halted; nothing to resume.");
+    }
+    return report;
 }
 
 std::expected<fork::LandReport, std::string> ThreadForker::land(std::string_view caller,
@@ -539,6 +613,20 @@ void ThreadForker::reconcile(const ThreadRuntime::Ptr& parent) {
     reconcile_locked(parent);
 }
 
+void ThreadForker::turn_ended(const ThreadRuntime::Ptr& thread) {
+    std::lock_guard lock(mutex_);
+    if (closed_ || !thread) return;
+    const auto origin = thread->metadata().forks.origin;
+    if (!origin) return;  // not a fork
+    if (delivery_of(thread->session_id())) return;  // it delivered; reconcile reports that
+    const auto parent = parent_of(thread, *origin);
+    if (!parent) return;
+    // The turn genuinely ended without a delivery, so even an idle halt is
+    // real here: the parent hears why this fork stopped.
+    reconcile_locked(parent);
+    announce_halts_locked(parent, /*include_idle=*/true);
+}
+
 void ThreadForker::close() {
     std::lock_guard lock(mutex_);
     closed_ = true;
@@ -589,6 +677,30 @@ void ThreadForker::reconcile_locked(const ThreadRuntime::Ptr& parent) {
         settled = true;
     }
     if (settled) port_.save(parent);
+    announce_halts_locked(parent);
+}
+
+void ThreadForker::announce_halts_locked(const ThreadRuntime::Ptr& parent, bool include_idle) {
+    if (closed_ || !parent || waiting_.contains(parent->session_id())) return;
+    const auto metadata = parent->metadata();
+    std::vector<fork::ForkView> halted;
+    for (const auto& child : metadata.forks.children) {
+        if (halt_notified_.contains(child.session_id)) continue;
+        const auto view = view_of(fork::Member{.child = child, .delivery = delivery_of(child.session_id)});
+        if (view.running || view.member.delivery || !view.halt) continue;
+        if (*view.halt == fork::Halt::idle && !include_idle) continue;
+        halted.push_back(view);
+    }
+    if (halted.empty()) return;
+    if (!port_.tell(parent, core::llm::Message{
+            .role = "user",
+            .content = fork::halt_report_text(halted),
+            .synthetic = true,
+        })) {
+        return;  // The turn is ending; its end brings this back.
+    }
+    port_.notify(parent, transcript_line(fork::halt_notice(halted)));
+    for (const auto& view : halted) halt_notified_.insert(view.member.child.session_id);
 }
 
 void ThreadForker::settle(const ThreadRuntime::Ptr& parent,
@@ -699,11 +811,7 @@ std::vector<ThreadForker::FoundFork> ThreadForker::find_forks(const std::vector<
         if (!child) child = fork::Child{.session_id = id};
         found.push_back(FoundFork{
             .parent_id = parent_id,
-            .view = fork::ForkView{
-                .member = fork::Member{.child = std::move(*child), .delivery = delivery_of(id)},
-                .thread = runtime ? label_of(runtime) : std::string{},
-                .running = runtime && runtime->turn_active(),
-            },
+            .view = view_of(fork::Member{.child = std::move(*child), .delivery = delivery_of(id)}),
         });
     }
     return found;
@@ -713,17 +821,41 @@ fork::DeliveryLookup ThreadForker::lookup() {
     return [this](std::string_view session_id) { return delivery_of(session_id); };
 }
 
+fork::ForkView ThreadForker::view_of(const fork::Member& member) const {
+    const auto runtime = threads_.find(member.child.session_id);
+    fork::ForkView view{
+        .member = member,
+        .thread = runtime ? label_of(runtime) : std::string{},
+        .running = runtime && runtime->turn_active(),
+    };
+    // A fork that neither runs nor delivered has halted: name why, so the
+    // parent can tell a failed fork from one waiting on a prompt.
+    if (!view.running && !member.delivery) {
+        if (!runtime) {
+            view.halt = fork::Halt::closed;
+        } else {
+            const auto signals = port_.signals ? port_.signals(member.child.session_id)
+                                               : fork::TurnSignals{};
+            if (signals.waiting_for_user) {
+                view.halt = fork::Halt::asking;
+            } else if (signals.quota_back) {
+                view.halt = fork::Halt::quota;
+                view.halt_detail =
+                    "back " + core::utils::time::local_text(*signals.quota_back, "%H:%M");
+            } else if (signals.failed) {
+                view.halt = fork::Halt::failed;
+            } else {
+                view.halt = fork::Halt::idle;
+            }
+        }
+    }
+    return view;
+}
+
 std::vector<fork::ForkView> ThreadForker::views(const std::vector<fork::Member>& members) const {
     std::vector<fork::ForkView> found;
     found.reserve(members.size());
-    for (const auto& member : members) {
-        const auto runtime = threads_.find(member.child.session_id);
-        found.push_back(fork::ForkView{
-            .member = member,
-            .thread = runtime ? label_of(runtime) : std::string{},
-            .running = runtime && runtime->turn_active(),
-        });
-    }
+    for (const auto& member : members) found.push_back(view_of(member));
     return found;
 }
 

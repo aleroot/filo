@@ -215,6 +215,60 @@ std::string_view landing_phrase(Landing how) noexcept {
     return how == Landing::merge ? "by a merge" : "as uncommitted changes";
 }
 
+std::string halt_phrase(const ForkView& view) {
+    if (!view.halt) return {};
+    switch (*view.halt) {
+        case Halt::idle:   return "its turn ended without a delivery";
+        case Halt::failed: return "its turn ended on an error";
+        case Halt::quota:
+            return view.halt_detail.empty()
+                ? "its provider ran out of quota"
+                : "its provider ran out of quota (" + view.halt_detail + ")";
+        case Halt::asking: return "it waits for the user (an approval or a question)";
+        case Halt::closed: return "its thread is not open";
+    }
+    return {};
+}
+
+std::string halt_report_text(const std::vector<ForkView>& halted) {
+    std::string out = "[Fork notice]\n";
+    out += halted.size() == 1
+        ? "A fork you started has stopped without delivering.\n"
+        : "Forks you started have stopped without delivering.\n";
+    out += "This notice comes from Filo, not from the user.\n\n";
+    for (std::size_t i = 0; i < halted.size(); ++i) {
+        const auto& view = halted[i];
+        out += std::format("{}. \"{}\" (thread {}): stopped \u2014 {}.\n",
+                           i + 1, view.member.child.title, view.member.child.session_id,
+                           halt_phrase(view));
+    }
+    out += "\nA stopped fork does not deliver on its own. Once the cause is resolved, "
+           "continue it with `fork` action \"resume\" (name the forks, or omit to resume "
+           "every halted fork); a spent quota comes back on its own. Or open the fork's "
+           "thread to continue it yourself. A fork waiting for the user needs an answer "
+           "in its thread, not a resume.\n";
+    return out;
+}
+
+std::string halt_notice(const std::vector<ForkView>& halted) {
+    std::string out = "\xe2\x91\x82  ";  // ⑂
+    out += halted.size() == 1 ? "Fork stopped: " : "Forks stopped: ";
+    for (std::size_t i = 0; i < halted.size(); ++i) {
+        if (i > 0) out += ", ";
+        const auto& view = halted[i];
+        out += std::format("{} ({})", view.member.child.title,
+                           view.halt ? to_string(*view.halt) : std::string_view("stopped"));
+    }
+    return out;
+}
+
+std::string resume_prompt() {
+    return "Your previous turn ended without a delivery (often a usage limit or an error). "
+           "Read git log and the working tree, then continue the assignment from where it "
+           "stopped; do not start over. When it is done, or you cannot finish it, deliver "
+           "with the fork tool: outcome done or blocked.";
+}
+
 std::string cleanup_text(bool removed, std::string_view root, std::string_view branch) {
     if (removed) return "Its worktree and branch were removed.";
     return std::format("The work landed, but {} or branch {} could not be removed; remove them "

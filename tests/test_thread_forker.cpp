@@ -54,6 +54,12 @@ struct World {
     std::vector<std::string> shown;
     /// (parent, fork) of each share_prompt call.
     std::vector<std::pair<std::string, std::string>> shared_prompts;
+    /// Liveness the host reports per fork (failed, waiting, quota).
+    std::map<std::string, forks::TurnSignals> signal_table;
+    /// Fork ids resume reopened from a saved session.
+    std::vector<std::string> reopened;
+    /// (parent, fork) of each adopt_model call.
+    std::vector<std::pair<std::string, std::string>> adopted;
     bool accepts_mid_turn = false;
     bool open_fails = false;
     int ids = 0;
@@ -153,6 +159,32 @@ struct World {
             .share_prompt = [this](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
                 std::lock_guard lock(mutex);
                 shared_prompts.emplace_back(parent->session_id(), fork->session_id());
+            },
+            .signals = [this](std::string_view id) {
+                std::lock_guard lock(mutex);
+                const auto it = signal_table.find(std::string(id));
+                return it == signal_table.end() ? forks::TurnSignals{} : it->second;
+            },
+            .reopen = [this](std::string_view id, const ThreadRuntime::Ptr&)
+                -> std::expected<ThreadRuntime::Ptr, std::string> {
+                std::lock_guard lock(mutex);
+                reopened.push_back(std::string(id));
+                const auto it = saved.find(std::string(id));
+                if (it == saved.end()) return std::unexpected("gone");
+                const auto& data = it->second;
+                auto runtime = std::make_shared<ThreadRuntime>(
+                    tui::ThreadRuntimeMetadata{.session_id = data.session_id,
+                                               .thread_name = data.name,
+                                               .forks = data.forks},
+                    nullptr, std::make_shared<ThreadRuntime::Messages>(), nullptr);
+                histories[data.session_id] = data.messages;
+                opened[data.session_id] = data;
+                if (!threads.insert(runtime)) return std::unexpected("duplicate");
+                return runtime;
+            },
+            .adopt_model = [this](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
+                std::lock_guard lock(mutex);
+                adopted.emplace_back(parent->session_id(), fork->session_id());
             },
             .worktrees_dir = root / "worktrees",
             .now = [this] { return std::format("t{}", ++clock); },
@@ -551,6 +583,170 @@ TEST_CASE("A wait does not outlast forks that stopped without delivering",
     REQUIRE(joined.has_value());
     CHECK(joined->complete);
     CHECK_FALSE(joined->stopped);
+}
+
+TEST_CASE("A stopped fork says why it stopped", "[fork][forker][liveness]") {
+    World world;
+    world.parent();
+    REQUIRE(world.forker->start("parent01", order("worker")));
+    const auto fork = world.threads.find("fork0001");
+    REQUIRE(fork->turn_active());
+
+    // Running: no halt.
+    auto report = world.forker->status("parent01", {});
+    REQUIRE(report.has_value());
+    REQUIRE(report->forks.size() == 1);
+    CHECK(report->forks[0].running);
+    CHECK_FALSE(report->forks[0].halt.has_value());
+
+    // Turn ends without a delivery: idle by default.
+    static_cast<void>(fork->finish_turn(false));
+    report = world.forker->status("parent01", {});
+    REQUIRE(report->forks[0].halt.has_value());
+    CHECK(*report->forks[0].halt == forks::Halt::idle);
+
+    // A failed turn reads as failed; a quota names when it lifts.
+    {
+        std::lock_guard lock(world.mutex);
+        world.signal_table["fork0001"].failed = true;
+    }
+    report = world.forker->status("parent01", {});
+    CHECK(*report->forks[0].halt == forks::Halt::failed);
+    {
+        std::lock_guard lock(world.mutex);
+        world.signal_table["fork0001"].quota_back = std::chrono::system_clock::now();
+    }
+    report = world.forker->status("parent01", {});
+    CHECK(*report->forks[0].halt == forks::Halt::quota);
+    CHECK_FALSE(report->forks[0].halt_detail.empty());
+
+    // Waiting for the user outranks the failure.
+    {
+        std::lock_guard lock(world.mutex);
+        world.signal_table["fork0001"].waiting_for_user = true;
+    }
+    report = world.forker->status("parent01", {});
+    CHECK(*report->forks[0].halt == forks::Halt::asking);
+
+    // A delivered fork has no halt whatever its signals.
+    REQUIRE(world.forker->deliver("fork0001", done("ok")));
+    report = world.forker->status("parent01", {});
+    CHECK_FALSE(report->forks[0].halt.has_value());
+
+    // A closed fork whose session survives reads as closed.
+    REQUIRE(world.threads.erase("fork0001"));
+    {
+        std::lock_guard lock(world.mutex);
+        core::session::SessionData saved;
+        saved.session_id = "fork0001";
+        saved.forks.origin = forks::Origin{.parent_id = "parent01", .title = "worker"};
+        world.saved["fork0001"] = saved;
+    }
+    report = world.forker->status("parent01", {});
+    REQUIRE(report->forks[0].halt.has_value());
+    CHECK(*report->forks[0].halt == forks::Halt::closed);
+}
+
+TEST_CASE("A parent can resume a fork that stopped without delivering", "[fork][forker][resume]") {
+    World world;
+    world.parent();
+    REQUIRE(world.forker->start("parent01", order("worker")));
+    const auto fork = world.threads.find("fork0001");
+    static_cast<void>(fork->finish_turn(false));  // halted, undelivered
+
+    const auto resumed = world.forker->resume("parent01", {});
+    REQUIRE(resumed.has_value());
+    REQUIRE(resumed->forks.size() == 1);
+    CHECK(resumed->forks[0].resumed);
+    CHECK(fork->turn_active());
+    CHECK_THAT(world.prompts_of("fork0001").back(), ContainsSubstring("continue the assignment"));
+    // Resume continues the fork on the parent's current provider.
+    REQUIRE(world.adopted.size() == 1);
+    CHECK(world.adopted[0].first == "parent01");
+    CHECK(world.adopted[0].second == "fork0001");
+
+    // Already running: left as it is.
+    const auto again = world.forker->resume("parent01", {});
+    REQUIRE(again.has_value());
+    CHECK(again->forks[0].running);
+    CHECK_FALSE(again->forks[0].resumed);
+
+    // Delivered: nothing to resume.
+    static_cast<void>(fork->finish_turn(true));
+    REQUIRE(world.forker->deliver("fork0001", done("ok")));
+    const auto after = world.forker->resume("parent01", forks::ResumeOrder{.forks = {"fork0001"}});
+    REQUIRE(after.has_value());
+    CHECK(after->forks[0].delivered);
+    CHECK_THAT(world.forker->resume("parent01", {}).error(), ContainsSubstring("nothing to resume"));
+
+    // A stranger is not a fork of this conversation.
+    CHECK_THAT(world.forker->resume("parent01", forks::ResumeOrder{.forks = {"stranger"}}).error(),
+               ContainsSubstring("not a fork"));
+}
+
+TEST_CASE("A resume reopens a closed fork from its saved session", "[fork][forker][resume]") {
+    World world;
+    world.parent();
+    REQUIRE(world.forker->start("parent01", order("worker")));
+    static_cast<void>(world.threads.find("fork0001")->finish_turn(false));
+    REQUIRE(world.threads.erase("fork0001"));
+    {
+        std::lock_guard lock(world.mutex);
+        core::session::SessionData saved;
+        saved.session_id = "fork0001";
+        saved.forks.origin = forks::Origin{.parent_id = "parent01", .title = "worker"};
+        world.saved["fork0001"] = saved;
+    }
+    const auto resumed = world.forker->resume("parent01", forks::ResumeOrder{.forks = {"fork0001"}});
+    REQUIRE(resumed.has_value());
+    REQUIRE(resumed->forks.size() == 1);
+    CHECK(resumed->forks[0].resumed);
+    REQUIRE(world.reopened.size() == 1);
+    CHECK(world.reopened[0] == "fork0001");
+    CHECK(world.threads.find("fork0001") != nullptr);
+    CHECK_THAT(world.prompts_of("fork0001").back(), ContainsSubstring("continue the assignment"));
+}
+
+TEST_CASE("A fork that stops without delivering tells its parent why", "[fork][forker][halt]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("worker")));
+    const auto fork = world.threads.find("fork0001");
+    {
+        std::lock_guard lock(world.mutex);
+        world.signal_table["fork0001"].failed = true;
+    }
+    static_cast<void>(fork->finish_turn(false));
+
+    // A reconcile surfaces a failure (not a mere idle between turns).
+    world.forker->reconcile(parent);
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+    CHECK_THAT(told[0].content, ContainsSubstring("stopped without delivering"));
+    CHECK_THAT(told[0].content, ContainsSubstring("its turn ended on an error"));
+    CHECK_THAT(told[0].content, ContainsSubstring("resume"));
+    CHECK_THAT(world.lines["parent01"].back(), ContainsSubstring("Fork stopped"));
+
+    // Heard once: neither a second reconcile nor turn_ended repeats it.
+    world.forker->reconcile(parent);
+    world.forker->turn_ended(fork);
+    CHECK(world.told_to("parent01").size() == 1);
+}
+
+TEST_CASE("An idle fork is surfaced when its turn ends, not between turns", "[fork][forker][halt]") {
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("worker")));
+    const auto fork = world.threads.find("fork0001");
+    static_cast<void>(fork->finish_turn(true));  // idle, no failure
+
+    world.forker->reconcile(parent);
+    CHECK(world.told_to("parent01").empty());  // idle is not cried wolf
+
+    world.forker->turn_ended(fork);
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+    CHECK_THAT(told[0].content, ContainsSubstring("its turn ended without a delivery"));
 }
 
 TEST_CASE("A parent that was closed hears from its forks when it opens again", "[fork][forker]") {

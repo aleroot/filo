@@ -62,6 +62,20 @@ public:
         /// Optional.
         std::function<void(const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork)>
             share_prompt = {};
+        /// What a fork's agent says about its last turn (failed, waiting on
+        /// the user, quota), for liveness. Optional: without it a halted
+        /// fork reads as idle. Work mode reads the same signals.
+        std::function<core::fork::TurnSignals(std::string_view fork_id)> signals = {};
+        /// Reopens a closed fork from its saved session so it can be
+        /// continued, with @p parent's model and approvals. Optional: without
+        /// it, resume only reaches forks whose thread is already open.
+        std::function<std::expected<ThreadRuntime::Ptr, std::string>(
+            std::string_view fork_id, const ThreadRuntime::Ptr& parent)> reopen = {};
+        /// Gives @p fork @p parent's current model selection and approvals,
+        /// so a resumed fork continues on the provider this conversation uses
+        /// now (the one known to work after a switch). Optional.
+        std::function<void(const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork)>
+            adopt_model = {};
         /// Where forks' worktrees are created.
         std::filesystem::path worktrees_dir;
         std::function<std::string()> now;
@@ -79,6 +93,8 @@ public:
         const std::function<bool()>& cancelled) override;
     [[nodiscard]] std::expected<core::fork::Delivered, std::string> deliver(
         std::string_view caller, const core::fork::DeliverOrder& order) override;
+    [[nodiscard]] std::expected<core::fork::Resumed, std::string> resume(
+        std::string_view caller, const core::fork::ResumeOrder& order) override;
     [[nodiscard]] std::expected<core::fork::LandReport, std::string> land(
         std::string_view caller, const core::fork::LandOrder& order) override;
 
@@ -96,6 +112,11 @@ public:
     /// Called when one of its forks delivers, when a turn of it ends, and
     /// when it is opened; anything it cannot take now waits for the next.
     void reconcile(const ThreadRuntime::Ptr& parent);
+
+    /// A thread's turn ended. When it is a fork that halted without
+    /// delivering, its parent hears why, so a failed fork is never a silent
+    /// dead end. Called from the turn-end callback beside reconcile().
+    void turn_ended(const ThreadRuntime::Ptr& thread);
 
     /// A thread continues under @p new_id (rotation, rewind): the parent
     /// that forked it, when open, follows it there.
@@ -117,8 +138,14 @@ private:
     [[nodiscard]] std::vector<std::string> changed_files_of(std::string_view session_id);
     [[nodiscard]] const Facts& saved_facts(std::string_view session_id);
     [[nodiscard]] core::fork::DeliveryLookup lookup();
+    /// One member as a view, naming why it halted when it is not running.
+    [[nodiscard]] core::fork::ForkView view_of(const core::fork::Member& member) const;
     [[nodiscard]] std::vector<core::fork::ForkView> views(
         const std::vector<core::fork::Member>& members) const;
+    /// Tells @p parent about forks that halted without delivering, once each.
+    /// A plain idle halt is only surfaced when @p include_idle (a turn just
+    /// ended), so a fork momentarily between turns is not cried wolf.
+    void announce_halts_locked(const ThreadRuntime::Ptr& parent, bool include_idle = false);
     [[nodiscard]] ThreadRuntime::Ptr parent_of(const ThreadRuntime::Ptr& fork,
                                                const core::fork::Origin& origin) const;
     void reconcile_locked(const ThreadRuntime::Ptr& parent);
@@ -149,6 +176,9 @@ private:
     /// Parents inside `wait`: their forks' news goes to the wait, not to
     /// their conversation as well.
     std::unordered_set<std::string> waiting_;
+    /// Forks whose halt the parent has already heard, so a notice is not
+    /// repeated every reconcile. Cleared when a fork resumes or delivers.
+    std::unordered_set<std::string> halt_notified_;
     bool closed_ = false;
 };
 

@@ -10205,7 +10205,12 @@ RunResult run(RunOptions opts) {
                                           std::move(next_turn->callbacks));
                     }
                     // News from forks that waited for this turn to end.
-                    if (thread_forker) thread_forker->reconcile(runtime);
+                    if (thread_forker) {
+                        thread_forker->reconcile(runtime);
+                        // A fork whose turn ended without delivering tells its
+                        // parent why, so a failed fork is never a dead end.
+                        thread_forker->turn_ended(runtime);
+                    }
                 },
                 std::move(effective_callbacks));
           })).detach();
@@ -10224,6 +10229,39 @@ RunResult run(RunOptions opts) {
     // ── fork ──────────────────────────────────────────────────────────────────
     // The model forks its conversation into threads of this TUI. ThreadForker
     // holds the rules; these are the thread operations it runs them with.
+    // A fork answers to the user as its parent does: same model selection,
+    // effort and standing approvals (YOLO included). Resuming a halted fork
+    // also moves it onto the parent's current provider — the one known to
+    // work after a switch — with an isolated request so the two never share
+    // cancel or rate-limit state.
+    auto adopt_parent_model = [&](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
+        const auto parent_agent = parent->agent();
+        const auto fork_agent = fork->agent();
+        const auto from = parent->metadata();
+        fork->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
+            metadata.model_selection = from.model_selection;
+            metadata.recent_model_selections = from.recent_model_selections;
+            metadata.yolo_enabled = from.yolo_enabled;
+            metadata.permission_rules = from.permission_rules;
+            metadata.provider = from.provider;
+            metadata.model = from.model;
+        });
+        if (!parent_agent || !fork_agent) return;
+        try {
+            const auto provider_name = parent_agent->get_active_provider_name();
+            auto base = core::llm::contains_provider(registered_providers, provider_name)
+                ? provider_manager.get_provider(provider_name)
+                : parent_agent->get_provider();
+            if (!base) return;
+            if (auto isolated = base->fork_for_parallel_request()) {
+                fork_agent->set_provider(isolated);
+                fork_agent->set_active_provider_name(provider_name);
+                fork_agent->set_active_model(parent_agent->get_active_model_name());
+            }
+        } catch (const std::exception&) {
+            // Keep the fork's own provider when the parent's cannot be cloned.
+        }
+    };
     thread_forker = std::make_shared<ThreadForker>(thread_runtimes, ThreadForker::Port{
         .snapshot = [&](const ThreadRuntime::Ptr& runtime) { return live_session_data(runtime); },
         .workspace =
@@ -10293,6 +10331,32 @@ RunResult run(RunOptions opts) {
             [](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
                 fork->agent()->adopt_prompt_seed(parent->agent()->prompt_seed());
             },
+        .signals = [&](std::string_view fork_id) -> core::fork::TurnSignals {
+            core::fork::TurnSignals signals;
+            const auto runtime = thread_runtimes.find(std::string(fork_id));
+            if (!runtime) return signals;
+            signals.waiting_for_user = thread_modals.waiting(fork_id);
+            if (const auto agent = runtime->agent()) {
+                signals.failed = agent->last_turn_failed();
+                if (signals.failed && !signals.waiting_for_user) {
+                    if (const auto provider = agent->get_provider()) {
+                        signals.quota_back = core::llm::routing::rate_limit_cooldown_deadline(
+                            provider->get_last_rate_limit_info(), std::chrono::system_clock::now());
+                    }
+                }
+            }
+            return signals;
+        },
+        .reopen =
+            [&](std::string_view fork_id, const ThreadRuntime::Ptr& parent)
+            -> std::expected<ThreadRuntime::Ptr, std::string> {
+            const auto data = session_store->load_by_id(fork_id);
+            if (!data) return std::unexpected("its conversation no longer exists");
+            auto opened = open_thread(*data, std::nullopt, parent->agent());
+            if (opened) adopt_parent_model(parent, *opened);
+            return opened;
+        },
+        .adopt_model = adopt_parent_model,
         .worktrees_dir = core::session::SessionStore::worktrees_dir(session_store->sessions_dir()),
         .now = [] { return core::session::SessionStore::now_iso8601(); },
         .new_id = [] { return core::session::SessionStore::generate_id(); },

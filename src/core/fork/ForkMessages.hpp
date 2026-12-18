@@ -53,6 +53,22 @@ using ChangedFiles = std::function<std::vector<std::string>(std::string_view ses
 /// One line for the parent's transcript.
 [[nodiscard]] std::string report_notice(const Announcement& announcement);
 
+/// Why a halted fork stopped, completing "stopped: …"; empty when it runs
+/// or has delivered.
+[[nodiscard]] std::string halt_phrase(const ForkView& view);
+
+/// What the parent's conversation receives when forks it started halted
+/// without delivering: why each stopped, and how to continue it. Comes from
+/// Filo, not from the user.
+[[nodiscard]] std::string halt_report_text(const std::vector<ForkView>& halted);
+
+/// One line for the parent's transcript when forks halted.
+[[nodiscard]] std::string halt_notice(const std::vector<ForkView>& halted);
+
+/// The prompt that continues a fork whose turn ended without delivering.
+/// Work mode and the interactive `fork resume` share it.
+[[nodiscard]] std::string resume_prompt();
+
 /// How landing brought a fork's work in: "by a merge", "as uncommitted changes".
 [[nodiscard]] std::string_view landing_phrase(Landing how) noexcept;
 

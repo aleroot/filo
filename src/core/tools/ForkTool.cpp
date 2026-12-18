@@ -66,7 +66,9 @@ constexpr std::int64_t kMaxPromptIndex = 1'000'000;
 
 [[nodiscard]] std::string_view state_of(const fork::ForkView& view) noexcept {
     if (view.member.delivery) return fork::to_string(view.member.delivery->outcome);
-    return view.running ? "running" : "stopped";
+    if (view.running) return "running";
+    if (view.halt) return fork::to_string(*view.halt);
+    return "stopped";
 }
 
 /// Whether a fork's entry carries its delivery's texts, or leaves them to a
@@ -82,6 +84,7 @@ void write_fork(core::utils::JsonWriter& w, const fork::ForkView& view, Delivery
         .comma().kv_str("group", child.group)
         .comma().kv_str("working_dir", child.working_dir)
         .comma().kv_str("state", state_of(view));
+    if (!view.halt_detail.empty()) w.comma().kv_str("halt_detail", view.halt_detail);
     if (!child.branch.empty()) w.comma().kv_str("branch", child.branch);
     if (child.landed) w.comma().kv_bool("landed", true);
     if (const auto& delivery = view.member.delivery; delivery && texts == DeliveryTexts::inline_) {
@@ -188,11 +191,12 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
             w.comma().kv_str("report", result.report);
         } else if (result.stopped) {
             w.comma().kv_str("note",
-                "Every fork that has not delivered has stopped: its last turn ended without "
-                "delivering, because its provider failed (a spent quota, for instance), the "
-                "turn was interrupted, or it asked the user something. It does not deliver "
-                "unless it is resumed, so waiting longer is pointless. Tell the user which "
-                "forks stopped; they can open the fork's thread to see why and continue it.");
+                "Every fork that has not delivered has stopped; each entry's state says why "
+                "(failed, quota, asking, idle or closed). A stopped fork does not deliver on "
+                "its own, so waiting longer is pointless. Once the cause is resolved, continue "
+                "it with `fork` action \"resume\" (name the forks, or omit to resume every "
+                "halted fork); a spent quota comes back on its own. A fork asking waits for an "
+                "answer in its thread. Tell the user which forks stopped and why.");
         } else if (!result.cancelled) {
             w.comma().kv_str("note",
                 "Not every fork has delivered yet. Continue with other work: a fork that "
@@ -284,6 +288,39 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
                   "again when the work changes."
                 : "The parent thread is not open; it receives your delivery when it is "
                   "opened again.");
+    }
+    return std::move(w).take();
+}
+
+[[nodiscard]] std::string render_resumed(const fork::Resumed& resumed) {
+    core::utils::JsonWriter w(1024);
+    {
+        auto _ = w.object();
+        w.kv_str("action", "resume");
+        w.comma().key("forks");
+        auto _forks = w.array();
+        std::size_t n_resumed = 0;
+        for (std::size_t i = 0; i < resumed.forks.size(); ++i) {
+            if (i > 0) w.comma();
+            const auto& entry = resumed.forks[i];
+            auto _fork = w.object();
+            w.kv_str("fork_id", entry.fork_id).comma().kv_str("title", entry.title);
+            if (entry.resumed) {
+                w.comma().kv_bool("resumed", true);
+                ++n_resumed;
+            } else if (entry.running) {
+                w.comma().kv_str("state", "running");
+            } else if (entry.delivered) {
+                w.comma().kv_str("state", "delivered");
+            } else {
+                w.comma().kv_str("error", entry.error);
+            }
+        }
+        w.comma().kv_str("note", n_resumed > 0
+            ? "Resumed forks continue their assignment and deliver when done; their deliveries "
+              "reach this conversation. A fork already running or delivered is left as it is."
+            : "No fork was resumed: each was already running, already delivered, or could not be "
+              "opened. A halted fork whose thread is closed must be opened to continue.");
     }
     return std::move(w).take();
 }
@@ -438,6 +475,13 @@ struct Selection {
     return order;
 }
 
+[[nodiscard]] std::expected<fork::ResumeOrder, std::string> parse_resume(simdjson::dom::object args) {
+    auto selection = parse_selection(args, "Resume");
+    if (!selection) return std::unexpected(selection.error());
+    return fork::ResumeOrder{.group = std::move(selection->group),
+                             .forks = std::move(selection->forks)};
+}
+
 } // namespace
 
 ToolDefinition ForkTool::get_definition() const {
@@ -481,6 +525,11 @@ ToolDefinition ForkTool::get_definition() const {
             "- deliver (inside a fork only): hand your assignment back with `outcome` (done "
             "or blocked), `summary`, `artifacts` (branch, commits, pull request) and "
             "`verification`.\n"
+            "- resume: continue forks that stopped without delivering (a `group`, the listed "
+            "`forks`, or every halted fork). A fork whose provider failed or whose turn ended "
+            "is restarted from where it stopped; a closed thread is reopened. Use it once the "
+            "cause is resolved (a spent quota comes back on its own); a fork waiting for the "
+            "user needs an answer in its thread instead.\n"
             "- land: brings the work of forks that ran in a worktree (a `group`, the listed "
             "`forks`, or every delivered one) into the checkout each stands in for, then "
             "removes the fork's worktree and branch. `land_as` changes (the default: what the "
@@ -493,7 +542,7 @@ ToolDefinition ForkTool::get_definition() const {
             "checkout.\n"
             "At most 4 forks work at once, and a fork cannot fork.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"at":{"type":"integer","description":"start: the last of the user's prompts whose turn the fork keeps: 1 the first, -1 the latest."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, land: the group to wait for or land."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, land: fork ids to wait for or land."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver","resume","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"at":{"type":"integer","description":"start: the last of the user's prompts whose turn the fork keeps: 1 the first, -1 the latest."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, resume, land: the group to act on."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, resume, land: fork ids to act on."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
         // No hint: only `start` and `land` ask the user (needs_permission),
         // and the fork's own tools ask for themselves in its thread.
         .annotations = {},
@@ -540,7 +589,7 @@ std::string ForkTool::run(const std::string& json_args,
     // may start or land a fork.
     std::string_view action;
     if (args["action"].get(action) != simdjson::SUCCESS) {
-        return error_json("'action' must be start, status, wait, deliver or land.");
+        return error_json("'action' must be start, status, wait, deliver, resume or land.");
     }
 
     std::shared_ptr<core::fork::ForkHost> host;
@@ -576,13 +625,19 @@ std::string ForkTool::run(const std::string& json_args,
         auto delivered = host->deliver(session_id, *order);
         return delivered ? render_delivered(*delivered) : error_json(delivered.error());
     }
+    if (action == "resume") {
+        auto order = parse_resume(args);
+        if (!order) return error_json(order.error());
+        auto resumed = host->resume(session_id, *order);
+        return resumed ? render_resumed(*resumed) : error_json(resumed.error());
+    }
     if (action == "land") {
         auto order = parse_land(args);
         if (!order) return error_json(order.error());
         auto landed = host->land(session_id, *order);
         return landed ? render_landed(*landed) : error_json(landed.error());
     }
-    return error_json("'action' must be start, status, wait, deliver or land.");
+    return error_json("'action' must be start, status, wait, deliver, resume or land.");
 }
 
 } // namespace core::tools
