@@ -223,6 +223,8 @@ private:
 
     [[nodiscard]] std::string resolve_default_model() const;
     void ensure_model_metadata(std::string_view model) const;
+    /// The protocol's start-up reads of the account (ApiProtocolBase::prepare_account).
+    void prepare_account() const;
     [[nodiscard]] std::optional<ModelInfo> resolved_model_info(
         std::string_view model) const;
     /// The model card as this endpoint serves it: the catalog's, narrowed to

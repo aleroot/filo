@@ -40,6 +40,10 @@ antigravity_wire_profile(std::string_view model);
 /// Lets the next prepare_context() make the once-per-process start-up calls.
 void antigravity_reset_startup_calls_for_testing();
 
+/// The `checkpoint-variant` experiment flag of a `listExperiments` reply
+/// (`{"flags":[{"name":…,"stringValue":…}]}`); empty when it has none.
+[[nodiscard]] std::string antigravity_checkpoint_variant(std::string_view list_experiments_body);
+
 /// Longest server-suggested wait (`RetryInfo.retryDelay`) a retry honours;
 /// gemini-cli gives up beyond its 30 s maximum backoff the same way.
 inline constexpr int32_t kMaxHonouredRetryDelaySeconds = 30;
@@ -125,11 +129,20 @@ public:
 
     void prepare_request(ChatRequest& request) override;
     /// The hub's calls around generation, all best-effort: once per process
-    /// `fetchUserInfo` (twice) and `listExperiments`; for a new agent
+    /// the start-up reads (prepare_account), unless the provider made them
+    /// when it loaded the model's card; for a new agent
     /// conversation (`continue_open_turns`) `writeTrajectoryAcls`, then the
     /// Flash Lite title request.
     void prepare_context(ChatRequest& request, std::string_view base_url,
                          const core::auth::AuthInfo& auth,
+                         const std::function<bool()>& cancelled,
+                         const ProtocolRequester& requester) override;
+    /// Until the start-up reads have been made in this process.
+    [[nodiscard]] bool account_pending() const noexcept override;
+    /// Once per process, as the hub at start-up before its catalog:
+    /// `fetchUserInfo` (twice) and `listExperiments`, whose
+    /// `checkpoint-variant` flag it keeps (compaction_limit_variant()).
+    void prepare_account(std::string_view base_url, const core::auth::AuthInfo& auth,
                          const std::function<bool()>& cancelled,
                          const ProtocolRequester& requester) override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
@@ -153,6 +166,11 @@ public:
     /// Long enough to ride out a model's capacity shortage.
     [[nodiscard]] transport::RetryPolicy stream_retry_policy() const noexcept override;
     [[nodiscard]] std::string_view name() const noexcept override { return "gemini_antigravity"; }
+    /// The account's `checkpoint-variant` flag (e.g. `claude-1m_840k`), which
+    /// selects each model's `CASCADE_USE_EXPERIMENT_CHECKPOINTER/<variant>`
+    /// limit as the hub does. Shared by the process like the start-up calls
+    /// that read it; empty before them.
+    [[nodiscard]] std::string compaction_limit_variant() const override;
     /// An effort ladder for a family the wire-profile snapshot sells at several
     /// thinking levels; empty for single SKUs.
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(

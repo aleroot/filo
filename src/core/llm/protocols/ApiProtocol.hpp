@@ -719,6 +719,21 @@ public:
                                  [[maybe_unused]] const std::function<bool()>& cancelled,
                                  [[maybe_unused]] const ProtocolRequester& requester) {}
 
+    /// Whether prepare_account() still has something to read. A provider
+    /// asks before it loads a model's catalog card, so a protocol with
+    /// nothing to read costs it no credential lookup.
+    [[nodiscard]] virtual bool account_pending() const noexcept { return false; }
+
+    /// Reads what the endpoint says about the signed-in account, as the
+    /// vendor's client does at start-up, before the model catalog is loaded
+    /// (LLMProvider::prepare_model_metadata) and so before any decision made
+    /// from it. Best-effort, bounded and once per account; requests go
+    /// through @p requester like prepare_context's.
+    virtual void prepare_account([[maybe_unused]] std::string_view base_url,
+                                 [[maybe_unused]] const core::auth::AuthInfo& auth,
+                                 [[maybe_unused]] const std::function<bool()>& cancelled,
+                                 [[maybe_unused]] const ProtocolRequester& requester) {}
+
     /**
      * @brief Mutate HTTP headers after auth/protocol headers are built.
      *
@@ -789,6 +804,9 @@ public:
     }
     /// Share (1-100) of a model's window a prompt can fill on this wire.
     [[nodiscard]] virtual int usable_context_percent() const noexcept { return 100; }
+    /// The variant the account is enrolled in for catalog compaction limits
+    /// (ModelInfo::auto_compact_token_limit_for). Empty: the base limits.
+    [[nodiscard]] virtual std::string compaction_limit_variant() const { return {}; }
     /// The protocol is a local inference server's own (Ollama), so an
     /// endpoint on this machine runs the model here rather than relaying it.
     [[nodiscard]] virtual bool serves_local_models() const noexcept { return false; }

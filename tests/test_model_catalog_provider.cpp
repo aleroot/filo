@@ -2686,6 +2686,46 @@ TEST_CASE("CodeAssistModelCatalogProvider compacts where the hub's checkpointer 
     CHECK(limit_of("gemini-3.1-flash-lite") == 64000);
     CHECK(limit_of("gemini-nano") == std::nullopt);
 
+    // An account in a variant compacts at the variant's own limit; any other
+    // account at the base one.
+    const auto claude = std::ranges::find(result.models, "claude-opus-5-5", &ModelInfo::canonical_id);
+    REQUIRE(claude != result.models.end());
+    CHECK(claude->auto_compact_token_limit_for("claude-1m_840k") == 840000);
+    CHECK(claude->auto_compact_token_limit_for("") == 256000);
+    CHECK(claude->auto_compact_token_limit_for("other-variant") == 256000);
+
+    // A folded family shares each variant's limit like the base one: a level
+    // without the variant counts at its base limit, a disabled variant is none.
+    const auto config = [](int limit, bool enabled) {
+        return std::format(R"({{"stringValue": "{{\"max_token_limit\": \"{}\", \"enabled\": {}}}"}})",
+                           limit, enabled ? "true" : "false");
+    };
+    const std::string family_body = std::format(R"JSON({{"models": {{
+        "claude-opus-5-5-low": {{"displayName": "Claude Opus 5.5 (Low)", "maxTokens": 1000000,
+          "modelExperiments": {{"experiments": {{
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {0},
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": {1},
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/low-only": {2}}}}}}},
+        "claude-opus-5-5-high": {{"displayName": "Claude Opus 5.5 (High)", "maxTokens": 1000000,
+          "modelExperiments": {{"experiments": {{
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {3},
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": {4},
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/off": {5},
+            "CASCADE_USE_EXPERIMENT_CHECKPOINTERS": {6}}}}}}}
+    }}}})JSON",
+        config(256000, true), config(840000, true), config(900000, true),
+        config(300000, true), config(800000, true), config(700000, false), config(1000, true));
+    const auto folded = CodeAssistModelCatalogProvider().parse_models_response(family_body);
+    REQUIRE(folded.ok());
+    REQUIRE(folded.models.size() == 1);
+    const ModelInfo& family = folded.models.front();
+    CHECK(family.canonical_id == "claude-opus-5-5");
+    CHECK(family.auto_compact_token_limit == 256000);
+    CHECK(family.auto_compact_token_limit_for("claude-1m_840k") == 800000);
+    CHECK(family.auto_compact_token_limit_for("low-only") == 300000);
+    CHECK(family.auto_compact_token_limit_for("off") == 256000);
+    CHECK(family.auto_compact_token_limit_variants.size() == 2);
+
     // The provider hands the limit to compaction, configured SKU ids included.
     const std::string provider_name = "antigravity-checkpointer-test";
     auto named = CodeAssistModelCatalogProvider(provider_name).parse_models_response(body);
@@ -2702,6 +2742,29 @@ TEST_CASE("CodeAssistModelCatalogProvider compacts where the hub's checkpointer 
     CHECK(provider.auto_compaction_limit("gemini-4-hydrogen-high") == 400000);
     CHECK(provider.auto_compaction_limit("gemini-3.5-flash-lite") == 128000);
     CHECK(provider.auto_compaction_limit("gemini-nano") == std::nullopt);
+    CHECK(provider.auto_compaction_limit("claude-opus-5-5") == 256000);
+
+    // Once the start-up calls have read the account's `checkpoint-variant`,
+    // the provider compacts at that variant's limit.
+    namespace protocols = core::llm::protocols;
+    protocols::antigravity_reset_startup_calls_for_testing();
+    protocols::GeminiAntigravityProtocol reader;
+    ChatRequest request;
+    request.model = "gemini-4-hydrogen";
+    request.messages.push_back(Message{.role = "user", .content = "Hi"});
+    reader.prepare_request(request);
+    reader.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", {}, {},
+                           [](const protocols::ProtocolRequest& call) {
+        return protocols::ProtocolResponse{
+            .status_code = 200,
+            .body = call.url.ends_with(":listExperiments")
+                ? R"({"flags":[{"name":"checkpoint-variant","stringValue":"claude-1m_840k"}]})"
+                : "{}"};
+    });
+    CHECK(provider.auto_compaction_limit("claude-opus-5-5") == 840000);
+    CHECK(provider.auto_compaction_limit("gemini-4-hydrogen") == 400000);
+    protocols::antigravity_reset_startup_calls_for_testing();
+    CHECK(provider.auto_compaction_limit("claude-opus-5-5") == 256000);
 }
 
 TEST_CASE("Antigravity folding follows the catalog, not a list of vendors or tiers",

@@ -259,6 +259,14 @@ struct ModelWireConstraints {
     }
 };
 
+/// An automatic compaction threshold that applies only to accounts the
+/// provider enrolls in @c variant (for example Antigravity's
+/// `checkpoint-variant` experiment flag).
+struct CompactionLimitVariant {
+    std::string variant;
+    int32_t token_limit = 0;
+};
+
 // ============================================================================
 // Model Information Record (the "Model Card")
 // ============================================================================
@@ -359,6 +367,9 @@ struct ModelInfo {
     std::vector<CatalogSku> catalog_skus = {};
     /// Provider-advertised automatic compaction threshold, when supplied.
     std::optional<int32_t> auto_compact_token_limit = {};
+    /// Thresholds that replace `auto_compact_token_limit` for an account in
+    /// the named variant; see auto_compact_token_limit_for().
+    std::vector<CompactionLimitVariant> auto_compact_token_limit_variants = {};
     /// codex-rs `effective_context_window_percent`: the share of the window a
     /// prompt can fill, when the catalog publishes one.
     std::optional<int32_t> effective_context_window_percent = {};
@@ -386,6 +397,22 @@ struct ModelInfo {
      */
     [[nodiscard]] bool supports(ModelCapability cap) const noexcept {
         return has_capability(capabilities, cap);
+    }
+
+    /**
+     * @brief The automatic compaction threshold for an account in @p variant.
+     *
+     * The variant's own limit when the card lists one, else
+     * `auto_compact_token_limit`. An empty @p variant is the base limit.
+     */
+    [[nodiscard]] std::optional<int32_t> auto_compact_token_limit_for(
+        std::string_view variant) const noexcept {
+        if (!variant.empty()) {
+            for (const auto& entry : auto_compact_token_limit_variants) {
+                if (entry.variant == variant) return entry.token_limit;
+            }
+        }
+        return auto_compact_token_limit;
     }
     
     /**

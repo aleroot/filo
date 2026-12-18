@@ -1140,6 +1140,51 @@ TEST_CASE("Antigravity labels name the previous user turn's execution",
     CHECK(second_execution != first_execution);
 }
 
+TEST_CASE("Antigravity keeps the account's checkpoint-variant flag from listExperiments",
+          "[gemini][antigravity][compaction]") {
+    // Shape served on 2026-12-18 (2.41.3): `flags` holds typed values.
+    constexpr std::string_view kExperiments = R"({"experimentIds":[107045198],"flags":[
+        {"name":"use-aicode-mendel","boolValue":true},
+        {"name":"checkpoint-variant","stringValue":"claude-1m_840k"},
+        {"name":"gzip-request-min-bytes","intValue":"1024"}]})";
+    CHECK(core::llm::protocols::antigravity_checkpoint_variant(kExperiments) == "claude-1m_840k");
+    CHECK(core::llm::protocols::antigravity_checkpoint_variant(R"({"flags":[]})").empty());
+    CHECK(core::llm::protocols::antigravity_checkpoint_variant("not json").empty());
+
+    core::llm::protocols::antigravity_reset_startup_calls_for_testing();
+    GeminiAntigravityProtocol protocol;
+    CHECK(protocol.compaction_limit_variant().empty());
+    CHECK(protocol.account_pending());
+    std::vector<std::string> methods;
+    const ProtocolRequester requester = [&](const ProtocolRequest& request) {
+        methods.push_back(request.url.substr(request.url.find("/v1internal:") + 12));
+        const bool experiments = request.url.ends_with(":listExperiments");
+        return ProtocolResponse{.status_code = 200,
+                                .body = experiments ? std::string(kExperiments) : "{}"};
+    };
+    core::auth::AuthInfo auth;
+    auth.properties["project_id"] = "aicode-consumers";
+    // A turn cancelled before the reads leaves them to the next one.
+    protocol.prepare_account("https://daily-cloudcode-pa.googleapis.com", auth,
+                             [] { return true; }, requester);
+    CHECK(methods.empty());
+    CHECK(protocol.account_pending());
+    // What a provider does before it loads the model's card.
+    protocol.prepare_account("https://daily-cloudcode-pa.googleapis.com", auth, {}, requester);
+    CHECK(methods == std::vector<std::string>{"fetchUserInfo", "fetchUserInfo", "listExperiments"});
+    CHECK_FALSE(protocol.account_pending());
+    CHECK(protocol.compaction_limit_variant() == "claude-1m_840k");
+    // The request path then makes none of them again.
+    auto request = antigravity_request("gemini-3.8-flash-high", "Hi");
+    protocol.prepare_request(request);
+    protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", auth, {},
+                             requester);
+    CHECK(methods.size() == 3);
+    // An account-wide fact: every protocol instance of the process sees it.
+    CHECK(GeminiAntigravityProtocol().compaction_limit_variant() == "claude-1m_840k");
+    core::llm::protocols::antigravity_reset_startup_calls_for_testing();
+}
+
 TEST_CASE("Antigravity makes the hub's calls around a conversation's first request",
           "[gemini][antigravity]") {
     core::llm::protocols::antigravity_reset_startup_calls_for_testing();
@@ -1158,9 +1203,10 @@ TEST_CASE("Antigravity makes the hub's calls around a conversation's first reque
     };
     core::auth::AuthInfo auth;
     auth.headers["Authorization"] = "Bearer test-token";
+    auth.properties["project_id"] = "aicode-consumers";
 
     auto request = antigravity_request("gemini-3.8-flash-high", "Fix the \"login\" bug");
-    request.auth_properties["project_id"] = "aicode-consumers";
+    request.auth_properties = auth.properties;
     request.continue_open_turns = true; // An agent's step loop.
     protocol.prepare_request(request);
     protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com/", auth, {},
@@ -1697,6 +1743,12 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         CHECK(model == "claude-opus-5-5");
         REQUIRE(doc["request"]["labels"]["model_enum"].get(model_enum) == simdjson::SUCCESS);
         CHECK(model_enum == "MODEL_PLACEHOLDER_M538");
+        // Its level is the catalog's, whatever the session's effort: the hub
+        // always sends the SKU's own level.
+        std::string_view single_level;
+        REQUIRE(doc["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                    .get(single_level) == simdjson::SUCCESS);
+        CHECK(single_level == "MEDIUM");
 
         // Without the catalog, the snapshot still splits the family.
         req.catalog_skus.clear();

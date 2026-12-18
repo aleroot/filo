@@ -423,7 +423,10 @@ std::optional<int> HttpLLMProvider::auto_compaction_limit(std::string_view model
     try {
         const auto info = provider_model_info(normalize_metadata_model(model, protocol_.get()));
         std::optional<int> catalog;
-        if (info && info->auto_compact_token_limit) catalog = *info->auto_compact_token_limit;
+        if (info) {
+            catalog = info->auto_compact_token_limit_for(
+                protocol_ ? protocol_->compaction_limit_variant() : std::string{});
+        }
         // codex-rs ModelInfo::auto_compact_token_limit: a wire that compacts
         // server-side keeps the conversation to 90% of the window, under any
         // smaller catalog limit.
@@ -442,10 +445,28 @@ std::optional<int> HttpLLMProvider::auto_compaction_limit(std::string_view model
 
 void HttpLLMProvider::prepare_model_metadata(std::string_view model) const {
     try {
+        prepare_account();
+    } catch (...) {
+        // Best-effort: the request path prepares the account again.
+    }
+    try {
         ensure_model_metadata(normalize_metadata_model(model, protocol_.get()));
     } catch (...) {
         // Advisory: the request path asks again and reports its own failure.
     }
+}
+
+void HttpLLMProvider::prepare_account() const {
+    if (!protocol_ || !protocol_->account_pending()) return;
+    const std::atomic_bool never_cancelled{false};
+    // Under the network policy, like the requests a stream's protocol makes.
+    transport::ProviderEgress egress(provider_name_, base_url_, std::string{}, never_cancelled);
+    if (egress.refusal()) return;
+    const core::auth::AuthInfo auth = cred_source_ ? cred_source_->get_auth() : core::auth::AuthInfo{};
+    protocol_->prepare_account(base_url_, auth, {},
+                               [&egress](const protocols::ProtocolRequest& request) {
+                                   return egress.post(request);
+                               });
 }
 
 std::optional<ModelInfo> HttpLLMProvider::get_model_info() const {

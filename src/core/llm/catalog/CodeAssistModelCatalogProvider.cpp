@@ -36,17 +36,12 @@ constexpr std::string_view kDeniedModelIds[] = {
     "gemini-4-hydrogen-tiered-xhigh",
     "tab_flash_lite_preview", "tab_jump_flash_lite_preview"};
 
-/// The context size at which the hub compacts a conversation on @p model: the
-/// `max_token_limit` of the model's `CASCADE_USE_EXPERIMENT_CHECKPOINTER`
-/// experiment (a JSON document in a string), e.g. 512000 for Hydrogen and
-/// 128000 for Flash Lite against a 1M window. Keys with a `/` suffix are
-/// variants behind other flags (`/claude-1m_840k`) and are ignored.
-[[nodiscard]] std::optional<int32_t> checkpoint_token_limit(simdjson::dom::object model) {
-    std::string_view config;
-    if (model.at_pointer("/modelExperiments/experiments/CASCADE_USE_EXPERIMENT_CHECKPOINTER/stringValue")
-            .get(config) != simdjson::SUCCESS) {
-        return std::nullopt;
-    }
+/// The model experiment that configures the hub's checkpointer.
+constexpr std::string_view kCheckpointerExperiment = "CASCADE_USE_EXPERIMENT_CHECKPOINTER";
+
+/// The `max_token_limit` of one checkpointer config (a JSON document in a
+/// string) when it is enabled.
+[[nodiscard]] std::optional<int32_t> checkpointer_token_limit(std::string_view config) {
     simdjson::dom::parser parser;
     simdjson::dom::element checkpointer;
     if (parser.parse(config.data(), config.size()).get(checkpointer) != simdjson::SUCCESS) {
@@ -66,6 +61,36 @@ constexpr std::string_view kDeniedModelIds[] = {
     }
     if (limit <= 0 || limit > std::numeric_limits<int32_t>::max()) return std::nullopt;
     return static_cast<int32_t>(limit);
+}
+
+/// The context sizes at which the hub compacts a conversation on @p model:
+/// the `max_token_limit` of the model's `CASCADE_USE_EXPERIMENT_CHECKPOINTER`
+/// experiment, e.g. 512000 for Hydrogen and 128000 for Flash Lite against a
+/// 1M window, and of each `CASCADE_USE_EXPERIMENT_CHECKPOINTER/<variant>`,
+/// which the hub uses instead for an account whose `checkpoint-variant` flag
+/// names that variant (`claude-1m_840k`: 840000 for Claude). A disabled
+/// variant is left out, so such an account keeps the base limit.
+void read_checkpoint_limits(simdjson::dom::object model, ModelInfo& info) {
+    simdjson::dom::object experiments;
+    if (model.at_pointer("/modelExperiments/experiments").get(experiments) != simdjson::SUCCESS) {
+        return;
+    }
+    for (const auto field : experiments) {
+        std::string_view key = field.key;
+        if (!key.starts_with(kCheckpointerExperiment)) continue;
+        key.remove_prefix(kCheckpointerExperiment.size());
+        if (!key.empty() && (key.size() == 1 || key.front() != '/')) continue;
+        std::string_view config;
+        if (field.value["stringValue"].get(config) != simdjson::SUCCESS) continue;
+        const auto limit = checkpointer_token_limit(config);
+        if (!limit) continue;
+        if (key.empty()) {
+            info.auto_compact_token_limit = limit;
+        } else {
+            info.auto_compact_token_limit_variants.push_back(
+                {.variant = std::string(key.substr(1)), .token_limit = *limit});
+        }
+    }
 }
 
 [[nodiscard]] bool is_denied_model_id(std::string_view id) {
@@ -189,6 +214,24 @@ using ThinkingFamilies = std::map<std::string, ThinkingFamily, std::less<>>;
             }
             std::ranges::move(sku.catalog_skus, std::back_inserter(merged.catalog_skus));
             merged.aliases.push_back(std::move(sku.canonical_id));
+        }
+        // A variant limit is shared like the base one: a level without its
+        // own variant compacts at its base limit in that variant too.
+        for (const std::size_t index : family->members) {
+            for (const auto& entry : skus[index].auto_compact_token_limit_variants) {
+                auto& variants = merged.auto_compact_token_limit_variants;
+                if (std::ranges::find(variants, entry.variant, &CompactionLimitVariant::variant)
+                    != variants.end()) {
+                    continue;
+                }
+                int32_t limit = 0;
+                for (const std::size_t member : family->members) {
+                    if (const auto own = skus[member].auto_compact_token_limit_for(entry.variant)) {
+                        limit = shared_limit(limit, *own);
+                    }
+                }
+                variants.push_back({.variant = entry.variant, .token_limit = limit});
+            }
         }
         merged.reasoning = antigravity::thinking_family_profile(levels);
         models.push_back(std::move(merged));
@@ -341,7 +384,7 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
             capabilities |= static_cast<uint32_t>(ModelCapability::Reasoning);
         }
         info.capabilities = capabilities;
-        info.auto_compact_token_limit = checkpoint_token_limit(model_object);
+        read_checkpoint_limits(model_object, info);
 
         // What the hub sends for this id: its telemetry enum, output cap and
         // thinking level, which a folded family keeps per level.

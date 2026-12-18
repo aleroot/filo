@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -224,16 +225,18 @@ static_assert(std::ranges::all_of(antigravity::kThinkingLevels, [](std::string_v
     return catalog_thinking_level(*sku->thinking_level);
 }
 
-/// `thinkingConfig.thinkingLevel` for an id that is a single SKU: the caller's
-/// effort hint wins, else the live catalog's level for the SKU, else the level
-/// the SKU's id names, else the catalog's level from the snapshot. Empty when
-/// none applies, in which case the backend applies its default.
+/// `thinkingConfig.thinkingLevel` for an id that is a single SKU. The live
+/// catalog's level for the SKU wins, as on the hub, which always sends it (a
+/// one-SKU `claude-opus-5-5` or `gemini-4-carbon` at MEDIUM: there is no level
+/// to choose). Otherwise the caller's effort hint, else the level the SKU's
+/// id names, else the catalog's level from the snapshot. Empty when none
+/// applies, in which case the backend applies its default.
 [[nodiscard]] std::string thinking_level_for(const ChatRequest& req, std::string_view model,
                                              std::string_view effort) {
+    if (auto level = catalog_thinking_level_for(req, model)) return std::move(*level);
     const std::string hint = core::utils::str::to_lower_ascii_copy(effort);
     if (hint == "low" || hint == "medium") return wire_thinking_level(hint);
     if (hint == "high" || hint == "xhigh" || hint == "max") return wire_thinking_level("high");
-    if (auto level = catalog_thinking_level_for(req, model)) return std::move(*level);
 
     const std::string lowered = core::utils::str::to_lower_ascii_copy(model);
     for (const std::string_view level : {"xhigh", "low", "medium", "high"}) {
@@ -336,8 +339,63 @@ constexpr std::string_view kTitlePrompt =
     "intent. Keep abbreviations and acronyms from the USER's request as-is rather than guessing "
     "what they stand for. Do not include markdown headers or syntax in your response.";
 
-/// Whether this process has made the hub's start-up calls.
+/// Whether this process has made the hub's start-up calls, and the lock a
+/// caller holds while making them, so a concurrent one waits for their result.
 std::atomic<bool> g_startup_calls_made{false};
+std::mutex g_startup_calls_mutex;
+
+/// The account's `checkpoint-variant` flag, read from `listExperiments` by
+/// the start-up calls; empty until then or when the account has none.
+std::mutex g_checkpoint_variant_mutex;
+std::string g_checkpoint_variant;
+
+void store_checkpoint_variant(std::string variant) {
+    const std::lock_guard lock(g_checkpoint_variant_mutex);
+    g_checkpoint_variant = std::move(variant);
+}
+
+/// The Code Assist project the account's credentials name; empty when none.
+[[nodiscard]] std::string project_of(const decltype(core::auth::AuthInfo::properties)& properties) {
+    const auto project = properties.find("project_id");
+    return project != properties.end() ? project->second : std::string{};
+}
+
+/// The hub's best-effort control-plane calls (`v1internal:<method>`), made
+/// through the provider's requester.
+class HubCalls {
+public:
+    HubCalls(std::string_view base_url, cpr::Header headers,
+             const std::function<bool()>& cancelled, const ProtocolRequester& requester)
+        : base_(trim_trailing_slashes(base_url)), headers_(std::move(headers)),
+          cancelled_(cancelled), requester_(requester) {}
+
+    /// The body of a 200 reply; nullopt for anything else.
+    [[nodiscard]] std::optional<std::string> post(std::string_view method, std::string body,
+                                                  std::chrono::milliseconds timeout,
+                                                  std::size_t max_response_bytes) const {
+        if (cancelled_ && cancelled_()) return std::nullopt;
+        try {
+            auto response = requester_(ProtocolRequest{
+                .url = base_ + "/v1internal:" + std::string(method),
+                .headers = headers_,
+                .body = std::move(body),
+                .timeout = timeout,
+                .connect_timeout = std::chrono::seconds(2),
+                .max_response_bytes = max_response_bytes,
+            });
+            if (response.status_code == 200) return std::move(response.body);
+            core::logging::debug("[Antigravity] {}: HTTP {} {}", method, response.status_code,
+                                 response.error);
+        } catch (...) { /* Best-effort. */ }
+        return std::nullopt;
+    }
+
+private:
+    std::string base_;
+    cpr::Header headers_;
+    const std::function<bool()>& cancelled_;
+    const ProtocolRequester& requester_;
+};
 
 /// `{"project":…}`, the body of most hub control-plane calls.
 [[nodiscard]] std::string project_body(std::string_view project, std::string_view extra = {}) {
@@ -378,7 +436,28 @@ std::atomic<bool> g_startup_calls_made{false};
 } // namespace
 
 void antigravity_reset_startup_calls_for_testing() {
+    const std::lock_guard startup(g_startup_calls_mutex);
     g_startup_calls_made.store(false);
+    store_checkpoint_variant({});
+}
+
+std::string antigravity_checkpoint_variant(std::string_view list_experiments_body) {
+    simdjson::dom::parser parser;
+    simdjson::dom::element document;
+    simdjson::dom::array flags;
+    if (parser.parse(list_experiments_body.data(), list_experiments_body.size()).get(document)
+            != simdjson::SUCCESS
+        || document["flags"].get(flags) != simdjson::SUCCESS) {
+        return {};
+    }
+    for (const auto flag : flags) {
+        std::string_view name;
+        if (flag["name"].get(name) != simdjson::SUCCESS || name != "checkpoint-variant") continue;
+        std::string_view value;
+        if (flag["stringValue"].get(value) != simdjson::SUCCESS) return {};
+        return std::string(value);
+    }
+    return {};
 }
 
 std::optional<AntigravityModelWireProfile>
@@ -411,8 +490,40 @@ std::string GeminiAntigravityProtocol::envelope_tail(std::string_view request_ty
 void GeminiAntigravityProtocol::prepare_request(ChatRequest& request) {
     GeminiCodeAssistProtocol::prepare_request(request);
     wire_model_ = resolve_wire_model(request).id;
-    const auto project = request.auth_properties.find("project_id");
-    project_ = project != request.auth_properties.end() ? project->second : std::string{};
+    project_ = project_of(request.auth_properties);
+}
+
+bool GeminiAntigravityProtocol::account_pending() const noexcept {
+    return !g_startup_calls_made.load();
+}
+
+void GeminiAntigravityProtocol::prepare_account(std::string_view base_url,
+                                                const core::auth::AuthInfo& auth,
+                                                const std::function<bool()>& cancelled,
+                                                const ProtocolRequester& requester) {
+    // At start-up the hub reads the account (twice) and its experiment flags,
+    // before its model catalog; Filo does once per process.
+    if (!requester || g_startup_calls_made.load()) return;
+    const std::lock_guard startup(g_startup_calls_mutex);
+    if (g_startup_calls_made.load()) return;
+    const HubCalls hub(base_url, build_headers(auth), cancelled, requester);
+    const std::string project = project_of(auth.properties);
+    constexpr auto kTimeout = std::chrono::seconds(5);
+    static_cast<void>(hub.post("fetchUserInfo", project_body(project), kTimeout, 16 * 1024));
+    static_cast<void>(hub.post("fetchUserInfo", project_body(project), kTimeout, 16 * 1024));
+    // The hub picks each model's checkpointer variant by the account's
+    // `checkpoint-variant` flag (compaction_limit_variant()).
+    if (const auto experiments =
+            hub.post("listExperiments",
+                     project_body(project, R"("metadata":{"updateChannel":"stable"})"), kTimeout,
+                     1024 * 1024)) {
+        std::string variant = antigravity_checkpoint_variant(*experiments);
+        core::logging::debug("[Antigravity] checkpoint-variant: '{}'", variant);
+        store_checkpoint_variant(std::move(variant));
+    }
+    // A cancelled turn may have skipped the reads; the next one makes them.
+    if (cancelled && cancelled()) return;
+    g_startup_calls_made.store(true);
 }
 
 void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::string_view base_url,
@@ -422,35 +533,9 @@ void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::strin
     // Calls the hub makes besides generating, all best-effort: none may fail
     // or hold up generation beyond its own short timeout.
     if (!requester) return;
-    const std::string base = trim_trailing_slashes(base_url);
-    const auto call = [&](std::string_view method, std::string body,
-                          std::chrono::milliseconds timeout, std::size_t max_response_bytes) {
-        if (cancelled && cancelled()) return;
-        try {
-            const auto response = requester(ProtocolRequest{
-                .url = base + "/v1internal:" + std::string(method),
-                .headers = build_headers(auth),
-                .body = std::move(body),
-                .timeout = timeout,
-                .connect_timeout = std::chrono::seconds(2),
-                .max_response_bytes = max_response_bytes,
-            });
-            if (response.status_code != 200) {
-                core::logging::debug("[Antigravity] {}: HTTP {} {}", method,
-                                     response.status_code, response.error);
-            }
-        } catch (...) { /* Best-effort. */ }
-    };
-
-    // At start-up the hub reads the account (twice) and its experiment flags;
-    // Filo does once per process, before its first conversation request.
-    if (!g_startup_calls_made.exchange(true)) {
-        constexpr auto kTimeout = std::chrono::seconds(5);
-        call("fetchUserInfo", project_body(project_), kTimeout, 16 * 1024);
-        call("fetchUserInfo", project_body(project_), kTimeout, 16 * 1024);
-        call("listExperiments", project_body(project_, R"("metadata":{"updateChannel":"stable"})"),
-             kTimeout, 1024 * 1024);
-    }
+    // Already done when the provider loaded the model's card first.
+    prepare_account(base_url, auth, cancelled, requester);
+    const HubCalls hub(base_url, build_headers(auth), cancelled, requester);
 
     // A new conversation, one that replays no model turn yet: the hub
     // registers its trajectory (`{"trajectoryId":…}`, answered `{}`), then asks
@@ -462,9 +547,10 @@ void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::strin
                                [](const Message& m) { return m.role == "assistant"; })) {
         return;
     }
-    call("writeTrajectoryAcls",
-         R"({"trajectoryId":")" + trajectory_id_for(conversation_anchor(request)) + "\"}",
-         std::chrono::seconds(5), 4 * 1024);
+    static_cast<void>(hub.post(
+        "writeTrajectoryAcls",
+        R"({"trajectoryId":")" + trajectory_id_for(conversation_anchor(request)) + "\"}",
+        std::chrono::seconds(5), 4 * 1024));
 
     const std::string prompt = last_user_text(request);
     if (prompt.empty()) return;
@@ -485,7 +571,13 @@ void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::strin
     title += envelope_tail("checkpoint");
     // Waited for, since the requester cannot outlive this call: a short bound
     // keeps a slow title (about a second in captures) from holding up the turn.
-    call("streamGenerateContent?alt=sse", std::move(title), std::chrono::seconds(5), 64 * 1024);
+    static_cast<void>(hub.post("streamGenerateContent?alt=sse", std::move(title),
+                               std::chrono::seconds(5), 64 * 1024));
+}
+
+std::string GeminiAntigravityProtocol::compaction_limit_variant() const {
+    const std::lock_guard lock(g_checkpoint_variant_mutex);
+    return g_checkpoint_variant;
 }
 
 ReasoningCapabilities
