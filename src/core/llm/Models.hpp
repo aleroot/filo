@@ -982,6 +982,12 @@ struct MediaDegradationOptions {
 /// it cannot take leaves a note saying so, after the result's text.
 void degrade_tool_result_media(Message& msg, const MediaDegradationOptions options);
 
+/// Replaces every audio part of @p req with the note that the model does not
+/// take audio, where it stood: unlike an unseen image, a recording sent to a
+/// model that cannot hear it is refused by the endpoint, even in the latest
+/// message.
+void omit_audio_inputs(ChatRequest& req);
+
 void degrade_historical_media_inputs(
     ChatRequest& req,
     MediaDegradationOptions options = {});

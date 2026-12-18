@@ -960,14 +960,18 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
         // instead of being sent.
         if (metadata_info.has_value()
             && metadata_info->capabilities != 0) {
+            // Audio also needs a wire that carries it, and is omitted even
+            // from the latest message: an endpoint refuses what it cannot hear.
+            if (!metadata_info->supports(ModelCapability::AudioInput)
+                || !protocol_->audio_input().carries_audio()) {
+                omit_audio_inputs(effective_request);
+            }
             degrade_historical_media_inputs(
                 effective_request,
                 {
                     .images = !metadata_info->supports(ModelCapability::Vision),
                     .videos = !metadata_info->supports(ModelCapability::VideoInput),
-                    // Audio also needs a wire that carries it.
-                    .audio = !metadata_info->supports(ModelCapability::AudioInput)
-                        || !protocol_->audio_input().carries_audio(),
+                    .audio = false,
                 });
         }
 

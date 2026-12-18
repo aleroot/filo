@@ -208,3 +208,31 @@ TEST_CASE("Models that hear audio say so", "[audio]") {
         CHECK(info->supports(ModelCapability::AudioInput));
     }
 }
+
+TEST_CASE("Recordings a model cannot hear become notes where they stood", "[audio]") {
+    ChatRequest req;
+    req.messages.push_back(Message{.role = "user", .content = "Transcribe this",
+                                   .content_parts = {ContentPart::make_audio("/tmp/memo.wav")}});
+    req.messages.push_back(Message{.role = "tool", .content = "{\"kind\":\"audio\"}",
+                                   .tool_call_id = "a",
+                                   .content_parts = {ContentPart::make_audio("/tmp/call.wav")}});
+    req.messages.push_back(Message{.role = "user", .content_parts = {
+        ContentPart::make_text("And this?"), ContentPart::make_audio("/tmp/new.wav"),
+        ContentPart::make_image("/tmp/shot.png", "image/png")}});
+
+    omit_audio_inputs(req);
+    CHECK_FALSE(request_has_audio_input(req));
+
+    const std::string note = "<audio content omitted because you do not support audio input>";
+    // The user's words stay beside the note.
+    REQUIRE(req.messages[0].content_parts.size() == 2);
+    CHECK(req.messages[0].content_parts[0].text == "Transcribe this");
+    CHECK(req.messages[0].content_parts[1].text == note);
+    // A tool result keeps its text and gains the note.
+    CHECK(req.messages[1].content_parts.empty());
+    CHECK_THAT(req.messages[1].content, ContainsSubstring(note));
+    // The latest message keeps everything else in place.
+    REQUIRE(req.messages[2].content_parts.size() == 3);
+    CHECK(req.messages[2].content_parts[1].text == note);
+    CHECK(req.messages[2].content_parts[2].type == ContentPartType::Image);
+}

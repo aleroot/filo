@@ -441,6 +441,31 @@ void degrade_tool_result_media(Message& msg, const MediaDegradationOptions optio
     std::erase_if(msg.content_parts, [&](const ContentPart& part) { return degrades_media_part(part, options); });
 }
 
+void omit_audio_inputs(ChatRequest& req) {
+    constexpr MediaDegradationOptions kAudioOnly{.images = false, .videos = false, .audio = true};
+    for (auto& message : req.messages) {
+        if (!message_has_degradable_media_input(message, kAudioOnly)) continue;
+        if (message.role == "tool") {
+            degrade_tool_result_media(message, kAudioOnly);
+            continue;
+        }
+        // Serializers send a message's text parts instead of its `content`
+        // once it has any, so the content becomes a part before the note does.
+        if (!message.content.empty()
+            && std::ranges::none_of(message.content_parts, [](const ContentPart& part) {
+                   return part.type == ContentPartType::Text;
+               })) {
+            message.content_parts.insert(message.content_parts.begin(),
+                                         ContentPart::make_text(message.content));
+        }
+        for (auto& part : message.content_parts) {
+            if (part.type == ContentPartType::Audio) {
+                part = ContentPart::make_text(omitted_tool_media_note(ContentPartType::Audio));
+            }
+        }
+    }
+}
+
 void degrade_historical_media_inputs(
     ChatRequest& req,
     MediaDegradationOptions options) {
