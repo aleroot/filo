@@ -3855,12 +3855,20 @@ void CodexResponsesProtocol::enrich_rate_limit(std::string_view base_url,
                                                const cpr::Header& request_headers,
                                                const HttpResponse& response) {
     // After a transport failure the read would most likely time out too.
-    if (!usage_ || response.status_code == 0) return;
+    if (response.status_code == 0) return;
     try {
-        if (auto account = usage_->read(base_url, request_headers)) {
-            rate_limit_state_->apply_account(std::move(*account));
-        }
+        (void)CodexResponsesProtocol::refresh_rate_limit(base_url, request_headers, {});
     } catch (...) { /* Usage is best-effort and must not fail generation. */ }
+}
+
+bool CodexResponsesProtocol::refresh_rate_limit(std::string_view base_url,
+                                                const cpr::Header& request_headers,
+                                                std::string_view) {
+    if (!usage_) return false;
+    auto account = usage_->read(base_url, request_headers);
+    if (!account) return false;
+    rate_limit_state_->apply_account(std::move(*account));
+    return true;
 }
 
 std::shared_ptr<IUsageResets> CodexResponsesProtocol::usage_resets(

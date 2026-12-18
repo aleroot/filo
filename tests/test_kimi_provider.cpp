@@ -1580,6 +1580,26 @@ TEST_CASE("KimiProtocol enrich_rate_limit - folds the /usages reading into heade
     CHECK(public_api.last_rate_limit().usage_windows.empty());
 }
 
+TEST_CASE("KimiProtocol reads /usages before any request, on Kimi Code only",
+          "[kimi][rate_limit][refresh]") {
+    int reads = 0;
+    auto usage = make_kimi_usage_source([&](std::string_view, const cpr::Header&) {
+        ++reads;
+        return parse_kimi_usages(
+            R"({"usages":{"limit_5h":{"used_ratio":0.4,"reset_time":"2026-12-10T09:47:17Z"}}})");
+    });
+    KimiProtocol protocol(PromptCacheTtl::Standard, usage);
+    const cpr::Header headers{{"Authorization", "Bearer test-token"}};
+
+    CHECK(protocol.refresh_rate_limit("https://api.kimi.ai/coding/v1", headers, {}));
+    REQUIRE(protocol.last_rate_limit().usage_windows.size() == 1);
+    CHECK(protocol.last_rate_limit().usage_windows[0].utilization == Catch::Approx(0.4f));
+
+    KimiProtocol public_api(PromptCacheTtl::Standard, usage);
+    CHECK_FALSE(public_api.refresh_rate_limit("https://api.moonshot.ai/v1", headers, {}));
+    CHECK(reads == 1);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // HttpLLMProvider with OpenAIProtocol (Kimi uses OpenAI-compatible API)
 // ─────────────────────────────────────────────────────────────────────────────

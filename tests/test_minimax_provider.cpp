@@ -422,6 +422,19 @@ TEST_CASE("MiniMax M4 quota ignores the 5-hour window it does not consume", "[mi
     CHECK(usage->model == "MiniMax-M4");
 }
 
+TEST_CASE("MiniMax reads the plan quota for the selected model before any request",
+          "[minimax][usage][refresh]") {
+    auto usage = std::make_shared<UsageFixture>();
+    MiniMaxProtocol plan(true, usage), api(false, usage);
+    const cpr::Header headers;
+    CHECK_FALSE(api.refresh_rate_limit(kMiniMaxBaseUrl, headers, "MiniMax-M4"));
+    CHECK(usage->reads == 0);
+    CHECK(plan.refresh_rate_limit(kMiniMaxBaseUrl, headers, "MiniMax-M4"));
+    CHECK(usage->reads == 1);
+    CHECK(usage->model == "MiniMax-M4");
+    REQUIRE(plan.last_rate_limit().usage_windows.size() == 1);
+}
+
 TEST_CASE("MiniMax quota readings follow each attempt and never hold up a failed request", "[minimax][usage]") {
     struct SlowUsage final : IMiniMaxUsageSource {
         std::atomic<int> reads{0};

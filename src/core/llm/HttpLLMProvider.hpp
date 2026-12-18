@@ -134,6 +134,8 @@ public:
     /// The wire protocol's usage-limit resets, reading this provider's
     /// credentials when a request is made.
     [[nodiscard]] std::shared_ptr<IUsageResets> usage_resets() const override;
+    /// Asks the wire protocol for an out-of-band quota reading.
+    bool refresh_rate_limit(std::string_view model) override;
     /// The protocol's profile, except that a loopback endpoint (Ollama,
     /// LM Studio, a llama.cpp server) bills no cache whatever it speaks.
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(
@@ -204,6 +206,15 @@ protected:
 
 private:
     [[nodiscard]] std::string_view catalog_id() const noexcept;
+    /// A private protocol clone with this provider's credentials and endpoint,
+    /// snapshotted under the state lock for reads made outside a model request
+    /// (usage resets, quota refresh). Nullopt when the provider is not wired.
+    struct OutOfBandRead {
+        std::shared_ptr<protocols::ApiProtocolBase> protocol;
+        std::shared_ptr<core::auth::ICredentialSource> credentials;
+        std::string base_url;
+    };
+    [[nodiscard]] std::optional<OutOfBandRead> out_of_band_read() const;
     /// resolve_model_metadata against this endpoint's catalog. A model that
     /// neither it nor the registry knows takes the catalog's default card
     /// when the protocol asks for it (unknown_models_use_default_card).

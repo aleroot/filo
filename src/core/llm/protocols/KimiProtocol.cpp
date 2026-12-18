@@ -1485,6 +1485,16 @@ void KimiProtocol::enrich_rate_limit(std::string_view base_url,
     } catch (...) { /* Usage is best-effort and must not fail generation. */ }
 }
 
+bool KimiProtocol::refresh_rate_limit(std::string_view base_url,
+                                      const cpr::Header& request_headers,
+                                      std::string_view) {
+    if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return false;
+    auto usage = usage_->read(base_url, request_headers);
+    if (!usage) return false;
+    merge_kimi_usage(last_rate_limit_, std::move(*usage));
+    return true;
+}
+
 ParseResult KimiProtocol::parse_event(std::string_view raw_event) {
     sse::ParsedEventView parsed;
     if (!sse::parse_event_payload(raw_event, parsed)) return {};

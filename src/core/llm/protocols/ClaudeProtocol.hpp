@@ -131,6 +131,10 @@ public:
     void on_response(const HttpResponse& response) override;
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
+    /// The subscription's `/api/oauth/usage` windows, before any request.
+    [[nodiscard]] bool refresh_rate_limit(std::string_view base_url,
+                                          const cpr::Header& request_headers,
+                                          std::string_view model) override;
     /// Claude Code's usage-limit reset grants, on the first-party API.
     std::shared_ptr<IUsageResets> usage_resets(
         std::string_view base_url, UsageResetCredentialSource credentials) const override;

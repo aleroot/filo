@@ -3948,6 +3948,19 @@ RunResult run(RunOptions opts) {
             session_effort_value);
     };
 
+    // Shows a newly selected model's quota without waiting for a reply: the
+    // provider reads its usage endpoint off the UI thread, and the status bar,
+    // which reads the provider every frame, is redrawn when it lands.
+    auto refresh_quota_in_background = [&](std::shared_ptr<core::llm::LLMProvider> provider,
+                                           std::string model) {
+        try {
+            std::thread(core::utils::DetachedWorkTracker::track(
+                [provider = std::move(provider), model = std::move(model), &wake_ui] {
+                    if (provider->refresh_rate_limit(model)) wake_ui();
+                })).detach();
+        } catch (...) { /* The first reply reports the quota instead. */ }
+    };
+
     auto activate_manual_mode = [&]() -> std::string {
         auto selected_provider = provider_for_current_thread(manual_provider_name);
         if (!selected_provider) {
@@ -3966,6 +3979,7 @@ RunResult run(RunOptions opts) {
             sync_mcp_sampling_backend(provider, manual_model_name);
             refresh_status_labels();
             sync_runtime_metadata();
+            refresh_quota_in_background(provider, manual_model_name);
 
             std::string message = manual_model_in_use_notice();
             const std::string hint = provider_setup_hint(manual_provider_name);

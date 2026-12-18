@@ -336,15 +336,22 @@ void GrokResponsesProtocol::enrich_rate_limit(
     std::string_view base_url,
     const cpr::Header& request_headers,
     const HttpResponse& response) {
-    if (response.status_code != 200 || !billing_usage_source_) return;
-    if (auto usage = billing_usage_source_->fetch(base_url, request_headers);
-        !usage.empty()) {
-        grok_rate_limit_.usage_windows = std::move(usage.windows);
-        // currentPeriod.end is the current billing period's boundary.
-        if (usage.period_ends_at > 0) {
-            grok_rate_limit_.subscription_ends_at = usage.period_ends_at;
-        }
+    if (response.status_code != 200) return;
+    (void)GrokResponsesProtocol::refresh_rate_limit(base_url, request_headers, {});
+}
+
+bool GrokResponsesProtocol::refresh_rate_limit(std::string_view base_url,
+                                               const cpr::Header& request_headers,
+                                               std::string_view) {
+    if (!billing_usage_source_) return false;
+    auto usage = billing_usage_source_->fetch(base_url, request_headers);
+    if (usage.empty()) return false;
+    grok_rate_limit_.usage_windows = std::move(usage.windows);
+    // currentPeriod.end is the current billing period's boundary.
+    if (usage.period_ends_at > 0) {
+        grok_rate_limit_.subscription_ends_at = usage.period_ends_at;
     }
+    return true;
 }
 
 std::string GrokProtocol::serialize(const ChatRequest& request) const {

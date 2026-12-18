@@ -922,6 +922,27 @@ public:
                                    [[maybe_unused]] const HttpResponse& response) {}
 
     /**
+     * @brief Read the account's quota without a model request, so it can be
+     *        shown as soon as the model is selected.
+     *
+     * Only a read the provider does not bill belongs here (a usage endpoint);
+     * a protocol whose quota arrives only on a reply's headers keeps the
+     * default. Blocking and best-effort: the caller runs it off the UI thread
+     * and treats an exception as no reading.
+     *
+     * @param base_url         Provider base URL configured for this protocol.
+     * @param request_headers  The headers a request would carry (includes auth).
+     * @param model            The model a request would name.
+     * @return `true` when `last_rate_limit()` now carries the reading.
+     */
+    [[nodiscard]] virtual bool refresh_rate_limit(
+        [[maybe_unused]] std::string_view base_url,
+        [[maybe_unused]] const cpr::Header& request_headers,
+        [[maybe_unused]] std::string_view model) {
+        return false;
+    }
+
+    /**
      * @brief The account's banked usage-limit resets, for protocols whose
      *        provider has them; null otherwise (the default).
      *

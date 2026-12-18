@@ -200,6 +200,12 @@ public:
         return {};
     }
 
+    /// Reads the account's quota for @p model (empty: the default model)
+    /// without a model request and publishes it as get_last_rate_limit_info(),
+    /// so a freshly selected model shows its quota before the first prompt.
+    /// Blocking; true when a reading was published. Default: no such read.
+    virtual bool refresh_rate_limit([[maybe_unused]] std::string_view model) { return false; }
+
     /**
      * @brief Reset provider-managed conversation continuity state.
      *

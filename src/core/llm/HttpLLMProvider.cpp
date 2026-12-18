@@ -10,6 +10,7 @@
 #include "../auth/OAuthErrors.hpp"
 #include "../logging/Logger.hpp"
 #include "../net/NetworkTraffic.hpp"
+#include "../policy/PolicySnapshot.hpp"
 #include "../utils/UriUtils.hpp"
 #include <cpr/cpr.h>
 #include <algorithm>
@@ -815,19 +816,23 @@ std::shared_ptr<const IAdvisorSupport> HttpLLMProvider::advisor_support() const 
     return protocol_ ? protocol_->advisor_support() : nullptr;
 }
 
+std::optional<HttpLLMProvider::OutOfBandRead> HttpLLMProvider::out_of_band_read() const {
+    std::lock_guard lock(state_mutex_);
+    if (!protocol_ || !cred_source_) return std::nullopt;
+    return OutOfBandRead{
+        .protocol = protocol_->clone(),
+        .credentials = cred_source_,
+        .base_url = base_url_,
+    };
+}
+
 std::shared_ptr<IUsageResets> HttpLLMProvider::usage_resets() const {
-    std::shared_ptr<const protocols::ApiProtocolBase> protocol;
-    std::shared_ptr<core::auth::ICredentialSource> credentials;
-    std::string base_url;
-    {
-        std::lock_guard lock(state_mutex_);
-        if (!protocol_ || !cred_source_) return {};
-        protocol = protocol_->clone();
-        credentials = cred_source_;
-        base_url = base_url_;
-    }
+    auto read = out_of_band_read();
+    if (!read) return {};
+    auto protocol = read->protocol;
+    auto credentials = read->credentials;
     return protocol->usage_resets(
-        base_url,
+        read->base_url,
         [protocol, credentials]() -> std::optional<UsageResetCredentials> {
             const auto auth = credentials->get_auth();
             return UsageResetCredentials{
@@ -835,6 +840,27 @@ std::shared_ptr<IUsageResets> HttpLLMProvider::usage_resets() const {
                 .properties = auth.properties,
             };
         });
+}
+
+bool HttpLLMProvider::refresh_rate_limit(std::string_view model) {
+    // The reading is not a request the user made, so it never asks the
+    // network policy a question: under a policy it waits for the first reply.
+    if (core::policy::active_policy()) return false;
+    auto read = out_of_band_read();
+    if (!read) return false;
+    try {
+        const std::string resolved = model.empty() ? resolve_default_model() : std::string(model);
+        const auto headers = read->protocol->build_headers(read->credentials->get_auth());
+        if (!read->protocol->refresh_rate_limit(read->base_url, headers, resolved)) return false;
+        set_last_rate_limit_info(read->protocol->last_rate_limit());
+        return true;
+    } catch (const std::exception& e) {
+        core::logging::warn("Protocol '{}' quota reading failed: {}", read->protocol->name(), e.what());
+    } catch (...) {
+        core::logging::warn("Protocol '{}' quota reading failed: unknown exception",
+                            read->protocol->name());
+    }
+    return false;
 }
 
 PromptCacheProfile HttpLLMProvider::prompt_cache_profile(

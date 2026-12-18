@@ -1242,19 +1242,30 @@ void ClaudeProtocol::enrich_rate_limit(std::string_view base_url,
                                           const HttpResponse& response) {
     if (!should_query_claude_usage_endpoint(request_headers, response)) return;
     if (!last_rate_limit_.usage_windows.empty()) return;
+    (void)ClaudeProtocol::refresh_rate_limit(base_url, request_headers, {});
+}
 
+bool ClaudeProtocol::refresh_rate_limit(std::string_view base_url,
+                                        const cpr::Header& request_headers,
+                                        std::string_view) {
+    // Only a subscription (OAuth bearer) has the usage endpoint.
+    if (!find_header_case_insensitive(request_headers, "Authorization").has_value()) {
+        return false;
+    }
     const std::string cache_key = usage_cache_key(base_url, request_headers);
     if (const auto cached = load_cached_claude_usage_snapshot(cache_key);
         cached.has_value()) {
         merge_claude_usage_snapshot(last_rate_limit_, *cached);
-        return;
+        return true;
     }
 
     if (const auto usage = fetch_claude_usage_snapshot(base_url, request_headers);
         usage.has_value()) {
         store_cached_claude_usage_snapshot(cache_key, *usage);
         merge_claude_usage_snapshot(last_rate_limit_, *usage);
+        return true;
     }
+    return false;
 }
 
 std::shared_ptr<IUsageResets> ClaudeProtocol::usage_resets(

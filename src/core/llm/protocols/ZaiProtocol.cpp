@@ -826,17 +826,12 @@ int64_t parse_zai_subscription_end(std::string_view payload) noexcept {
     }
 }
 
-void enrich_zai_quota(
+/// Adds the plan's end date and quota windows the endpoints report.
+/// @return Whether @p info now carries a quota reading.
+bool read_zai_quota(
     RateLimitInfo& info,
     std::string_view base_url,
-    const cpr::Header& request_headers,
-    const HttpResponse& response) {
-    if (response.status_code <= 0
-        || response.status_code == 401
-        || response.status_code == 403) {
-        return;
-    }
-
+    const cpr::Header& request_headers) {
     // Plan-level metadata lives on a separate endpoint from the quota
     // windows; fetch it independently (long-lived, negatively cached).
     if (info.subscription_ends_at <= 0) {
@@ -848,19 +843,31 @@ void enrich_zai_quota(
     }
 
     if (has_usage_window(info, "5h") && has_usage_window(info, "7d")) {
-        return;
+        return true;
     }
 
     const std::string key = usage_cache_key(base_url, request_headers);
     if (const auto cached = load_cached_usage(key); cached.has_value()) {
         merge_usage(info, *cached);
-        return;
-    }
-    if (const auto usage = fetch_usage(base_url, request_headers);
-        usage.has_value()) {
+    } else if (const auto usage = fetch_usage(base_url, request_headers);
+               usage.has_value()) {
         store_cached_usage(key, *usage);
         merge_usage(info, *usage);
     }
+    return !info.usage_windows.empty() || info.subscription_ends_at > 0;
+}
+
+void enrich_zai_quota(
+    RateLimitInfo& info,
+    std::string_view base_url,
+    const cpr::Header& request_headers,
+    const HttpResponse& response) {
+    if (response.status_code <= 0
+        || response.status_code == 401
+        || response.status_code == 403) {
+        return;
+    }
+    (void)read_zai_quota(info, base_url, request_headers);
 }
 
 void ZaiProtocol::enrich_rate_limit(
@@ -868,6 +875,12 @@ void ZaiProtocol::enrich_rate_limit(
     const cpr::Header& request_headers,
     const HttpResponse& response) {
     enrich_zai_quota(last_rate_limit_, base_url, request_headers, response);
+}
+
+bool ZaiProtocol::refresh_rate_limit(std::string_view base_url,
+                                     const cpr::Header& request_headers,
+                                     std::string_view) {
+    return read_zai_quota(last_rate_limit_, base_url, request_headers);
 }
 
 void ZaiProtocol::append_extra_fields(
@@ -1323,6 +1336,12 @@ void ZaiCodingProtocol::enrich_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           const HttpResponse& response) {
     enrich_zai_quota(last_rate_limit_, base_url, request_headers, response);
+}
+
+bool ZaiCodingProtocol::refresh_rate_limit(std::string_view base_url,
+                                           const cpr::Header& request_headers,
+                                           std::string_view) {
+    return read_zai_quota(last_rate_limit_, base_url, request_headers);
 }
 
 std::shared_ptr<IUsageResets> ZaiCodingProtocol::usage_resets(

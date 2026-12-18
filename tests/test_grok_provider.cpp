@@ -1424,6 +1424,13 @@ TEST_CASE("Grok Responses enriches only its own rate-limit state",
         HttpResponse{401, "{}", {}});
     CHECK(source->calls == 1);
 
+    // The same reading is available before any request.
+    GrokResponsesProtocol fresh{{}, true, source};
+    CHECK(fresh.refresh_rate_limit("https://cli-chat-proxy.grok.com/v1",
+                                   cpr::Header{{"Authorization", "Bearer test"}}, {}));
+    CHECK(source->calls == 2);
+    CHECK(fresh.last_rate_limit().usage_windows.size() == 2);
+
     // The generic Responses protocol has no Grok billing dependency or window.
     OpenAIResponsesProtocol generic;
     generic.on_response(HttpResponse{200, "{}", {}});
