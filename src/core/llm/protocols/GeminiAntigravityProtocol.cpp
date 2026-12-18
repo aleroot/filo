@@ -574,6 +574,8 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     labels += '}';
 
     GeminiRequestExtras extras;
+    // The hub forwards recordings to Gemini; its other models take none.
+    extras.audio = gemini ? audio_input() : AudioInputPolicy{};
     extras.system_instruction_role = "user";
     // The hub sends no `toolConfig` at all, and one thought signature per
     // replayed call part.

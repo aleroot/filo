@@ -965,7 +965,9 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
                 {
                     .images = !metadata_info->supports(ModelCapability::Vision),
                     .videos = !metadata_info->supports(ModelCapability::VideoInput),
-                    .audio = !metadata_info->supports(ModelCapability::AudioInput),
+                    // Audio also needs a wire that carries it.
+                    .audio = !metadata_info->supports(ModelCapability::AudioInput)
+                        || !protocol_->audio_input().carries_audio(),
                 });
         }
 

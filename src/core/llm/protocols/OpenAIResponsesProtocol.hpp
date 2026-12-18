@@ -49,6 +49,7 @@ public:
         , cache_lifetime_(cache_lifetime) {}
 
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
     [[nodiscard]] std::string build_url(std::string_view base_url,
                                         std::string_view model) const override;

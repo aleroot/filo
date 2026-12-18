@@ -32,6 +32,9 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override { return "qwen_subscription"; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
+    /// The subscription endpoint's audio part is unverified, so no
+    /// recording is sent.
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override { return {}; }
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     void prepare_request(ChatRequest& request) override;
     [[nodiscard]] ParseResult parse_event(std::string_view event) override;

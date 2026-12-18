@@ -970,11 +970,11 @@ std::vector<ModelInfo> build_mimo_catalog() {
         | static_cast<uint32_t>(ModelCapability::PromptCaching);
 
     // Chat Completions documents image, audio and video parts, no PDF.
-    // Audio is left out: Filo sends no audio on Chat Completions.
     constexpr ModelCapabilities CAP_MIMO_MULTIMODAL =
         CAP_MIMO_TEXT
         | static_cast<uint32_t>(ModelCapability::Vision)
-        | static_cast<uint32_t>(ModelCapability::VideoInput);
+        | static_cast<uint32_t>(ModelCapability::VideoInput)
+        | static_cast<uint32_t>(ModelCapability::AudioInput);
 
     return {
         {
@@ -1317,10 +1317,12 @@ std::vector<ModelInfo> build_zai_catalog() {
 
 // Gemini models (Google)
 std::vector<ModelInfo> build_gemini_catalog() {
+    // Every Gemini model also hears audio (ai.google.dev audio understanding).
     constexpr ModelCapabilities CAP_GEMINI =
         CAP_FULL |
         static_cast<uint32_t>(ModelCapability::PromptCaching) |
-        static_cast<uint32_t>(ModelCapability::TokenCounting);
+        static_cast<uint32_t>(ModelCapability::TokenCounting) |
+        static_cast<uint32_t>(ModelCapability::AudioInput);
 
     return {
         {

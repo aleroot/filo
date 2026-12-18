@@ -54,6 +54,10 @@ public:
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
 
+    /// MP3, WAV, FLAC, M4A and OGG, each at most 50 MB of base64 (the
+    /// gateway answers HTTP 400 for AAC and AIFF).
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override;
+
     [[nodiscard]] transport::StreamTimeoutPolicy stream_timeouts()
         const noexcept override {
         return mimo_stream_timeouts();
@@ -69,6 +73,12 @@ public:
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<MimoProtocol>(*this);
+    }
+
+protected:
+    /// The documented spelling: `input_audio.data` is a `data:` URL.
+    [[nodiscard]] Serializer::AudioPartShape audio_part_shape() const noexcept override {
+        return Serializer::AudioPartShape::DataUrl;
     }
 };
 

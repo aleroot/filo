@@ -39,7 +39,8 @@ std::string GeminiCodeAssistProtocol::model_id(std::string_view model) const {
 }
 
 std::string GeminiCodeAssistProtocol::serialize(const ChatRequest& req) const {
-    return serialize_gemini_code_assist_request(req, req.model);
+    const GeminiRequestExtras extras{.audio = audio_input()};
+    return serialize_gemini_code_assist_request(req, req.model, &extras);
 }
 
 cpr::Header GeminiCodeAssistProtocol::build_headers(const core::auth::AuthInfo& auth) const {

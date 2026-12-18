@@ -83,7 +83,7 @@ namespace {
 std::string MistralProtocol::serialize(const ChatRequest& req) const {
     const ChatRequest adjusted = apply_mistral_reasoning_defaults(req);
 
-    Serializer::Options options;
+    Serializer::Options options = serializer_options();
     options.strict_tools = configured_strict_tool_dialect(
         ToolSchemaWire::OpenAI, adjusted.model);
     if (should_replay_thinking(adjusted)) {

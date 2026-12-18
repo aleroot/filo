@@ -327,6 +327,19 @@ std::string normalize_requested_gemini_model(std::string_view raw_model) {
 // serialize_gemini_request
 // ─────────────────────────────────────────────────────────────────────────────
 
+namespace {
+
+/// The media type Gemini's audio guide names: `audio/mp3` for MP3, the
+/// canonical type for the rest.
+[[nodiscard]] std::string gemini_audio_mime(const ContentPart& part) {
+    const auto format = audio_part_format(part);
+    if (!format) return audio_part_mime(part);
+    return *format == AudioFormat::Mp3 ? std::string("audio/mp3")
+                                       : std::string(audio_format_mime(*format));
+}
+
+} // namespace
+
 std::string serialize_gemini_request(const ChatRequest& req,
                                       const std::string& default_model,
                                       const GeminiRequestExtras* extras) {
@@ -349,6 +362,9 @@ std::string serialize_gemini_request(const ChatRequest& req,
             filtered_messages.push_back(msg);
         }
     }
+    const AudioRefusals audio_refusals = request_has_audio_input(req)
+        ? plan_audio_refusals(filtered_messages, extras ? extras->audio : AudioInputPolicy{})
+        : AudioRefusals{};
 
     if (!system_prompt.empty()) {
         payload += R"("systemInstruction":{)";
@@ -549,10 +565,18 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 }
 
                 if (!first_part) payload += ',';
+                first_part = false;
+                if (const auto refused = audio_refusals.find(&part); refused != audio_refusals.end()) {
+                    payload += R"({"text":")";
+                    payload += core::utils::escape_json_string(refused->second);
+                    payload += R"("})";
+                    continue;
+                }
                 if (const auto encoded = encode_media_part(part);
                     encoded.has_value() && !encoded->is_url_reference()) {
                     payload += R"({"inlineData":{"mimeType":")";
-                    payload += core::utils::escape_json_string(encoded->mime_type);
+                    payload += core::utils::escape_json_string(
+                        part.type == ContentPartType::Audio ? gemini_audio_mime(part) : encoded->mime_type);
                     payload += R"(","data":")";
                     payload += core::utils::escape_json_string(encoded->base64_data);
                     payload += R"("}})";
@@ -562,7 +586,6 @@ std::string serialize_gemini_request(const ChatRequest& req,
                         unavailable_media_attachment_text(part.type, media_reference(part)));
                     payload += R"("})";
                 }
-                first_part = false;
             }
         } else {
             append_text_part(payload, msg.content, signatures, replay_thinking);
@@ -753,8 +776,27 @@ std::string GeminiProtocol::model_id(std::string_view model) const {
     return normalize_requested_gemini_model(model);
 }
 
+AudioInputPolicy gemini_audio_input() noexcept {
+    // ai.google.dev audio understanding: inline data counts toward a 20 MB
+    // request. Recordings get 16 MB of it as base64, leaving the rest for the
+    // conversation and any images.
+    constexpr std::uintmax_t kAudioBase64Bytes = 16ULL * 1000ULL * 1000ULL;
+    constexpr std::uintmax_t kDecodedAudioBytes = kAudioBase64Bytes / 4 * 3;
+    return {
+        .formats = {AudioFormat::Wav, AudioFormat::Mp3, AudioFormat::Aiff, AudioFormat::Aac,
+                    AudioFormat::Ogg, AudioFormat::Flac},
+        .max_part_bytes = kDecodedAudioBytes,
+        .max_request_bytes = kDecodedAudioBytes,
+    };
+}
+
+AudioInputPolicy GeminiProtocol::audio_input() const noexcept {
+    return gemini_audio_input();
+}
+
 std::string GeminiProtocol::serialize(const ChatRequest& req) const {
-    return serialize_gemini_request(req, req.model);
+    const GeminiRequestExtras extras{.audio = audio_input()};
+    return serialize_gemini_request(req, req.model, &extras);
 }
 
 cpr::Header GeminiProtocol::build_headers(const core::auth::AuthInfo& auth) const {

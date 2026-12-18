@@ -520,7 +520,7 @@ ReasoningCapabilities DashScopeProtocol::reasoning_capabilities(std::string_view
 }
 
 std::string DashScopeProtocol::serialize(const ChatRequest& req) const {
-    Serializer::Options options;
+    Serializer::Options options = serializer_options();
     // Qwen requires this field on the assistant message when a thinking tool
     // call is followed by tool results.
     options.reasoning_content_policy =

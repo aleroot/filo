@@ -370,6 +370,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/catalog/XaiModelCatalogProvider.cpp
     src/core/llm/MimoModelTraits.cpp
     src/core/llm/Models.cpp
+    src/core/llm/AudioInput.cpp
     src/core/llm/MediaRejection.cpp
     src/core/llm/Serializer.cpp
     src/core/llm/ModelRegistry.cpp
@@ -619,7 +620,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/read/SerializedPathRecovery.cpp
     src/core/tools/read/PathDiagnostics.cpp
     src/core/tools/read/ImageFile.cpp
-    src/core/tools/read/VideoFile.cpp
+    src/core/tools/read/MediaFile.cpp
     src/core/tools/read/TextFileReader.cpp
     src/core/tools/read/ResourceReader.cpp
     src/core/tools/read/NotebookReader.cpp
@@ -1051,6 +1052,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_message_threads.cpp
     tests/test_mistral_provider.cpp
     tests/test_mimo_provider.cpp
+    tests/test_audio_input.cpp
     tests/test_minimax_provider.cpp
     tests/test_minimax_image.cpp
     tests/test_usage_snapshot_cache.cpp
@@ -1394,6 +1396,7 @@ source_group(
         tests/test_message_threads.cpp
         tests/test_mistral_provider.cpp
         tests/test_mimo_provider.cpp
+        tests/test_audio_input.cpp
         tests/test_minimax_provider.cpp
         tests/test_minimax_image.cpp
         tests/test_usage_snapshot_cache.cpp

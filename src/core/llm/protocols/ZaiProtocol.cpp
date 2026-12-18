@@ -625,7 +625,7 @@ void classify_zai_stream_error(ParseResult& result) {
 } // namespace
 
 std::string ZaiProtocol::serialize(const ChatRequest& req) const {
-    Serializer::Options options;
+    Serializer::Options options = serializer_options();
     options.reasoning_content_policy =
         Serializer::ReasoningContentPolicy::NonEmptyOwned;
     options.reasoning_protocol = std::string(name());

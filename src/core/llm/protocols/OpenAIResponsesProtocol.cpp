@@ -418,36 +418,6 @@ void append_custom_tool_call_item(std::string& payload,
     return instructions;
 }
 
-/// Audio parts a request cannot carry, with what the model reads instead.
-using AudioRefusals = std::unordered_map<const ContentPart*, std::string_view>;
-
-/// The Responses API limits (codex-rs utils/audio, the audio understanding
-/// guide): one recording is at most 50 MB in a format it decodes, and one
-/// request carries at most 64 MiB of decoded audio, earlier turns included.
-/// The newest recordings keep the room: they are the ones being asked about.
-[[nodiscard]] AudioRefusals refuse_audio_over_limits(const std::vector<Message>& messages) {
-    AudioRefusals refusals;
-    std::uintmax_t total = 0;
-    for (const auto& message : std::views::reverse(messages)) {
-        for (const auto& part : std::views::reverse(message.content_parts)) {
-            if (part.type != ContentPartType::Audio) continue;
-            const auto bytes = audio_part_decoded_bytes(part);
-            // Nothing to send: the serializer says the file is unavailable.
-            if (!bytes) continue;
-            if (audio_part_mime(part).empty()) {
-                refusals.emplace(&part, kUnsupportedAudioFormatPlaceholder);
-            } else if (*bytes > kMaxLocalAudioBytes) {
-                refusals.emplace(&part, kAudioTooLargePlaceholder);
-            } else if (total + *bytes > kMaxRequestAudioBytes) {
-                refusals.emplace(&part, kAudioRequestLimitPlaceholder);
-            } else {
-                total += *bytes;
-            }
-        }
-    }
-    return refusals;
-}
-
 /// codex-rs protocol/src/models.rs local_audio_open_tag_text_with_path.
 [[nodiscard]] std::string local_audio_open_tag(std::size_t number, std::string_view path) {
     return std::format("<audio name=[Audio #{}] path=\"{}\">", number, path);
@@ -725,6 +695,7 @@ constexpr std::string_view kServerItemKind = "server_item";
 
 [[nodiscard]] std::vector<std::string> build_input_items(
     const std::vector<Message>& messages,
+    const AudioInputPolicy& audio,
     bool include_system_messages = false,
     bool namespaced = false,
     std::string_view image_detail = {},
@@ -733,7 +704,7 @@ constexpr std::string_view kServerItemKind = "server_item";
     bool custom_calls = true) {
     std::vector<std::string> items;
     std::size_t fallback_idx = 0;
-    const AudioRefusals audio_refusals = refuse_audio_over_limits(messages);
+    const AudioRefusals audio_refusals = plan_audio_refusals(messages, audio);
 
     // A durable effort change is a provider control item: it is replayed
     // only by a wire that accepts one, and only where the change happened.
@@ -1024,10 +995,11 @@ void collapse_adjacent_effort_updates(std::vector<std::string>& items) {
     return items;
 }
 
-[[nodiscard]] std::vector<std::string> codex_input_items(const ChatRequest& request) {
+[[nodiscard]] std::vector<std::string> codex_input_items(const ChatRequest& request,
+                                                        const AudioInputPolicy& audio) {
     // codex-rs protocol/src/models.rs DEFAULT_IMAGE_DETAIL is `high`;
     // client_common.rs normalize_image_detail clears it for Responses Lite.
-    auto items = build_input_items(request.messages, false, responses_lite(request),
+    auto items = build_input_items(request.messages, audio, false, responses_lite(request),
                                    responses_lite(request) ? std::string_view{} : "high",
                                    request.catalog_supports_reasoning_effort_updates,
                                    uses_tool_script(request));
@@ -2440,6 +2412,19 @@ bool OpenAIResponsesProtocol::instructions_open_input(const ChatRequest& request
     return info && info->wire.instructions_uncached;
 }
 
+AudioInputPolicy OpenAIResponsesProtocol::audio_input() const noexcept {
+    // codex-rs utils/audio and the audio understanding guide: one recording
+    // is at most 50 MB, and one request carries at most 64 MiB of decoded
+    // audio, earlier turns included.
+    return {
+        .formats = {AudioFormat::Wav, AudioFormat::Mp3, AudioFormat::M4a, AudioFormat::Ogg,
+                    AudioFormat::Webm},
+        .max_part_bytes = kMaxLocalAudioBytes,
+        .max_request_bytes = kMaxRequestAudioBytes,
+        .unsupported_format_note = kUnsupportedAudioFormatPlaceholder,
+    };
+}
+
 std::string OpenAIResponsesProtocol::serialize(const ChatRequest& req) const {
     const SerializationOptions options;
     return serialize_with_options(req, options);
@@ -2452,6 +2437,7 @@ std::string OpenAIResponsesProtocol::serialize_with_options(
         req,
         build_input_items(
             req.messages,
+            audio_input(),
             conversation_context_strategy() != ConversationContextStrategy::StatefulPreviousResponse
                 && replay_system_messages_in_input(),
             /*namespaced=*/false,
@@ -2536,7 +2522,7 @@ std::string CodexResponsesProtocol::serialize(const ChatRequest& request) const 
         ? RequestKind::Compaction
         : RequestKind::Turn;
     return serialize_codex_with_input_items(
-        request, codex_input_items(request), std::nullopt, false, request_kind);
+        request, codex_input_items(request, audio_input()), std::nullopt, false, request_kind);
 }
 
 std::unique_ptr<core::llm::ModelCatalogProvider>
@@ -3034,7 +3020,7 @@ WebSocketRequestFrame CodexResponsesProtocol::next_websocket_request_frame(
 std::string CodexResponsesProtocol::serialize_websocket_request_impl(
     const ChatRequest& request,
     bool prewarm) const {
-    const auto full_input_items = codex_input_items(request);
+    const auto full_input_items = codex_input_items(request, audio_input());
 
     // Compare request controls and stable instructions without copying the
     // complete conversation just to discard it for the signature.

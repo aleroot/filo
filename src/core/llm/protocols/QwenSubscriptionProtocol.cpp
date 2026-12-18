@@ -32,7 +32,7 @@ ReasoningCapabilities QwenSubscriptionProtocol::reasoning_capabilities(
 }
 
 std::string QwenSubscriptionProtocol::serialize(const ChatRequest& req) const {
-    Serializer::Options options;
+    Serializer::Options options = serializer_options();
     options.strict_tools = configured_strict_tool_dialect(ToolSchemaWire::OpenAI, req.model);
     // Qwen Code relaxes this route but leaves undeclared objects alone: its
     // DashScope check does not match api.qwen.ai.

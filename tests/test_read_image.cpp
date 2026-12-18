@@ -6,7 +6,7 @@
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/tools/ReadTool.hpp"
 #include "core/tools/read/ImageFile.hpp"
-#include "core/tools/read/VideoFile.hpp"
+#include "core/tools/read/MediaFile.hpp"
 #include "core/utils/Base64.hpp"
 #include "core/utils/ImageHeader.hpp"
 #include "TestSessionContext.hpp"
@@ -438,14 +438,54 @@ TEST_CASE("read returns a video as a video attachment descriptor", "[read][video
     CHECK(doc["duration_seconds"].get_uint64().value() == 42);
     CHECK_THAT(std::string(doc["content"].get_string().value()), ContainsSubstring("attached to this result as video input"));
 
-    auto described = core::tools::read::load_described_video(result);
+    auto described = core::tools::read::load_described_media(result);
     REQUIRE(described.has_value());
+    CHECK(described->type == core::llm::ContentPartType::Video);
     CHECK(described->path == (fixture.root / "clip.MP4").string());
 
     // A file that changed since it was described is not sent.
     fixture.write("clip.MP4", "rewritten");
-    CHECK_FALSE(core::tools::read::load_described_video(result).has_value());
+    CHECK_FALSE(core::tools::read::load_described_media(result).has_value());
     CHECK_THAT(result, ContainsSubstring("changed while it was being read"));
 
     CHECK_THAT(tool.execute(R"({"path":"empty.mov"})", fixture.context()), ContainsSubstring("empty"));
+}
+
+TEST_CASE("read returns a recording as an audio attachment descriptor", "[read][audio]") {
+    const auto le32 = [](std::uint32_t value) {
+        std::string out;
+        for (int shift = 0; shift <= 24; shift += 8) out.push_back(static_cast<char>(value >> shift & 0xFF));
+        return out;
+    };
+    // 16-bit mono PCM at 8 kHz: 16000 bytes a second, 48000 bytes of samples.
+    const std::string fmt = std::string("\x01\x00\x01\x00", 4) + le32(8000) + le32(16000)
+        + std::string("\x02\x00\x10\x00", 4);
+    const std::string wav = "RIFF" + le32(4 + 24 + 8 + 48000) + "WAVE" + "fmt " + le32(16) + fmt
+        + "data" + le32(48000) + std::string(48000, '\0');
+    Fixture fixture;
+    fixture.write("memo.WAV", wav);
+    fixture.write("song.flac", "fLaC");
+    fixture.write("empty.mp3", "");
+    ReadTool tool;
+    simdjson::dom::parser parser;
+
+    auto result = tool.execute(R"({"path":"memo.WAV"})", fixture.context());
+    auto doc = parse(parser, result);
+    CHECK(std::string_view(doc["kind"].get_string().value()) == "audio");
+    CHECK(std::string_view(doc["mime_type"].get_string().value()) == "audio/wav");
+    CHECK(doc["duration_seconds"].get_uint64().value() == 3);
+    CHECK_THAT(std::string(doc["content"].get_string().value()),
+               ContainsSubstring("The recording is attached to this result as audio input"));
+
+    auto described = core::tools::read::load_described_media(result);
+    REQUIRE(described.has_value());
+    const auto part = std::move(*described).to_part();
+    CHECK(part.type == core::llm::ContentPartType::Audio);
+    CHECK(part.mime_type == "audio/wav");
+    CHECK(part.path == (fixture.root / "memo.WAV").string());
+
+    auto flac = tool.execute(R"({"path":"song.flac"})", fixture.context());
+    CHECK(std::string_view(parse(parser, flac)["mime_type"].get_string().value()) == "audio/flac");
+
+    CHECK_THAT(tool.execute(R"({"path":"empty.mp3"})", fixture.context()), ContainsSubstring("audio file is empty"));
 }

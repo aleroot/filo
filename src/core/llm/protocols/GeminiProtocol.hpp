@@ -57,6 +57,9 @@ normalize_requested_gemini_model(std::string_view raw_model);
  *        first-party client (Antigravity). Plain Gemini passes none.
  */
 struct GeminiRequestExtras {
+    /// Recordings the wire carries as `inlineData`; none by default, so
+    /// each is sent as the note saying why it is not.
+    AudioInputPolicy audio;
     /// Role stamped on `systemInstruction` (empty = omit the field).
     std::string system_instruction_role;
     /// Tag the first `functionCall` of every model turn with the bypass
@@ -111,6 +114,11 @@ inline constexpr std::string_view kThoughtSignatureContinuationKind =
 [[nodiscard]] std::string
 serialize_gemini_request(const ChatRequest& req, const std::string& default_model,
                          const GeminiRequestExtras* extras = nullptr);
+
+/// The recordings `generateContent` takes as inline data: WAV, MP3, AIFF,
+/// AAC, OGG and FLAC, within 16 MB of base64 so the whole request stays
+/// under the 20 MB inline limit.
+[[nodiscard]] AudioInputPolicy gemini_audio_input() noexcept;
 
 /// Content, thought-summary and tool-call parts of one Gemini response object.
 struct GeminiChunkParts {
@@ -175,6 +183,8 @@ public:
     [[nodiscard]] ParseResult      parse_event(std::string_view raw_event) override;
     [[nodiscard]] std::string_view name()  const noexcept override { return "gemini"; }
     [[nodiscard]] std::string model_id(std::string_view model) const override;
+    /// gemini_audio_input().
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override;
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<GeminiProtocol>(*this);

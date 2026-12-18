@@ -1049,7 +1049,7 @@ struct KimiParseResult {
 // ─────────────────────────────────────────────────────────────────────────────
 
 std::string KimiProtocol::serialize(const ChatRequest& req) const {
-    Serializer::Options options;
+    Serializer::Options options = serializer_options();
     options.system_prompt_layout = Serializer::SystemPromptLayout::DynamicTail;
     const KimiThinkingRequestPolicy thinking =
         resolve_kimi_thinking_policy(req);

@@ -5,6 +5,7 @@
 #include "../tools/StrictToolSchema.hpp"
 #include "../tools/Tool.hpp"
 #include "Advisor.hpp"
+#include "AudioFormat.hpp"
 #include "CatalogSku.hpp"
 #include "CatalogToolMode.hpp"
 #include "DisplaySection.hpp"
@@ -211,16 +212,17 @@ struct ContentPart {
     return mime_type.starts_with("video/");
 }
 
-/// The media type the Responses API names for an audio MIME spelling
-/// (codex-rs canonical_audio_mime), or empty for a format it does not take.
+/// The canonical media type of a recording format any provider takes
+/// (AudioInput.hpp), or empty. Which formats a wire sends is its
+/// AudioInputPolicy's call.
 [[nodiscard]] std::string_view canonical_audio_mime(std::string_view mime) noexcept;
 
 [[nodiscard]] inline bool is_audio_mime(std::string_view mime_type) noexcept {
     return !canonical_audio_mime(mime_type).empty();
 }
 
-/// The audio media type a file name says, or empty when it names no
-/// recording Filo attaches. `.webm` stays a video.
+/// The canonical audio media type a file name says, or empty when it names
+/// no recording format. `.webm` stays a video.
 [[nodiscard]] std::string_view audio_mime_for_path(const std::filesystem::path& path);
 
 [[nodiscard]] inline bool is_data_url_for_media(ContentPartType type,
@@ -347,21 +349,6 @@ struct InlineDataUrl {
 [[nodiscard]] std::optional<EncodedMediaPart> encode_media_part(
     const ContentPart& part,
     std::uintmax_t max_inline_video_bytes = kMaxInlineVideoBytes);
-
-/// codex-rs utils/audio placeholders: what the model reads in place of a
-/// recording the Responses API would refuse.
-inline constexpr std::string_view kAudioTooLargePlaceholder =
-    "audio content omitted because it exceeded the supported size limit; use a smaller audio file";
-inline constexpr std::string_view kAudioRequestLimitPlaceholder =
-    "audio content omitted because the recordings in this conversation exceed the 64 MiB "
-    "audio limit of one request; start a new conversation with fewer or shorter clips";
-inline constexpr std::string_view kUnsupportedAudioFormatPlaceholder =
-    "audio content omitted because its format is not supported; use wav, mp3, m4a, or ogg";
-
-/// The media type an audio part is sent as: its own, the one its data URL
-/// names, or the one its file name says. Empty when none is a recording
-/// format the Responses API accepts.
-[[nodiscard]] std::string audio_part_mime(const ContentPart& part);
 
 /// Decoded bytes an audio part carries: its data URL's payload, else its
 /// local file. nullopt when neither holds any.
@@ -1090,6 +1077,13 @@ struct Serializer {
         DynamicTail,
     };
 
+    /// How an `input_audio` part carries its recording: OpenAI's raw base64
+    /// beside a `format` name, or a `data:` URL naming the media type.
+    enum class AudioPartShape {
+        Base64AndFormat,
+        DataUrl,
+    };
+
     struct PromptCacheAnchors {
         bool first_system_message = false;
         bool latest_message = false;
@@ -1129,6 +1123,10 @@ struct Serializer {
         // A trailing system message is not universally accepted. Protocols
         // must opt in after verifying their endpoint's message-order contract.
         SystemPromptLayout system_prompt_layout = SystemPromptLayout::Leading;
+        // Recordings outside this policy, and every recording when it
+        // carries none (the default), are sent as the note saying why.
+        AudioInputPolicy audio;
+        AudioPartShape audio_shape = AudioPartShape::Base64AndFormat;
     };
 
     /// One tool in the Chat Completions `tools` shape, without a cache anchor.

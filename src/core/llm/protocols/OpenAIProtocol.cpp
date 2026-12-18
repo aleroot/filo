@@ -276,8 +276,23 @@ std::string map_openai_finish_reason(std::string_view reason) {
     return std::string(reason);
 }
 
-std::string OpenAIProtocol::serialize(const ChatRequest& req) const {
+AudioInputPolicy OpenAIProtocol::audio_input() const noexcept {
+    return {
+        .formats = {AudioFormat::Wav, AudioFormat::Mp3},
+        .max_part_bytes = kMaxLocalAudioBytes,
+        .max_request_bytes = kMaxRequestAudioBytes,
+    };
+}
+
+Serializer::Options OpenAIProtocol::serializer_options() const {
     Serializer::Options options;
+    options.audio = audio_input();
+    options.audio_shape = audio_part_shape();
+    return options;
+}
+
+std::string OpenAIProtocol::serialize(const ChatRequest& req) const {
+    Serializer::Options options = serializer_options();
     options.system_prompt_layout = system_prompt_layout_;
     options.strict_tools = configured_strict_tool_dialect(
         ToolSchemaWire::OpenAI, req.model);

@@ -87,6 +87,7 @@
 
 #include "ProtocolRequest.hpp"
 #include "../Models.hpp"
+#include "../AudioInput.hpp"
 #include "../AdvisorSupport.hpp"
 #include "../ContextOverflow.hpp"
 #include "../PromptCacheProfile.hpp"
@@ -664,6 +665,16 @@ public:
     [[nodiscard]] virtual bool supports_video_upload() const noexcept {
         return false;
     }
+
+    /**
+     * @brief The recordings this wire format carries as audio input.
+     *
+     * A model hears audio only when it accepts audio input and its wire
+     * carries it: `HttpLLMProvider` reduces earlier recordings to a note
+     * otherwise, and the serializer refuses, in text, any recording outside
+     * the policy. None by default.
+     */
+    [[nodiscard]] virtual AudioInputPolicy audio_input() const noexcept { return {}; }
 
     /**
      * @brief Where this wire format can carry media returned by a tool.

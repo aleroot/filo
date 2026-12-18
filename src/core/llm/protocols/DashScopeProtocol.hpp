@@ -114,6 +114,9 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override { return "dashscope"; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
+    /// Qwen-Omni's compatible-mode audio part is unverified here, so no
+    /// recording is sent.
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override { return {}; }
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<DashScopeProtocol>(
@@ -311,6 +314,9 @@ public:
     }
     [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
         return delegate_->tool_id_format();
+    }
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override {
+        return delegate_->audio_input();
     }
     void on_response(const HttpResponse& response) override;
     [[nodiscard]] std::string format_error_message(

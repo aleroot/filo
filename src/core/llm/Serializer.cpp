@@ -1,4 +1,5 @@
 #include "Models.hpp"
+#include "AudioInput.hpp"
 
 #include "../tools/ToolSchema.hpp"
 #include "../utils/JsonUtils.hpp"
@@ -9,6 +10,39 @@
 #include <iterator>
 
 namespace core::llm {
+namespace {
+
+[[nodiscard]] std::string text_part(std::string_view text) {
+    return R"({"type":"text","text":")" + core::utils::escape_json_string(text) + R"("})";
+}
+
+/// One Chat Completions `input_audio` part, or the text saying why the
+/// recording is not sent.
+[[nodiscard]] std::string audio_part(const ContentPart& part,
+                                     Serializer::AudioPartShape shape,
+                                     const AudioRefusals& refusals) {
+    if (const auto refused = refusals.find(&part); refused != refusals.end()) {
+        return text_part(refused->second);
+    }
+    const auto format = audio_part_format(part);
+    const auto encoded = encode_media_part(part);
+    if (!format || !encoded || encoded->base64_data.empty()) {
+        return text_part(unavailable_media_attachment_text(part.type, media_reference(part)));
+    }
+    std::string serialized = R"({"type":"input_audio","input_audio":{"data":")";
+    if (shape == Serializer::AudioPartShape::DataUrl) {
+        serialized += make_data_url(audio_format_mime(*format), encoded->base64_data);
+        serialized += R"("}})";
+    } else {
+        serialized += encoded->base64_data;
+        serialized += R"(","format":")";
+        serialized += audio_format_name(*format);
+        serialized += R"("}})";
+    }
+    return serialized;
+}
+
+} // namespace
 
 std::string Serializer::serialize_tool(const Tool& tool, const Options& options) {
     if (options.serialize_tool_override) {
@@ -66,6 +100,9 @@ std::string Serializer::serialize(const ChatRequest& req) {
 }
 
 std::string Serializer::serialize(const ChatRequest& req, const Options& options) {
+    const AudioRefusals audio_refusals = request_has_audio_input(req)
+        ? plan_audio_refusals(req.messages, options.audio)
+        : AudioRefusals{};
     std::string payload;
     payload.reserve(estimated_request_bytes(req));
     payload += R"({"model":")";
@@ -242,11 +279,12 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
                     continue;
                 }
 
-                // Chat Completions has no `audio_url` part: a recording
-                // is sent as the note that it could not be.
-                if (const auto encoded = part.type == ContentPartType::Audio
-                        ? std::nullopt
-                        : encode_media_part(part);
+                if (part.type == ContentPartType::Audio) {
+                    serialized_parts.push_back(
+                        audio_part(part, options.audio_shape, audio_refusals));
+                    continue;
+                }
+                if (const auto encoded = encode_media_part(part);
                     encoded.has_value()) {
                     std::string serialized_part;
                     const std::string_view kind = media_kind(encoded->type);

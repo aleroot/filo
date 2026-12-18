@@ -46,6 +46,9 @@ public:
     [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {
         return ToolResultMediaPlacement::omit;
     }
+    /// Voxtral's `input_audio` is a bare base64 string, not OpenAI's object;
+    /// until that shape is sent, no recording is.
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override { return {}; }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
     [[nodiscard]] transport::StreamTimeoutPolicy stream_timeouts()

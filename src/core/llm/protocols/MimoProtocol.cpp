@@ -113,7 +113,7 @@ struct MimoGatewayError {
 std::string MimoProtocol::serialize(const ChatRequest& req) const {
     // Sampling is sent only when configured, so the gateway's own defaults
     // apply, as in MiMo Code since XiaomiMiMo/MiMo-Code#2799.
-    Serializer::Options options;
+    Serializer::Options options = serializer_options();
     options.strict_tools = configured_strict_tool_dialect(
         ToolSchemaWire::OpenAI, req.model);
     // Prefix caching is automatic and a hit costs 1/120 of a miss, so the
@@ -146,6 +146,17 @@ std::string MimoProtocol::serialize(const ChatRequest& req) const {
         payload += '}';
     }
     return payload;
+}
+
+AudioInputPolicy MimoProtocol::audio_input() const noexcept {
+    // Audio understanding guide: a base64 recording is at most 50 MB.
+    constexpr std::uintmax_t kMaxBase64Bytes = 50ULL * 1024ULL * 1024ULL;
+    return {
+        .formats = {AudioFormat::Wav, AudioFormat::Mp3, AudioFormat::Flac, AudioFormat::M4a,
+                    AudioFormat::Ogg},
+        .max_part_bytes = kMaxBase64Bytes / 4 * 3,
+        .max_request_bytes = kMaxRequestAudioBytes,
+    };
 }
 
 ReasoningCapabilities MimoProtocol::reasoning_capabilities(

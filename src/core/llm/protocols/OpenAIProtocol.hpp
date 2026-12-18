@@ -138,6 +138,10 @@ public:
         std::string_view model) const noexcept override {
         return openai_reasoning_capabilities(model);
     }
+    /// OpenAI Chat Completions audio: WAV or MP3 recordings, within the
+    /// Responses API's limits. A vendor whose endpoint takes other formats
+    /// or another part shape overrides this and audio_part_shape().
+    [[nodiscard]] AudioInputPolicy audio_input() const noexcept override;
 
     void on_response(const HttpResponse& response) override;
     [[nodiscard]] bool is_retryable(
@@ -161,6 +165,15 @@ protected:
      */
     virtual void append_extra_fields([[maybe_unused]] std::string&      payload,
                                      [[maybe_unused]] const ChatRequest& req) const {}
+
+    /// How this endpoint's `input_audio` part carries a recording.
+    [[nodiscard]] virtual Serializer::AudioPartShape audio_part_shape() const noexcept {
+        return Serializer::AudioPartShape::Base64AndFormat;
+    }
+
+    /// The serializer options every request of this wire starts from, so a
+    /// subclass that adds its own cannot drop the audio it carries.
+    [[nodiscard]] Serializer::Options serializer_options() const;
 
     bool stream_usage_ = false; ///< Whether to request usage in the stream.
 

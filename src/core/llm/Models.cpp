@@ -29,34 +29,6 @@ ContentPart ContentPart::make_pinned_image(std::string value,
     return part;
 }
 
-std::string_view canonical_audio_mime(std::string_view mime) noexcept {
-    std::string lower(mime);
-    std::ranges::transform(lower, lower.begin(), [](unsigned char ch) {
-        return core::utils::ascii::to_lower(static_cast<char>(ch));
-    });
-    if (lower == "audio/wav" || lower == "audio/x-wav" || lower == "audio/wave"
-        || lower == "audio/vnd.wave") {
-        return "audio/wav";
-    }
-    if (lower == "audio/mpeg" || lower == "audio/mp3") return "audio/mpeg";
-    if (lower == "audio/mp4" || lower == "audio/m4a" || lower == "audio/x-m4a") return "audio/mp4";
-    if (lower == "audio/webm") return "audio/webm";
-    if (lower == "audio/ogg") return "audio/ogg";
-    return {};
-}
-
-std::string_view audio_mime_for_path(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    std::ranges::transform(ext, ext.begin(), [](unsigned char ch) {
-        return core::utils::ascii::to_lower(static_cast<char>(ch));
-    });
-    if (ext == ".wav") return "audio/wav";
-    if (ext == ".mp3") return "audio/mpeg";
-    if (ext == ".m4a") return "audio/mp4";
-    if (ext == ".ogg") return "audio/ogg";
-    return {};
-}
-
 std::optional<InlineDataUrl> decode_inline_data_url(
     ContentPartType type,
     std::string_view url) {
@@ -231,17 +203,6 @@ std::optional<EncodedMediaPart> encode_media_part(
         .base64_data = core::utils::Base64::encode(bytes),
         .detail = part.detail.empty() ? "auto" : part.detail,
     };
-}
-
-std::string audio_part_mime(const ContentPart& part) {
-    std::string_view mime = part.mime_type;
-    if (mime.empty() && part.url.starts_with("data:")) {
-        const std::string_view url = part.url;
-        const auto end = url.find_first_of(";,");
-        if (end != std::string_view::npos) mime = url.substr(5, end - 5);
-    }
-    if (mime.empty()) mime = audio_mime_for_path(part.path);
-    return std::string(canonical_audio_mime(mime));
 }
 
 std::optional<std::uintmax_t> audio_part_decoded_bytes(

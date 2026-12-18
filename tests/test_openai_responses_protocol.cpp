@@ -3543,25 +3543,26 @@ TEST_CASE("OpenAIResponsesProtocol - recordings the API would refuse become note
             .role = "user", .content_parts = {ContentPart::make_audio(new_clip.string())}});
 
         const auto payload = OpenAIResponsesProtocol{}.serialize(req);
-        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(std::string(kAudioRequestLimitPlaceholder)));
+        CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(audio_request_limit_note(kMaxRequestAudioBytes)));
         CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("old.wav"));
         CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("new.wav"));
-        const auto refused = payload.find(kAudioRequestLimitPlaceholder);
+        const auto refused = payload.find(audio_request_limit_note(kMaxRequestAudioBytes));
         const auto sent = payload.find(R"("type":"input_audio")");
         REQUIRE(sent != std::string::npos);
         CHECK(refused < sent);
     }
 }
 
-TEST_CASE("Chat Completions sends a recording as a note, never as an audio_url part",
+TEST_CASE("Chat Completions without an audio policy sends a recording as a note",
           "[openai][serializer][audio]") {
     AudioDir dir;
     const auto clip = dir.write("call.wav", "RIFF-clip");
     auto req = audio_request({ContentPart::make_text("Listen"), ContentPart::make_audio(clip.string())});
     req.model = "gpt-4o";
     const auto payload = Serializer::serialize(req);
-    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("[Attached audio unavailable: " + clip.string()));
+    CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("you do not support audio input"));
     CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("audio_url"));
+    CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("input_audio"));
 }
 
 TEST_CASE("Audio parts cost tokens by their length", "[audio][context]") {
