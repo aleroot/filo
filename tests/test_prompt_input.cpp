@@ -2,16 +2,19 @@
 
 #include "core/context/MentionPathUtils.hpp"
 #include "core/utils/UriUtils.hpp"
+#include "tui/MouseWheel.hpp"
 #include "tui/PromptInput.hpp"
 
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/component/component_options.hpp>
 #include <ftxui/component/event.hpp>
 #include <ftxui/screen/screen.hpp>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 #include <chrono>
 
 using namespace ftxui;
@@ -764,4 +767,149 @@ TEST_CASE("PromptInput - a new line grows the prompt by exactly one row",
     REQUIRE(input->OnEvent(Event::Special("\x1B[27;2;13~")));  // Shift+Enter
     REQUIRE(content == "row 0\nrow 1\n");
     CHECK(rows_above_status() == 3);
+}
+
+// ── Mouse wheel ───────────────────────────────────────────────────────────────
+
+namespace {
+
+constexpr int kWheelWindowWidth = 40;
+constexpr int kWheelWindowHeight = 30;
+// render_in_window draws the input's last row just above the status line.
+constexpr int kInputRow = kWheelWindowHeight - 2;
+
+Event wheel_at(Mouse::Button button, int y) {
+    Mouse mouse;
+    mouse.button = button;
+    mouse.motion = Mouse::Pressed;
+    mouse.x = 1;
+    mouse.y = y;
+    return Event::Mouse("", mouse);
+}
+
+struct WheelRig {
+    std::string content;
+    int cursor = 0;
+    std::vector<int> overscrolls;
+    bool overscroll_result = true;
+    ftxui::Component input;
+
+    explicit WheelRig(std::string text) : content(std::move(text)) {
+        cursor = static_cast<int>(content.size());
+        InputOption option;
+        option.cursor_position = &cursor;
+        option.multiline = true;
+        input = tui::PromptInput(&content, "", option, {}, [] { return 6; },
+                                 [this](int direction) {
+                                     overscrolls.push_back(direction);
+                                     return overscroll_result;
+                                 });
+        input->TakeFocus();
+        static_cast<void>(render_in_window(input, kWheelWindowWidth, kWheelWindowHeight));
+    }
+
+    int cursor_line() const {
+        return static_cast<int>(std::count(content.begin(), content.begin() + cursor, '\n'));
+    }
+};
+
+std::string numbered_rows(int count) {
+    std::string text;
+    for (int i = 0; i < count; ++i) {
+        if (i > 0) text += '\n';
+        text += "row " + std::to_string(i);
+    }
+    return text;
+}
+
+} // namespace
+
+TEST_CASE("PromptInput - the wheel over a short draft goes past it",
+          "[prompt_input][wheel]") {
+    WheelRig rig("one line");
+    CHECK(rig.input->OnEvent(wheel_at(Mouse::WheelUp, kInputRow)));
+    CHECK(rig.input->OnEvent(wheel_at(Mouse::WheelDown, kInputRow)));
+    CHECK(rig.overscrolls == std::vector<int>{-1, 1});
+    CHECK(rig.content == "one line");
+
+    // An unused notch is left to what sits behind the input.
+    rig.overscroll_result = false;
+    CHECK_FALSE(rig.input->OnEvent(wheel_at(Mouse::WheelUp, kInputRow)));
+}
+
+TEST_CASE("PromptInput - the wheel elsewhere is not the input's",
+          "[prompt_input][wheel]") {
+    WheelRig rig("one line");
+    CHECK_FALSE(rig.input->OnEvent(wheel_at(Mouse::WheelUp, 0)));
+    CHECK(rig.overscrolls.empty());
+}
+
+TEST_CASE("PromptInput - the wheel scrolls a tall draft before going past it",
+          "[prompt_input][wheel]") {
+    WheelRig rig(numbered_rows(20));
+    REQUIRE(rig.cursor_line() == 19);
+
+    REQUIRE(rig.input->OnEvent(wheel_at(Mouse::WheelUp, kInputRow)));
+    CHECK(rig.cursor_line() == 18);
+    REQUIRE(rig.input->OnEvent(wheel_at(Mouse::WheelDown, kInputRow)));
+    CHECK(rig.cursor_line() == 19);
+
+    // At the last row the gesture that scrolled the draft stops there...
+    CHECK(rig.input->OnEvent(wheel_at(Mouse::WheelDown, kInputRow)));
+    CHECK(rig.overscrolls.empty());
+
+    // ...and only a fresh one reaches past it.
+    std::this_thread::sleep_for(tui::WheelStepGate::kGestureGap + std::chrono::milliseconds(50));
+    CHECK(rig.input->OnEvent(wheel_at(Mouse::WheelDown, kInputRow)));
+    CHECK(rig.overscrolls == std::vector<int>{1});
+    CHECK(rig.content == numbered_rows(20));
+}
+
+TEST_CASE("WheelStepGate - one step per gesture",
+          "[prompt_input][wheel]") {
+    using namespace std::chrono_literals;
+    tui::WheelStepGate gate;
+    auto now = tui::WheelStepGate::Clock::time_point{} + 1h;
+
+    CHECK(gate.admit(-1, now));
+    // However long the gesture lasts, its other notches are held back.
+    for (int i = 0; i < 40; ++i) {
+        now += 100ms;
+        CHECK_FALSE(gate.admit(-1, now));
+    }
+
+    // Reversing starts a gesture at once.
+    now += 20ms;
+    CHECK(gate.admit(1, now));
+    // So does a pause longer than a momentum tail.
+    now += tui::WheelStepGate::kGestureGap + 1ms;
+    CHECK(gate.admit(1, now));
+}
+
+TEST_CASE("WheelStepGate - a trackpad swipe and its momentum tail are one step",
+          "[prompt_input][wheel]") {
+    using namespace std::chrono_literals;
+    // Gaps between the notches of one swipe on a MacBook trackpad in
+    // Terminal.app, recorded with a probe: the fading momentum tail spreads
+    // the last notches up to 150 ms apart.
+    constexpr int kGapsMs[] = {
+        8, 17, 8, 8, 8, 17, 0, 8, 8, 8, 17, 0, 17, 0, 8, 8, 17, 8, 8, 8, 17, 0,
+        8, 8, 9, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 8, 8, 8, 25, 0, 33, 0, 0, 33, 0,
+        33, 0, 42, 0, 50, 0, 50, 0, 78, 150};
+    tui::WheelStepGate gate;
+    auto now = tui::WheelStepGate::Clock::time_point{} + 1h;
+    int steps = gate.admit(-1, now) ? 1 : 0;
+    for (const int gap : kGapsMs) {
+        now += std::chrono::milliseconds(gap);
+        steps += gate.admit(-1, now) ? 1 : 0;
+    }
+    CHECK(steps == 1);
+}
+
+TEST_CASE("wheel_direction - only wheel notches have one",
+          "[prompt_input][wheel]") {
+    CHECK(tui::wheel_direction(wheel_at(Mouse::WheelUp, 0)) == -1);
+    CHECK(tui::wheel_direction(wheel_at(Mouse::WheelDown, 0)) == 1);
+    CHECK(tui::wheel_direction(wheel_at(Mouse::Left, 0)) == 0);
+    CHECK(tui::wheel_direction(Event::ArrowUp) == 0);
 }

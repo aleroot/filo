@@ -1,5 +1,6 @@
 #include "PromptInput.hpp"
 #include "Constants.hpp"
+#include "MouseWheel.hpp"
 #include "StringUtils.hpp"
 #include "core/context/MentionPathUtils.hpp"
 #include "core/utils/AsciiUtils.hpp"
@@ -109,10 +110,12 @@ Element place_cursor_at_origin(Element child, Screen::Cursor::Shape shape) {
 
 class PromptInputBase : public ComponentBase, public InputOption {
 public:
-    PromptInputBase(InputOption option, PromptInputStyler styler, PromptInputMaxLines max_lines)
+    PromptInputBase(InputOption option, PromptInputStyler styler, PromptInputMaxLines max_lines,
+                    PromptInputOverscroll overscroll)
         : InputOption(std::move(option)),
           styler_(std::move(styler)),
-          max_lines_(std::move(max_lines)) {}
+          max_lines_(std::move(max_lines)),
+          overscroll_(std::move(overscroll)) {}
 
 private:
     static constexpr std::string_view kBracketedPasteStart = "\x1B[200~";
@@ -227,6 +230,10 @@ private:
         return coord;
     }
 
+    int MaxLines() const {
+        return max_lines_ ? std::max(1, max_lines_()) : kPromptInputMaxVisibleLines;
+    }
+
     Element OnRender() override {
         const bool is_focused = Focused();
         const auto apply_focus = [&](Element child) {
@@ -273,7 +280,7 @@ private:
         // only matters should the layout ever hand the input more rows than
         // the cap. The per-frame cost then stays O(viewport) instead of
         // O(document).
-        const int max_lines = max_lines_ ? std::max(1, max_lines_()) : kPromptInputMaxVisibleLines;
+        const int max_lines = MaxLines();
         const int total_lines = static_cast<int>(lines.size());
         constexpr int kMinWindowHalf = 24;  // sane floor; covers any terminal
         const int viewport_height = std::max(
@@ -655,10 +662,42 @@ private:
 
     // ── Mouse ─────────────────────────────────────────────────────────────────
 
+    /// Moves the cursor one row toward @p direction in a draft taller than
+    /// the input; `frame` keeps the cursor centred, so the rows scroll with it.
+    bool ScrollDraft(int direction) {
+        const auto lines = split_lines(*content);
+        const int total_lines = static_cast<int>(lines.size());
+        if (total_lines <= MaxLines()) {
+            return false;
+        }
+        const int line = cursor_coord(lines).line;
+        if (direction < 0 ? line == 0 : line + 1 >= total_lines) {
+            return false;
+        }
+        return direction < 0 ? HandleArrowUp() : HandleArrowDown();
+    }
+
+    /// A gesture that scrolled the draft stops at its edge, as a scroll view
+    /// does; only a fresh gesture reaches past it.
+    bool HandleWheel(int direction) {
+        const auto now = Clock::now();
+        const bool same_gesture = last_draft_scroll_.has_value()
+            && now - *last_draft_scroll_ <= WheelStepGate::kGestureGap;
+        if (ScrollDraft(direction) || same_gesture) {
+            last_draft_scroll_ = now;
+            return true;
+        }
+        return overscroll_ && overscroll_(direction);
+    }
+
     bool HandleMouse(Event event) {
         hovered_ = box_.Contain(event.mouse().x, event.mouse().y) && CaptureMouse(event);
         if (!hovered_) {
             return false;
+        }
+
+        if (const int direction = wheel_direction(event); direction != 0) {
+            return HandleWheel(direction);
         }
 
         if (event.mouse().button != Mouse::Left || event.mouse().motion != Mouse::Pressed) {
@@ -782,6 +821,7 @@ private:
 
     PromptInputStyler styler_;
     PromptInputMaxLines max_lines_;
+    PromptInputOverscroll overscroll_;
     bool hovered_ = false;
     Box  box_;
     Box  cursor_box_;
@@ -790,6 +830,7 @@ private:
     using Clock = std::chrono::steady_clock;
     static constexpr auto kFastReturnThreshold = std::chrono::milliseconds(30);
     Clock::time_point last_character_event_ = Clock::time_point::min();
+    std::optional<Clock::time_point> last_draft_scroll_;
 };
 
 } // namespace
@@ -804,10 +845,12 @@ Component PromptInput(StringRef content,
                       StringRef placeholder,
                       InputOption option,
                       PromptInputStyler styler,
-                      PromptInputMaxLines max_lines) {
+                      PromptInputMaxLines max_lines,
+                      PromptInputOverscroll overscroll) {
     option.content = std::move(content);
     option.placeholder = std::move(placeholder);
-    return Make<PromptInputBase>(std::move(option), std::move(styler), std::move(max_lines));
+    return Make<PromptInputBase>(std::move(option), std::move(styler), std::move(max_lines),
+                                 std::move(overscroll));
 }
 
 } // namespace tui

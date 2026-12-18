@@ -14,6 +14,7 @@
 #include "WorkspaceFolderPicker.hpp"
 #include "KeyInput.hpp"
 #include "MemoryMenu.hpp"
+#include "MouseWheel.hpp"
 #include "NotesPanel.hpp"
 #include "WorkActivity.hpp"
 #include "ModelCatalogWatch.hpp"
@@ -1090,6 +1091,9 @@ RunResult run(RunOptions opts) {
     McpServersPanelState mcp_servers_panel_state;
     Box mcp_servers_status_box = kEmptyBox;
     Box mcp_servers_popover_box = kEmptyBox;
+    // Where the prompt's text sits in the last frame: the wheel there belongs
+    // to the prompt, not the transcript. Empty while a panel replaces it.
+    Box prompt_input_box = kEmptyBox;
     // The context-sources label ("🤖 AGENTS.md") opens the agent-instructions
     // popover, which drops down from it like the MCP servers one.
     AgentsVisualizerPanelState agents_visualizer_panel_state;
@@ -10731,6 +10735,20 @@ RunResult run(RunOptions opts) {
         [&]() {
             return prompt_input_max_visible_lines(
                 Terminal::Size().dimy, ui_input_height_percent);
+        },
+        // Past the draft's own rows each wheel gesture recalls one prompt,
+        // like Up/Down, but only while that replaces nothing the user typed;
+        // with a typed draft it scrolls the transcript instead. The rest of a
+        // gesture is still claimed, so a gesture never moves both.
+        [&, gate = WheelStepGate{}](int direction) mutable {
+            if (!prompt_history.owns_input(prompt_history_scope(), input_text)) {
+                return false;
+            }
+            if (gate.admit(direction, WheelStepGate::Clock::now())) {
+                static_cast<void>(direction < 0 ? navigate_history_prev()
+                                                : navigate_history_next());
+            }
+            return true;
         });
     // One visible PromptInput, bound to the visible thread's composer. Drafts
     // for hidden threads live on ThreadRuntime and are exchanged on tab switch.
@@ -10807,13 +10825,16 @@ RunResult run(RunOptions opts) {
         });
 
     // The banner popovers drop over the transcript and the document pane sits
-    // beside it (or replaces it): the wheel and clicks there are theirs.
+    // beside it (or replaces it): the wheel and clicks there are theirs, as
+    // the wheel over the prompt is the prompt's.
     // Boxes are reset every frame, so a closed popover covers nothing.
     history_component->SetPointerCover(
-        [&mcp_servers_popover_box, &agents_visualizer_popover_box, &document_pane](int x, int y) {
+        [&mcp_servers_popover_box, &agents_visualizer_popover_box, &document_pane,
+         &prompt_input_box](int x, int y) {
             return mcp_servers_popover_box.Contain(x, y)
                 || agents_visualizer_popover_box.Contain(x, y)
-                || (document_pane.open && document_pane.pane_box.Contain(x, y));
+                || (document_pane.open && document_pane.pane_box.Contain(x, y))
+                || prompt_input_box.Contain(x, y);
         });
 
     auto navigate_thread_tabs = [&](ThreadTabShortcut shortcut) {
@@ -13012,8 +13033,16 @@ RunResult run(RunOptions opts) {
         }
 
         // ── History panel scroll ─────────────────────────────────────────────
-        // Route mouse wheel events to the history component (even when input focused)
+        // Route mouse wheel events to the history component (even when input
+        // focused), unless the prompt under the pointer takes them. The box is
+        // checked here because the input keeps its last one while a panel
+        // replaces it on screen.
         if (event.is_mouse()) {
+            if (wheel_direction(event) != 0
+                && prompt_input_box.Contain(event.mouse().x, event.mouse().y)
+                && input_component->OnEvent(event)) {
+                return true;
+            }
             if (history_component->HandleWheel(event)) return true;
         }
 
@@ -13385,6 +13414,7 @@ RunResult run(RunOptions opts) {
 
         // ── Permission overlay ───────────────────────────────────────────
         Element bottom_el;
+        prompt_input_box = kEmptyBox;
         if (!external_session_status.empty()) {
             bottom_el = render_default_prompt_panel(
                 hbox({
@@ -13710,7 +13740,8 @@ RunResult run(RunOptions opts) {
                 perm_selected);
         } else {
             Element input_el =
-                input_component->Render() | color(tui::ColorYellowBright) | xflex;
+                input_component->Render() | color(tui::ColorYellowBright) | xflex
+                | reflect(prompt_input_box);
 
             if (command_snapshot.active.has_value() && !command_snapshot.suggestions.empty() && !command_picker.suppressed) {
                 bottom_el = render_command_prompt_panel(

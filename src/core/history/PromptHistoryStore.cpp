@@ -649,7 +649,7 @@ bool PersistentPromptHistory::navigate_prev(const PromptHistoryScope& scope,
     apply_pending_changes();
 
     auto& nav = navigation_[scope.session_id];
-    if (nav.index >= 0 && input != nav.shown) {
+    if (nav.index >= 0 && !nav.shows(input)) {
         nav = {};  // Edited since recalled: the edit is the new draft.
     }
 
@@ -683,7 +683,7 @@ bool PersistentPromptHistory::navigate_next(const PromptHistoryScope& scope,
         return false;
     }
     auto& nav = it->second;
-    if (nav.index < 0 || input != nav.shown) {
+    if (!nav.shows(input)) {
         navigation_.erase(it);  // Never overwrite text the user edited.
         return false;
     }
@@ -698,6 +698,16 @@ bool PersistentPromptHistory::navigate_next(const PromptHistoryScope& scope,
     }
     cursor = static_cast<int>(input.size());
     return true;
+}
+
+bool PersistentPromptHistory::owns_input(const PromptHistoryScope& scope,
+                                         std::string_view input) {
+    if (input.empty()) {
+        return true;
+    }
+    apply_pending_changes();
+    const auto it = navigation_.find(scope.session_id);
+    return it != navigation_.end() && it->second.shows(input);
 }
 
 void PersistentPromptHistory::save(const PromptHistoryScope& scope, std::string_view text,

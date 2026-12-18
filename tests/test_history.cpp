@@ -338,6 +338,28 @@ TEST_CASE("PersistentPromptHistory never overwrites an edited recall",
     CHECK(input == "second edited");
 }
 
+TEST_CASE("PersistentPromptHistory owns only input it can replace losslessly",
+          "[history][threads]") {
+    TempHistoryFile file("filo_test_history_owns");
+    auto store = std::make_shared<PromptHistoryStore>(file.path);
+    PersistentPromptHistory history(store);
+    history.save(kThreadA, "first");
+
+    std::string input;
+    int cursor = 0;
+    CHECK(history.owns_input(kThreadA, input));
+    CHECK_FALSE(history.owns_input(kThreadA, "typed"));
+
+    input = "typed";
+    REQUIRE(history.navigate_prev(kThreadA, input, cursor));
+    CHECK(history.owns_input(kThreadA, input));
+    // Another thread's composer holds nothing this browse put there.
+    CHECK_FALSE(history.owns_input(kThreadB, input));
+
+    input += " edited";
+    CHECK_FALSE(history.owns_input(kThreadA, input));
+}
+
 TEST_CASE("PersistentPromptHistory skips an entry equal to the draft",
           "[history][threads]") {
     TempHistoryFile file("filo_test_history_same_draft");

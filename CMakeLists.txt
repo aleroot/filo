@@ -282,6 +282,7 @@ set(FILO_CORE_SOURCES
     src/tui/EffortSettingsPage.cpp
     src/tui/ToolSettingsPage.cpp
     src/tui/KeyInput.cpp
+    src/tui/MouseWheel.cpp
     src/tui/SessionPicker.cpp
     src/tui/NotesPanel.cpp
     src/tui/PromptsPicker.cpp

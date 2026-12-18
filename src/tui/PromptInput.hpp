@@ -30,6 +30,11 @@ using PromptInputStyler =
 /// frame, so the cap can follow the terminal size and live settings.
 using PromptInputMaxLines = std::function<int()>;
 
+/// The wheel turned over the input with no draft rows left to scroll that
+/// way: @p direction is -1 for up, +1 for down. Returns whether it used the
+/// notch; an unused one is left to whatever sits behind the input.
+using PromptInputOverscroll = std::function<bool(int direction)>;
+
 /// Text rows the main prompt may grow to on a terminal @p terminal_rows tall
 /// when the whole prompt box (text plus kPromptBoxChromeRows) may take
 /// @p height_percent of it. Never less than kPromptInputMinVisibleLines and
@@ -38,10 +43,13 @@ using PromptInputMaxLines = std::function<int()>;
 [[nodiscard]] int prompt_input_max_visible_lines(int terminal_rows, int height_percent);
 
 /// @p max_lines unset caps the input at kPromptInputMaxVisibleLines rows.
+/// The wheel over the input scrolls a draft taller than the cap one row per
+/// notch, then hands further notches to @p overscroll.
 ftxui::Component PromptInput(ftxui::StringRef content,
                              ftxui::StringRef placeholder,
                              ftxui::InputOption option = {},
                              PromptInputStyler styler = {},
-                             PromptInputMaxLines max_lines = {});
+                             PromptInputMaxLines max_lines = {},
+                             PromptInputOverscroll overscroll = {});
 
 } // namespace tui

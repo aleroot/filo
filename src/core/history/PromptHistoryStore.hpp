@@ -219,6 +219,10 @@ public:
     [[nodiscard]] bool navigate_next(const PromptHistoryScope& scope,
                                      std::string& input, int& cursor);
 
+    // Whether @p input is empty or still the entry browsing placed there, so
+    // navigating now replaces nothing the user typed.
+    [[nodiscard]] bool owns_input(const PromptHistoryScope& scope, std::string_view input);
+
     // Record a sent (or stashed) prompt for @p scope and persist it.
     void save(const PromptHistoryScope& scope, std::string_view text,
               PromptKind kind = PromptKind::Sent);
@@ -246,6 +250,11 @@ private:
         int index = -1;                       // -1 = showing the draft
         std::string draft;                    // input when browsing started
         std::string shown;                    // text last placed in the input
+
+        // Whether the input still holds the recalled entry, unedited.
+        [[nodiscard]] bool shows(std::string_view input) const noexcept {
+            return index >= 0 && input == shown;
+        }
     };
 
     [[nodiscard]] std::vector<std::string> candidates_for(
