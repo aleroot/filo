@@ -2688,7 +2688,8 @@ TEST_CASE("CodeAssistModelCatalogProvider compacts where the hub's checkpointer 
 
     // An account in a variant compacts at the variant's own limit; any other
     // account at the base one.
-    const auto claude = std::ranges::find(result.models, "claude-opus-5-5", &ModelInfo::canonical_id);
+    const auto claude = std::ranges::find(result.models, std::string_view{"claude-opus-5-5"},
+                                          &ModelInfo::canonical_id);
     REQUIRE(claude != result.models.end());
     CHECK(claude->auto_compact_token_limit_for("claude-1m_840k") == 840000);
     CHECK(claude->auto_compact_token_limit_for("") == 256000);

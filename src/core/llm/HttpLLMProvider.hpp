@@ -26,13 +26,15 @@
  * @endcode
  */
 
+#include "EndpointModelCards.hpp"
 #include "LLMProvider.hpp"
 #include "ModelCatalogDiscovery.hpp"
 #include "ModelCatalogSelector.hpp"
-#include "ModelMetadata.hpp"
 #include "ModelRegistry.hpp"
+#include "ResponseInterrupts.hpp"
 #include "protocols/ApiProtocol.hpp"
 #include "transport/StreamResilience.hpp"
+#include "transport/WebSocketLane.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../auth/ICredentialSource.hpp"
 #include <atomic>
@@ -44,25 +46,19 @@
 
 namespace core::llm {
 
-namespace transport {
-class CurlWebSocketTransport;
-}
-
 using HttpStreamTransportOptions = transport::HttpStreamResiliencePolicy;
 
 /**
  * @brief Generic HTTP LLM provider driven by an ApiProtocolBase.
  *
- * `stream_response()` follows the same pattern as all built-in providers:
- *   1. Clone the protocol to get a fresh, stateful parsing session.
- *   2. Resolve auth credentials from the ICredentialSource.
- *   3. Let the protocol prepare request-level defaults/continuation.
- *   4. Serialise the request via the protocol.
- *   5. POST to the endpoint URL returned by the protocol.
- *   6. Split the response stream on the protocol's event delimiter.
- *   7. Call `parse_event()` for each event, forwarding chunks and signals.
- *   8. Call `set_last_usage()` when usage data is reported.
- *   9. Emit `make_final()` on `done` or at the end of the HTTP response.
+ * The provider holds an endpoint's configuration and state and answers the
+ * LLMProvider interface; the work is done by its collaborators:
+ *   - EndpointModelCards: what the endpoint's catalog and Filo's registry
+ *     say about a model.
+ *   - fit_to_endpoint() + prepare_wire_request(): the request as the
+ *     endpoint serves the model, then as the protocol puts it on the wire.
+ *   - HttpStreamExchange: sends it over WebSocket or HTTPS, retries, and
+ *     streams the answer back.
  *
  * @note For Gemini, AuthInfo::query_params are appended to the URL as
  *       `?key=…` query parameters.
@@ -207,7 +203,6 @@ protected:
     void share_configured_effort(const HttpLLMProvider& origin);
 
 private:
-    [[nodiscard]] std::string_view catalog_id() const noexcept;
     /// A private protocol clone with this provider's credentials and endpoint,
     /// snapshotted under the state lock for reads made outside a model request
     /// (usage resets, quota refresh). Nullopt when the provider is not wired.
@@ -217,38 +212,14 @@ private:
         std::string base_url;
     };
     [[nodiscard]] std::optional<OutOfBandRead> out_of_band_read() const;
-    /// resolve_served_model_metadata against this endpoint's catalog.
-    [[nodiscard]] ResolvedModelMetadata catalog_metadata(
-        std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const;
-
-    [[nodiscard]] std::string resolve_default_model() const;
-    void ensure_model_metadata(std::string_view model) const;
     /// The protocol's start-up reads of the account (ApiProtocolBase::prepare_account).
     void prepare_account() const;
-    [[nodiscard]] std::optional<ModelInfo> resolved_model_info(
-        std::string_view model) const;
-    /// The model card as this endpoint serves it: the catalog's, narrowed to
-    /// the configured working limit and to the ceiling the card publishes.
-    [[nodiscard]] std::optional<ModelInfo> effective_model_info(
-        std::optional<ModelInfo> info) const;
-    [[nodiscard]] std::optional<ModelReasoningProfile> resolved_reasoning_profile(
-        std::string_view model) const;
     /// The model a request is served by: the one it names, else the
     /// endpoint's default, in the form the catalog is keyed by.
     [[nodiscard]] std::string request_model(const ChatRequest& request) const;
-    /// @p model (else the configured default) as the catalog keys it.
-    [[nodiscard]] std::string card_model(std::string_view model) const;
-    /// What this endpoint's catalog says about @p model accepting tool changes
-    /// as conversation messages; nullopt when it has no row for the model.
-    [[nodiscard]] std::optional<bool> catalog_declares_tools(std::string_view model) const noexcept;
     /// The identity of this provider and endpoint. A continuation item
     /// belongs to it, so another provider or endpoint never replays it.
     [[nodiscard]] std::string continuation_service() const;
-    /// Project this endpoint's live catalog onto a request: the fields the
-    /// serializers read, and the reasoning profile they resolve the effort
-    /// with. Shared by the request path and the control-item path so both
-    /// see exactly the same metadata.
-    void project_live_catalog(ChatRequest& request, std::string_view model) const;
     /// The one place the provider-configured effort (`reasoning_effort`) is
     /// applied: it stands in for an unset session effort on every outbound
     /// request, whatever the wire protocol. Protocols then shape it like any
@@ -257,35 +228,19 @@ private:
     /// Structured-output helper calls are exempt so a configured level cannot
     /// force thinking onto their tight token budgets.
     void apply_configured_effort(ChatRequest& request) const;
-
-    struct WebSocketTransportState {
-        WebSocketTransportState();
-        ~WebSocketTransportState();
-
-        WebSocketTransportState(const WebSocketTransportState&) = delete;
-        WebSocketTransportState& operator=(const WebSocketTransportState&) = delete;
-
-        [[nodiscard]] bool available() const noexcept;
-        void disable() noexcept;
-        void reset();
-
-        std::unique_ptr<transport::CurlWebSocketTransport> client;
-        std::atomic_bool enabled{true};
-    };
+    /// @p request as this endpoint serves its model: the default model, the
+    /// continuation items it can replay, its catalog's settings, the
+    /// configured effort, recorded tool changes it confirms, its output limit,
+    /// and media degraded to what the model takes.
+    [[nodiscard]] ChatRequest fit_to_endpoint(ChatRequest request) const;
+    /// Every continuation item a chunk carries belongs to @p model at this
+    /// endpoint: another model or another service must never replay it.
+    [[nodiscard]] std::function<void(const StreamChunk&)> scope_continuations(
+        std::function<void(const StreamChunk&)> callback, std::string model) const;
 
     std::string                                    base_url_;
     std::shared_ptr<core::auth::ICredentialSource> cred_source_;
     std::string                                    default_model_;
-    mutable std::mutex                             state_mutex_;
-    std::string                                    last_model_;
-    /// The response the endpoint is serving for this provider's stream. The
-    /// endpoint can be asked to stop it by name.
-    std::string                                    in_flight_response_id_;
-    /// The response this provider already asked the endpoint to stop.
-    std::string                                    interrupted_response_id_;
-    /// What the endpoint answered to that request.
-    protocols::InterruptOutcome                     interrupt_outcome_ =
-        protocols::InterruptOutcome::None;
     std::unique_ptr<protocols::ApiProtocolBase>    protocol_;
     core::config::ApiType                          api_type_;
     std::string                                    provider_name_;
@@ -294,6 +249,7 @@ private:
     std::shared_ptr<const IModelCatalogSelector>    model_catalog_selector_;
     HttpStreamTransportOptions                      transport_options_;
     std::optional<int32_t>                          context_window_limit_;
+    EndpointModelCards                              cards_;
     /// Provider-configured effort, applied when the session names none.
     /// Shared with every fork, so set_configured_effort reaches them all.
     struct ConfiguredEffort {
@@ -301,7 +257,11 @@ private:
         std::string level;
     };
     std::shared_ptr<ConfiguredEffort>              configured_effort_;
-    WebSocketTransportState                        websocket_;
+    /// Guards last_model_ and the protocol clones made outside a request.
+    mutable std::mutex                             state_mutex_;
+    std::string                                    last_model_;
+    transport::WebSocketLane                       websocket_;
+    ResponseInterrupts                             interrupts_;
     std::atomic_bool                               cancel_requested_{false};
 };
 

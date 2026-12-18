@@ -347,8 +347,14 @@ set(FILO_CORE_SOURCES
     src/core/llm/ZaiModelTraits.cpp
     src/core/llm/LLMProvider.cpp
     src/core/llm/HttpLLMProvider.cpp
+    src/core/llm/HttpStreamExchange.cpp
+    src/core/llm/EndpointModelCards.cpp
+    src/core/llm/RequestValidation.cpp
+    src/core/llm/ResponseInterrupts.cpp
     src/core/llm/MediaSnapshots.cpp
     src/core/llm/transport/StreamResilience.cpp
+    src/core/llm/transport/EventStreamFramer.cpp
+    src/core/llm/transport/WebSocketLane.cpp
     src/core/llm/ModelCatalogDiscovery.cpp
     src/core/llm/ModelCatalogProvider.cpp
     src/core/llm/CatalogToolMode.cpp
@@ -1098,6 +1104,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_fault_barrier.cpp
     tests/test_http_response_lifecycle.cpp
     tests/test_stream_resilience.cpp
+    tests/test_http_stream_parts.cpp
     tests/test_execution_journal.cpp
     tests/test_journal_members.cpp
     tests/test_session.cpp
