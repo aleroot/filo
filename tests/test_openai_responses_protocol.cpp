@@ -3266,6 +3266,75 @@ TEST_CASE("Responses Lite declares a changed direct tool in an additional_tools 
         "The following tools are no longer available. Do not call them:\\n- functions.read"));
 }
 
+TEST_CASE("Responses Lite declares a changed namespaced tool without an empty functions namespace",
+          "[openai][responses][codex][serializer][exec][tool-declarations]") {
+    // The endpoint refuses a namespace with no tool in it ("input[N].tools[0].tools:
+    // empty array. Expected an array with minimum length 1"): a model switch that
+    // only redefines web_run declares the web namespace alone (codex-rs
+    // incremental_tools: "declarations require a member").
+    CodexResponsesProtocol protocol;
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    const Tool read{.function = {.name = "read", .description = "Read a file."}};
+    const Tool web_before{.function = {.name = "web_run", .description = "Search the web, at length.",
+                                       .input_schema = R"({"type":"object","properties":{}})",
+                                       .verbatim_input_schema = true}};
+    const Tool web_after{.function = {.name = "web_run", .description = "Search the web.",
+                                      .input_schema = R"({"type":"object","properties":{}})",
+                                      .verbatim_input_schema = true}};
+    ChatRequest req = code_mode_request();
+    req.catalog_wire_protocol = "responses_lite";
+    req.tools = {read, web_before};
+    req.tool_declarations_replayed = true;
+    req.messages.front().tool_declarations = {.baseline = true, .declared = {read, web_before}};
+    req.messages.push_back(Message{.role = "assistant", .content = "Read."});
+    req.messages.push_back(Message{.role = "user", .content = "Commit and push"});
+    req.messages.back().tool_declarations = {.removed = {"web_run"}, .declared = {web_after}};
+
+    // Every `additional_tools` item of a request: the first declaration at
+    // its front, then the update that follows the message which recorded the
+    // change.
+    const auto declarations = [&](simdjson::dom::array input) {
+        std::vector<simdjson::dom::element> items;
+        for (auto item : input) {
+            std::string_view type;
+            std::ignore = item["type"].get(type);
+            if (type == "additional_tools") items.push_back(item);
+        }
+        return items;
+    };
+
+    simdjson::dom::array input;
+    REQUIRE(parser.parse(simdjson::padded_string(protocol.serialize(req))).get(doc) == simdjson::SUCCESS);
+    REQUIRE(doc["input"].get(input) == simdjson::SUCCESS);
+    const auto declared = declarations(input);
+    REQUIRE(declared.size() == 2);
+    simdjson::dom::array first;
+    REQUIRE(declared.front()["tools"].get(first) == simdjson::SUCCESS);
+    REQUIRE(first.size() == 2);
+    CHECK(std::string_view(first.at(0)["name"]) == "functions");
+    CHECK(std::string_view(first.at(1)["name"]) == "web");
+    simdjson::dom::array update;
+    REQUIRE(declared.back()["tools"].get(update) == simdjson::SUCCESS);
+    REQUIRE(update.size() == 1);
+    CHECK(std::string_view(update.at(0)["name"]) == "web");
+    simdjson::dom::array members;
+    REQUIRE(update.at(0)["tools"].get(members) == simdjson::SUCCESS);
+    CHECK(tool_names(members) == std::vector<std::string>{"function/run"});
+
+    // With a direct tool declared as well, the functions namespace comes first.
+    req.messages.back().tool_declarations.declared.push_back(
+        Tool{.function = {.name = "send_message_to_user_async", .description = "Send a message."}});
+    REQUIRE(parser.parse(simdjson::padded_string(protocol.serialize(req))).get(doc) == simdjson::SUCCESS);
+    REQUIRE(doc["input"].get(input) == simdjson::SUCCESS);
+    const auto both = declarations(input);
+    REQUIRE(both.size() == 2);
+    REQUIRE(both.back()["tools"].get(update) == simdjson::SUCCESS);
+    REQUIRE(update.size() == 2);
+    CHECK(std::string_view(update.at(0)["name"]) == "functions");
+    CHECK(std::string_view(update.at(1)["name"]) == "web");
+}
+
 #endif
 
 TEST_CASE("An exec call is parsed as a custom call and replayed with its output",

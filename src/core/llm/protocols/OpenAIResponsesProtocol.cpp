@@ -303,10 +303,11 @@ void append_default_namespace_tools(
 }
 
 /// For a script model, each namespace of its own the offered tools live in
-/// (`clock`), as `,{"type":"namespace",...}` elements beside the default
-/// tools, with the names the model was trained on.
+/// (`clock`), as `{"type":"namespace",...}` elements beside the default
+/// tools, with the names the model was trained on. Comma-separated, after a
+/// comma unless @p first.
 void append_codex_namespaces(std::string& payload, const ChatRequest& request,
-                             std::span<const Tool> tools) {
+                             std::span<const Tool> tools, bool first) {
     if (!uses_tool_script(request)) return;
     std::vector<std::string_view> namespaces;
     for (const auto& tool : tools) {
@@ -314,16 +315,18 @@ void append_codex_namespaces(std::string& payload, const ChatRequest& request,
         if (!ns.empty() && std::ranges::find(namespaces, ns) == namespaces.end()) namespaces.push_back(ns);
     }
     for (const auto ns : namespaces) {
-        payload += R"(,{"type":"namespace","name":")";
+        if (!first) payload += ',';
+        first = false;
+        payload += R"({"type":"namespace","name":")";
         payload += ns;
         payload += R"(","description":")";
         payload += core::utils::escape_json_string(codex_namespace_description(ns));
         payload += R"(","tools":[)";
-        bool first = true;
+        bool first_member = true;
         for (const auto& tool : tools) {
             if (wire_tool_namespace(tool.function.name, false, true) != ns) continue;
-            if (!first) payload += ',';
-            first = false;
+            if (!first_member) payload += ',';
+            first_member = false;
             auto definition = tool.function;
             definition.name = std::string(wire_tool_name(definition.name, true));
             append_function_tool(payload, definition, std::nullopt);
@@ -341,7 +344,7 @@ void append_tool_array(
     std::optional<core::tools::schema::StrictDialect> strict_dialect = std::nullopt) {
     payload += '[';
     append_default_namespace_tools(payload, request, hosted_tool_types, strict_dialect);
-    append_codex_namespaces(payload, request, request.tools);
+    append_codex_namespaces(payload, request, request.tools, /*first=*/false);
     payload += "]";
 }
 
@@ -925,38 +928,46 @@ constexpr std::string_view kServerItemKind = "server_item";
 }
 
 constexpr std::string_view kLiteToolsPrefix =
-    R"({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","description":"","tools":[)";
+    R"({"type":"additional_tools","role":"developer","tools":[)";
+constexpr std::string_view kFunctionsNamespacePrefix =
+    R"({"type":"namespace","name":"functions","description":"","tools":[)";
 
 [[nodiscard]] std::string lite_tools_item(const ChatRequest& request) {
     if (request.tools.empty()) return {};
     std::string item(kLiteToolsPrefix);
+    item += kFunctionsNamespacePrefix;
     append_default_namespace_tools(item, request, {},
         configured_strict_tool_dialect(ToolSchemaWire::OpenAI, request.model));
     item += "]}";
-    append_codex_namespaces(item, request, request.tools);
+    append_codex_namespaces(item, request, request.tools, /*first=*/false);
     item += "]}";
     return item;
 }
 
 /// The `additional_tools` item that declares @p tools after the
 /// conversation's first declaration: a script model's `exec` stays as first
-/// declared, so only the tools beside it are declared again.
+/// declared, so only the tools beside it are declared again. A namespace
+/// with none of @p tools in it is left out, as codex-rs leaves it out
+/// ("declarations require a member"): the endpoint refuses an empty one.
 [[nodiscard]] std::string lite_tools_update_item(const ChatRequest& request,
                                                  std::span<const Tool> tools) {
-    std::string item(kLiteToolsPrefix);
+    std::string functions;
     if (uses_tool_script(request)) {
-        append_direct_tools(item, tools, /*first=*/true);
+        append_direct_tools(functions, tools, /*first=*/true);
     } else {
         const auto dialect = configured_strict_tool_dialect(ToolSchemaWire::OpenAI, request.model);
-        bool first = true;
         for (const auto& tool : tools) {
-            if (!first) item += ',';
-            first = false;
-            append_function_tool(item, tool.function, dialect);
+            if (!functions.empty()) functions += ',';
+            append_function_tool(functions, tool.function, dialect);
         }
     }
-    item += "]}";
-    append_codex_namespaces(item, request, tools);
+    std::string item(kLiteToolsPrefix);
+    if (!functions.empty()) {
+        item += kFunctionsNamespacePrefix;
+        item += functions;
+        item += "]}";
+    }
+    append_codex_namespaces(item, request, tools, /*first=*/functions.empty());
     item += "]}";
     return item;
 }
