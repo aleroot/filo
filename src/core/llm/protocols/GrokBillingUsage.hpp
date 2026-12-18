@@ -47,6 +47,14 @@ class IGrokBillingUsageSource {
 public:
     virtual ~IGrokBillingUsageSource() = default;
 
+    /// Whether fetch() has an endpoint to ask for @p base_url and these
+    /// headers; false makes an empty fetch() "nothing to read", not a failure.
+    [[nodiscard]] virtual bool available(
+        [[maybe_unused]] std::string_view base_url,
+        [[maybe_unused]] const cpr::Header& request_headers) const {
+        return true;
+    }
+
     [[nodiscard]] virtual GrokBillingUsage fetch(
         std::string_view base_url,
         const cpr::Header& request_headers) = 0;

@@ -274,6 +274,13 @@ struct RateLimitInfo {
     }
 };
 
+/// The outcome of reading the account's quota without a model request.
+enum class QuotaReading : std::uint8_t {
+    Unavailable, ///< No usage endpoint for this protocol, host or credential.
+    Read,        ///< `last_rate_limit()` now carries the reading.
+    Failed,      ///< The endpoint exists but gave no reading.
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ParseResult
 // ─────────────────────────────────────────────────────────────────────────────
@@ -951,14 +958,27 @@ public:
      * @param base_url         Provider base URL configured for this protocol.
      * @param request_headers  The headers a request would carry (includes auth).
      * @param model            The model a request would name.
-     * @return `true` when `last_rate_limit()` now carries the reading.
+     * @return `Read` when `last_rate_limit()` now carries the reading,
+     *         `Unavailable` when there is nothing to read for this host or
+     *         credential, `Failed` when the endpoint gave no reading.
      */
-    [[nodiscard]] virtual bool refresh_rate_limit(
+    [[nodiscard]] virtual QuotaReading refresh_rate_limit(
         [[maybe_unused]] std::string_view base_url,
         [[maybe_unused]] const cpr::Header& request_headers,
         [[maybe_unused]] std::string_view model) {
-        return false;
+        return QuotaReading::Unavailable;
     }
+
+    /**
+     * @brief Add to @p headers what refresh_rate_limit() needs from the
+     *        credential beyond build_headers(), as prepare_headers() does for
+     *        a request (an account id carried in `auth.properties`).
+     *
+     * Must not touch per-request state: no request exists. Default: nothing.
+     */
+    virtual void prepare_quota_headers([[maybe_unused]] cpr::Header& headers,
+                                       [[maybe_unused]] const core::auth::AuthInfo& auth,
+                                       [[maybe_unused]] std::string_view base_url) const {}
 
     /**
      * @brief The account's banked usage-limit resets, for protocols whose

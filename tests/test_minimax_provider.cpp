@@ -427,9 +427,10 @@ TEST_CASE("MiniMax reads the plan quota for the selected model before any reques
     auto usage = std::make_shared<UsageFixture>();
     MiniMaxProtocol plan(true, usage), api(false, usage);
     const cpr::Header headers;
-    CHECK_FALSE(api.refresh_rate_limit(kMiniMaxBaseUrl, headers, "MiniMax-M4"));
+    CHECK(api.refresh_rate_limit(kMiniMaxBaseUrl, headers, "MiniMax-M4")
+          == QuotaReading::Unavailable);
     CHECK(usage->reads == 0);
-    CHECK(plan.refresh_rate_limit(kMiniMaxBaseUrl, headers, "MiniMax-M4"));
+    CHECK(plan.refresh_rate_limit(kMiniMaxBaseUrl, headers, "MiniMax-M4") == QuotaReading::Read);
     CHECK(usage->reads == 1);
     CHECK(usage->model == "MiniMax-M4");
     REQUIRE(plan.last_rate_limit().usage_windows.size() == 1);

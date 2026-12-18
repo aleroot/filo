@@ -863,25 +863,28 @@ std::shared_ptr<IUsageResets> HttpLLMProvider::usage_resets() const {
         });
 }
 
-bool HttpLLMProvider::refresh_rate_limit(std::string_view model) {
+protocols::QuotaReading HttpLLMProvider::read_rate_limit(std::string_view model,
+                                                         protocols::RateLimitInfo& info) {
     // The reading is not a request the user made, so it never asks the
     // network policy a question: under a policy it waits for the first reply.
-    if (core::policy::active_policy()) return false;
+    if (core::policy::active_policy()) return protocols::QuotaReading::Unavailable;
     auto read = out_of_band_read();
-    if (!read) return false;
+    if (!read) return protocols::QuotaReading::Unavailable;
     try {
         const std::string resolved = model.empty() ? resolve_default_model() : std::string(model);
-        const auto headers = read->protocol->build_headers(read->credentials->get_auth());
-        if (!read->protocol->refresh_rate_limit(read->base_url, headers, resolved)) return false;
-        set_last_rate_limit_info(read->protocol->last_rate_limit());
-        return true;
+        const auto auth = read->credentials->get_auth();
+        auto headers = read->protocol->build_headers(auth);
+        read->protocol->prepare_quota_headers(headers, auth, read->base_url);
+        const auto reading = read->protocol->refresh_rate_limit(read->base_url, headers, resolved);
+        if (reading == protocols::QuotaReading::Read) info = read->protocol->last_rate_limit();
+        return reading;
     } catch (const std::exception& e) {
         core::logging::warn("Protocol '{}' quota reading failed: {}", read->protocol->name(), e.what());
     } catch (...) {
         core::logging::warn("Protocol '{}' quota reading failed: unknown exception",
                             read->protocol->name());
     }
-    return false;
+    return protocols::QuotaReading::Failed;
 }
 
 PromptCacheProfile HttpLLMProvider::prompt_cache_profile(

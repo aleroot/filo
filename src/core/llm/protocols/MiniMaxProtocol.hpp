@@ -63,7 +63,7 @@ public:
     void on_response(const HttpResponse& response) override;
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
-    bool refresh_rate_limit(std::string_view base_url, const cpr::Header& headers, std::string_view model) override;
+    QuotaReading refresh_rate_limit(std::string_view base_url, const cpr::Header& headers, std::string_view model) override;
     RateLimitInfo last_rate_limit() const noexcept override { return rate_limit_; }
     std::string format_error_message(const HttpResponse& response) const override;
     bool is_retryable(const HttpResponse& response) const noexcept override;

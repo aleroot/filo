@@ -1132,22 +1132,26 @@ TEST_CASE("CodexResponsesProtocol reads the account usage before any request",
     CodexResponsesProtocol protocol(true, {}, {}, usage);
 
     CHECK(protocol.refresh_rate_limit("https://chatgpt.com/backend-api/codex",
-                                      {{"Authorization", "Bearer token"}}, "gpt-6.2"));
+                                      {{"Authorization", "Bearer token"}}, "gpt-6.2")
+          == QuotaReading::Read);
     CHECK(reads == 1);
     const auto info = protocol.last_rate_limit();
     REQUIRE(info.usage_windows.size() == 1);
     CHECK(info.usage_windows[0].label == "30d");
 
     // Without a bearer or away from the ChatGPT backend there is nothing to read.
-    CHECK_FALSE(protocol.refresh_rate_limit("https://chatgpt.com/backend-api/codex", {}, {}));
-    CHECK_FALSE(protocol.refresh_rate_limit("https://api.openai.com/v1",
-                                            {{"Authorization", "Bearer token"}}, {}));
+    CHECK(protocol.refresh_rate_limit("https://chatgpt.com/backend-api/codex", {}, {})
+          == QuotaReading::Unavailable);
+    CHECK(protocol.refresh_rate_limit("https://api.openai.com/v1",
+                                      {{"Authorization", "Bearer token"}}, {})
+          == QuotaReading::Unavailable);
     CHECK(reads == 1);
 
     // A protocol without a usage endpoint offers no reading.
     OpenAIResponsesProtocol generic;
-    CHECK_FALSE(generic.refresh_rate_limit("https://api.openai.com/v1",
-                                           {{"Authorization", "Bearer token"}}, {}));
+    CHECK(generic.refresh_rate_limit("https://api.openai.com/v1",
+                                     {{"Authorization", "Bearer token"}}, {})
+          == QuotaReading::Unavailable);
 }
 
 TEST_CASE("OpenAIResponsesProtocol ignores private Codex quota headers",

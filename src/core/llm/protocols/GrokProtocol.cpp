@@ -147,18 +147,31 @@ parse_grok_responses_stream_error(std::string_view raw_event) {
     }
 }
 
-[[nodiscard]] bool is_xai_oauth_request(const ChatRequest& request) {
-    const auto oauth = request.auth_properties.find("oauth");
-    if (oauth == request.auth_properties.end() || oauth->second != "1") return false;
-    const auto issuer = request.auth_properties.find("oauth_issuer");
-    return issuer == request.auth_properties.end()
+[[nodiscard]] bool is_xai_oauth(const std::unordered_map<std::string, std::string>& properties) {
+    const auto oauth = properties.find("oauth");
+    if (oauth == properties.end() || oauth->second != "1") return false;
+    const auto issuer = properties.find("oauth_issuer");
+    return issuer == properties.end()
         || issuer->second == "https://auth.x.ai";
+}
+
+// The Grok CLI's account identity on the official proxy, which chat requests
+// and the billing read both carry.
+void apply_account_identity_headers(cpr::Header& headers,
+                                    const std::unordered_map<std::string, std::string>& properties) {
+    core::auth::xai_grok::apply_proxy_identity_headers(headers);
+    if (const auto user_id = properties.find("user_id");
+        user_id != properties.end() && !user_id->second.empty()) {
+        // Chat requests use x-grok-user-id; the billing endpoint expects the
+        // same value translated to x-userid by GrokBillingUsageSource.
+        headers["x-grok-user-id"] = user_id->second;
+    }
 }
 
 void prepare_grok_session_headers(cpr::Header& headers,
                                   const ChatRequest& request,
                                   std::string_view base_url) {
-    const bool oauth = is_xai_oauth_request(request);
+    const bool oauth = is_xai_oauth(request.auth_properties);
     const bool official_proxy = grok_build::is_official_proxy(base_url);
 
     if (oauth && !official_proxy) {
@@ -177,17 +190,11 @@ void prepare_grok_session_headers(cpr::Header& headers,
             ? core::utils::random_uuid_v4()
             : request.transport_turn_id;
 
-        core::auth::xai_grok::apply_proxy_identity_headers(headers);
+        apply_account_identity_headers(headers, request.auth_properties);
         headers["x-grok-conv-id"] = conversation_id;
         headers["x-grok-session-id"] = conversation_id;
         headers["x-grok-req-id"] = request_id;
         headers["x-grok-model-override"] = request.model;
-        if (const auto user_id = request.auth_properties.find("user_id");
-            user_id != request.auth_properties.end() && !user_id->second.empty()) {
-            // Chat requests use x-grok-user-id; the billing endpoint expects the
-            // same value translated to x-userid by GrokBillingUsageSource.
-            headers["x-grok-user-id"] = user_id->second;
-        }
         return;
     }
 
@@ -340,18 +347,29 @@ void GrokResponsesProtocol::enrich_rate_limit(
     (void)GrokResponsesProtocol::refresh_rate_limit(base_url, request_headers, {});
 }
 
-bool GrokResponsesProtocol::refresh_rate_limit(std::string_view base_url,
+QuotaReading GrokResponsesProtocol::refresh_rate_limit(std::string_view base_url,
                                                const cpr::Header& request_headers,
                                                std::string_view) {
-    if (!billing_usage_source_) return false;
+    if (!billing_usage_source_
+        || !billing_usage_source_->available(base_url, request_headers)) {
+        return QuotaReading::Unavailable;
+    }
     auto usage = billing_usage_source_->fetch(base_url, request_headers);
-    if (usage.empty()) return false;
+    if (usage.empty()) return QuotaReading::Failed;
     grok_rate_limit_.usage_windows = std::move(usage.windows);
     // currentPeriod.end is the current billing period's boundary.
     if (usage.period_ends_at > 0) {
         grok_rate_limit_.subscription_ends_at = usage.period_ends_at;
     }
-    return true;
+    return QuotaReading::Read;
+}
+
+void GrokResponsesProtocol::prepare_quota_headers(cpr::Header& headers,
+                                                  const core::auth::AuthInfo& auth,
+                                                  std::string_view base_url) const {
+    // The billing read identifies the account as a chat request does.
+    if (!is_xai_oauth(auth.properties) || !grok_build::is_official_proxy(base_url)) return;
+    apply_account_identity_headers(headers, auth.properties);
 }
 
 std::string GrokProtocol::serialize(const ChatRequest& request) const {

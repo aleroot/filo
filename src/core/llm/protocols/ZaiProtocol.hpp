@@ -70,7 +70,7 @@ public:
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
-    [[nodiscard]] bool refresh_rate_limit(std::string_view base_url,
+    [[nodiscard]] QuotaReading refresh_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           std::string_view model) override;
     [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override {
@@ -127,7 +127,7 @@ public:
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
-    [[nodiscard]] bool refresh_rate_limit(std::string_view base_url,
+    [[nodiscard]] QuotaReading refresh_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           std::string_view model) override;
     /// The Coding Plan's 5-hour and weekly reset cards.

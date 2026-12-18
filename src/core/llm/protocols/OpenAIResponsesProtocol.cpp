@@ -3861,14 +3861,18 @@ void CodexResponsesProtocol::enrich_rate_limit(std::string_view base_url,
     } catch (...) { /* Usage is best-effort and must not fail generation. */ }
 }
 
-bool CodexResponsesProtocol::refresh_rate_limit(std::string_view base_url,
+QuotaReading CodexResponsesProtocol::refresh_rate_limit(std::string_view base_url,
                                                 const cpr::Header& request_headers,
                                                 std::string_view) {
-    if (!usage_) return false;
+    // The usage endpoint is the ChatGPT backend's and needs the bearer.
+    if (!usage_ || !codex::usage_url(base_url)
+        || transport::find_header(request_headers, "Authorization").value_or("").empty()) {
+        return QuotaReading::Unavailable;
+    }
     auto account = usage_->read(base_url, request_headers);
-    if (!account) return false;
+    if (!account) return QuotaReading::Failed;
     rate_limit_state_->apply_account(std::move(*account));
-    return true;
+    return QuotaReading::Read;
 }
 
 std::shared_ptr<IUsageResets> CodexResponsesProtocol::usage_resets(

@@ -5,6 +5,7 @@
 #include <memory>
 #include <vector>
 #include <atomic>
+#include <mutex>
 #include <optional>
 #include "Models.hpp"
 #include "PromptCacheProfile.hpp"
@@ -200,11 +201,55 @@ public:
         return {};
     }
 
+    /// Where this provider's out-of-band quota reading stands.
+    enum class QuotaReadState : std::uint8_t {
+        NotRead,     ///< Never asked.
+        Reading,     ///< A reading is in flight.
+        Read,        ///< The latest reading was published.
+        Unavailable, ///< Nothing to read before a reply; the reply reports it.
+        Failed,      ///< The usage endpoint gave no reading.
+    };
+
     /// Reads the account's quota for @p model (empty: the default model)
     /// without a model request and publishes it as get_last_rate_limit_info(),
-    /// so a freshly selected model shows its quota before the first prompt.
-    /// Blocking; true when a reading was published. Default: no such read.
-    virtual bool refresh_rate_limit([[maybe_unused]] std::string_view model) { return false; }
+    /// so a model shows its quota before the first prompt. Blocking; meant
+    /// for a background thread while the UI shows quota_read_state().
+    protocols::QuotaReading refresh_rate_limit(std::string_view model) {
+        std::uint64_t generation = 0;
+        {
+            std::lock_guard lock(quota_read_mutex_);
+            generation = ++quota_read_generation_;
+        }
+        quota_reads_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+        auto reading = protocols::QuotaReading::Failed;
+        protocols::RateLimitInfo info;
+        try {
+            reading = read_rate_limit(model, info);
+        } catch (...) {
+            reading = protocols::QuotaReading::Failed;
+        }
+        {
+            // Only the latest of overlapping readings is published.
+            std::lock_guard lock(quota_read_mutex_);
+            if (quota_read_generation_ == generation) {
+                if (reading == protocols::QuotaReading::Read) set_last_rate_limit_info(info);
+                quota_read_outcome_.store(
+                    reading == protocols::QuotaReading::Read        ? QuotaReadState::Read
+                    : reading == protocols::QuotaReading::Unavailable ? QuotaReadState::Unavailable
+                                                                      : QuotaReadState::Failed,
+                    std::memory_order_release);
+            }
+        }
+        quota_reads_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+        return reading;
+    }
+
+    [[nodiscard]] QuotaReadState quota_read_state() const noexcept {
+        if (quota_reads_in_flight_.load(std::memory_order_acquire) > 0) {
+            return QuotaReadState::Reading;
+        }
+        return quota_read_outcome_.load(std::memory_order_acquire);
+    }
 
     /**
      * @brief Reset provider-managed conversation continuity state.
@@ -305,6 +350,13 @@ public:
     }
 
 protected:
+    /// The reading behind refresh_rate_limit(): fill @p info and say what
+    /// happened; refresh_rate_limit() publishes a `Read`. Default: none.
+    virtual protocols::QuotaReading read_rate_limit([[maybe_unused]] std::string_view model,
+                                                    [[maybe_unused]] protocols::RateLimitInfo& info) {
+        return protocols::QuotaReading::Unavailable;
+    }
+
     /**
      * @brief Called by subclasses (from the streaming thread) when usage data
      *        is available.  Must be called BEFORE the final is_final=true callback
@@ -384,6 +436,11 @@ private:
     // render thread via get_last_rate_limit_info().
     core::utils::AtomicSharedPtr<const protocols::RateLimitInfo> last_rate_limit_snapshot_{
         std::make_shared<const protocols::RateLimitInfo>()};
+
+    std::mutex quota_read_mutex_;
+    std::uint64_t quota_read_generation_ = 0; // guarded by quota_read_mutex_
+    std::atomic<std::uint32_t> quota_reads_in_flight_{0};
+    std::atomic<QuotaReadState> quota_read_outcome_{QuotaReadState::NotRead};
 };
 
 } // namespace core::llm

@@ -52,11 +52,20 @@ struct CachedUsage {
 
 class GrokBillingUsageSource final : public IGrokBillingUsageSource {
 public:
+    [[nodiscard]] bool available(std::string_view base_url,
+                                 const cpr::Header& request_headers) const override {
+        // Never forward an OAuth credential to a custom/OpenAI-compatible URL.
+        if (!grok_build::is_official_proxy(base_url)) return false;
+        const auto token_auth = transport::find_header(request_headers, "X-XAI-Token-Auth");
+        return transport::find_header(request_headers, "Authorization").has_value()
+            && transport::find_header(request_headers, "x-grok-user-id").has_value()
+            && token_auth.has_value() && *token_auth == "xai-grok-cli";
+    }
+
     [[nodiscard]] GrokBillingUsage fetch(
         std::string_view base_url,
         const cpr::Header& request_headers) override {
-        // Never forward an OAuth credential to a custom/OpenAI-compatible URL.
-        if (!grok_build::is_official_proxy(base_url)) return {};
+        if (!available(base_url, request_headers)) return {};
 
         const auto authorization = transport::find_header(
             request_headers, "Authorization");
@@ -64,10 +73,6 @@ public:
             request_headers, "x-grok-user-id");
         const auto token_auth = transport::find_header(
             request_headers, "X-XAI-Token-Auth");
-        if (!authorization.has_value() || !user_id.has_value()
-            || !token_auth.has_value() || *token_auth != "xai-grok-cli") {
-            return {};
-        }
 
         std::string cache_key = core::utils::str::trim_trailing_slashes(base_url);
         cache_key += "|auth:";

@@ -404,7 +404,7 @@ public:
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
     /// The same reading, before any request.
-    [[nodiscard]] bool refresh_rate_limit(std::string_view base_url,
+    [[nodiscard]] QuotaReading refresh_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           std::string_view model) override;
     /// The ChatGPT account's rate-limit reset credits.

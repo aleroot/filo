@@ -307,9 +307,13 @@ public:
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
-    [[nodiscard]] bool refresh_rate_limit(std::string_view base_url,
+    [[nodiscard]] QuotaReading refresh_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           std::string_view model) override;
+    /// The OAuth proxy identity and account id the billing read needs.
+    void prepare_quota_headers(cpr::Header& headers,
+                               const core::auth::AuthInfo& auth,
+                               std::string_view base_url) const override;
     [[nodiscard]] bool is_retryable(
         const HttpResponse& response) const noexcept override;
     [[nodiscard]] RateLimitInfo last_rate_limit() const noexcept override {

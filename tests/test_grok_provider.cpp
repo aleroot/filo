@@ -1427,7 +1427,8 @@ TEST_CASE("Grok Responses enriches only its own rate-limit state",
     // The same reading is available before any request.
     GrokResponsesProtocol fresh{{}, true, source};
     CHECK(fresh.refresh_rate_limit("https://cli-chat-proxy.grok.com/v1",
-                                   cpr::Header{{"Authorization", "Bearer test"}}, {}));
+                                   cpr::Header{{"Authorization", "Bearer test"}}, {})
+          == QuotaReading::Read);
     CHECK(source->calls == 2);
     CHECK(fresh.last_rate_limit().usage_windows.size() == 2);
 
@@ -1435,6 +1436,118 @@ TEST_CASE("Grok Responses enriches only its own rate-limit state",
     OpenAIResponsesProtocol generic;
     generic.on_response(HttpResponse{200, "{}", {}});
     CHECK(generic.last_rate_limit().usage_windows.empty());
+}
+
+TEST_CASE("Grok's quota read before any request identifies the OAuth account",
+          "[grok][billing][rate_limit][refresh]") {
+    constexpr std::string_view kProxy = "https://cli-chat-proxy.grok.com/v1";
+    GrokResponsesProtocol protocol{{}, true, make_grok_billing_usage_source()};
+    core::auth::AuthInfo auth;
+    auth.headers["Authorization"] = "Bearer test";
+    auth.properties = {{"oauth", "1"}, {"user_id", "user-1"}};
+
+    // build_headers() alone lacks the account id a chat request carries, so
+    // the billing endpoint has nothing to answer: not a failure.
+    auto bare = protocol.build_headers(auth);
+    CHECK_FALSE(make_grok_billing_usage_source()->available(kProxy, bare));
+
+    auto headers = protocol.build_headers(auth);
+    protocol.prepare_quota_headers(headers, auth, kProxy);
+    CHECK(headers["x-grok-user-id"] == "user-1");
+    CHECK(headers["X-XAI-Token-Auth"] == "xai-grok-cli");
+    CHECK(make_grok_billing_usage_source()->available(kProxy, headers));
+
+    // Never for a key, nor towards another host.
+    auto public_headers = protocol.build_headers(auth);
+    protocol.prepare_quota_headers(public_headers, auth, "https://api.x.ai/v1");
+    CHECK_FALSE(public_headers.contains("x-grok-user-id"));
+    core::auth::AuthInfo key;
+    key.headers["Authorization"] = "Bearer xai-key";
+    auto key_headers = protocol.build_headers(key);
+    protocol.prepare_quota_headers(key_headers, key, kProxy);
+    CHECK_FALSE(key_headers.contains("x-grok-user-id"));
+    CHECK(protocol.refresh_rate_limit("https://api.x.ai/v1", key_headers, {})
+          == QuotaReading::Unavailable);
+
+    // An endpoint that answers nothing is a failed reading.
+    auto empty = std::make_shared<FixedGrokBillingUsageSource>();
+    empty->result = {};
+    GrokResponsesProtocol failing{{}, true, empty};
+    CHECK(failing.refresh_rate_limit(kProxy, headers, {}) == QuotaReading::Failed);
+}
+
+namespace {
+
+class QuotaReadingProvider final : public LLMProvider {
+public:
+    void stream_response(const ChatRequest&, std::function<void(const StreamChunk&)>) override {}
+    [[nodiscard]] ProviderCapabilities capabilities() const override { return {}; }
+
+    QuotaReading next = QuotaReading::Read;
+    std::string label = "7d";
+    std::function<void()> while_reading;
+
+protected:
+    QuotaReading read_rate_limit(std::string_view, RateLimitInfo& info) override {
+        const QuotaReading outcome = next;
+        const std::string window = label;
+        if (while_reading) while_reading();
+        if (outcome == QuotaReading::Read) {
+            info.usage_windows.push_back(UsageWindow{window, 0.5f});
+        }
+        if (outcome == QuotaReading::Failed) throw std::runtime_error("offline");
+        return outcome;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A provider reports where its out-of-band quota reading stands",
+          "[llm][rate_limit][refresh]") {
+    using State = LLMProvider::QuotaReadState;
+    QuotaReadingProvider provider;
+    CHECK(provider.quota_read_state() == State::NotRead);
+
+    State during = State::NotRead;
+    provider.while_reading = [&] { during = provider.quota_read_state(); };
+    CHECK(provider.refresh_rate_limit({}) == QuotaReading::Read);
+    CHECK(during == State::Reading);
+    CHECK(provider.quota_read_state() == State::Read);
+    CHECK(provider.get_last_rate_limit_info().usage_windows.size() == 1);
+
+    // A throwing read is a failure, not an escape.
+    provider.next = QuotaReading::Failed;
+    CHECK(provider.refresh_rate_limit({}) == QuotaReading::Failed);
+    CHECK(provider.quota_read_state() == State::Failed);
+
+    provider.next = QuotaReading::Unavailable;
+    CHECK(provider.refresh_rate_limit({}) == QuotaReading::Unavailable);
+    CHECK(provider.quota_read_state() == State::Unavailable);
+
+    // A reading that started earlier does not overwrite a later one.
+    provider.next = QuotaReading::Failed;
+    bool nested = false;
+    provider.while_reading = [&] {
+        if (std::exchange(nested, true)) return;
+        provider.next = QuotaReading::Read;
+        (void)provider.refresh_rate_limit({});
+        provider.next = QuotaReading::Failed;
+    };
+    CHECK(provider.refresh_rate_limit({}) == QuotaReading::Failed);
+    CHECK(provider.quota_read_state() == State::Read);
+
+    // Nor does it replace a later reading's quota.
+    provider.next = QuotaReading::Read;
+    provider.label = "old";
+    nested = false;
+    provider.while_reading = [&] {
+        if (std::exchange(nested, true)) return;
+        provider.label = "new";
+        (void)provider.refresh_rate_limit({});
+    };
+    CHECK(provider.refresh_rate_limit({}) == QuotaReading::Read);
+    REQUIRE(provider.get_last_rate_limit_info().usage_windows.size() == 1);
+    CHECK(provider.get_last_rate_limit_info().usage_windows[0].label == "new");
 }
 
 

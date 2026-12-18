@@ -1591,12 +1591,14 @@ TEST_CASE("KimiProtocol reads /usages before any request, on Kimi Code only",
     KimiProtocol protocol(PromptCacheTtl::Standard, usage);
     const cpr::Header headers{{"Authorization", "Bearer test-token"}};
 
-    CHECK(protocol.refresh_rate_limit("https://api.kimi.ai/coding/v1", headers, {}));
+    CHECK(protocol.refresh_rate_limit("https://api.kimi.ai/coding/v1", headers, {})
+          == QuotaReading::Read);
     REQUIRE(protocol.last_rate_limit().usage_windows.size() == 1);
     CHECK(protocol.last_rate_limit().usage_windows[0].utilization == Catch::Approx(0.4f));
 
     KimiProtocol public_api(PromptCacheTtl::Standard, usage);
-    CHECK_FALSE(public_api.refresh_rate_limit("https://api.moonshot.ai/v1", headers, {}));
+    CHECK(public_api.refresh_rate_limit("https://api.moonshot.ai/v1", headers, {})
+          == QuotaReading::Unavailable);
     CHECK(reads == 1);
 }
 

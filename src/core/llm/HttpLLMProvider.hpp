@@ -134,8 +134,6 @@ public:
     /// The wire protocol's usage-limit resets, reading this provider's
     /// credentials when a request is made.
     [[nodiscard]] std::shared_ptr<IUsageResets> usage_resets() const override;
-    /// Asks the wire protocol for an out-of-band quota reading.
-    bool refresh_rate_limit(std::string_view model) override;
     /// The protocol's profile, except that a loopback endpoint (Ollama,
     /// LM Studio, a llama.cpp server) bills no cache whatever it speaks.
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(
@@ -197,6 +195,10 @@ public:
         const ModelCatalogDiscoveryOptions& options = {}) const override;
 
 protected:
+    /// Asks the wire protocol for an out-of-band quota reading, signed with
+    /// this provider's credentials.
+    protocols::QuotaReading read_rate_limit(std::string_view model,
+                                            protocols::RateLimitInfo& info) override;
     /// Live endpoint metadata only; lets provider policy distinguish a serving
     /// limit from conservative registry defaults without initiating discovery.
     [[nodiscard]] std::optional<ModelInfo> provider_model_info(std::string_view model) const;

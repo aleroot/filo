@@ -437,13 +437,13 @@ void MiniMaxProtocol::enrich_rate_limit(std::string_view base_url, const cpr::He
         } } catch (...) {}
     }
 }
-bool MiniMaxProtocol::refresh_rate_limit(std::string_view base_url, const cpr::Header& headers,
+QuotaReading MiniMaxProtocol::refresh_rate_limit(std::string_view base_url, const cpr::Header& headers,
                                          std::string_view model) {
-    if (!subscription_ || !usage_) return false;
+    if (!subscription_ || !usage_) return QuotaReading::Unavailable;
     auto snapshot = usage_->read(base_url, headers, model_id(model));
-    if (!snapshot) return false;
+    if (!snapshot) return QuotaReading::Failed;
     rate_limit_ = std::move(*snapshot);
-    return true;
+    return QuotaReading::Read;
 }
 std::string MiniMaxProtocol::format_error_message(const HttpResponse& response) const {
     return describe_minimax_error(response.status_code, response.body);

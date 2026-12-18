@@ -1048,6 +1048,8 @@ RunResult run(RunOptions opts) {
     std::mutex  ui_mutex;
     auto direct_shell_state = std::make_shared<DirectShellState>(tool_manager.mutation_observations());
     std::atomic<std::size_t> direct_shell_animation_count{0};
+    // Out-of-band quota readings in flight; the status bar's spinner animates.
+    std::atomic<std::size_t> quota_reads_in_flight{0};
     struct PendingAuthenticationRecovery {
         ThreadRuntime::Ptr runtime;
         core::llm::AuthenticationRecoveryRequest request;
@@ -1243,6 +1245,40 @@ RunResult run(RunOptions opts) {
     std::atomic<std::size_t> animation_tick = 0;
     std::mutex animation_mutex;
     std::condition_variable animation_cv;
+    // Reads @p provider's quota off the UI thread so the status bar shows it
+    // before the first reply. The provider tracks the reading's state, which
+    // the status bar renders as a spinner, the quota, or a failure mark. The
+    // model is the pinned one in Manual mode, otherwise the provider's default.
+    auto refresh_quota_in_background = [&](std::shared_ptr<core::llm::LLMProvider> provider) {
+        if (!provider) return;
+        std::string model = model_selection_mode == ModelSelectionMode::Manual
+            ? manual_model_name
+            : std::string{};
+        quota_reads_in_flight.fetch_add(1, std::memory_order_release);
+        animation_cv.notify_one();
+        try {
+            std::thread(core::utils::DetachedWorkTracker::track(
+                [provider = std::move(provider), model = std::move(model),
+                 &quota_reads_in_flight, &animation_cv, &wake_ui] {
+                    (void)provider->refresh_rate_limit(model);
+                    quota_reads_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    animation_cv.notify_one();
+                    wake_ui();
+                })).detach();
+        } catch (...) {
+            // The first reply reports the quota instead.
+            quota_reads_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
+    // The same, once per provider: a thread shown for the first time, or the
+    // session's opening provider.
+    auto read_quota_once = [&](const std::shared_ptr<core::llm::LLMProvider>& provider) {
+        if (provider
+            && provider->quota_read_state()
+                == core::llm::LLMProvider::QuotaReadState::NotRead) {
+            refresh_quota_in_background(provider);
+        }
+    };
     if (opts.remote_mcp_server_enabled) {
         // Invoked from daemon threads. Capturing run()-local state by reference
         // is safe only because detaching the callback below is a barrier that
@@ -2564,6 +2600,7 @@ RunResult run(RunOptions opts) {
             runtime_snapshot && runtime_snapshot->review_active();
         const bool conversation_animation_active =
             direct_shell_animation_count.load(std::memory_order_relaxed) > 0
+            || quota_reads_in_flight.load(std::memory_order_relaxed) > 0
             || remote_activity_active;
         // Banner thread tabs spin for every running thread, hidden ones too.
         const bool thread_tabs_animating = ui_show_banner
@@ -3222,6 +3259,7 @@ RunResult run(RunOptions opts) {
             model_selection_mode == ModelSelectionMode::Manual
                 ? manual_model_name
                 : std::string{});
+        read_quota_once(agent->get_provider());
         reset_history_view();
         animation_cv.notify_one();
         wake_ui();
@@ -3970,19 +4008,6 @@ RunResult run(RunOptions opts) {
             session_effort_value);
     };
 
-    // Shows a newly selected model's quota without waiting for a reply: the
-    // provider reads its usage endpoint off the UI thread, and the status bar,
-    // which reads the provider every frame, is redrawn when it lands.
-    auto refresh_quota_in_background = [&](std::shared_ptr<core::llm::LLMProvider> provider,
-                                           std::string model) {
-        try {
-            std::thread(core::utils::DetachedWorkTracker::track(
-                [provider = std::move(provider), model = std::move(model), &wake_ui] {
-                    if (provider->refresh_rate_limit(model)) wake_ui();
-                })).detach();
-        } catch (...) { /* The first reply reports the quota instead. */ }
-    };
-
     auto activate_manual_mode = [&]() -> std::string {
         auto selected_provider = provider_for_current_thread(manual_provider_name);
         if (!selected_provider) {
@@ -4001,7 +4026,7 @@ RunResult run(RunOptions opts) {
             sync_mcp_sampling_backend(provider, manual_model_name);
             refresh_status_labels();
             sync_runtime_metadata();
-            refresh_quota_in_background(provider, manual_model_name);
+            refresh_quota_in_background(provider);
 
             std::string message = manual_model_in_use_notice();
             const std::string hint = provider_setup_hint(manual_provider_name);
@@ -7834,6 +7859,7 @@ RunResult run(RunOptions opts) {
         }
 
         static_cast<void>(thread_runtimes.select(new_session_id));
+        read_quota_once(agent->get_provider());
         reset_history_view();
         animation_cv.notify_one();
         core::budget::BudgetTracker::get_instance().reset_session(new_session_id);
@@ -11288,6 +11314,14 @@ RunResult run(RunOptions opts) {
             const auto* definition =
                 core::llm::find_builtin_provider_definition(active_provider_name);
             const auto rate_limit_info = llm_provider->get_last_rate_limit_info();
+            // The failure mark reads the quota again.
+            if (!rate_limit_info.has_data()
+                && llm_provider->quota_read_state()
+                    == core::llm::LLMProvider::QuotaReadState::Failed) {
+                refresh_quota_in_background(llm_provider);
+                wake_ui();
+                return true;
+            }
             const bool has_live_quota = !rate_limit_info.usage_windows.empty()
                 || rate_limit_info.requests_limit > 0
                 || rate_limit_info.tokens_limit > 0;
@@ -14233,7 +14267,25 @@ RunResult run(RunOptions opts) {
             && !has_live_quota;
         Element usage_dashboard_el = text("");
 
-        if (has_usage_dashboard) {
+        // Before any quota is known, the slot says whether one is on its way
+        // (a spinner while the usage endpoint is read) or could not be read
+        // (a red cross; clicking it reads again).
+        using QuotaReadState = core::llm::LLMProvider::QuotaReadState;
+        const QuotaReadState quota_read_state = rate_limit_info.has_data()
+            ? QuotaReadState::Read
+            : llm_provider->quota_read_state();
+
+        if (quota_read_state == QuotaReadState::Reading) {
+            rate_limit_el = text(" "
+                                 + (ui_show_spinner.load(std::memory_order_relaxed)
+                                        ? std::string(tool_status_spinner(tick))
+                                        : std::string("○"))
+                                 + " ")
+                | color(ColorTextMuted);
+            usage_status_box = {0, -1, 0, -1};
+        } else if (quota_read_state == QuotaReadState::Failed) {
+            rate_limit_el = text(" ✗ ") | color(ColorToolFail) | reflect(usage_status_box);
+        } else if (has_usage_dashboard) {
             // This deliberately appears even before the first response. It
             // gives Token Plan users a persistent, obvious route to their
             // provider-owned balance page when there is no public quota API.
@@ -14458,6 +14510,9 @@ RunResult run(RunOptions opts) {
         }
         return with_terminal_images(std::move(app_window));
     }));
+
+    // The opening provider's quota, before the first prompt.
+    read_quota_once(llm_provider);
 
     std::jthread animation_thread([&](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {

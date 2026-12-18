@@ -877,10 +877,11 @@ void ZaiProtocol::enrich_rate_limit(
     enrich_zai_quota(last_rate_limit_, base_url, request_headers, response);
 }
 
-bool ZaiProtocol::refresh_rate_limit(std::string_view base_url,
+QuotaReading ZaiProtocol::refresh_rate_limit(std::string_view base_url,
                                      const cpr::Header& request_headers,
                                      std::string_view) {
-    return read_zai_quota(last_rate_limit_, base_url, request_headers);
+    return read_zai_quota(last_rate_limit_, base_url, request_headers)
+        ? QuotaReading::Read : QuotaReading::Failed;
 }
 
 void ZaiProtocol::append_extra_fields(
@@ -1338,10 +1339,11 @@ void ZaiCodingProtocol::enrich_rate_limit(std::string_view base_url,
     enrich_zai_quota(last_rate_limit_, base_url, request_headers, response);
 }
 
-bool ZaiCodingProtocol::refresh_rate_limit(std::string_view base_url,
+QuotaReading ZaiCodingProtocol::refresh_rate_limit(std::string_view base_url,
                                            const cpr::Header& request_headers,
                                            std::string_view) {
-    return read_zai_quota(last_rate_limit_, base_url, request_headers);
+    return read_zai_quota(last_rate_limit_, base_url, request_headers)
+        ? QuotaReading::Read : QuotaReading::Failed;
 }
 
 std::shared_ptr<IUsageResets> ZaiCodingProtocol::usage_resets(
