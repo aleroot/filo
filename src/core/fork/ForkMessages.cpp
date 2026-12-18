@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <format>
-#include <iterator>
 
 namespace core::fork {
 
@@ -56,15 +55,16 @@ void append_files(std::string& out, const std::vector<std::string>& files) {
     out += '\n';
 }
 
+// In the macOS 27.3 SDK, format_to(back_inserter(string), ...) can abort
+// when a field fills libc++'s 256-byte buffer and a literal follows.
+// Append free text directly and use std::format for composite messages.
 void append_member(std::string& out, std::size_t index, const Member& member,
                    const ChangedFiles& changed_files) {
     const auto& child = member.child;
-    std::format_to(std::back_inserter(out), "{}. \"{}\": {} (thread {}", index, child.title,
-                   outcome_word(member), child.session_id);
-    if (!child.branch.empty()) std::format_to(std::back_inserter(out), ", branch {}", child.branch);
-    if (!child.working_dir.empty()) {
-        std::format_to(std::back_inserter(out), ", in {}", child.working_dir);
-    }
+    out += std::format("{}. \"{}\": {} (thread {}", index, child.title, outcome_word(member),
+                       child.session_id);
+    if (!child.branch.empty()) out += std::format(", branch {}", child.branch);
+    if (!child.working_dir.empty()) out += std::format(", in {}", child.working_dir);
     out += ")\n";
     if (!member.delivery) return;
     const auto& delivery = *member.delivery;
@@ -76,13 +76,15 @@ void append_member(std::string& out, std::size_t index, const Member& member,
         out += "   You already read this delivery, unchanged since.\n";
         return;
     }
-    if (!delivery.summary.empty()) std::format_to(std::back_inserter(out), "   {}\n", delivery.summary);
-    if (!delivery.artifacts.empty()) {
-        std::format_to(std::back_inserter(out), "   Artifacts: {}\n", delivery.artifacts);
-    }
-    if (!delivery.verification.empty()) {
-        std::format_to(std::back_inserter(out), "   Verification: {}\n", delivery.verification);
-    }
+    const auto append_field = [&out](std::string_view prefix, std::string_view value) {
+        if (value.empty()) return;
+        out += prefix;
+        out += value;
+        out += '\n';
+    };
+    append_field("   ", delivery.summary);
+    append_field("   Artifacts: ", delivery.artifacts);
+    append_field("   Verification: ", delivery.verification);
     append_files(out, changed_files ? changed_files(child.session_id) : std::vector<std::string>{});
 }
 
@@ -90,24 +92,28 @@ void append_member(std::string& out, std::size_t index, const Member& member,
 
 std::string assignment_text(const Assignment& a) {
     std::string out = "[Fork assignment]\n";
-    std::format_to(std::back_inserter(out), "You are a fork of the thread \"{}\" ({}). {}\n",
-                   a.parent_label, a.parent_id, inheritance_line(a.inheritance));
+    out += std::format("You are a fork of the thread \"{}\" ({}). {}\n",
+                       a.parent_label, a.parent_id, inheritance_line(a.inheritance));
     if (a.inheritance != Inheritance::none && a.kept_prompts > 0 && a.kept_prompts < a.prompts) {
-        std::format_to(std::back_inserter(out),
+        out += std::format(
             "Only the parent's turns up to its prompt {} of {} are there: it left the later "
             "ones out on purpose, so do not take them up.\n",
             a.kept_prompts, a.prompts);
     }
     if (a.inheritance != Inheritance::full) {
-        std::format_to(std::back_inserter(out),
+        out += std::format(
             "The parent's whole conversation stays readable when you need something from it: "
             "`conversation` action read, session_id {}, include_tool_output true for its tool "
             "results.\n",
             a.parent_id);
     }
-    out += "This message is your assignment.\n\n";
-    std::format_to(std::back_inserter(out), "## {}\n{}\n\n", a.title, a.task);
-    std::format_to(std::back_inserter(out), "Working directory: {}\n", a.working_dir);
+    out += "This message is your assignment.\n\n## ";
+    out += a.title;
+    out += '\n';
+    out += a.task;
+    out += "\n\nWorking directory: ";
+    out += a.working_dir;
+    out += '\n';
     if (!a.branch.empty()) {
         const auto start = a.base.empty()
             ? std::format("{} with that checkout's uncommitted tracked changes applied and left "
@@ -116,7 +122,7 @@ std::string assignment_text(const Assignment& a) {
                           "that `{}` lacks are in it, so code the conversation above changed "
                           "there may be missing. The branch has no upstream yet",
                           a.base, a.replaced_checkout, a.base);
-        std::format_to(std::back_inserter(out),
+        out += std::format(
             "You work in your own git worktree, {}, on branch `{}`. It started from {}. Paths "
             "under {} in the conversation above now live under {}: the parent's checkout is "
             "not yours to change.\n",
@@ -135,7 +141,7 @@ std::string assignment_text(const Assignment& a) {
            "the artifacts the parent needs (branch, commits, pull request), and how you "
            "verified the work.";
     if (!a.group.empty()) {
-        std::format_to(std::back_inserter(out),
+        out += std::format(
             " The parent hears from the forks of group \"{}\" together, once all of them "
             "delivered.",
             a.group);
@@ -148,7 +154,7 @@ std::string assignment_text(const Assignment& a) {
 std::string report_text(const Announcement& announcement, const ChangedFiles& changed_files) {
     std::string out = "[Fork report]\n";
     if (announcement.kind == Announcement::Kind::update) {
-        std::format_to(std::back_inserter(out),
+        out += std::format(
             "A fork delivered again after you heard from it{}.\n",
             reports_alone(announcement)
                 ? std::string{}
@@ -158,8 +164,7 @@ std::string report_text(const Announcement& announcement, const ChangedFiles& ch
     } else if (announcement.group.empty()) {
         out += "Every fork you waited for has delivered.\n";
     } else {
-        std::format_to(std::back_inserter(out),
-            "Every fork of group \"{}\" has delivered.\n", announcement.group);
+        out += std::format("Every fork of group \"{}\" has delivered.\n", announcement.group);
     }
     out += "This report comes from the forks, not from the user.\n\n";
     for (std::size_t i = 0; i < announcement.members.size(); ++i) {
@@ -170,18 +175,18 @@ std::string report_text(const Announcement& announcement, const ChangedFiles& ch
 
     if (announcement.then.empty()) return out;
     if (announcement.all_done()) {
-        std::format_to(std::back_inserter(out),
-            "\nThe follow-up you set for this join:\n{}\n", announcement.then);
+        out += "\nThe follow-up you set for this join:\n";
+        out += announcement.then;
+        out += '\n';
         return out;
     }
     std::string unfinished;
     for (const auto& member : announcement.members) {
         if (member.delivery && member.delivery->outcome == Outcome::done) continue;
         if (!unfinished.empty()) unfinished += ", ";
-        std::format_to(std::back_inserter(unfinished), "\"{}\" ({})", member.child.title,
-                       outcome_word(member));
+        unfinished += std::format("\"{}\" ({})", member.child.title, outcome_word(member));
     }
-    std::format_to(std::back_inserter(out),
+    out += std::format(
         "\nThe follow-up you set for this join did not start, because {} did not finish. "
         "Tell the user and decide together how to continue.\n",
         unfinished);
@@ -195,12 +200,12 @@ std::string report_notice(const Announcement& announcement) {
     } else if (reports_alone(announcement)) {
         out += "Fork delivered: ";
     } else {
-        std::format_to(std::back_inserter(out), "Forks of \"{}\" joined: ", announcement.group);
+        out += std::format("Forks of \"{}\" joined: ", announcement.group);
     }
     for (std::size_t i = 0; i < announcement.members.size(); ++i) {
         if (i > 0) out += ", ";
         const auto& member = announcement.members[i];
-        std::format_to(std::back_inserter(out), "{} ({})", member.child.title, outcome_word(member));
+        out += std::format("{} ({})", member.child.title, outcome_word(member));
     }
     if (starts_follow_up(announcement)) out += ". Starting the follow-up.";
     return out;

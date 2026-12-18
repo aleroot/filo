@@ -732,6 +732,32 @@ TEST_CASE("A fork's assignment tells it where it works and how to report", "[for
                                         "under /data/wt/mlx-1"));
 }
 
+TEST_CASE("Fork messages preserve fields at libc++'s 256-byte buffer boundaries",
+          "[fork][messages]") {
+    for (const auto size : {255, 256, 257, 512, 768}) {
+        CAPTURE(size);
+        const std::string summary(size, 's');
+        const std::string artifacts(size, 'a');
+        const std::string verification(size, 'v');
+        const forks::Announcement news{
+            .group = "f1",
+            .members = {forks::Member{
+                .child = {.session_id = "f1", .title = "backend", .group = "f1"},
+                .delivery = forks::Delivery{.summary = summary, .artifacts = artifacts,
+                                            .verification = verification}}},
+        };
+        CHECK_THAT(forks::report_text(news, {}),
+                   ContainsSubstring("\n   " + summary + "\n   Artifacts: " + artifacts
+                                     + "\n   Verification: " + verification + "\n   Files changed: "));
+
+        const auto assignment = forks::assignment_text({
+            .parent_id = "p", .parent_label = "app", .title = "backend",
+            .task = summary, .working_dir = "/w"});
+        CHECK_THAT(assignment,
+                   ContainsSubstring("## backend\n" + summary + "\n\nWorking directory: /w\n"));
+    }
+}
+
 TEST_CASE("A join report names each fork, its work and what may have changed",
           "[fork][messages]") {
     forks::Announcement join{
