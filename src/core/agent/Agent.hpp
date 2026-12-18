@@ -303,6 +303,31 @@ public:
     [[nodiscard]] std::shared_ptr<core::memory::MemorySystem> memory_system() const;
     void refresh_system_prompt();
 
+    /// What this conversation's prompt is built from: the frozen stable
+    /// prompt (memory block included) and the session settings and task state
+    /// it told the model. A fork that inherits the whole conversation in the
+    /// same directory adopts it, so its first request starts with the bytes
+    /// this conversation's prompt cache holds instead of a prompt rebuilt
+    /// from a memory store that has changed since.
+    struct PromptSeed {
+        /// How the plan is written for the model; a fork on another model
+        /// writes its own prompt.
+        std::shared_ptr<const core::context::PromptFraming> framing;
+        core::context::PromptPlan plan;
+        std::string prefix;
+        std::vector<std::string> memory_entry_ids;
+        SessionSettings settings;
+        std::optional<SessionSettings> announced_settings;
+        std::optional<std::string> task_state;
+        std::string announced_task_state;
+    };
+    [[nodiscard]] PromptSeed prompt_seed();
+    /// Takes @p seed as this conversation's prompt until something changes
+    /// it (mode, model framing, workspace...). Call it after load_history,
+    /// which rebuilds the prompt. A later change of the task state or the
+    /// settings reaches the model as an update message, as it would have
+    /// reached the parent.
+    void adopt_prompt_seed(PromptSeed seed);
     [[nodiscard]] core::context::SessionContext session_context_snapshot() const;
     void update_session_context(std::function<void(core::context::SessionContext&)> modifier);
 

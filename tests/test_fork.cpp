@@ -444,6 +444,135 @@ TEST_CASE("A fork's session points back at its parent and leaves the parent's pl
     CHECK(bare.context_summary.empty());
 }
 
+TEST_CASE("A fork from an earlier turn keeps the turns up to that prompt and drops the rest",
+          "[fork][inherit][at]") {
+    using core::llm::Message;
+    Message call{.role = "assistant"};
+    call.tool_calls.push_back(
+        core::llm::ToolCall{.index = 0, .id = "c1", .function = {.name = "read", .arguments = "{}"}});
+    const std::vector<Message> history{
+        Message{.role = "user", .content = "Plan the invites   feature.\n"},
+        Message{.role = "assistant", .content = "Plan ready."},
+        Message{.role = "user", .content = "snapshot", .name = "filo_repository_context",
+                .synthetic = true},
+        Message{.role = "user", .content = "Try the websocket approach."},
+        call,
+        Message{.role = "tool", .content = "body", .tool_call_id = "c1"},
+        Message{.role = "user", .content = "[Task State Update]\nNo goal or task plan is active.",
+                .synthetic = true},
+        Message{.role = "assistant", .content = "Websockets do not fit."},
+        Message{.role = "user", .content = "Then poll instead."},
+    };
+
+    const auto first = forks::cut_after_prompt(history, 1);
+    REQUIRE(first.has_value());
+    // The snapshot Filo added ahead of prompt 2 goes with prompt 2's turn.
+    CHECK(first->messages == 2);
+    CHECK(first->kept_prompts == 1);
+    CHECK(first->prompts == 3);
+    CHECK(first->last_kept == "Plan the invites feature.");
+    CHECK(first->first_dropped == "Try the websocket approach.");
+    // The update in prompt 2's turn goes with it.
+    CHECK(first->drops_state_updates);
+    CHECK_FALSE(forks::cut_after_prompt(history, 2)->drops_state_updates);
+    // From the latest: -3 is the first prompt, -1 keeps everything.
+    CHECK(forks::cut_after_prompt(history, -3)->messages == 2);
+    const auto everything = forks::cut_after_prompt(history, -1);
+    CHECK(everything->messages == history.size());
+    CHECK(everything->first_dropped.empty());
+    // A synthetic message inside a turn is not a prompt and stays with it.
+    CHECK(forks::cut_after_prompt(history, 2)->messages == 8);
+
+    for (const int bad : {0, 4, -4}) {
+        CAPTURE(bad);
+        CHECK_THAT(forks::cut_after_prompt(history, bad).error(),
+                   ContainsSubstring("1 to 3"));
+    }
+    CHECK_FALSE(forks::cut_after_prompt(std::vector<Message>{call}, 1).has_value());
+    // A long prompt's preview ends on a whole character.
+    const std::vector<Message> accented{
+        Message{.role = "user", .content = std::string(70, 'a') + "èèèè"},
+        Message{.role = "user", .content = "next"}};
+    CHECK(forks::cut_after_prompt(accented, 1)->last_kept == std::string(70, 'a') + "è…");
+
+    // A compacted conversation starts with the prompts its summary covers:
+    // a cut among them would still hand the fork the summary of what follows.
+    const std::vector<Message> compacted{
+        Message{.role = "user", .content = "Plan the invites feature."},
+        Message{.role = "user", .content = "Try websockets."},
+        Message{.role = "assistant", .content = "Summarized work continues."},
+        Message{.role = "user", .content = "Then poll."},
+        Message{.role = "assistant", .content = "Polling."},
+        Message{.role = "user", .content = "Now test it."},
+    };
+    CHECK_THAT(forks::cut_after_prompt(compacted, 1, true).error(),
+               ContainsSubstring("Fork at prompt 2 or later"));
+    CHECK(forks::cut_after_prompt(compacted, 2, true)->messages == 3);
+    CHECK(forks::cut_after_prompt(compacted, 1, false)->messages == 1);
+
+    core::session::SessionData parent;
+    parent.session_id = "parent01";
+    parent.working_dir = "/w/app";
+    parent.messages = history;
+    const auto plan = [&](forks::Inheritance inheritance) {
+        return forks::ForkPlan{.session_id = "fork0001", .created_at = "now", .title = "poll",
+                               .group = "g", .inheritance = inheritance, .working_dir = "/w/app",
+                               .keep_messages = forks::cut_after_prompt(history, -2)->messages};
+    };
+    const auto full = forks::fork_session(parent, plan(forks::Inheritance::full));
+    REQUIRE(full.messages.size() == 8);
+    CHECK(full.messages.back().content == "Websockets do not fit.");
+    const auto answers = forks::fork_session(parent, plan(forks::Inheritance::answers));
+    REQUIRE(answers.messages.size() == 6);
+    CHECK(answers.messages.back().content == "Websockets do not fit.");
+}
+
+TEST_CASE("A fork inherits everything where it can re-read the parent's cache, answers elsewhere",
+          "[fork][inherit][context]") {
+    const auto here = forks::choose_context({.same_directory = true});
+    CHECK(here.inheritance == forks::Inheritance::full);
+    CHECK(here.chosen);
+    CHECK(here.cache_shared);
+
+    const auto elsewhere = forks::choose_context({.same_directory = false});
+    CHECK(elsewhere.inheritance == forks::Inheritance::answers);
+    CHECK_FALSE(elsewhere.cache_shared);
+    CHECK_THAT(elsewhere.cache_note, ContainsSubstring("Pass context full"));
+
+    // Asked for, the whole conversation elsewhere still starts a new cache.
+    const auto asked = forks::choose_context(
+        {.requested = forks::Inheritance::full, .same_directory = false});
+    CHECK(asked.inheritance == forks::Inheritance::full);
+    CHECK_FALSE(asked.chosen);
+    CHECK_FALSE(asked.cache_shared);
+    CHECK_THAT(asked.cache_note, ContainsSubstring("another directory"));
+
+    // A cut that drops an update of the parent's state keeps the fork off its prompt.
+    const auto cut = forks::choose_context({.same_directory = true, .drops_state_updates = true});
+    CHECK(cut.inheritance == forks::Inheritance::full);
+    CHECK_FALSE(cut.cache_shared);
+    CHECK_THAT(cut.cache_note, ContainsSubstring("settings or task state"));
+}
+
+TEST_CASE("A fork's assignment says what it inherited and where the rest is",
+          "[fork][messages][at]") {
+    const forks::Assignment cut{.parent_id = "parent01", .parent_label = "app", .title = "poll",
+                                .task = "Poll.", .inheritance = forks::Inheritance::full,
+                                .kept_prompts = 2, .prompts = 5, .working_dir = "/w/app"};
+    const auto text = forks::assignment_text(cut);
+    CHECK_THAT(text, ContainsSubstring("up to its prompt 2 of 5"));
+    CHECK_THAT(text, ContainsSubstring("do not take them up"));
+    CHECK_THAT(text, !ContainsSubstring("`conversation` action read"));
+
+    auto answers = cut;
+    answers.inheritance = forks::Inheritance::answers;
+    answers.kept_prompts = 0;
+    answers.prompts = 0;
+    const auto pointer = forks::assignment_text(answers);
+    CHECK_THAT(pointer, ContainsSubstring("`conversation` action read, session_id parent01"));
+    CHECK_THAT(pointer, !ContainsSubstring("of 5"));
+}
+
 TEST_CASE("Changed files list a fork's own turns, without reverted ones", "[fork][inherit]") {
     core::llm::Message first{.role = "assistant"};
     first.turn_changes.files = {{.path = "a"}, {.path = "b"}};
@@ -698,10 +827,26 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
             "outcome":null,"summary":null,"artifacts":null,"verification":null})",
         context);
     REQUIRE(host->started.has_value());
-    CHECK(host->started->inheritance == forks::Inheritance::full);
+    // The host chooses what a fork inherits unless the model says.
+    CHECK_FALSE(host->started->inheritance.has_value());
+    CHECK_FALSE(host->started->at.has_value());
     CHECK(host->started->isolation == forks::Isolation::automatic);
     CHECK(host->started->base.empty());
     CHECK(host->started->group.empty());
+
+    host->started.reset();
+    std::ignore = tool.execute(R"({"action":"start","title":"t","task":"x","at":-2})", context);
+    REQUIRE(host->started.has_value());
+    CHECK(host->started->at == -2);
+    for (const auto* bad : {R"("at":0)", R"("at":1.5)", R"("at":"-2")", R"("at":5000000000)"}) {
+        CAPTURE(bad);
+        CHECK_THAT(tool.execute(std::format(R"({{"action":"start","title":"t","task":"x",{}}})", bad),
+                                context),
+                   ContainsSubstring("1 the first, -1 the latest"));
+    }
+    CHECK_THAT(tool.execute(
+                   R"({"action":"start","title":"t","task":"x","context":"none","at":1})", context),
+               ContainsSubstring("context none inherits none"));
 
     CHECK_THAT(tool.execute(R"({"action":"start","task":"x"})", context),
                ContainsSubstring("'start' requires 'title'"));

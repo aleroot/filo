@@ -52,6 +52,8 @@ struct World {
     std::map<std::string, std::vector<core::llm::Message>> told;
     std::map<std::string, std::vector<std::string>> lines;
     std::vector<std::string> shown;
+    /// (parent, fork) of each share_prompt call.
+    std::vector<std::pair<std::string, std::string>> shared_prompts;
     bool accepts_mid_turn = false;
     bool open_fails = false;
     int ids = 0;
@@ -148,6 +150,10 @@ struct World {
                 std::lock_guard lock(mutex);
                 shown.push_back(runtime->session_id());
             },
+            .share_prompt = [this](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
+                std::lock_guard lock(mutex);
+                shared_prompts.emplace_back(parent->session_id(), fork->session_id());
+            },
             .worktrees_dir = root / "worktrees",
             .now = [this] { return std::format("t{}", ++clock); },
             .new_id = [this] { return std::format("fork{:04}", ++ids); },
@@ -194,6 +200,12 @@ TEST_CASE("A fork opens as its own thread, inherits the conversation and starts 
     // Another directory means another system prompt: nothing to share.
     CHECK_FALSE(started->cache_shared);
     CHECK_THAT(started->cache_note, ContainsSubstring("another directory"));
+    // So it inherits requests and answers, unless the model asks for more.
+    CHECK(started->inheritance == forks::Inheritance::answers);
+    CHECK(started->inheritance_chosen);
+    CHECK_THAT(world.prompts_of("fork0001").at(0),
+               ContainsSubstring("`conversation` action read, session_id parent01"));
+    CHECK(world.shared_prompts.empty());
 
     const auto fork_thread = world.threads.find("fork0001");
     REQUIRE(fork_thread);
@@ -221,8 +233,75 @@ TEST_CASE("A fork opens as its own thread, inherits the conversation and starts 
     const auto same = world.forker->start("parent01", order("refactor"));
     REQUIRE(same.has_value());
     CHECK(same->cache_shared);
+    CHECK(same->inheritance == forks::Inheritance::full);
     CHECK(world.threads.find(same->fork_id)->metadata().forks.origin->cache_key == "parent01");
+    // Built from the parent's prompt, so the provider finds it in its cache.
+    CHECK(world.shared_prompts
+          == std::vector<std::pair<std::string, std::string>>{{"parent01", same->fork_id}});
     CHECK(world.shown.empty());
+
+    // Asked for less, it starts a cache of its own and takes nothing of the parent's prompt.
+    auto partial = order("partial");
+    partial.inheritance = forks::Inheritance::answers;
+    const auto answers = world.forker->start("parent01", partial);
+    REQUIRE(answers.has_value());
+    CHECK_FALSE(answers->cache_shared);
+    CHECK_FALSE(answers->inheritance_chosen);
+    CHECK(world.shared_prompts.size() == 1);
+}
+
+TEST_CASE("A fork from an earlier turn leaves the later turns out", "[fork][forker][at]") {
+    World world;
+    world.parent();
+    {
+        std::lock_guard lock(world.mutex);
+        world.histories["parent01"] = {
+            core::llm::Message{.role = "user", .content = "Plan the invites feature."},
+            core::llm::Message{.role = "assistant", .content = "Plan ready."},
+            core::llm::Message{.role = "user", .content = "Try websockets."},
+            core::llm::Message{.role = "assistant", .content = "A dead end."},
+            core::llm::Message{.role = "user", .content = "Fork from the plan."},
+        };
+    }
+
+    auto from_plan = order("polling");
+    from_plan.at = -3;
+    const auto started = world.forker->start("parent01", from_plan);
+    REQUIRE(started.has_value());
+    CHECK(started->inherited_messages == 2);
+    CHECK(started->kept_prompts == 1);
+    CHECK(started->prompts == 3);
+    CHECK(started->last_kept_prompt == "Plan the invites feature.");
+    CHECK(started->first_dropped_prompt == "Try websockets.");
+    // The kept prefix is the start of what the parent sent, so the cache still serves it.
+    CHECK(started->cache_shared);
+    {
+        std::lock_guard lock(world.mutex);
+        CHECK(world.opened[started->fork_id].messages.back().content == "Plan ready.");
+    }
+    CHECK_THAT(world.prompts_of(started->fork_id).at(0), ContainsSubstring("up to its prompt 1 of 3"));
+
+    auto too_far = order("nowhere");
+    too_far.at = 4;
+    CHECK_THAT(world.forker->start("parent01", too_far).error(), ContainsSubstring("1 to 3"));
+    CHECK(world.threads.find("fork0002") == nullptr);
+    CHECK(world.threads.find("parent01")->metadata().forks.children.size() == 1);
+
+    // A dropped turn that changed the task state: the parent's prompt would
+    // tell the fork the newer state, so it writes its own.
+    {
+        std::lock_guard lock(world.mutex);
+        world.histories["parent01"].insert(
+            world.histories["parent01"].begin() + 3,
+            core::llm::Message{.role = "user",
+                               .content = "[Task State Update]\nNo goal or task plan is active.",
+                               .synthetic = true});
+    }
+    const auto before_update = world.forker->start("parent01", from_plan);
+    REQUIRE(before_update.has_value());
+    CHECK_FALSE(before_update->cache_shared);
+    CHECK_THAT(before_update->cache_note, ContainsSubstring("settings or task state"));
+    CHECK(world.shared_prompts.size() == 1);
 }
 
 TEST_CASE("A fork refuses directories outside the workspace and does not fork again",

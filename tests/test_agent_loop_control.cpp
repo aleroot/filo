@@ -4785,6 +4785,96 @@ TEST_CASE("A memory the agent saves leaves the cached prompt prefix untouched",
     CHECK(next_turn.find("A concise durable fact") == std::string::npos);
 }
 
+TEST_CASE("A fork that adopts its parent's prompt seed starts with the parent's request",
+          "[agent][fork][prompt][cache][regression]") {
+    // Observed 2026-12-11 (fork 7119df00): a fork in its parent's directory
+    // rebuilt its system prompt from a memory store the parent had changed
+    // since its prompt froze, so the provider cached 12k of its 243k tokens.
+    TempDir temp(std::filesystem::temp_directory_path() /
+        std::format("filo_fork_seed_{}", std::chrono::steady_clock::now().time_since_epoch().count()));
+    ScopedCurrentPath cwd(temp.path());
+    const core::workspace::WorkspaceSnapshot workspace{
+        .primary = temp.path(), .enforce = true, .version = 1};
+    const auto parent_context = test_support::make_session_context(
+        workspace, core::context::SessionTransport::cli, "parent01");
+    core::memory::MemoryStore store{temp.path() / "memory.json"};
+    REQUIRE(store.for_context(parent_context).remember("PromptEditor launches the external editor.").ok);
+    REQUIRE(store.for_context(parent_context).remember("TurnRevert replays hunks backwards.").ok);
+    const auto memory = std::make_shared<core::memory::MemorySystem>(
+        store, std::make_shared<core::memory::NullToolRecoveryMemory>());
+    const auto make_agent = [&](const std::shared_ptr<CapturingProvider>& provider,
+                                std::string session_id) {
+        return std::make_shared<core::agent::Agent>(
+            provider, core::tools::ToolManager::get_instance(),
+            test_support::make_session_context(workspace, core::context::SessionTransport::cli,
+                                               std::move(session_id)),
+            core::agent::ToolResultStore::default_root(),
+            std::shared_ptr<core::power::SleepInhibitor>{},
+            std::shared_ptr<core::session::SessionStatsRegistry>{}, nullptr, memory);
+    };
+
+    auto parent_provider = std::make_shared<CapturingProvider>();
+    const auto parent = make_agent(parent_provider, "parent01");
+    send_and_wait(parent, "Check how PromptEditor opens the editor");
+    send_and_wait(parent, "Now look at the hunks");
+    const auto parent_request = parent_provider->requests_snapshot().back();
+    // The parent saves a memory after its prompt froze, as parents do.
+    REQUIRE(store.for_context(parent_context).remember("A fact saved mid-session.").ok);
+
+    const auto first_request_of = [&](bool adopt) {
+        auto provider = std::make_shared<CapturingProvider>();
+        const auto fork = make_agent(provider, adopt ? "fork0001" : "fork0002");
+        fork->load_history(parent->get_history(), {}, parent->get_mode());
+        if (adopt) fork->adopt_prompt_seed(parent->prompt_seed());
+        send_and_wait(fork, "[Fork assignment]\nDo the side work.");
+        return provider->requests_snapshot().front();
+    };
+    const auto rebuilt = first_request_of(false);
+    const auto adopted = first_request_of(true);
+
+    REQUIRE_FALSE(parent_request.messages.empty());
+    // Without the seed the memory block is ranked again and the prefix breaks.
+    CHECK(rebuilt.prompt_plan.render() != parent_request.prompt_plan.render());
+    CHECK_THAT(rebuilt.prompt_plan.render(), Catch::Matchers::ContainsSubstring("A fact saved mid-session."));
+    // With it, the fork's request begins with every message the parent sent.
+    CHECK(adopted.prompt_plan.render() == parent_request.prompt_plan.render());
+    REQUIRE(adopted.messages.size() > parent_request.messages.size());
+    for (std::size_t i = 0; i < parent_request.messages.size(); ++i) {
+        CAPTURE(i);
+        CHECK(adopted.messages[i].role == parent_request.messages[i].role);
+        CHECK(adopted.messages[i].content == parent_request.messages[i].content);
+    }
+}
+
+TEST_CASE("A fork that adopts its parent's prompt hears that the parent's plan is not its own",
+          "[agent][fork][prompt]") {
+    auto parent_provider = std::make_shared<CapturingProvider>();
+    const auto parent = std::make_shared<core::agent::Agent>(
+        parent_provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    parent->restore_todos({{.id = "1", .text = "Wire the endpoint"}});
+    send_and_wait(parent, "Plan the work");
+    const auto parent_request = parent_provider->requests_snapshot().back();
+    REQUIRE_THAT(parent_request.prompt_plan.render(), Catch::Matchers::ContainsSubstring("Wire the endpoint"));
+
+    auto provider = std::make_shared<CapturingProvider>();
+    const auto fork = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    fork->load_history(parent->get_history(), {}, parent->get_mode());
+    fork->adopt_prompt_seed(parent->prompt_seed());
+    send_and_wait(fork, "[Fork assignment]\nDo the side work.");
+
+    const auto request = provider->requests_snapshot().front();
+    // The prompt stays the parent's, and an update after the inherited
+    // history tells the fork it has no plan of its own.
+    CHECK(request.prompt_plan.render() == parent_request.prompt_plan.render());
+    CHECK(std::ranges::any_of(request.messages, [](const core::llm::Message& message) {
+        return message.content.starts_with("[Task State Update]")
+            && message.content.contains("No goal or task plan is active.");
+    }));
+}
+
 TEST_CASE("Agent chains a truncated-turn continuation only after the provider stream unwinds",
           "[agent][loop][provider][regression][deadlock]") {
     auto& tool_manager = core::tools::ToolManager::get_instance();

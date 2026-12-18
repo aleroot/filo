@@ -1659,6 +1659,39 @@ void Agent::refresh_system_prompt() {
     refresh_stable_prompt_state_unlocked();
 }
 
+Agent::PromptSeed Agent::prompt_seed() {
+    std::lock_guard lock(history_mutex_);
+    // The plan last built is the one the conversation's requests carry; a
+    // rebuild here would re-rank the memory block and describe a prompt the
+    // provider never saw. Only a conversation without one builds it.
+    if (stable_prompt_prefix_.empty()) refresh_stable_prompt_prefix_unlocked();
+    return PromptSeed{
+        .framing = prompt_framing_,
+        .plan = stable_prompt_plan_,
+        .prefix = stable_prompt_prefix_,
+        .memory_entry_ids = stable_memory_entry_ids_,
+        .settings = prompt_settings_,
+        .announced_settings = announced_settings_,
+        .task_state = prompt_task_state_,
+        .announced_task_state = announced_task_state_,
+    };
+}
+
+void Agent::adopt_prompt_seed(PromptSeed seed) {
+    std::lock_guard lock(history_mutex_);
+    prompt_framing_ = std::move(seed.framing);
+    stable_prompt_plan_ = std::move(seed.plan);
+    stable_prompt_prefix_ = std::move(seed.prefix);
+    stable_memory_entry_ids_ = std::move(seed.memory_entry_ids);
+    prompt_settings_ = std::move(seed.settings);
+    announced_settings_ = std::move(seed.announced_settings);
+    prompt_task_state_ = std::move(seed.task_state);
+    announced_task_state_ = std::move(seed.announced_task_state);
+    stable_prompt_prefix_dirty_ = false;
+    ensure_system_prompt();
+    refresh_context_window_snapshot_unlocked();
+}
+
 void Agent::refresh_stable_prompt_state_unlocked() {
     mark_stable_prompt_prefix_dirty();
     ensure_system_prompt();
@@ -1821,8 +1854,8 @@ void Agent::append_task_state_update_unlocked() {
         return;
     }
     const auto state = core::utils::str::trim_ascii_view(now);
-    std::string content =
-        "[Task State Update]\n"
+    std::string content(kTaskStateUpdateHeader);
+    content +=
         "The session's goal or task plan changed. This is information, not a new "
         "instruction. It supersedes the task state in the system prompt and in "
         "earlier updates.\n";

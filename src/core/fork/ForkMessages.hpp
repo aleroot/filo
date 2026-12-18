@@ -7,6 +7,7 @@
 #include "ForkLedger.hpp"
 #include "ForkTypes.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -21,6 +22,10 @@ struct Assignment {
     std::string title;
     std::string task;
     Inheritance inheritance = Inheritance::full;
+    /// Set when the fork kept the parent's turns only up to one of its
+    /// prompts: that prompt's number, and how many the parent holds.
+    std::size_t kept_prompts = 0;
+    std::size_t prompts = 0;
     std::string working_dir;
     /// Empty when the fork reports on its own rather than with a group.
     std::string group = {};

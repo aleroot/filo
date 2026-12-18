@@ -168,6 +168,13 @@ pre-existing changes cannot pass silently.
 In the TUI the model can fork its own conversation with the `fork` tool. A fork is a new thread
 that starts as a copy of the conversation (all of it, only requests and answers, or nothing), works
 on its own assignment while the parent continues, and shows up as a tab you can open and steer.
+A fork in the parent's own directory gets the whole conversation by default and starts with the
+parent's exact prompt, so its first request re-reads the parent's prompt cache. A fork anywhere
+else gets only the requests and answers by default: its prompt cannot reuse that cache, and every
+inherited tool result would be sent again on each of its requests. It can still read the parent's
+whole conversation with the `conversation` tool. `at` forks from an earlier turn: the fork keeps the
+parent's turns up to one of the user's prompts (`1` the first, `-1` the latest, `-2` without the
+current turn) and leaves a dead end behind.
 It can work in another root of the workspace, such as a second repository, and gets its own git
 worktree and branch when another thread already writes in that repository. A fork given a `base`
 (for example `upstream/main`) always gets its own worktree, on a new branch from that commit without

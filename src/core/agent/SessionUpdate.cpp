@@ -36,10 +36,10 @@ std::string render_session_update(const SessionSettings& told, const SessionSett
         return {};
     }
     changes.pop_back();
-    return "[Session Update]\n"
-           "The user changed this session's settings. This is information, not a new "
-           "instruction: carry on with the current task under these settings. Where they "
-           "differ, they supersede the system prompt.\n"
+    return std::string(kSessionUpdateHeader)
+        + "The user changed this session's settings. This is information, not a new "
+          "instruction: carry on with the current task under these settings. Where they "
+          "differ, they supersede the system prompt.\n"
         + changes;
 }
 

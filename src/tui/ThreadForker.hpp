@@ -56,6 +56,12 @@ public:
         std::function<void(const ThreadRuntime::Ptr&, std::string line)> notify;
         /// Brings @p thread on screen.
         std::function<void(const ThreadRuntime::Ptr&)> show;
+        /// Builds @p fork's prompt from @p parent's (memory block, task
+        /// state), so a fork that inherits the whole conversation in the
+        /// parent's directory sends the prompt the parent's cache holds.
+        /// Optional.
+        std::function<void(const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork)>
+            share_prompt = {};
         /// Where forks' worktrees are created.
         std::filesystem::path worktrees_dir;
         std::function<std::string()> now;

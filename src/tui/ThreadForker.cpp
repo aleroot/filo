@@ -51,20 +51,6 @@ constexpr auto kStoppedGrace = std::chrono::seconds(2);
     return relative.empty() || relative == "." ? worktree_root : worktree_root / relative;
 }
 
-[[nodiscard]] std::string cache_note(bool shared, fork::Inheritance inheritance) {
-    if (shared) {
-        return "The fork's prompt starts like this conversation's and carries its cache key, "
-               "so a provider can serve the fork's first request from this conversation's "
-               "prompt cache.";
-    }
-    if (inheritance != fork::Inheritance::full) {
-        return "The fork inherits only part of this conversation, so its prompt starts a "
-               "new prompt cache.";
-    }
-    return "The fork works in another directory, so its system prompt differs and its "
-           "prompt starts a new prompt cache.";
-}
-
 [[nodiscard]] std::string scope_note(const fork::ForkScope& scope,
                                      const std::filesystem::path& working_dir,
                                      const std::filesystem::path& replaced) {
@@ -108,6 +94,13 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
     }
     const auto parent_data = port_.snapshot(parent);
     if (!parent_data) return std::unexpected("This conversation could not be read to fork it.");
+    std::optional<fork::TurnCut> cut;
+    if (order.at) {
+        auto found = fork::cut_after_prompt(parent_data->messages, *order.at,
+                                            !parent_data->context_summary.empty());
+        if (!found) return std::unexpected(found.error());
+        cut = std::move(*found);
+    }
 
     const auto workspace = port_.workspace(parent);
     const auto working_dir = SessionWorkspace::normalize_path(
@@ -182,15 +175,21 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
         start_tree = std::move(*tree);
     }
 
-    const bool cache_shared = order.inheritance == fork::Inheritance::full
-        && fork_dir == workspace.primary();
+    const auto context = fork::choose_context(fork::ContextFacts{
+        .requested = order.inheritance,
+        .same_directory = fork_dir == workspace.primary(),
+        .drops_state_updates = cut && cut->drops_state_updates,
+    });
+    const auto inheritance = context.inheritance;
+    const bool cache_shared = context.cache_shared;
     auto child = fork::fork_session(*parent_data, fork::ForkPlan{
         .session_id = fork_id,
         .created_at = port_.now(),
         .title = order.title,
         .group = group,
-        .inheritance = order.inheritance,
+        .inheritance = inheritance,
         .working_dir = fork_dir.string(),
+        .keep_messages = cut ? std::optional(cut->messages) : std::nullopt,
         .cache_key = cache_shared ? parent_data->session_id : std::string{},
         .replaced_checkout = replaced.string(),
     });
@@ -201,6 +200,9 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
         return std::unexpected(std::format("The fork's thread could not open: {}", opened.error()));
     }
     const auto& runtime = *opened;
+    // The fork's prompt is built from the parent's, so its first request can
+    // re-read the parent's prompt cache.
+    if (cache_shared && port_.share_prompt) port_.share_prompt(parent, runtime);
     saved_.erase(fork_id);
 
     parent->mutate_metadata([&](ThreadRuntimeMetadata& live) {
@@ -225,7 +227,9 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
         .parent_label = label_of(parent),
         .title = order.title,
         .task = order.task,
-        .inheritance = order.inheritance,
+        .inheritance = inheritance,
+        .kept_prompts = cut ? cut->kept_prompts : 0,
+        .prompts = cut ? cut->prompts : 0,
         .working_dir = fork_dir.string(),
         .group = group == fork_id ? std::string{} : group,
         .branch = branch,
@@ -245,8 +249,14 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
         .branch = branch,
         .base = order.base,
         .inherited_messages = child.messages.size(),
+        .inheritance = inheritance,
+        .inheritance_chosen = context.chosen,
+        .kept_prompts = cut ? std::optional(cut->kept_prompts) : std::nullopt,
+        .prompts = cut ? cut->prompts : 0,
+        .last_kept_prompt = cut ? cut->last_kept : std::string{},
+        .first_dropped_prompt = cut ? cut->first_dropped : std::string{},
         .cache_shared = cache_shared,
-        .cache_note = cache_note(cache_shared, order.inheritance),
+        .cache_note = context.cache_note,
         .writes_confined = replaced.empty() || scope.confined,
         .scope_note = scope_note(scope, fork_dir, replaced),
         .opened = order.open,

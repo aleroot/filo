@@ -92,6 +92,19 @@ std::string assignment_text(const Assignment& a) {
     std::string out = "[Fork assignment]\n";
     std::format_to(std::back_inserter(out), "You are a fork of the thread \"{}\" ({}). {}\n",
                    a.parent_label, a.parent_id, inheritance_line(a.inheritance));
+    if (a.inheritance != Inheritance::none && a.kept_prompts > 0 && a.kept_prompts < a.prompts) {
+        std::format_to(std::back_inserter(out),
+            "Only the parent's turns up to its prompt {} of {} are there: it left the later "
+            "ones out on purpose, so do not take them up.\n",
+            a.kept_prompts, a.prompts);
+    }
+    if (a.inheritance != Inheritance::full) {
+        std::format_to(std::back_inserter(out),
+            "The parent's whole conversation stays readable when you need something from it: "
+            "`conversation` action read, session_id {}, include_tool_output true for its tool "
+            "results.\n",
+            a.parent_id);
+    }
     out += "This message is your assignment.\n\n";
     std::format_to(std::back_inserter(out), "## {}\n{}\n\n", a.title, a.task);
     std::format_to(std::back_inserter(out), "Working directory: {}\n", a.working_dir);

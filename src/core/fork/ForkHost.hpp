@@ -23,7 +23,13 @@ namespace core::fork {
 struct StartOrder {
     std::string title;
     std::string task;
-    Inheritance inheritance = Inheritance::full;
+    /// nullopt: the host chooses (ThreadForker: full when the fork works in
+    /// the parent's own directory, whose prompt cache it can re-read; else
+    /// answers).
+    std::optional<Inheritance> inheritance = std::nullopt;
+    /// The last of the user's prompts whose turn the fork keeps
+    /// (cut_after_prompt): 1 the first, -1 the latest. nullopt: every turn.
+    std::optional<int> at = std::nullopt;
     /// As the model wrote it; empty means the parent's working directory.
     std::string working_dir = {};
     Isolation isolation = Isolation::automatic;
@@ -55,6 +61,14 @@ struct Started {
     /// What the branch started from, when the order named a base.
     std::string base = {};
     std::size_t inherited_messages = 0;
+    /// What the fork inherited, and whether the host chose it.
+    Inheritance inheritance = Inheritance::full;
+    bool inheritance_chosen = false;
+    /// Set when the order named `at`: the turns the fork kept.
+    std::optional<std::size_t> kept_prompts = std::nullopt;
+    std::size_t prompts = 0;
+    std::string last_kept_prompt = {};
+    std::string first_dropped_prompt = {};
     /// The fork's first request re-reads the parent's prompt cache.
     bool cache_shared = false;
     std::string cache_note;

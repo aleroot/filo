@@ -9962,6 +9962,10 @@ RunResult run(RunOptions opts) {
                     }
                 }));
             },
+        .share_prompt =
+            [](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
+                fork->agent()->adopt_prompt_seed(parent->agent()->prompt_seed());
+            },
         .worktrees_dir = core::session::SessionStore::worktrees_dir(session_store->sessions_dir()),
         .now = [] { return core::session::SessionStore::now_iso8601(); },
         .new_id = [] { return core::session::SessionStore::generate_id(); },

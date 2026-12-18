@@ -24,6 +24,8 @@ namespace fork = core::fork;
 constexpr std::size_t kMaxTitleLength = 80;
 constexpr std::size_t kMaxGroupLength = 64;
 constexpr std::int64_t kMaxWaitSeconds = 3600;
+/// Keeps `at` within int; no conversation holds this many prompts.
+constexpr std::int64_t kMaxPromptIndex = 1'000'000;
 
 [[nodiscard]] std::string error_json(std::string_view message) {
     return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(message));
@@ -118,7 +120,16 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
         if (!started.branch.empty()) w.comma().kv_str("branch", started.branch);
         if (!started.base.empty()) w.comma().kv_str("base", started.base);
         w.comma().kv_num("inherited_messages", started.inherited_messages)
-            .comma().kv_str("prompt_cache", started.cache_shared ? "shared" : "new")
+            .comma().kv_str("context", fork::to_string(started.inheritance));
+        if (started.kept_prompts) {
+            w.comma().kv_num("kept_prompts", *started.kept_prompts)
+                .comma().kv_num("prompts", started.prompts)
+                .comma().kv_str("last_kept_prompt", started.last_kept_prompt);
+            if (!started.first_dropped_prompt.empty()) {
+                w.comma().kv_str("first_dropped_prompt", started.first_dropped_prompt);
+            }
+        }
+        w.comma().kv_str("prompt_cache", started.cache_shared ? "shared" : "new")
             .comma().kv_str("prompt_cache_note", started.cache_note)
             .comma().kv_bool("writes_confined", started.writes_confined)
             .comma().kv_str("scope_note", started.scope_note)
@@ -297,6 +308,19 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
         if (!inheritance) return std::unexpected("'context' must be full, answers or none.");
         order.inheritance = *inheritance;
     }
+    if (auto field = args["at"]; field.error() == simdjson::SUCCESS && !field.is_null()) {
+        std::int64_t at = 0;
+        if (field.get(at) != simdjson::SUCCESS || at == 0 || at < -kMaxPromptIndex
+            || at > kMaxPromptIndex) {
+            return std::unexpected(
+                "'at' is the number of one of the user's prompts: 1 the first, -1 the latest.");
+        }
+        if (order.inheritance == fork::Inheritance::none) {
+            return std::unexpected(
+                "'at' picks which turns the fork inherits, and context none inherits none.");
+        }
+        order.at = static_cast<int>(at);
+    }
     auto isolation = text_argument(args, "isolation");
     if (!isolation) return std::unexpected(isolation.error());
     if (!isolation->empty()) {
@@ -429,8 +453,14 @@ ToolDefinition ForkTool::get_definition() const {
             "For a quick lookup or a bounded subtask whose answer you need now, use task.\n"
             "Actions:\n"
             "- start: `title` (a short label) and `task` (what the fork must achieve and when "
-            "it is done). Optional: `context` (full, the default: the whole conversation; "
-            "answers: requests and answers only; none: the task alone), `cwd` (a directory of "
+            "it is done). Optional: `context` (what it inherits of this conversation. full: "
+            "everything, the default when it works in this directory, where it re-reads this "
+            "conversation's prompt cache; answers: requests and answers only, the default "
+            "anywhere else, where every inherited message would be sent anew on each of its "
+            "requests; none: the task alone), `at` (fork from an earlier turn: the last of "
+            "the user's prompts whose turn the fork keeps, 1 the first, -1 the latest; -2 "
+            "leaves out the current turn. Use it to leave a dead end behind), `cwd` (a "
+            "directory of "
             "the workspace, e.g. another repository), `isolation` (auto, the default: its own "
             "git worktree when another thread already writes in that repository; shared; "
             "worktree), `base` (a branch, tag or commit such as upstream/main: the fork gets "
@@ -463,7 +493,7 @@ ToolDefinition ForkTool::get_definition() const {
             "checkout.\n"
             "At most 4 forks work at once, and a fork cannot fork.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, land: the group to wait for or land."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, land: fork ids to wait for or land."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"at":{"type":"integer","description":"start: the last of the user's prompts whose turn the fork keeps: 1 the first, -1 the latest."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, land: the group to wait for or land."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, land: fork ids to wait for or land."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
         // No hint: only `start` and `land` ask the user (needs_permission),
         // and the fork's own tools ask for themselves in its thread.
         .annotations = {},
@@ -498,7 +528,7 @@ std::string ForkTool::run(const std::string& json_args,
     }
     if (auto invalid = detail::validate_object_arguments(
             doc, names::kFork,
-            {"action", "title", "task", "context", "cwd", "isolation", "base", "group", "then",
+            {"action", "title", "task", "context", "at", "cwd", "isolation", "base", "group", "then",
              "open", "forks", "timeout_seconds", "outcome", "summary", "artifacts",
              "verification", "land_as"})) {
         return *invalid;
