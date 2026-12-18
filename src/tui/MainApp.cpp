@@ -17,6 +17,7 @@
 #include "MouseWheel.hpp"
 #include "NotesPanel.hpp"
 #include "WorkActivity.hpp"
+#include "ModelCatalogStatus.hpp"
 #include "ModelCatalogWatch.hpp"
 #include "ModelPickerRows.hpp"
 #include "ModelPickerSink.hpp"
@@ -1379,6 +1380,8 @@ RunResult run(RunOptions opts) {
         /// while the walk is on the current model.
         std::optional<std::size_t> history_position;
         tui::ProviderModelPickerKeys keys;
+        /// How fresh the list is; drives the chip and its spinner.
+        tui::ModelCatalogStatus catalog_status;
     };
     ProviderModelPickerState provider_model_picker_state;
     // Set while the picker chooses a model for something other than the
@@ -2555,8 +2558,13 @@ RunResult run(RunOptions opts) {
         const bool thread_tabs_animating = ui_show_banner
             && thread_runtimes.size() > 1
             && thread_runtimes.any_turn_active();
+        // The model picker's freshness chip spins while a catalog fetch is
+        // in flight, so the page redraws until the list settles.
+        const bool picker_catalog_refreshing = provider_model_picker_state.active
+            && provider_model_picker_state.catalog_status.refreshing;
         bool fallback_animation_active =
-            conversation_animation_active || thread_tabs_animating;
+            conversation_animation_active || thread_tabs_animating
+            || picker_catalog_refreshing;
         if (!assistant_active && !review_active && !fallback_animation_active) {
             // Defensive fallback for restored or externally-updated activity
             // cards that are not owned by the normal assistant/shell counters.
@@ -4715,12 +4723,17 @@ RunResult run(RunOptions opts) {
 
     // Never waits for the network: a catalog not fetched yet leaves the
     // registry's rows and its id in `loading_catalogs`, so the page opens at
-    // once and is rebuilt when the fetch lands.
+    // once and is rebuilt when the fetch lands. `catalog_status` reports what
+    // the snapshots say about the list's freshness, for the page's chip.
     auto provider_model_rows = [&](std::string_view provider_name,
-                                   std::vector<std::string>& loading_catalogs) {
+                                   std::vector<std::string>& loading_catalogs,
+                                   tui::ModelCatalogStatus& catalog_status) {
         std::vector<tui::ModelPickerRow> rows;
         std::unordered_set<std::string> seen_selections;
         std::unordered_set<std::string> seen_services;
+        std::vector<core::llm::ProviderModelCatalogSnapshot> catalog_snapshots;
+        bool default_unlisted = false;
+        bool live_list_empty = false;
 
         auto catalog_group = core::llm::provider_catalog_group_for(
             provider_name, sorted_provider_names, preferred_sources);
@@ -4864,7 +4877,10 @@ RunResult run(RunOptions opts) {
                         std::chrono::milliseconds::zero());
                 } catch (const std::exception&) {
                 }
-                if (snapshot.awaiting_first_catalog()) {
+                catalog_snapshots.push_back(snapshot);
+                // Watch any in-flight refresh, not only the first catalog:
+                // a stale list's refresh rebuilds the page when it lands too.
+                if (snapshot.refresh_in_progress) {
                     loading_catalogs.push_back(catalog_id);
                 }
             }
@@ -4881,6 +4897,10 @@ RunResult run(RunOptions opts) {
                 return !effective_source->includes_api_model(
                     model.canonical_id);
             });
+            if (snapshot.state == core::llm::ModelCatalogDiscoveryState::Succeeded
+                && snapshot.models.empty()) {
+                live_list_empty = true;
+            }
             const auto resolved = core::llm::resolve_model_catalog(
                 provider_models, registry_models);
             if (!configured_default.empty()) {
@@ -4899,6 +4919,7 @@ RunResult run(RunOptions opts) {
                 if (resolved.origin == core::llm::ModelMetadataOrigin::ProviderApi
                     && default_metadata.origin
                         != core::llm::ModelMetadataOrigin::ProviderApi) {
+                    default_unlisted = true;
                     if (!default_description.empty()) {
                         default_description += " ";
                     }
@@ -4936,6 +4957,17 @@ RunResult run(RunOptions opts) {
                     category_label,
                     core::llm::credentials_missing(
                         resolved_source.credential_state));
+            }
+        }
+
+        catalog_status = tui::summarize_model_catalogs(catalog_snapshots);
+        if (!catalog_status.failed) {
+            if (default_unlisted) {
+                catalog_status.warning = true;
+                catalog_status.note = "default not listed by endpoint";
+            } else if (live_list_empty) {
+                catalog_status.warning = true;
+                catalog_status.note = "endpoint listed no models";
             }
         }
 
@@ -5556,7 +5588,8 @@ RunResult run(RunOptions opts) {
                                         bool opened_from_providers,
                                         std::optional<std::size_t> history_position) -> bool {
         std::vector<std::string> loading_catalogs;
-        auto rows = provider_model_rows(provider_name, loading_catalogs);
+        tui::ModelCatalogStatus catalog_status;
+        auto rows = provider_model_rows(provider_name, loading_catalogs, catalog_status);
         if (rows.empty()) {
             return false;
         }
@@ -5635,6 +5668,7 @@ RunResult run(RunOptions opts) {
             provider_model_picker_state.selected = static_cast<int>(focus_row);
             provider_model_picker_state.history_position = history_position;
             provider_model_picker_state.keys = keys;
+            provider_model_picker_state.catalog_status = std::move(catalog_status);
             model_provider_picker_state.active = false;
             model_picker_state.active = false;
         }
@@ -13132,6 +13166,7 @@ RunResult run(RunOptions opts) {
         std::vector<tui::ModelPickerRow> provider_model_picker_models;
         std::string provider_model_picker_provider;
         tui::ProviderModelPickerKeys provider_model_picker_keys;
+        tui::ModelCatalogStatus provider_model_picker_catalog_status;
         bool model_provider_picker_previous_model = false;
         std::string model_picker_purpose;
         std::string            command_option_picker_title;
@@ -13208,6 +13243,7 @@ RunResult run(RunOptions opts) {
             provider_model_picker_provider = provider_model_picker_state.provider_name;
             if (provider_model_picker_active) provider_model_picker_models = provider_model_picker_state.models;
             provider_model_picker_keys = provider_model_picker_state.keys;
+            provider_model_picker_catalog_status = provider_model_picker_state.catalog_status;
             model_provider_picker_previous_model =
                 model_provider_picker_state.previous_model_available;
             model_picker_purpose = model_picker_sink ? model_picker_sink->purpose : std::string{};
@@ -13682,7 +13718,10 @@ RunResult run(RunOptions opts) {
                 provider_model_picker_models,
                 provider_model_picker_selected,
                 provider_model_picker_keys,
-                model_picker_purpose);
+                model_picker_purpose,
+                provider_model_picker_catalog_status,
+                ui_show_spinner.load(std::memory_order_relaxed),
+                animation_tick.load(std::memory_order_relaxed));
         } else if (model_provider_picker_active) {
             constexpr bool kLocalModelAvailable =
 #ifdef FILO_ENABLE_LLAMACPP

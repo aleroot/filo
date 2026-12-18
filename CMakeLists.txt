@@ -317,6 +317,7 @@ set(FILO_CORE_SOURCES
     src/tui/AgentsVisualizerPanel.cpp
     src/tui/SelectionClipboardCopier.cpp
     src/tui/SelectionDragTracker.cpp
+    src/tui/ModelCatalogStatus.cpp
     src/tui/ModelCatalogWatch.cpp
     src/core/budget/TokenLedger.cpp
     src/core/config/ConfigManager.cpp
@@ -1107,6 +1108,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_prompts_picker.cpp
     tests/test_thread_runtime.cpp
     tests/test_model_selection_history.cpp
+    tests/test_model_catalog_status.cpp
     tests/test_ctrl_c_policy.cpp
     tests/test_thread_modal_host.cpp
     tests/test_prompt_cache_guard.cpp
@@ -1435,6 +1437,7 @@ source_group(
         tests/test_prompts_picker.cpp
         tests/test_thread_runtime.cpp
         tests/test_model_selection_history.cpp
+        tests/test_model_catalog_status.cpp
         tests/test_ctrl_c_policy.cpp
         tests/test_thread_modal_host.cpp
         tests/test_prompt_cache_guard.cpp

@@ -4,6 +4,7 @@
 #include "Autocomplete.hpp"
 #include "DiffPreview.hpp"
 #include "CodeBlockRunner.hpp"
+#include "ModelCatalogStatus.hpp"
 #include "RewindPicker.hpp"
 #include "core/commands/InlineCommands.hpp"
 #include "core/llm/Models.hpp"
@@ -269,13 +270,18 @@ struct ProviderModelPickerKeys {
 };
 
 /// A non-empty @p purpose says what the choice is for when it is not the
-/// conversation's model (see ModelPickerSink).
+/// conversation's model (see ModelPickerSink). @p catalog_status reports how
+/// fresh the list is (see ModelCatalogStatus); @p animate and @p tick drive
+/// its spinner, as in the startup banner.
 ftxui::Element render_provider_model_picker_panel(
     std::string_view provider_name,
     const std::vector<ModelPickerRow>& models,
     int selected_index,
     const ProviderModelPickerKeys& keys = {},
-    std::string_view purpose = {});
+    std::string_view purpose = {},
+    const ModelCatalogStatus& catalog_status = {},
+    bool animate = false,
+    std::size_t tick = 0);
 
 ftxui::Element render_option_selection_panel(std::string_view title,
                                              const std::vector<OptionPickerRow>& options,

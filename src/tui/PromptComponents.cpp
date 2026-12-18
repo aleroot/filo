@@ -1417,6 +1417,48 @@ std::string provider_model_picker_key_hints(const ProviderModelPickerKeys& keys)
     return hints;
 }
 
+/// The freshness chip beside the page's purpose line: how the list on screen
+/// relates to the endpoint's live catalog. The caller clamps the line to one
+/// row, so the rows below never shift under the selection — even when a
+/// refresh settles into a wider failure note.
+Element model_catalog_status_chip(const ModelCatalogStatus& status,
+                                  bool animate,
+                                  std::size_t tick) {
+    if (status.refreshing) {
+        return hbox({
+            text(animate ? std::string(tool_status_spinner(tick)) : std::string("○"))
+                | color(ColorYellowBright),
+            text(" updating list…") | color(ColorTextMuted),
+        });
+    }
+    if (status.failed) {
+        const std::string detail = status.note.empty()
+            ? std::string("list update failed")
+            : status.note;
+        return hbox({
+            text("✗ ") | ftxui::bold | color(ColorToolFail),
+            text(detail + (status.stale ? " · last known list" : " · built-in list"))
+                | color(ColorToolFail),
+        });
+    }
+    if (status.warning) {
+        return hbox({
+            text("⚠ ") | color(ColorWarn),
+            text(status.note) | color(ColorWarn),
+        });
+    }
+    if (status.live) {
+        return hbox({
+            text("✓") | color(ColorDiffAdd),
+            text(" live list") | color(ColorTextMuted),
+        });
+    }
+    if (status.registry_only) {
+        return text("built-in list") | color(ColorTextMuted);
+    }
+    return text("");
+}
+
 } // namespace
 
 Element render_provider_model_picker_panel(
@@ -1424,7 +1466,10 @@ Element render_provider_model_picker_panel(
     const std::vector<ModelPickerRow>& models,
     int selected_index,
     const ProviderModelPickerKeys& keys,
-    std::string_view purpose) {
+    std::string_view purpose,
+    const ModelCatalogStatus& catalog_status,
+    bool animate,
+    std::size_t tick) {
     std::vector<Element> rows;
     // Rendering the entire catalog lets vbox shrink descriptions to zero
     // height when the models outgrow the terminal. Bound the viewport and
@@ -1468,8 +1513,12 @@ Element render_provider_model_picker_panel(
                 | color(ColorTextMuted)
         }),
         separator(),
-        text(purpose.empty() ? std::format("Select a {} model.", provider_name)
-                             : std::string(purpose)) | color(ColorText),
+        hbox({
+            text(purpose.empty() ? std::format("Select a {} model.", provider_name)
+                                 : std::string(purpose)) | color(ColorText),
+            filler(),
+            model_catalog_status_chip(catalog_status, animate, tick),
+        }) | size(HEIGHT, EQUAL, 1),
         filler(),
         vbox(std::move(rows)),
         filler(),
