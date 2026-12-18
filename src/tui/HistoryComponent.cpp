@@ -47,8 +47,9 @@ ftxui::Element HistoryComponent::OnRender() {
 
     if (sync.current_count < sync.previous_count) {
         // The transcript was cleared or replaced; any prior user-held scroll
-        // position belongs to the old content.
-        ResetToBottom();
+        // position belongs to the old content. A card asked to be revealed
+        // in the new one keeps its request.
+        if (scroll_anchor_->reveal_message_id.empty()) ResetToBottom();
     } else if (sync.current_count > sync.previous_count) {
         // A new message card was added (user turn, tool card, assistant card, …).
         if (scroll_intent_ == ScrollIntent::FollowBottom) {
@@ -177,6 +178,11 @@ void HistoryComponent::JumpToMessage(std::size_t message_index, std::size_t mess
 
 // ── Scroll-intent state machine ───────────────────────────────────────────
 
+void HistoryComponent::RevealMessage(std::string message_id) {
+    SetScrollIntent(ScrollIntent::UserHeld);
+    scroll_anchor_->reveal_message_id = std::move(message_id);
+}
+
 void HistoryComponent::ResetToBottom() {
     scroll_anchor_->focus_y = scroll_anchor_->content_height;
     SetScrollIntent(ScrollIntent::FollowBottom);
@@ -217,6 +223,8 @@ std::size_t HistoryComponent::CardBuildCount() const noexcept {
 void HistoryComponent::SetScrollIntent(ScrollIntent intent) {
     scroll_intent_ = intent;
     scroll_anchor_->follow_bottom = intent == ScrollIntent::FollowBottom;
+    // Any scroll replaces a card still waiting to be revealed.
+    scroll_anchor_->reveal_message_id.clear();
     // Returning to FollowBottom clears the indicator badge — the user
     // has scrolled back down and will see the new content naturally.
     if (intent == ScrollIntent::FollowBottom) {

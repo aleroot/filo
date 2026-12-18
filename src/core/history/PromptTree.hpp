@@ -11,8 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace core::history {
@@ -40,6 +42,9 @@ struct PromptTreeOptions {
     /// Threads of this workspace are listed before the others; when empty,
     /// every thread counts as local.
     std::string current_workspace = {};
+    /// When set, only the threads of these sessions are listed (a fork
+    /// whose parent is not becomes a top-level thread).
+    std::optional<std::unordered_set<std::string>> only_sessions = std::nullopt;
 };
 
 struct PromptForest {

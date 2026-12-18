@@ -308,6 +308,9 @@ struct ConversationScrollAnchor {
     int content_height = 1;
     int focus_y = 1;
     bool follow_bottom = true;
+    // The id of a card to scroll to the top of the screen, cleared once it is
+    // there. Waits while no card has that id (its transcript is not shown yet).
+    std::string reveal_message_id = {};
 };
 
 struct ConversationRenderOptions {

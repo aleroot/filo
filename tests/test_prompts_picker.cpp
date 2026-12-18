@@ -168,3 +168,40 @@ TEST_CASE("Prompts picker explains an empty list", "[tui][prompts]") {
     open_prompts_picker(state, {sent("/help", "a")}, "a", "/here");
     CHECK_THAT(rendered(state), ContainsSubstring("Tab lists them"));
 }
+
+TEST_CASE("Bookmarked threads are starred, and * lists only them", "[tui][prompts_picker][bookmarks]") {
+    PromptsPickerState state;
+    open_prompts_picker(state, history(), "cur", "/here", {"old", "fork"});
+
+    const auto all = rendered(state);
+    CHECK_THAT(all, ContainsSubstring("\xe2\x98\x85 older local thread"));
+    CHECK_THAT(all, ContainsSubstring("\xe2\x98\x85 try the streaming approach"));
+    CHECK_FALSE(all.find("\xe2\x98\x85 refactor the parser") != std::string::npos);
+
+    press(state, Event::Character('*'));
+    CHECK(state.bookmarked_only);
+    const auto only = rendered(state);
+    CHECK_THAT(only, ContainsSubstring("bookmarked only"));
+    CHECK_THAT(only, ContainsSubstring("older local thread"));
+    // A bookmarked fork stands on its own when its parent is not bookmarked.
+    CHECK_THAT(only, ContainsSubstring("try the streaming approach"));
+    CHECK_FALSE(only.find("refactor the parser") != std::string::npos);
+    CHECK_FALSE(only.find("elsewhere thread") != std::string::npos);
+
+    // B asks to toggle the bookmark of the prompt's conversation.
+    const auto toggled = handle_prompts_picker_event(state, Event::Character('B'));
+    CHECK(toggled.action == PromptsPickerAction::ToggleBookmark);
+    REQUIRE(toggled.entry);
+    const auto session = toggled.entry->session_id;
+    set_prompts_picker_bookmark(state, session, false);
+    CHECK_FALSE(rendered(state).find(toggled.entry->text) != std::string::npos);
+
+    press(state, Event::Character('*'));
+    CHECK_THAT(rendered(state), ContainsSubstring("elsewhere thread"));
+}
+
+TEST_CASE("Listing only bookmarked threads with none says how to add one", "[tui][prompts_picker][bookmarks]") {
+    auto state = opened();
+    press(state, Event::Character('*'));
+    CHECK_THAT(rendered(state), ContainsSubstring("No bookmarked thread"));
+}

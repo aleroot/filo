@@ -692,7 +692,8 @@ applied in the background each time the interactive app starts:
 - Conversation Retention deletes saved conversations idle for longer than the
   setting, together with their execution journal, revert history and
   offloaded tool output (and journals or tool output that belong to no saved
-  conversation). Conversations you named with `/rename` are always kept.
+  conversation). Conversations you named with `/rename` or bookmarked with
+  `/bookmark` are always kept.
 - Revert History deletes the file checkpoints behind `/revert` of conversations
   idle for longer than the setting; the conversation itself stays, and
   `/revert` falls back to its saved text diffs.
@@ -804,6 +805,7 @@ read-only mode keeps the cache.
 | `/profile` | List, switch, or clear named profiles |
 | `/threads` · `/new` | Switch, rename, create, or close active threads |
 | `/sessions` · `/resume` · `/continue` · `/rename` | Manage and resume saved conversation sessions |
+| `/bookmark [label\|reply\|off]` · `/bookmarks` | Bookmark a conversation (listed first in `/sessions`, kept by retention) or one of its replies; browse bookmarks, this project's first, and open a reply scrolled into view. `B` toggles a bookmark in `/sessions`, `/threads` and the prompts picker (Ctrl+T, `/prompts`), which stars bookmarked threads and lists only them with `*` |
 | `/goal` · `/todo` · `/memory` | Session goal, todos, and durable memory |
 | `/help` | Full command and keyboard shortcut list |
 

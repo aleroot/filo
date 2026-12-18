@@ -423,7 +423,11 @@ struct TranscriptViewport::State {
 
         // Each pass measures at least one new card, so this terminates; the
         // bound only guards against pathological estimate oscillation.
+        const auto reveal = reveal_target(anchor);
         for (std::size_t pass = 0; pass < entries.size(); ++pass) {
+            // A card asked to be revealed is placed at the top of the screen,
+            // again on every pass: measuring the cards around it moves it.
+            if (reveal) anchor.focus_y = entries[*reveal].offset + (viewport_height - 1) / 2;
             anchor.focus_y = std::clamp(anchor.focus_y, 0, total_height);
             const int scroll_top = std::clamp(
                 anchor.focus_y - (viewport_height - 1) / 2,
@@ -452,6 +456,22 @@ struct TranscriptViewport::State {
             layout_offsets(width);
             anchor.focus_y += focus_shift;
         }
+        if (reveal) {
+            anchor.focus_y = std::clamp(entries[*reveal].offset + (viewport_height - 1) / 2,
+                                        0, total_height);
+            anchor.reveal_message_id.clear();
+        }
+    }
+
+    /// The card the anchor asks to reveal, once it is in the transcript. A
+    /// request for a card not there yet (the transcript is being replaced)
+    /// waits for it.
+    [[nodiscard]] std::optional<std::size_t> reveal_target(
+        const ConversationScrollAnchor& anchor) const {
+        if (anchor.reveal_message_id.empty()) return std::nullopt;
+        const auto it = std::ranges::find(entries, anchor.reveal_message_id, &Entry::id);
+        if (it == entries.end()) return std::nullopt;
+        return static_cast<std::size_t>(it - entries.begin());
     }
 
     std::vector<std::size_t> visible_entries(int scroll_top, int viewport_height) const {

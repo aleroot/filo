@@ -3,6 +3,7 @@
 #include "core/agent/ToolResultStore.hpp"
 #include "core/changes/RecoveryStore.hpp"
 #include "core/session/ActiveSessionLease.hpp"
+#include "core/session/BookmarkStore.hpp"
 #include "core/session/ExecutionJournal.hpp"
 #include "core/session/SessionRetention.hpp"
 #include "core/session/SessionStore.hpp"
@@ -158,6 +159,57 @@ TEST_CASE("Idle conversations are deleted with everything stored for them", "[se
     CHECK(fs::exists(fixture.recovery(open.session_id)));
     CHECK(report.sessions == 1);
     CHECK(report.errors.size() == 1);  // The open one, which is kept.
+}
+
+TEST_CASE("Bookmarked conversations are kept, a bookmarked reply keeps its conversation too",
+          "[session][retention][bookmarks]") {
+    RetentionFixture fixture;
+    const auto idle = fixture.session("aaaa0001", days{40});
+    const auto pinned = fixture.session("aaaa0002", days{400});
+    const auto reply = fixture.session("aaaa0003", days{400});
+    const auto bookmarks = core::session::BookmarkStore::in(fixture.sessions);
+    REQUIRE(bookmarks.put({.session_id = pinned.session_id}));
+    REQUIRE(bookmarks.put({.session_id = reply.session_id,
+                           .reply = core::session::BookmarkedReply{.turn = 2, .fingerprint = "f00d"}}));
+
+    const auto report = fixture.run(RetentionPolicy{.sessions = days{30}, .revert_history = std::nullopt});
+
+    CHECK_FALSE(fixture.stored(idle));
+    CHECK(fixture.stored(pinned));
+    CHECK(fixture.stored(reply));
+    CHECK(report.sessions == 1);
+    CHECK(report.errors.empty());
+}
+
+TEST_CASE("Unreadable bookmarks delete no conversation", "[session][retention][bookmarks]") {
+    RetentionFixture fixture;
+    const auto idle = fixture.session("aaaa0001", days{40});
+    std::ofstream(core::session::BookmarkStore::in(fixture.sessions).path()) << "{not json";
+
+    const auto report = fixture.run(RetentionPolicy{.sessions = days{30}, .revert_history = std::nullopt});
+
+    CHECK(fixture.stored(idle));
+    CHECK(report.sessions == 0);
+    REQUIRE(report.errors.size() == 1);
+    CHECK(report.errors.front().starts_with("bookmarks: "));
+}
+
+TEST_CASE("Deleting a conversation deletes its bookmarks", "[session][retention][bookmarks]") {
+    RetentionFixture fixture;
+    const auto gone = fixture.session("aaaa0001", days{1});
+    const auto kept = fixture.session("aaaa0002", days{1});
+    const auto bookmarks = core::session::BookmarkStore::in(fixture.sessions);
+    REQUIRE(bookmarks.put({.session_id = gone.session_id}));
+    REQUIRE(bookmarks.put({.session_id = gone.session_id,
+                           .reply = core::session::BookmarkedReply{.turn = 1, .fingerprint = "f00d"}}));
+    REQUIRE(bookmarks.put({.session_id = kept.session_id}));
+
+    REQUIRE(fixture.store.remove(gone.session_id));
+
+    const auto left = bookmarks.list();
+    REQUIRE(left);
+    REQUIRE(left->size() == 1);
+    CHECK(left->front().session_id == kept.session_id);
 }
 
 TEST_CASE("A conversation saved recently is kept whatever its recorded activity", "[session][retention]") {

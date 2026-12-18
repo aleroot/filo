@@ -2052,7 +2052,8 @@ Element render_session_picker_panel(
     bool rename_active,
     std::string_view rename_buffer,
     std::string_view status_message,
-    const std::unordered_set<std::string>& running_session_ids) {
+    const std::unordered_set<std::string>& running_session_ids,
+    const std::unordered_set<std::string>& bookmarked_session_ids) {
     // Fixed display-width columns keep every row lined up regardless of how
     // long individual ids, titles, provider or model strings are.
     constexpr int kMarkerWidth = 3;
@@ -2073,8 +2074,8 @@ Element render_session_picker_panel(
         resource == SessionPickerResource::ActiveThreads;
     const std::string_view title = browsing_threads ? " THREADS " : " SESSIONS ";
     const std::string_view browse_help = browsing_threads
-        ? "↑↓ · Enter switch · N new · R rename · C close · / filter · Esc"
-        : "↑↓  ·  Enter resume  ·  Del delete  ·  / filter  ·  Esc";
+        ? "↑↓ · Enter switch · N new · R rename · B bookmark · C close · / filter · Esc"
+        : "↑↓  ·  Enter resume  ·  B bookmark  ·  Del delete  ·  / filter  ·  Esc";
 
     Elements chrome = {
         hbox({
@@ -2140,7 +2141,7 @@ Element render_session_picker_panel(
     const int total = static_cast<int>(filtered.size());
     const int selected = std::clamp(selected_index, 0, total - 1);
     const auto now = std::chrono::system_clock::now();
-    const auto groups = core::session::group_threads_by_recency(filtered, now);
+    const auto groups = core::session::group_threads_by_recency(filtered, now, bookmarked_session_ids);
 
     // Build a flat render list interleaved with group headers, tracking which
     // flat row maps to which filtered index for viewport centering.
@@ -2196,7 +2197,9 @@ Element render_session_picker_panel(
 
         const std::string relative =
             core::session::format_relative_time(core::session::thread_activity_timestamp(s), now);
-        const std::string title = core::session::thread_display_title(s);
+        const std::string title = bookmarked_session_ids.contains(s.session_id)
+            ? std::format("★ {}", core::session::thread_display_title(s))
+            : core::session::thread_display_title(s);
         const std::string model_cell = core::session::thread_model_label(s.provider, s.model);
 
         const Color primary_color = is_selected ? Color{Color::Black} : ColorText;

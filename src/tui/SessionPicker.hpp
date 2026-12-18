@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace tui {
@@ -40,6 +41,8 @@ struct SessionPickerState {
     std::string rename_buffer = {};
     std::string status_message = {};
     std::string current_session_id = {};
+    /// Sessions with a bookmark: listed first, under "Bookmarked".
+    std::unordered_set<std::string> bookmarked = {};
 };
 
 enum class SessionPickerAction {
@@ -49,13 +52,15 @@ enum class SessionPickerAction {
     CloseThread,
     NewThread,
     RenameCommit,
+    /// Bookmark the focused conversation, or remove its bookmark.
+    ToggleBookmark,
     Close,
 };
 
 struct SessionPickerEventResult {
     bool handled = false;
     SessionPickerAction action = SessionPickerAction::None;
-    /// Index into state.filtered for Open/Delete/CloseThread/RenameCommit.
+    /// Index into state.filtered for Open/Delete/CloseThread/RenameCommit/ToggleBookmark.
     std::optional<int> filtered_index = std::nullopt;
     std::string rename_name = {};
 };
@@ -63,13 +68,21 @@ struct SessionPickerEventResult {
 /// Populate the persisted-session browser.
 void open_session_picker(SessionPickerState& state,
                          std::vector<core::session::SessionInfo> sessions,
-                         std::string_view current_session_id);
+                         std::string_view current_session_id,
+                         std::unordered_set<std::string> bookmarked = {});
 
 /// Populate the active-thread browser. Always opens; `N` can create another
 /// thread even if the registry catalogue is unexpectedly empty.
 void open_thread_picker(SessionPickerState& state,
                         std::vector<core::session::SessionInfo> threads,
-                        std::string_view current_session_id);
+                        std::string_view current_session_id,
+                        std::unordered_set<std::string> bookmarked = {});
+
+/// Records whether @p session_id is bookmarked and lists it accordingly,
+/// keeping the cursor on the same session.
+void set_session_picker_bookmark(SessionPickerState& state,
+                                 std::string_view session_id,
+                                 bool bookmarked);
 
 /// Recompute filtered list and clamp selection after query / catalogue changes.
 void refresh_session_picker_filter(SessionPickerState& state);

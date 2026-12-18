@@ -1393,6 +1393,53 @@ public:
     }
 };
 
+class BookmarkCommand : public Command {
+public:
+    std::string get_name() const override { return "/bookmark"; }
+    std::string get_description() const override {
+        return "Bookmark this conversation ([label]), one of its replies (reply), or remove it (off)";
+    }
+    bool accepts_arguments() const override { return true; }
+
+    void execute(const CommandContext& ctx) override {
+        ctx.clear_input_fn();
+        if (!ctx.bookmark_conversation_fn) {
+            ctx.append_history_fn("\n\xe2\x9a\xa0  Bookmarks are only available in the interactive TUI.\n");
+            return;
+        }
+        const std::string arg = trailing_arguments(ctx.text);
+        if (arg == "reply" || arg == "replies") {
+            if (!ctx.open_reply_bookmarks_fn || !ctx.open_reply_bookmarks_fn()) {
+                ctx.append_history_fn("\n\xe2\x84\xb9  This conversation has no reply to bookmark yet.\n");
+            }
+            return;
+        }
+        const bool removing = arg == "off" || arg == "remove" || arg == "clear";
+        const auto result = removing ? ctx.remove_conversation_bookmark_fn()
+                                     : ctx.bookmark_conversation_fn(arg);
+        ctx.append_history_fn(std::format(
+            "\n{}  {}\n",
+            result.ok ? "\xc2\xbb" : "\xe2\x9c\x97",
+            result.message));
+    }
+};
+
+class BookmarksCommand : public Command {
+public:
+    std::string get_name() const override { return "/bookmarks"; }
+    std::string get_description() const override {
+        return "Browse bookmarked conversations and replies, this project's first";
+    }
+
+    void execute(const CommandContext& ctx) override {
+        ctx.clear_input_fn();
+        if (ctx.open_bookmarks_panel_fn && ctx.open_bookmarks_panel_fn()) {
+            return;
+        }
+        ctx.append_history_fn("\n\xe2\x9a\xa0  Bookmarks are only available in the interactive TUI.\n");
+    }
+};
+
 class PsCommand : public Command {
 public:
     std::string get_name() const override { return "/ps"; }
@@ -1483,6 +1530,8 @@ public:
             "  /resume [id|name]   Restore a saved session by ID, index, or name\n"
             "  /continue           Resume last session when empty, else push the current one on\n"
             "  /rename [name]      Name the current session for /resume <name>\n"
+            "  /bookmark [label]   Bookmark this conversation; reply: one of its replies; off: remove\n"
+            "  /bookmarks          Browse bookmarks and open one where it was left\n"
             "  /ps                 Show active terminal commands\n"
             "  /stop               Stop active generation or terminal command\n"
             "  /compact            Summarise and compress the conversation history\n"
@@ -4229,6 +4278,8 @@ CommandExecutor::CommandExecutor() {
     register_command(std::make_unique<ResumeCommand>());
     register_command(std::make_unique<ContinueCommand>());
     register_command(std::make_unique<RenameCommand>());
+    register_command(std::make_unique<BookmarkCommand>());
+    register_command(std::make_unique<BookmarksCommand>());
     register_command(std::make_unique<PsCommand>());
     register_command(std::make_unique<StopCommand>());
     register_command(std::make_unique<CompactCommand>());

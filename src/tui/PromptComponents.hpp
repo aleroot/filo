@@ -412,7 +412,8 @@ ftxui::Element render_session_picker_panel(
     bool rename_active = false,
     std::string_view rename_buffer = {},
     std::string_view status_message = {},
-    const std::unordered_set<std::string>& running_session_ids = {});
+    const std::unordered_set<std::string>& running_session_ids = {},
+    const std::unordered_set<std::string>& bookmarked_session_ids = {});
 
 ftxui::Element render_review_picker_panel(ReviewPickerMode mode,
                                           int selected_index,

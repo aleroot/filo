@@ -5,6 +5,7 @@
 #include "../llm/ToolDeclarations.hpp"
 
 #include "ActiveSessionLease.hpp"
+#include "BookmarkStore.hpp"
 #include "ThreadCatalog.hpp"
 #include "core/changes/FileChangeJson.hpp"
 #include "core/fork/ForkJson.hpp"
@@ -1995,6 +1996,25 @@ std::optional<SessionData> SessionStore::find_by_name(std::string_view name,
 // ---------------------------------------------------------------------------
 
 bool SessionStore::remove(std::string_view session_id, std::string* error) const {
+    if (!remove_files(session_id, error)) return false;
+    // The conversation is gone; a bookmark left behind would point at
+    // nothing. Lists already skip such a bookmark, so a failure here is not
+    // the deletion's.
+    static_cast<void>(BookmarkStore::in(sessions_dir_).forget_session(session_id));
+    return true;
+}
+
+bool SessionStore::remove_unless_bookmarked(std::string_view session_id, std::string* error) const {
+    const auto removed = BookmarkStore::in(sessions_dir_).unless_bookmarked(
+        session_id, [&] { return remove_files(session_id, error); });
+    if (!removed) {
+        if (error) *error = removed.error();
+        return false;
+    }
+    return *removed;
+}
+
+bool SessionStore::remove_files(std::string_view session_id, std::string* error) const {
     std::error_code ec;
     if (!std::filesystem::exists(sessions_dir_, ec)) return true;
 

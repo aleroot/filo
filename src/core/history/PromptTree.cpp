@@ -20,6 +20,7 @@ public:
             const auto& entry = records[i];
             if (!options.include_drafts && entry.kind == PromptKind::Draft) continue;
             if (!options.include_commands && is_command_entry(entry)) continue;
+            if (options.only_sessions && !options.only_sessions->contains(entry.session_id)) continue;
             if (entry.session_id.empty()) {
                 standalone_.push_back(i);
                 continue;

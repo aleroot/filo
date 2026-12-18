@@ -16,12 +16,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace core::session {
 
-/// Recency buckets used by the thread browser (agentty-compatible grouping).
+/// Recency buckets used by the thread browser (agentty-compatible grouping),
+/// after the bookmarked threads, which are listed first whatever their age.
 enum class ThreadRecencyGroup {
+    Bookmarked,
     Today,
     Yesterday,
     LastWeek,
@@ -93,10 +96,17 @@ struct ThreadGroup {
 void order_active_threads(std::vector<SessionInfo>& threads,
                           std::string_view primary_session_id);
 
-/// Group sessions (already sorted newest-first) into recency buckets.
+/// Moves the sessions in @p bookmarked first, keeping the order within both.
+void list_bookmarked_first(std::vector<SessionInfo>& sessions,
+                           const std::unordered_set<std::string>& bookmarked);
+
+/// Group sessions (already sorted newest-first) into recency buckets. Those
+/// in @p bookmarked, listed first (list_bookmarked_first), form the
+/// Bookmarked group.
 [[nodiscard]] std::vector<ThreadGroup> group_threads_by_recency(
     const std::vector<SessionInfo>& sessions,
-    std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
+    std::chrono::system_clock::time_point now = std::chrono::system_clock::now(),
+    const std::unordered_set<std::string>& bookmarked = {});
 
 /// True when @p session matches the currently active thread id.
 [[nodiscard]] bool is_current_thread(const SessionInfo& info,

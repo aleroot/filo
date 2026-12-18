@@ -39,6 +39,9 @@ public:
     void ScrollPageUp();
     void ScrollPageDown();
     void JumpToMessage(std::size_t message_index, std::size_t message_count);
+    /// Scrolls the card with @p message_id to the top of the screen, at the
+    /// next frame that shows it, and holds it there until the user scrolls.
+    void RevealMessage(std::string message_id);
 
     // Unconditionally snap to bottom and resume auto-follow.
     // Call this when the user submits a new turn.

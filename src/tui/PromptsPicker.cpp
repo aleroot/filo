@@ -42,6 +42,7 @@ constexpr std::string_view kFork = "\xe2\x91\x82 ";            // "⑂ "
 constexpr std::string_view kDraft = "\xe2\x9c\x8e ";           // "✎ "
 constexpr std::string_view kCurrent = "\xe2\x97\x8f this thread";  // "● this thread"
 constexpr std::string_view kSeparator = " \xc2\xb7 ";          // " · "
+constexpr std::string_view kStar = "\xe2\x98\x85 ";              // "★ "
 
 std::string_view short_id(std::string_view id) {
     return id.substr(0, std::min(id.size(), kShortIdLength));
@@ -147,6 +148,7 @@ void rebuild_catalog(PromptsPickerState& state, std::vector<PromptHistoryEntry> 
         .include_commands = state.show_all,
         .current_session = state.current_session,
         .current_workspace = state.current_workspace,
+        .only_sessions = state.bookmarked_only ? std::optional(state.bookmarked) : std::nullopt,
     });
     state.catalog = std::move(catalog);
     rebuild_rows(state);
@@ -272,6 +274,9 @@ Element render_row(const PromptsPickerState& state, const PromptsPickerRow& row,
     if (entry.kind == PromptKind::Draft) {
         cells.push_back(text(std::string(kDraft)) | color(ink(ColorTextMuted)));
     }
+    if (starts_thread(node) && state.bookmarked.contains(entry.session_id)) {
+        cells.push_back(text(std::string(kStar)) | color(ink(ColorYellowBright)));
+    }
     auto prompt = elided_text(flatten_whitespace(entry.text)) | color(ink(text_color));
     if (row.depth == 0) prompt = prompt | bold;
     cells.push_back(std::move(prompt) | flex);
@@ -348,6 +353,12 @@ Elements render_preview(const PromptsPickerState& state, std::chrono::system_clo
 }
 
 Element render_empty(const PromptsPickerState& state) {
+    if (state.bookmarked_only) {
+        return vbox({
+            text("  No bookmarked thread in the prompt history.") | color(ColorText),
+            text("  B bookmarks the thread under the cursor; * lists every thread again.") | dim,
+        });
+    }
     const bool hidden_only = !state.catalog->records.empty() && !state.show_all;
     return vbox({
         text(hidden_only ? "  Only drafts and slash commands so far." : "  No prompt history yet.")
@@ -360,8 +371,9 @@ Element render_empty(const PromptsPickerState& state) {
 Element render_key_hints(const PromptsPickerState& state) {
     return text(std::format(
                " \xe2\x86\x91\xe2\x86\x93 move{0}\xe2\x86\x90\xe2\x86\x92 fold{0}Enter use{0}"
-               "Ctrl+\xe2\x86\xb5 copy{0}Del delete{0}Tab {1} drafts & commands{0}Esc close",
-               kSeparator, state.show_all ? "hide" : "show"))
+               "Ctrl+\xe2\x86\xb5 copy{0}Del delete{0}B bookmark{0}* {2}{0}Tab {1} drafts & commands{0}Esc close",
+               kSeparator, state.show_all ? "hide" : "show",
+               state.bookmarked_only ? "every thread" : "bookmarked only"))
          | color(ColorTextMuted);
 }
 
@@ -370,9 +382,11 @@ Element render_key_hints(const PromptsPickerState& state) {
 // ── Public API ──────────────────────────────────────────────────────────────
 
 void open_prompts_picker(PromptsPickerState& state, std::vector<PromptHistoryEntry> records,
-                         std::string current_session, std::string current_workspace) {
+                         std::string current_session, std::string current_workspace,
+                         std::unordered_set<std::string> bookmarked) {
     state = PromptsPickerState{
         .active = true,
+        .bookmarked = std::move(bookmarked),
         .current_session = std::move(current_session),
         .current_workspace = std::move(current_workspace),
     };
@@ -385,6 +399,17 @@ void open_prompts_picker(PromptsPickerState& state, std::vector<PromptHistoryEnt
     }
     state.selected = 0;
     clamp_selection(state);
+}
+
+void set_prompts_picker_bookmark(PromptsPickerState& state, const std::string& session_id,
+                                 bool bookmarked) {
+    if (bookmarked) state.bookmarked.insert(session_id);
+    else state.bookmarked.erase(session_id);
+    // Listing only the bookmarked threads, an unbookmarked one leaves the list.
+    if (state.bookmarked_only) {
+        auto records = state.catalog->records;
+        rebuild_catalog(state, std::move(records));
+    }
 }
 
 void reload_prompts_picker(PromptsPickerState& state, std::vector<PromptHistoryEntry> records) {
@@ -414,6 +439,9 @@ PromptsPickerEventResult handle_prompts_picker_event(PromptsPickerState& state,
     if (event == Event::Return) return on_prompt(Action::Use);
     if (is_ctrl_enter_event(event)) return on_prompt(Action::Copy);
     if (event == Event::Backspace || event == Event::Delete) return on_prompt(Action::Delete);
+    if (event == Event::Character('b') || event == Event::Character('B')) {
+        return on_prompt(Action::ToggleBookmark);
+    }
 
     state.status_message.clear();
     const auto* row = selected_row(state);
@@ -433,6 +461,14 @@ PromptsPickerEventResult handle_prompts_picker_event(PromptsPickerState& state,
         else if (row->parent_row) state.selected = static_cast<int>(*row->parent_row);
     } else if (event == Event::Character(' ') && row && row->expandable()) {
         set_expanded(state, *row, !row->expanded);
+    } else if (event == Event::Character('*')) {
+        std::optional<std::size_t> kept;
+        if (row) kept = row->node->entry;
+        state.bookmarked_only = !state.bookmarked_only;
+        auto records = state.catalog->records;
+        rebuild_catalog(state, std::move(records));
+        if (!kept || !select_entry(state, *kept)) state.selected = 0;
+        clamp_selection(state);
     } else if (event == Event::Tab) {
         std::optional<std::size_t> kept;
         if (row) kept = row->node->entry;
@@ -457,6 +493,8 @@ Element render_prompts_picker(const PromptsPickerState& state,
         text(summary) | color(ColorTextSecondary),
         text(state.show_all ? std::format("{}drafts & commands shown", kSeparator) : std::string{})
             | color(ColorTextMuted),
+        text(state.bookmarked_only ? std::format("{}{}bookmarked only", kSeparator, kStar) : std::string{})
+            | color(ColorYellowBright),
         filler(),
     }));
     children.push_back(separator());

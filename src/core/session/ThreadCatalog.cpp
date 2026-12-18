@@ -59,6 +59,7 @@ namespace {
 
 std::string_view to_string(ThreadRecencyGroup group) noexcept {
     switch (group) {
+    case ThreadRecencyGroup::Bookmarked: return "Bookmarked";
     case ThreadRecencyGroup::Today:     return "Today";
     case ThreadRecencyGroup::Yesterday: return "Yesterday";
     case ThreadRecencyGroup::LastWeek:  return "Last week";
@@ -310,11 +311,20 @@ void order_active_threads(std::vector<SessionInfo>& threads,
     });
 }
 
+void list_bookmarked_first(std::vector<SessionInfo>& sessions,
+                           const std::unordered_set<std::string>& bookmarked) {
+    if (bookmarked.empty()) return;
+    std::ranges::stable_partition(sessions, [&](const SessionInfo& session) {
+        return bookmarked.contains(session.session_id);
+    });
+}
+
 std::vector<ThreadGroup> group_threads_by_recency(
     const std::vector<SessionInfo>& sessions,
-    std::chrono::system_clock::time_point now) {
+    std::chrono::system_clock::time_point now,
+    const std::unordered_set<std::string>& bookmarked) {
     std::vector<ThreadGroup> groups;
-    groups.reserve(5);
+    groups.reserve(6);
 
     auto ensure_group = [&](ThreadRecencyGroup kind) -> ThreadGroup& {
         for (auto& group : groups) {
@@ -322,12 +332,13 @@ std::vector<ThreadGroup> group_threads_by_recency(
                 return group;
             }
         }
-        groups.push_back(ThreadGroup{
+        // Bookmarked comes first, whatever the order sessions arrive in.
+        const auto at = kind == ThreadRecencyGroup::Bookmarked ? groups.begin() : groups.end();
+        return *groups.insert(at, ThreadGroup{
             .group = kind,
             .label = std::string{to_string(kind)},
             .indices = {},
         });
-        return groups.back();
     };
 
     for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -335,7 +346,9 @@ std::vector<ThreadGroup> group_threads_by_recency(
         const std::string_view stamp = session.last_active_at.empty()
             ? std::string_view{session.created_at}
             : std::string_view{session.last_active_at};
-        auto& group = ensure_group(thread_recency_group(stamp, now));
+        auto& group = ensure_group(bookmarked.contains(session.session_id)
+                                       ? ThreadRecencyGroup::Bookmarked
+                                       : thread_recency_group(stamp, now));
         group.indices.push_back(i);
     }
     return groups;

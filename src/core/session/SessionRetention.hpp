@@ -19,7 +19,7 @@ inline constexpr std::chrono::days kDefaultRevertHistoryRetention{7};
 /// How long stored data outlives its last use. nullopt keeps it.
 struct RetentionPolicy {
     /// Saved conversations idle longer than this are deleted with all their
-    /// data. Named (`/rename`d) conversations are always kept.
+    /// data. Named (`/rename`d) and bookmarked conversations are always kept.
     std::optional<std::chrono::days> sessions;
     /// Revert checkpoints of conversations idle longer than this are deleted;
     /// the conversation stays and `/revert` falls back to its saved diffs.

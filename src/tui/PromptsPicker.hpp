@@ -58,6 +58,10 @@ struct PromptsPickerState {
     std::unordered_set<std::string> expanded = {};
     /// Tab lists drafts and slash commands too.
     bool show_all = false;
+    /// Sessions with a bookmark: their threads are starred.
+    std::unordered_set<std::string> bookmarked = {};
+    /// `*` lists only the bookmarked threads.
+    bool bookmarked_only = false;
     std::string current_session = {};
     std::string current_workspace = {};
     std::string status_message = {};
@@ -70,6 +74,8 @@ enum class PromptsPickerAction {
     Use,
     Copy,
     Delete,
+    /// Bookmark the thread the prompt belongs to, or remove its bookmark.
+    ToggleBookmark,
 };
 
 struct PromptsPickerEventResult {
@@ -82,10 +88,16 @@ struct PromptsPickerEventResult {
 };
 
 /// Opens the picker on @p records (oldest first), with the thread holding
-/// @p current_session listed first and expanded.
+/// @p current_session listed first and expanded, and the threads of
+/// @p bookmarked sessions starred.
 void open_prompts_picker(PromptsPickerState& state,
                          std::vector<core::history::PromptHistoryEntry> records,
-                         std::string current_session, std::string current_workspace);
+                         std::string current_session, std::string current_workspace,
+                         std::unordered_set<std::string> bookmarked = {});
+
+/// Records whether @p session_id is bookmarked, keeping the cursor's place.
+void set_prompts_picker_bookmark(PromptsPickerState& state, const std::string& session_id,
+                                 bool bookmarked);
 
 /// Replaces the history after a change, keeping expanded threads and the
 /// cursor's position.

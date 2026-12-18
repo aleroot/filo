@@ -17,7 +17,7 @@ namespace {
         return false;
     }
     const unsigned char c = static_cast<unsigned char>(ch[0]);
-    // Exclude control characters and DEL. Letter bindings (n/d/r) are only
+    // Exclude control characters and DEL. Letter bindings (n/d/r/b) are only
     // active in Browse mode, so filter/rename can accept those characters.
     return c >= 32 && c != 127;
 }
@@ -35,7 +35,18 @@ void clamp_selection(SessionPickerState& state) {
 
 void refresh_session_picker_filter(SessionPickerState& state) {
     state.filtered = core::session::filter_threads(state.sessions, state.query);
+    core::session::list_bookmarked_first(state.filtered, state.bookmarked);
     clamp_selection(state);
+}
+
+void set_session_picker_bookmark(SessionPickerState& state,
+                                 std::string_view session_id,
+                                 bool bookmarked) {
+    if (bookmarked) state.bookmarked.emplace(session_id);
+    else state.bookmarked.erase(std::string(session_id));
+    refresh_session_picker_filter(state);
+    const auto it = std::ranges::find(state.filtered, session_id, &core::session::SessionInfo::session_id);
+    if (it != state.filtered.end()) state.selected = static_cast<int>(it - state.filtered.begin());
 }
 
 namespace {
@@ -43,13 +54,15 @@ namespace {
 void open_picker(SessionPickerState& state,
                  std::vector<core::session::SessionInfo> entries,
                  std::string_view current_session_id,
-                 SessionPickerResource resource) {
+                 SessionPickerResource resource,
+                 std::unordered_set<std::string> bookmarked) {
     state = SessionPickerState{};
     state.active = true;
     state.resource = resource;
     state.mode = SessionPickerMode::Browse;
     state.sessions = std::move(entries);
     state.current_session_id = std::string{current_session_id};
+    state.bookmarked = std::move(bookmarked);
     refresh_session_picker_filter(state);
 
     // Prefer focusing the entry owned by the current thread when present.
@@ -68,20 +81,24 @@ void open_picker(SessionPickerState& state,
 
 void open_session_picker(SessionPickerState& state,
                          std::vector<core::session::SessionInfo> sessions,
-                         std::string_view current_session_id) {
+                         std::string_view current_session_id,
+                         std::unordered_set<std::string> bookmarked) {
     open_picker(state,
                 std::move(sessions),
                 current_session_id,
-                SessionPickerResource::SavedSessions);
+                SessionPickerResource::SavedSessions,
+                std::move(bookmarked));
 }
 
 void open_thread_picker(SessionPickerState& state,
                         std::vector<core::session::SessionInfo> threads,
-                        std::string_view current_session_id) {
+                        std::string_view current_session_id,
+                        std::unordered_set<std::string> bookmarked) {
     open_picker(state,
                 std::move(threads),
                 current_session_id,
-                SessionPickerResource::ActiveThreads);
+                SessionPickerResource::ActiveThreads,
+                std::move(bookmarked));
 }
 
 std::optional<core::session::SessionInfo>
@@ -246,6 +263,14 @@ SessionPickerEventResult handle_session_picker_event(
             state.mode = SessionPickerMode::Rename;
             state.rename_buffer = focused ? focused->name : std::string{};
             state.status_message = "Rename thread — Enter to save, Esc to cancel";
+        }
+        return result;
+    }
+    if (event == ftxui::Event::Character('b')
+        || event == ftxui::Event::Character('B')) {
+        if (count > 0) {
+            result.action = SessionPickerAction::ToggleBookmark;
+            result.filtered_index = state.selected;
         }
         return result;
     }

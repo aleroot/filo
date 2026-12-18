@@ -1,6 +1,7 @@
 #include "SessionRetention.hpp"
 
 #include "ActiveSessionLease.hpp"
+#include "BookmarkStore.hpp"
 #include "ExecutionJournal.hpp"
 #include "SessionStore.hpp"
 #include "ThreadCatalog.hpp"
@@ -285,16 +286,25 @@ private:
         return age ? std::optional(now - *age) : std::nullopt;
     }
 
-    /// Unnamed conversations neither used nor saved since the cutoff.
+    /// Unnamed, unbookmarked conversations neither used nor saved since the
+    /// cutoff. While the bookmarks cannot be read, nothing is deleted: an
+    /// unreadable list must not pass for an empty one. Each deletion checks
+    /// the bookmarks again under their lock, so one made meanwhile keeps it.
     void sessions() {
         if (!sessions_cutoff_) return;
+        const auto bookmarked = BookmarkStore::in(directory_).bookmarked_sessions();
+        if (!bookmarked) {
+            fail("bookmarks", bookmarked.error());
+            return;
+        }
         each(store_.list(), [&](const SessionInfo& info) {
-            if (!info.name.empty()) return;
+            if (!info.name.empty() || bookmarked->contains(info.session_id)) return;
             const auto active = parse_iso8601_utc(thread_activity_timestamp(info));
             const auto written = modified(info.path);
             if (!active || !written || std::max(*active, *written) >= *sessions_cutoff_) return;
             std::string error;
-            tally(info.session_id, store_.remove(info.session_id, &error), error, report_.sessions);
+            const bool removed = store_.remove_unless_bookmarked(info.session_id, &error);
+            if (removed || !error.empty()) tally(info.session_id, removed, error, report_.sessions);
         });
     }
 

@@ -99,9 +99,14 @@ public:
     [[nodiscard]] std::vector<SessionInfo> list() const;
 
     // Delete a session by ID with everything stored for it: journal, revert
-    // checkpoints, offloaded tool results and lock files (returns true even
-    // when not found).
+    // checkpoints, offloaded tool results, lock files and bookmarks (returns
+    // true even when not found).
     bool remove(std::string_view session_id, std::string* error = nullptr) const;
+
+    /// remove(), unless the session is bookmarked. The bookmarks are read
+    /// under their lock, held until the session is gone, so a bookmark made
+    /// meanwhile keeps it. False with an empty @p error when it was kept.
+    bool remove_unless_bookmarked(std::string_view session_id, std::string* error = nullptr) const;
 
     /// Rewrites a session an older build saved (`<stem>.json` and its log)
     /// as a bundle, with the revert checkpoints it owns, keeping its contents
@@ -225,6 +230,11 @@ public:
     }
 
 private:
+    /// remove() without the bookmarks: every lock it takes is released when
+    /// it returns, so callers may take the bookmarks' lock around it, never
+    /// the other way round.
+    bool remove_files(std::string_view session_id, std::string* error) const;
+
     // Builds one catalogue row from a bounded read of the file (header, first
     // user message, legacy trailing stats) without decoding the conversation.
     [[nodiscard]] std::optional<SessionInfo> read_session_header(

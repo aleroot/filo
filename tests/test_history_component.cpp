@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <format>
 #include <functional>
 #include <memory>
 #include <string>
@@ -2112,4 +2113,86 @@ TEST_CASE("A link in a streaming reply opens from the replayed blocks above the 
         CHECK(opened.front() == href);
     }
     tui::markdown_reuse::clear();
+}
+
+// ============================================================================
+// Revealing one card (an opened bookmark)
+// ============================================================================
+
+namespace {
+
+/// A long transcript whose answers are "answer 0" … "answer N-1".
+std::vector<tui::UiMessage> numbered_transcript(int turns, std::string_view prefix = "answer") {
+    std::vector<tui::UiMessage> messages;
+    for (int i = 0; i < turns; ++i) {
+        messages.push_back(tui::make_user_message(std::format("question {}", i), ""));
+        messages.push_back(tui::make_assistant_message(
+            std::format("{} {}\nsecond line\nthird line", prefix, i), "", false));
+    }
+    return messages;
+}
+
+/// The first line of @p screen that holds text, trimmed.
+std::string first_text_line(const std::string& screen) {
+    std::size_t start = 0;
+    while (start < screen.size()) {
+        const auto end = screen.find('\n', start);
+        const auto line = std::string_view(screen).substr(start, end == std::string::npos ? end : end - start);
+        const auto first = line.find_first_not_of(" \r");
+        if (first != std::string_view::npos) return std::string(line.substr(first));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return {};
+}
+
+} // namespace
+
+TEST_CASE("RevealMessage scrolls the card to the top of the screen",
+          "[tui][history_component][reveal]") {
+    std::atomic<size_t> tick{0};
+    const auto messages = numbered_transcript(60);
+    tui::HistoryComponent history([&] { return messages; }, tick, mock_options);
+    static_cast<void>(render_history_viewport(history, 80, 12));
+    REQUIRE(history.IsAutoScrollFollowing());
+
+    history.RevealMessage(messages[21].id);  // "answer 10"
+    const auto screen = without_scrollbar(render_history_viewport(history, 80, 12));
+
+    CHECK_THAT(first_text_line(screen), Catch::Matchers::ContainsSubstring("answer 10"));
+    CHECK_FALSE(history.IsAutoScrollFollowing());
+    // It stays where it was put: the next frame does not move it.
+    CHECK(without_scrollbar(render_history_viewport(history, 80, 12)) == screen);
+}
+
+TEST_CASE("RevealMessage waits for the transcript that holds the card",
+          "[tui][history_component][reveal]") {
+    std::atomic<size_t> tick{0};
+    auto shown = numbered_transcript(60, "old");
+    const auto resumed = numbered_transcript(30, "resumed");
+    tui::HistoryComponent history([&] { return shown; }, tick, mock_options);
+    static_cast<void>(render_history_viewport(history, 80, 12));
+
+    // Asked before the resumed conversation replaces the shown one.
+    history.RevealMessage(resumed[9].id);  // "resumed 4"
+    static_cast<void>(render_history_viewport(history, 80, 12));
+    shown = resumed;
+    const auto screen = without_scrollbar(render_history_viewport(history, 80, 12));
+
+    CHECK_THAT(first_text_line(screen), Catch::Matchers::ContainsSubstring("resumed 4"));
+}
+
+TEST_CASE("Scrolling replaces a card still waiting to be revealed",
+          "[tui][history_component][reveal]") {
+    std::atomic<size_t> tick{0};
+    const auto messages = numbered_transcript(60);
+    tui::HistoryComponent history([&] { return messages; }, tick, mock_options);
+    static_cast<void>(render_history_viewport(history, 80, 12));
+
+    history.RevealMessage("no-such-card");
+    history.ResetToBottom();
+    const auto screen = render_history_viewport(history, 80, 12);
+
+    CHECK(history.IsAutoScrollFollowing());
+    CHECK_THAT(screen, Catch::Matchers::ContainsSubstring("answer 59"));
 }

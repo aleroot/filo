@@ -116,6 +116,15 @@ struct CommandContext {
     std::function<CommandOperationResult(std::string_view)> rename_session_fn = {};
     // Current session name (for /rename display).
     std::function<std::string()> session_name_fn = {};
+    /// Bookmarks the current conversation with a label (empty keeps the one
+    /// it has). Returns the outcome message.
+    std::function<CommandOperationResult(std::string_view)> bookmark_conversation_fn = {};
+    /// Removes the current conversation's bookmark (its replies' stay).
+    std::function<CommandOperationResult()> remove_conversation_bookmark_fn = {};
+    /// Lists the current conversation's replies to bookmark one.
+    std::function<bool()> open_reply_bookmarks_fn = {};
+    /// Lists every bookmark (/bookmarks).
+    std::function<bool()> open_bookmarks_panel_fn = {};
     std::function<void(std::vector<std::string>, std::function<void(std::optional<std::string>)>)> open_provider_picker_fn = {};
     std::function<void(std::function<void(std::optional<std::string>)>)> open_review_picker_fn = {};
     std::function<void(std::function<void()>)> dispatch_async_fn = {};

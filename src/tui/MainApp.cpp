@@ -37,6 +37,7 @@
 #include "viewer/ExternalDiffViewerController.hpp"
 #include "PromptInput.hpp"
 #include "PromptsPicker.hpp"
+#include "BookmarksPanel.hpp"
 #include "PromptComponents.hpp"
 #include "PromptHighlights.hpp"
 #include "QuestionDialogController.hpp"
@@ -1289,6 +1290,9 @@ RunResult run(RunOptions opts) {
         });
     }
     std::function<void()> reset_history_view = [] {};
+    // Scrolls the card with this id to the top of the transcript (a
+    // bookmarked reply). Assigned once the history component exists.
+    std::function<void(std::string)> reveal_transcript_message = [](std::string) {};
     // Expands a turn's change disclosures and scrolls to that turn on behalf of
     // a host action, so "show me this turn's diffs" reaches the same state a
     // click would, even when the turn is off screen. Assigned once the history
@@ -1518,6 +1522,8 @@ RunResult run(RunOptions opts) {
 
     // The prompt history as threads (/prompts, Ctrl+T).
     PromptsPickerState prompts_picker_state;
+    // Bookmarks (/bookmarks, /bookmark reply).
+    BookmarksPanelState bookmarks_panel_state;
 
     RewindPickerState rewind_picker_state;
     const auto code_run_script_directory = select_code_run_script_directory(
@@ -1926,8 +1932,8 @@ RunResult run(RunOptions opts) {
             .category = std::string(kStorageSettingsCategory),
             .label = "Conversation Retention",
             .description = "Delete saved conversations idle this long, with their revert history, "
-                           "journal and tool output. Renamed conversations are kept. User settings "
-                           "only; applied when Filo starts.",
+                           "journal and tool output. Renamed and bookmarked conversations are kept. "
+                           "User settings only; applied when Filo starts.",
             .choices = {
                 SettingsChoice{.value = "0",   .label = "Keep forever (Default)"},
                 SettingsChoice{.value = "30",  .label = "30 days"},
@@ -3313,13 +3319,72 @@ RunResult run(RunOptions opts) {
         return catalogue;
     };
 
+    // ── Bookmarks (/bookmark, /bookmarks, B in /sessions and /threads) ────
+    // Every change goes through core::session::BookmarkStore, beside the
+    // saved conversations.
+    auto bookmark_store = [&]() {
+        return core::session::BookmarkStore::in(session_store->sessions_dir());
+    };
+    // An unreadable list shows nothing as bookmarked; it is never rewritten
+    // from here, and retention deletes nothing while it cannot be read.
+    auto bookmarked_session_ids = [&]() -> std::unordered_set<std::string> {
+        auto ids = bookmark_store().bookmarked_sessions();
+        if (!ids) {
+            core::logging::warn("Bookmarks unavailable: {}", ids.error());
+            return {};
+        }
+        return std::move(*ids);
+    };
+
+    // A saved or open conversation, by id.
+    auto find_conversation = [&](std::string_view sid) -> std::optional<core::session::SessionInfo> {
+        if (sid.empty()) return std::nullopt;
+        for (auto&& catalogue : {session_store->list(), active_thread_catalogue()}) {
+            if (const auto it = std::ranges::find(catalogue, sid, &core::session::SessionInfo::session_id);
+                it != catalogue.end()) {
+                return *it;
+            }
+        }
+        return std::nullopt;
+    };
+
+    // B in /sessions, /threads and the prompts picker toggles a
+    // conversation's own bookmark; those of its replies stay, and keep it
+    // starred.
+    struct BookmarkToggle {
+        std::string status;
+        bool starred = false;
+    };
+    auto toggle_conversation_bookmark = [&](const core::session::SessionInfo& info) -> BookmarkToggle {
+        const auto title = core::session::thread_display_title(info);
+        if (info.turn_count == 0 && info.preview.empty()) {
+            return {.status = "Nothing to bookmark yet: this thread has no conversation."};
+        }
+        const auto store = bookmark_store();
+        const auto now_marked = store.toggle({
+            .session_id = info.session_id,
+            .title = title,
+            .working_dir = info.working_dir,
+        });
+        const auto sessions = store.bookmarked_sessions();
+        return {
+            .status = !now_marked ? "\xe2\x9c\x97 " + now_marked.error()
+                    : *now_marked ? std::format("\xe2\x98\x85 Bookmarked \xe2\x80\x9c{}\xe2\x80\x9d: "
+                                                "listed first, kept by retention.", title)
+                                  : std::format("Removed the bookmark of \xe2\x80\x9c{}\xe2\x80\x9d.", title),
+            .starred = sessions && sessions->contains(info.session_id),
+        };
+    };
+
     auto open_threads_picker = [&]() -> bool {
         auto catalogue = active_thread_catalogue();
+        auto bookmarked = bookmarked_session_ids();
         std::string current_id;
         {
             std::lock_guard lock(ui_mutex);
             current_id = session_id;
-            open_thread_picker(session_picker_state, std::move(catalogue), current_id);
+            open_thread_picker(session_picker_state, std::move(catalogue), current_id,
+                               std::move(bookmarked));
         }
         wake_ui();
         return true;
@@ -3330,24 +3395,206 @@ RunResult run(RunOptions opts) {
         if (catalogue.empty()) {
             return false;
         }
+        auto bookmarked = bookmarked_session_ids();
         std::string current_id;
         {
             std::lock_guard lock(ui_mutex);
             current_id = session_id;
-            open_session_picker(session_picker_state, std::move(catalogue), current_id);
+            open_session_picker(session_picker_state, std::move(catalogue), current_id,
+                                std::move(bookmarked));
         }
         wake_ui();
         return true;
     };
 
+    // The bookmarks as /bookmarks lists them: those of conversations still
+    // saved or open, this project's first, each titled as it is now.
+    auto bookmark_entries = [&]() -> std::expected<std::vector<BookmarkEntry>, std::string> {
+        auto bookmarks = bookmark_store().list();
+        if (!bookmarks) return std::unexpected(bookmarks.error());
+        std::unordered_map<std::string, core::session::SessionInfo> known;
+        for (auto& info : session_store->list()) known.emplace(info.session_id, std::move(info));
+        // A live thread not saved yet; a saved one keeps its saved title
+        // (its name or first prompt, not the thread's tab name).
+        for (auto& info : active_thread_catalogue()) known.emplace(info.session_id, std::move(info));
+        std::erase_if(*bookmarks, [&](const core::session::Bookmark& bookmark) {
+            return !known.contains(bookmark.session_id);
+        });
+        const auto project = agent->workspace_snapshot().primary().string();
+        core::session::order_bookmarks(*bookmarks, project);
+        const auto canonical_project = core::session::SessionStore::canonicalize_working_dir(project);
+        std::vector<BookmarkEntry> entries;
+        entries.reserve(bookmarks->size());
+        for (auto& bookmark : *bookmarks) {
+            const bool in_project = core::session::bookmark_in_project(bookmark, canonical_project);
+            auto title = core::session::thread_display_title(known.at(bookmark.session_id));
+            entries.push_back(BookmarkEntry{
+                .bookmark = std::move(bookmark),
+                .conversation_title = std::move(title),
+                .in_project = in_project,
+            });
+        }
+        return entries;
+    };
+
+    auto show_bookmarks_panel = [&]() -> bool {
+        auto entries = bookmark_entries();
+        {
+            std::lock_guard lock(ui_mutex);
+            open_bookmarks_panel(bookmarks_panel_state,
+                                 entries ? std::move(*entries) : std::vector<BookmarkEntry>{}, session_id);
+            if (!entries) bookmarks_panel_state.status_message = "\xe2\x9c\x97 " + entries.error();
+        }
+        wake_ui();
+        return true;
+    };
+
+    // A bookmark of the visible conversation, titled and placed as it is now.
+    auto current_conversation_bookmark = [&]() {
+        std::lock_guard lock(ui_mutex);
+        return core::session::Bookmark{
+            .session_id = session_id,
+            .title = session_name.empty()
+                ? core::session::first_user_message_preview(agent->get_history())
+                : session_name,
+            .working_dir = agent->workspace_snapshot().primary().string(),
+        };
+    };
+
+    auto bookmark_conversation = [&](std::string_view label) -> core::commands::CommandOperationResult {
+        if (core::notes::conversation_answers(agent->get_history()).empty()) {
+            return {.ok = false, .message = "Nothing to bookmark yet: this conversation has no reply."};
+        }
+        auto bookmark = current_conversation_bookmark();
+        bookmark.label = label;
+        const auto added = bookmark_store().put(bookmark);
+        if (!added) return {.ok = false, .message = added.error()};
+        const auto title = core::session::bookmark_display_title(bookmark);
+        if (*added) {
+            return {.ok = true, .message = std::format(
+                "Bookmarked \xe2\x80\x9c{}\xe2\x80\x9d. /bookmarks lists it; /sessions shows it first.", title)};
+        }
+        return {.ok = true, .message = label.empty()
+            ? std::format("\xe2\x80\x9c{}\xe2\x80\x9d is already bookmarked. /bookmark off removes it.", title)
+            : std::format("Bookmark relabelled \xe2\x80\x9c{}\xe2\x80\x9d.", title)};
+    };
+
+    auto remove_conversation_bookmark = [&]() -> core::commands::CommandOperationResult {
+        std::string sid;
+        {
+            std::lock_guard lock(ui_mutex);
+            sid = session_id;
+        }
+        const auto removed = bookmark_store().remove(core::session::Bookmark{.session_id = sid});
+        if (!removed) return {.ok = false, .message = removed.error()};
+        return {.ok = true, .message = *removed
+            ? std::string("Bookmark removed. Bookmarks of this conversation's replies stay.")
+            : std::string("This conversation is not bookmarked.")};
+    };
+
+    auto open_reply_bookmarks = [&]() -> bool {
+        auto replies = core::notes::conversation_answers(agent->get_history());
+        if (replies.empty()) return false;
+        std::string sid;
+        {
+            std::lock_guard lock(ui_mutex);
+            sid = session_id;
+        }
+        std::unordered_set<std::string> marked;
+        auto listed = bookmark_store().list();
+        if (listed) {
+            for (const auto& bookmark : *listed) {
+                if (bookmark.session_id == sid && bookmark.reply) {
+                    marked.insert(marked_reply_key(bookmark.reply->fingerprint, bookmark.reply->turn));
+                }
+            }
+        }
+        {
+            std::lock_guard lock(ui_mutex);
+            open_reply_chooser(bookmarks_panel_state, std::move(replies), std::move(marked), sid);
+            if (!listed) bookmarks_panel_state.status_message = "\xe2\x9c\x97 " + listed.error();
+        }
+        wake_ui();
+        return true;
+    };
+
+    // Bookmarks @p reply of the visible conversation, or removes its bookmark.
+    // Returns the panel's status line.
+    auto toggle_reply_bookmark = [&](const core::notes::ConversationAnswer& reply) -> std::string {
+        auto bookmark = current_conversation_bookmark();
+        const auto fingerprint = core::session::reply_fingerprint(reply.answer);
+        const auto key = marked_reply_key(fingerprint, reply.turn);
+        bookmark.reply = core::session::BookmarkedReply{
+            .turn = reply.turn,
+            .fingerprint = fingerprint,
+            .excerpt = core::session::bookmark_excerpt(reply.answer),
+            .prompt = core::session::bookmark_excerpt(reply.prompt, 200),
+        };
+        const auto now_marked = bookmark_store().toggle(std::move(bookmark));
+        if (!now_marked) return "\xe2\x9c\x97 " + now_marked.error();
+        std::lock_guard lock(ui_mutex);
+        if (!*now_marked) {
+            bookmarks_panel_state.marked_replies.erase(key);
+            return std::format("Removed the bookmark of turn {}.", reply.turn);
+        }
+        bookmarks_panel_state.marked_replies.insert(key);
+        return std::format("\xe2\x98\x85 Bookmarked the reply of turn {}. /bookmarks opens it.", reply.turn);
+    };
+
+    // Opens @p bookmark's conversation (switching to its tab, or resuming it)
+    // and scrolls to the reply it marks.
+    auto open_bookmark = [&](const core::session::Bookmark& bookmark) {
+        std::string current;
+        {
+            std::lock_guard lock(ui_mutex);
+            current = session_id;
+        }
+        if (bookmark.session_id != current) {
+            if (auto runtime = thread_runtimes.find(bookmark.session_id)) {
+                switch_thread_tab(runtime);
+            } else {
+                const auto data = session_store->load_by_id(bookmark.session_id);
+                if (!data) {
+                    append_history(std::format("\n\xe2\x9c\x97  Failed to load saved session {}.\n",
+                                               bookmark.session_id));
+                    return;
+                }
+                if (const auto error = resume_session(*data); error.has_value()) {
+                    append_history(std::format("\n\xe2\x9c\x97  {}\n", *error));
+                    return;
+                }
+            }
+        }
+        if (!bookmark.reply) return;
+        std::optional<std::string> card;
+        {
+            std::lock_guard lock(ui_mutex);
+            card = find_bookmarked_reply(*selected_messages, *bookmark.reply);
+        }
+        if (card) {
+            reveal_transcript_message(std::move(*card));
+            return;
+        }
+        {
+            std::lock_guard lock(ui_mutex);
+            append_ui_message(*selected_messages, make_warning_message(std::format(
+                "The bookmarked reply of turn {} is no longer in this conversation: a compaction "
+                "summarised it. It began: \xe2\x80\x9c{}\xe2\x80\x9d",
+                bookmark.reply->turn, bookmark.reply->excerpt)));
+        }
+        wake_ui();
+    };
+
     auto open_prompts_picker = [&]() -> bool {
         auto scope = prompt_history_scope();
+        auto bookmarked = bookmarked_session_ids();
         {
             std::lock_guard lock(ui_mutex);
             static_cast<void>(history_store->load());
             if (history_store->empty()) return false;
             tui::open_prompts_picker(prompts_picker_state, history_store->records(),
-                                     std::move(scope.session_id), std::move(scope.workspace));
+                                     std::move(scope.session_id), std::move(scope.workspace),
+                                     std::move(bookmarked));
         }
         prompt_history.reload();
         wake_ui();
@@ -10673,6 +10920,7 @@ RunResult run(RunOptions opts) {
                 || remote_activity_panel_state.active
                 || status_quick_pick_state.active
                 || prompts_picker_state.active
+                || bookmarks_panel_state.active
                 || file_picker_state.active
                 || session_picker_state.active
                 || notes_panel_state.active) return;
@@ -10788,6 +11036,10 @@ RunResult run(RunOptions opts) {
                 std::lock_guard lock(ui_mutex);
                 return session_name;
             },
+            .bookmark_conversation_fn = bookmark_conversation,
+            .remove_conversation_bookmark_fn = remove_conversation_bookmark,
+            .open_reply_bookmarks_fn = open_reply_bookmarks,
+            .open_bookmarks_panel_fn = show_bookmarks_panel,
             .open_provider_picker_fn = [&](std::vector<std::string> providers,
                                            std::function<void(std::optional<std::string>)> on_select) {
                 std::lock_guard lock(ui_mutex);
@@ -10959,6 +11211,7 @@ RunResult run(RunOptions opts) {
     auto blocks_status_quick_pick_locked = [&]() {
         return modal_owns_screen_locked() || session_picker_state.active
             || notes_panel_state.active || prompts_picker_state.active
+            || bookmarks_panel_state.active
             || (authentication_recovery_state.active
                 && authentication_recovery_state.active->runtime == current_runtime);
     };
@@ -11109,6 +11362,9 @@ RunResult run(RunOptions opts) {
     );
     reset_history_view = [history_component]() {
         history_component->ResetToBottom();
+    };
+    reveal_transcript_message = [history_component](std::string message_id) {
+        history_component->RevealMessage(std::move(message_id));
     };
     reveal_transcript_changes =
         [history_component, &ui_mutex, &selected_messages](
@@ -12392,7 +12648,9 @@ RunResult run(RunOptions opts) {
 
                 auto catalogue = active_thread_catalogue();
                 std::lock_guard lock(ui_mutex);
-                open_thread_picker(session_picker_state, std::move(catalogue), session_id);
+                auto bookmarked = std::move(session_picker_state.bookmarked);
+                open_thread_picker(session_picker_state, std::move(catalogue), session_id,
+                                   std::move(bookmarked));
                 session_picker_state.query = std::move(query);
                 refresh_session_picker_filter(session_picker_state);
                 session_picker_state.selected = std::min(
@@ -12436,7 +12694,10 @@ RunResult run(RunOptions opts) {
                     std::lock_guard lock(ui_mutex);
                     const auto query = session_picker_state.query;
                     const auto selected = session_picker_state.selected;
-                    open_session_picker(session_picker_state, std::move(catalogue), current_id);
+                    auto bookmarked = std::move(session_picker_state.bookmarked);
+                    bookmarked.erase(sid);  // Its bookmarks went with it.
+                    open_session_picker(session_picker_state, std::move(catalogue), current_id,
+                                        std::move(bookmarked));
                     session_picker_state.query = query;
                     refresh_session_picker_filter(session_picker_state);
                     if (session_picker_state.sessions.empty()) {
@@ -12450,6 +12711,26 @@ RunResult run(RunOptions opts) {
                 } else {
                     append_history(std::format("\n✗  Failed to delete session: {}\n", error));
                 }
+                return true;
+            }
+            if (session_picker_result.action == SessionPickerAction::ToggleBookmark
+                && session_picker_result.filtered_index.has_value()) {
+                std::optional<core::session::SessionInfo> info;
+                {
+                    std::lock_guard lock(ui_mutex);
+                    const auto idx = static_cast<std::size_t>(*session_picker_result.filtered_index);
+                    if (idx < session_picker_state.filtered.size()) {
+                        info = session_picker_state.filtered[idx];
+                    }
+                }
+                if (!info) return true;
+                auto toggled = toggle_conversation_bookmark(*info);
+                {
+                    std::lock_guard lock(ui_mutex);
+                    set_session_picker_bookmark(session_picker_state, info->session_id, toggled.starred);
+                    session_picker_state.status_message = std::move(toggled.status);
+                }
+                wake_ui();
                 return true;
             }
             if (session_picker_result.action == SessionPickerAction::RenameCommit
@@ -12514,6 +12795,60 @@ RunResult run(RunOptions opts) {
             return true;
         }
 
+        std::optional<BookmarksPanelEventResult> bookmarks_event;
+        {
+            std::lock_guard lock(ui_mutex);
+            if (bookmarks_panel_state.active) {
+                bookmarks_event = handle_bookmarks_panel_event(bookmarks_panel_state, event);
+                if (bookmarks_event->action == BookmarksPanelAction::Close
+                    || bookmarks_event->action == BookmarksPanelAction::Open) {
+                    bookmarks_panel_state = {};
+                }
+            }
+        }
+        if (bookmarks_event) {
+            // The store is used outside ui_mutex: it takes its own
+            // cross-process lock.
+            switch (bookmarks_event->action) {
+            case BookmarksPanelAction::Open:
+                open_bookmark(*bookmarks_event->bookmark);
+                break;
+            case BookmarksPanelAction::Remove:
+            case BookmarksPanelAction::Relabel: {
+                const auto& bookmark = *bookmarks_event->bookmark;
+                std::string status;
+                if (bookmarks_event->action == BookmarksPanelAction::Remove) {
+                    const auto removed = bookmark_store().remove(bookmark);
+                    status = removed ? std::string("Bookmark removed; the conversation stays.")
+                                     : "\xe2\x9c\x97 " + removed.error();
+                } else {
+                    const auto relabelled = bookmark_store().relabel(bookmark, bookmarks_event->label);
+                    status = !relabelled  ? "\xe2\x9c\x97 " + relabelled.error()
+                           : !*relabelled ? std::string("That bookmark was removed meanwhile.")
+                           : bookmarks_event->label.empty() ? std::string("Label cleared.")
+                                                            : std::string("Label saved.");
+                }
+                auto entries = bookmark_entries();
+                std::lock_guard lock(ui_mutex);
+                if (entries) reload_bookmarks_panel(bookmarks_panel_state, std::move(*entries));
+                else status = "\xe2\x9c\x97 " + entries.error();
+                bookmarks_panel_state.status_message = std::move(status);
+                break;
+            }
+            case BookmarksPanelAction::ToggleReply: {
+                auto status = toggle_reply_bookmark(*bookmarks_event->reply);
+                std::lock_guard lock(ui_mutex);
+                bookmarks_panel_state.status_message = std::move(status);
+                break;
+            }
+            case BookmarksPanelAction::None:
+            case BookmarksPanelAction::Close:
+                break;
+            }
+            wake_ui();
+            return true;
+        }
+
         std::optional<PromptsPickerEventResult> prompts_event;
         {
             std::lock_guard lock(ui_mutex);
@@ -12553,6 +12888,20 @@ RunResult run(RunOptions opts) {
                     }
                 }
                 prompt_history.reload();
+                wake_ui();
+            } else if (prompts_event->action == PromptsPickerAction::ToggleBookmark) {
+                // Prompt history outlives conversations: one no longer saved
+                // is refused.
+                const auto& sid = prompts_event->entry->session_id;
+                const auto info = find_conversation(sid);
+                auto toggled = info ? toggle_conversation_bookmark(*info)
+                                    : BookmarkToggle{.status = "That prompt's conversation is no longer "
+                                                               "saved: nothing to bookmark."};
+                {
+                    std::lock_guard lock(ui_mutex);
+                    if (info) set_prompts_picker_bookmark(prompts_picker_state, sid, toggled.starred);
+                    prompts_picker_state.status_message = std::move(toggled.status);
+                }
                 wake_ui();
             }
             return true;
@@ -13530,7 +13879,9 @@ RunResult run(RunOptions opts) {
         std::string                     session_picker_rename_buffer;
         std::string                     session_picker_status;
         std::unordered_set<std::string> session_picker_running_ids;
+        std::unordered_set<std::string> session_picker_bookmarked;
         PromptsPickerState prompts_picker_snapshot;
+        BookmarksPanelState bookmarks_panel_snapshot;
         bool                            rewind_picker_active = false;
         int                             rewind_picker_selected = 0;
         std::vector<RewindPickerOption> rewind_picker_options;
@@ -13647,7 +13998,9 @@ RunResult run(RunOptions opts) {
                 session_picker_state.mode == SessionPickerMode::Rename;
             session_picker_rename_buffer = session_picker_state.rename_buffer;
             session_picker_status = session_picker_state.status_message;
+            if (session_picker_active) session_picker_bookmarked = session_picker_state.bookmarked;
             prompts_picker_snapshot = prompts_picker_state;
+            if (bookmarks_panel_state.active) bookmarks_panel_snapshot = bookmarks_panel_state;
             rewind_picker_active = rewind_picker_state.active;
             rewind_picker_selected = rewind_picker_state.selected;
             rewind_picker_options = rewind_picker_state.options;
@@ -14049,7 +14402,10 @@ RunResult run(RunOptions opts) {
                 session_picker_rename_active,
                 session_picker_rename_buffer,
                 session_picker_status,
-                session_picker_running_ids);
+                session_picker_running_ids,
+                session_picker_bookmarked);
+        } else if (bookmarks_panel_snapshot.active) {
+            bottom_el = render_bookmarks_panel(bookmarks_panel_snapshot);
         } else if (prompts_picker_snapshot.active) {
             bottom_el = render_prompts_picker(prompts_picker_snapshot);
         } else if (provider_model_picker_active) {
