@@ -808,11 +808,11 @@ TEST_CASE("CodexResponsesProtocol - builds Responses websocket request",
     REQUIRE(headers.at("session_id") == "thread-123");
     REQUIRE(headers.at("session-id") == "thread-123");
     REQUIRE(headers.at("thread-id") == "thread-123");
-    REQUIRE(headers.at("version") == "0.177.4");
+    REQUIRE(headers.at("version") == "0.179.0");
     // codex-rs get_codex_user_agent: the originator and version, then the
     // platform the client runs on.
     const auto& agent = headers.at("User-Agent");
-    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.177.4 ("));
+    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.179.0 ("));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
                             core::utils::client_platform().architecture));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
@@ -2906,6 +2906,14 @@ TEST_CASE("ChatGPT plan limits named in error.type are final and worded like Cod
           == "[Use SSO.]");
     CHECK_FALSE(protocol.is_retryable(
         {403, R"({"error":{"code":"daybreak_red_strong_session_required"}})", none}));
+    // codex-rs #66999: a gateway spend cap keeps its guidance and is final.
+    const std::string spend =
+        R"({"error":{"type":"usage_limit_reached","code":"spend_limit_reached","message":"Ask IT."}})";
+    CHECK_FALSE(protocol.is_retryable({429, spend, none}));
+    CHECK(protocol.format_error_message({429, spend, none}) == "[Ask IT.]");
+    CHECK(protocol.format_error_message(
+              {429, R"({"error":{"type":"usage_limit_reached","code":"spend_limit_reached","message":" "}})", none})
+          == "[You've reached your spend limit. Contact your administrator for more access.]");
     CHECK(protocol.format_error_message(
               {429, R"({"error":{"type":"usage_limit_reached","plan_type":"enterprise"}})", none})
           == "[You’ve hit your usage limit. Try again later.]");

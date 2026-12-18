@@ -83,7 +83,7 @@ TEST_CASE("GPT-6.3 Astra has a curated card matching codex-rs and the API page",
 TEST_CASE("GPT-6.3 Astra is priced and identified for the ChatGPT backend",
           "[gpt63][pricing]") {
     // codex-rs gates gpt-6.3-astra on minimal_client_version 0.177.0.
-    CHECK(core::auth::codex_cli::kClientVersion == "0.177.4");
+    CHECK(core::auth::codex_cli::kClientVersion == "0.179.0");
 
     const auto credits = codex_standard_credit_rates("gpt-6.3-astra");
     REQUIRE(credits.has_value());

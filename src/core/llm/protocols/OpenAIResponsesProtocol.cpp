@@ -1699,6 +1699,20 @@ constexpr std::string_view kContentFilterGuidance =
 /// codex-api error.rs STRONG_SESSION_REQUIRED (403, Daybreak Red).
 constexpr std::string_view kStrongSessionRequired = "daybreak_red_strong_session_required";
 
+/// When @p error carries @p code: the server's own words, else @p fallback.
+/// Errors that tell the user how to restore access read this way.
+[[nodiscard]] std::optional<std::string> coded_error_guidance(
+    simdjson::dom::object error, std::string_view code, std::string_view fallback) {
+    if (std::string_view value;
+        error["code"].get(value) != simdjson::SUCCESS || value != code) {
+        return std::nullopt;
+    }
+    std::string_view message;
+    if (error["message"].get(message) == simdjson::SUCCESS && !trim_ascii(message).empty())
+        return std::string(message);
+    return std::string(fallback);
+}
+
 /// The user-facing text of a ChatGPT plan-limit error, or nullopt when the
 /// error is not one. `headers` are the response (or wrapped event) headers.
 [[nodiscard]] std::optional<std::string> codex_usage_error_message(
@@ -1706,13 +1720,11 @@ constexpr std::string_view kStrongSessionRequired = "daybreak_red_strong_session
     simdjson::dom::object error;
     if (doc["error"].get(error) != simdjson::SUCCESS) return std::nullopt;
     // codex-api error.rs STRONG_SESSION_REQUIRED: the access program wants a
-    // stronger sign-in; the server's text, else what to do about it.
-    if (std::string_view code;
-        error["code"].get(code) == simdjson::SUCCESS && code == kStrongSessionRequired) {
-        std::string_view message;
-        if (error["message"].get(message) == simdjson::SUCCESS && !message.empty())
-            return std::string(message);
-        return std::string("Sign in again with a passkey or SSO, then reconnect the app and retry.");
+    // stronger sign-in.
+    if (auto guidance = coded_error_guidance(
+            error, kStrongSessionRequired,
+            "Sign in again with a passkey or SSO, then reconnect the app and retry.")) {
+        return guidance;
     }
     std::string_view type;
     if (error["type"].get(type) != simdjson::SUCCESS) return std::nullopt;
@@ -1721,6 +1733,13 @@ constexpr std::string_view kStrongSessionRequired = "daybreak_red_strong_session
             "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.");
     }
     if (type != "usage_limit_reached") return std::nullopt;
+
+    // codex-rs #66999: a gateway's spend cap.
+    if (auto guidance = coded_error_guidance(
+            error, "spend_limit_reached",
+            "You've reached your spend limit. Contact your administrator for more access.")) {
+        return guidance;
+    }
 
     int64_t resets_at = 0;
     core::utils::json::ignore_error(error["resets_at"].get_int64().get(resets_at));

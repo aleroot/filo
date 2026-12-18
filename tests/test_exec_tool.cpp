@@ -376,6 +376,21 @@ TEST_CASE("A tool's output schema becomes the type its call resolves to", "[exec
     CHECK_THAT(description, ContainsSubstring("read(args: {\n}): Promise<unknown>; };"));
 }
 
+TEST_CASE("Numeric bounds of a tool's inputs show in its exec declaration", "[exec]") {
+    // codex-rs #68753: inputs only; the output type stays a plain number.
+    auto bounded = tool("search", "Search.");
+    bounded.function.input_schema =
+        R"({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100},)"
+        R"("offset":{"type":["integer","null"],"minimum":0},"ratio":{"type":"number"}}})";
+    bounded.function.output_schema =
+        R"({"type":"object","properties":{"total":{"type":"integer","minimum":0}}})";
+    const std::string description = core::tools::tool_script_description({bounded});
+    CHECK_THAT(description, ContainsSubstring("  limit?: number /* minimum: 1, maximum: 100 */;\n"));
+    CHECK_THAT(description, ContainsSubstring("  offset?: number /* minimum: 0 */ | null;\n"));
+    CHECK_THAT(description, ContainsSubstring("  ratio?: number;\n"));
+    CHECK_THAT(description, ContainsSubstring("Promise<{ total?: number; }>"));
+}
+
 TEST_CASE("A script views an image file through Codex's view_image", "[exec][view-image]") {
     const auto alias = core::tools::resolve_script_alias(
         "view_image", R"({"path":"shots/ui.png","detail":"original"})", "/repo");

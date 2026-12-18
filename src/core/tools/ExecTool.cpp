@@ -223,7 +223,12 @@ struct ExecPragma {
 
 // ── TypeScript declarations ────────────────────────────────────────────────
 
-[[nodiscard]] std::string render_type(simdjson::dom::element schema, int depth);
+/// Whether a declaration states the range a number accepts: codex-rs #68753
+/// shows it on a tool's inputs only.
+enum class NumberBounds : bool { Hidden, Shown };
+
+[[nodiscard]] std::string render_type(simdjson::dom::element schema, int depth,
+                                      NumberBounds bounds);
 
 [[nodiscard]] std::string render_property_key(std::string_view name) {
     if (script_identifier(name) == name) return std::string(name);
@@ -241,7 +246,8 @@ struct ExecPragma {
 
 /// `{ a: string; b?: number; }`. The top level of a tool's arguments is
 /// written one property per line, each after its description.
-[[nodiscard]] std::string render_object(simdjson::dom::object schema, int depth) {
+[[nodiscard]] std::string render_object(simdjson::dom::object schema, int depth,
+                                        NumberBounds bounds) {
     simdjson::dom::object properties;
     if (schema["properties"].get(properties) != simdjson::SUCCESS) {
         return depth == 0 ? "{}" : "Record<string, unknown>";
@@ -265,39 +271,59 @@ struct ExecPragma {
         rendered += render_property_key(field.key);
         if (!is_required(schema, field.key)) rendered += '?';
         rendered += ": ";
-        rendered += render_type(field.value, depth + 1);
+        rendered += render_type(field.value, depth + 1, bounds);
         rendered += multiline ? ";\n" : "; ";
     }
     rendered += '}';
     return rendered;
 }
 
-[[nodiscard]] std::string render_union(simdjson::dom::array options, int depth) {
+[[nodiscard]] std::string render_union(simdjson::dom::array options, int depth,
+                                       NumberBounds bounds) {
     std::string rendered;
     for (const auto option : options) {
         if (!rendered.empty()) rendered += " | ";
-        rendered += render_type(option, depth);
+        rendered += render_type(option, depth, bounds);
     }
     return rendered.empty() ? "unknown" : rendered;
 }
 
+/// `number`, or `number /* minimum: 1, maximum: 100 */` when @p bounds shows them.
+[[nodiscard]] std::string render_number(simdjson::dom::object schema, NumberBounds bounds) {
+    if (bounds == NumberBounds::Hidden) return "number";
+    const auto bound = [&](const char* key) -> std::string {
+        simdjson::dom::element value;
+        if (schema[key].get(value) != simdjson::SUCCESS || !value.is_number()) return {};
+        return std::format("{}: {}", key, simdjson::to_string(value));
+    };
+    const auto minimum = bound("minimum");
+    const auto maximum = bound("maximum");
+    if (minimum.empty() && maximum.empty()) return "number";
+    const auto range = minimum.empty() ? maximum
+        : maximum.empty()              ? minimum
+                                       : minimum + ", " + maximum;
+    return std::format("number /* {} */", range);
+}
+
 [[nodiscard]] std::string render_named_type(std::string_view type,
                                             simdjson::dom::object schema,
-                                            int depth) {
+                                            int depth,
+                                            NumberBounds bounds) {
     if (type == "string") return "string";
-    if (type == "integer" || type == "number") return "number";
+    if (type == "integer" || type == "number") return render_number(schema, bounds);
     if (type == "boolean") return "boolean";
     if (type == "null") return "null";
-    if (type == "object") return render_object(schema, depth);
+    if (type == "object") return render_object(schema, depth, bounds);
     if (type == "array") {
         simdjson::dom::element items;
         if (schema["items"].get(items) != simdjson::SUCCESS) return "Array<unknown>";
-        return "Array<" + render_type(items, depth + 1) + ">";
+        return "Array<" + render_type(items, depth + 1, bounds) + ">";
     }
     return "unknown";
 }
 
-[[nodiscard]] std::string render_type(simdjson::dom::element schema, int depth) {
+[[nodiscard]] std::string render_type(simdjson::dom::element schema, int depth,
+                                      NumberBounds bounds) {
     simdjson::dom::object object;
     if (depth > kMaxSchemaDepth || schema.get(object) != simdjson::SUCCESS) return "unknown";
 
@@ -314,11 +340,11 @@ struct ExecPragma {
     }
     for (const char* key : {"anyOf", "oneOf"}) {
         if (simdjson::dom::array options; object[key].get(options) == simdjson::SUCCESS) {
-            return render_union(options, depth);
+            return render_union(options, depth, bounds);
         }
     }
     if (std::string_view type; object["type"].get(type) == simdjson::SUCCESS) {
-        return render_named_type(type, object, depth);
+        return render_named_type(type, object, depth, bounds);
     }
     if (simdjson::dom::array types; object["type"].get(types) == simdjson::SUCCESS) {
         std::string rendered;
@@ -326,11 +352,13 @@ struct ExecPragma {
             std::string_view type;
             if (entry.get(type) != simdjson::SUCCESS) continue;
             if (!rendered.empty()) rendered += " | ";
-            rendered += render_named_type(type, object, depth);
+            rendered += render_named_type(type, object, depth, bounds);
         }
         return rendered.empty() ? "unknown" : rendered;
     }
-    if (object["properties"].error() == simdjson::SUCCESS) return render_object(object, depth);
+    if (object["properties"].error() == simdjson::SUCCESS) {
+        return render_object(object, depth, bounds);
+    }
     return "unknown";
 }
 
@@ -339,7 +367,7 @@ struct ExecPragma {
     const simdjson::padded_string schema(schema::canonical_input_schema(definition));
     simdjson::dom::element root;
     if (parser.parse(schema).get(root) != simdjson::SUCCESS) return "unknown";
-    return render_type(root, 0);
+    return render_type(root, 0, NumberBounds::Shown);
 }
 
 /// What the call resolves to, from the tool's output schema (codex-rs
@@ -350,7 +378,7 @@ struct ExecPragma {
     const simdjson::padded_string schema(definition.output_schema);
     simdjson::dom::element root;
     if (parser.parse(schema).get(root) != simdjson::SUCCESS) return "unknown";
-    return render_type(root, 1);
+    return render_type(root, 1, NumberBounds::Hidden);
 }
 
 /// A heading, the tool's own description, then its TypeScript declaration.
