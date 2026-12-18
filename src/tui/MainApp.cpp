@@ -3585,7 +3585,7 @@ RunResult run(RunOptions opts) {
         wake_ui();
     };
 
-    auto open_prompts_picker = [&]() -> bool {
+    auto open_prompts_picker = [&](std::string_view replace_token = {}) -> bool {
         auto scope = prompt_history_scope();
         auto bookmarked = bookmarked_session_ids();
         {
@@ -3595,9 +3595,17 @@ RunResult run(RunOptions opts) {
             tui::open_prompts_picker(prompts_picker_state, history_store->records(),
                                      std::move(scope.session_id), std::move(scope.workspace),
                                      std::move(bookmarked));
+            prompts_picker_state.replace_token = replace_token;
         }
         prompt_history.reload();
         wake_ui();
+        return true;
+    };
+
+    auto insert_from_prompt_history = [&](std::string_view token = {}) {
+        if (!open_prompts_picker(token)) {
+            append_history("\n⚠  No saved prompts are available yet.\n");
+        }
         return true;
     };
 
@@ -4485,6 +4493,7 @@ RunResult run(RunOptions opts) {
     };
 
     struct CommandSnapshot {
+        bool insert_prompt = false;
         std::optional<core::commands::ActiveCommandToken> active;
         std::vector<CommandSuggestion> suggestions;
     };
@@ -4681,9 +4690,20 @@ RunResult run(RunOptions opts) {
 
     auto current_command_snapshot = [&]() -> CommandSnapshot {
         CommandSnapshot snapshot;
-        snapshot.active = core::commands::find_active_command(
-            input_text,
-            static_cast<std::size_t>(std::max(input_cursor_position, 0)));
+        const auto cursor = static_cast<std::size_t>(std::max(input_cursor_position, 0));
+        if (const auto token = inline_prompts_token(input_text, cursor); !token.empty()) {
+            snapshot.insert_prompt = true;
+            snapshot.active = core::commands::ActiveCommandToken{
+                cursor - token.size(), cursor, std::string(token)};
+            snapshot.suggestions.push_back(CommandSuggestion{
+                .display_name = "/prompts",
+                .insertion_text = "/prompts",
+                .description = "Insert a previous prompt at the cursor",
+                .aliases_label = {},
+            });
+            return snapshot;
+        }
+        snapshot.active = core::commands::find_active_command(input_text, cursor);
         if (snapshot.active.has_value()) {
             snapshot.suggestions = search_command_index(
                 command_index,
@@ -12855,8 +12875,8 @@ RunResult run(RunOptions opts) {
             if (prompts_picker_state.active) {
                 prompts_event = handle_prompts_picker_event(prompts_picker_state, event);
                 if (prompts_event->action == PromptsPickerAction::Use) {
-                    input_text = prompts_event->entry->text;
-                    input_cursor_position = static_cast<int>(input_text.size());
+                    prompts_picker_state.insert_selection(
+                        input_text, input_cursor_position, prompts_event->entry->text);
                 }
                 if (prompts_event->action == PromptsPickerAction::Use
                     || prompts_event->action == PromptsPickerAction::Close) {
@@ -13421,6 +13441,9 @@ RunResult run(RunOptions opts) {
         auto command_snapshot = current_command_snapshot();
         sync_command_picker(command_snapshot);
         if (!command_snapshot.suggestions.empty() && !command_picker.suppressed) {
+            if (event == Event::Return && command_snapshot.insert_prompt) {
+                return insert_from_prompt_history(command_snapshot.active->token);
+            }
             if (event == Event::Return
                 && command_snapshot.active.has_value()
                 && trim_ascii(input_text) == command_snapshot.active->token) {
@@ -13597,10 +13620,7 @@ RunResult run(RunOptions opts) {
             return open_model_picker();
         }
         if (is_ctrl_t_event(event)) {
-            if (!open_prompts_picker()) {
-                append_history("\n\xe2\x9a\xa0  No saved prompts are available yet.\n");
-            }
-            return true;
+            return insert_from_prompt_history();
         }
         // Ctrl+N — start a new thread (agentty-compatible). Archives the current
         // conversation so it remains switchable via /threads.

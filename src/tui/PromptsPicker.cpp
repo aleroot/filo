@@ -370,7 +370,7 @@ Element render_empty(const PromptsPickerState& state) {
 
 Element render_key_hints(const PromptsPickerState& state) {
     return text(std::format(
-               " \xe2\x86\x91\xe2\x86\x93 move{0}\xe2\x86\x90\xe2\x86\x92 fold{0}Enter use{0}"
+               " \xe2\x86\x91\xe2\x86\x93 move{0}\xe2\x86\x90\xe2\x86\x92 fold{0}Enter insert{0}"
                "Ctrl+\xe2\x86\xb5 copy{0}Del delete{0}B bookmark{0}* {2}{0}Tab {1} drafts & commands{0}Esc close",
                kSeparator, state.show_all ? "hide" : "show",
                state.bookmarked_only ? "every thread" : "bookmarked only"))
@@ -380,6 +380,30 @@ Element render_key_hints(const PromptsPickerState& state) {
 } // namespace
 
 // ── Public API ──────────────────────────────────────────────────────────────
+
+std::string_view inline_prompts_token(std::string_view draft, std::size_t cursor) {
+    constexpr std::string_view command = "/prompts";
+    constexpr std::string_view spaces = " \t\r\n";
+    if (cursor == 0 || cursor > draft.size()
+        || (cursor < draft.size() && !spaces.contains(draft[cursor]))) return {};
+
+    const auto before = draft.substr(0, cursor);
+    const auto start = before.find_last_of(spaces) + 1;
+    const auto token = before.substr(start);
+    if (token.size() < 2 || !command.starts_with(token)) return {};
+    if (before.substr(0, start).find_first_not_of(spaces) == std::string_view::npos
+        && draft.find_first_not_of(spaces, cursor) == std::string_view::npos) return {};
+    return token;
+}
+
+void PromptsPickerState::insert_selection(std::string& draft, int& cursor,
+                                          std::string_view selection) const {
+    const auto end = static_cast<std::size_t>(std::clamp(cursor, 0, static_cast<int>(draft.size())));
+    const auto prefix = std::string_view(draft).substr(0, end);
+    const auto count = prefix.ends_with(replace_token) ? replace_token.size() : 0;
+    draft.replace(end - count, count, selection);
+    cursor = static_cast<int>(end - count + selection.size());
+}
 
 void open_prompts_picker(PromptsPickerState& state, std::vector<PromptHistoryEntry> records,
                          std::string current_session, std::string current_workspace,

@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -47,7 +48,15 @@ struct PromptsPickerRow {
     [[nodiscard]] bool expandable() const noexcept { return node && !node->children.empty(); }
 };
 
+/// Only offer prompt history at a word boundary inside a draft. Standalone
+/// commands are handled by the normal command picker.
+[[nodiscard]] std::string_view inline_prompts_token(std::string_view draft, std::size_t cursor);
+
 struct PromptsPickerState {
+    /// Empty for Ctrl+T. Keep the token in the draft until a row is accepted.
+    std::string replace_token = {};
+    void insert_selection(std::string& draft, int& cursor, std::string_view selection) const;
+
     bool active = false;
     std::shared_ptr<const PromptsCatalog> catalog = std::make_shared<const PromptsCatalog>();
     /// The visible rows; rebuilt when a thread is expanded or collapsed.

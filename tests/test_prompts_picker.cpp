@@ -205,3 +205,46 @@ TEST_CASE("Listing only bookmarked threads with none says how to add one", "[tui
     press(state, Event::Character('*'));
     CHECK_THAT(rendered(state), ContainsSubstring("No bookmarked thread"));
 }
+
+TEST_CASE("Only a separate /prompts word offers insertion inside a draft", "[tui][prompts]") {
+    CHECK(inline_prompts_token("use /pro", 8) == "/pro");
+    CHECK(inline_prompts_token("use\n/prompts here", 12) == "/prompts");
+    CHECK(inline_prompts_token("/prompts first", 8) == "/prompts");
+    CHECK(inline_prompts_token(" /prompts ", 9).empty());
+    CHECK(inline_prompts_token("use /", 5).empty());
+    CHECK(inline_prompts_token("use /model", 10).empty());
+    CHECK(inline_prompts_token("use dir/prompts", 15).empty());
+    CHECK(inline_prompts_token("use /prompts/file", 12).empty());
+    CHECK(inline_prompts_token("use /prompts ", 13).empty());
+}
+
+TEST_CASE("Ctrl+T inserts verbatim at the cursor and leaves it after the selection", "[tui][prompts]") {
+    auto state = opened();
+    std::string draft = "Café []";
+    int cursor = static_cast<int>(draft.size()) - 1;
+    state.insert_selection(draft, cursor, "one\n二");
+    CHECK(draft == "Café [one\n二]");
+    CHECK(cursor == static_cast<int>(draft.size()) - 1);
+
+    draft.clear();
+    state.insert_selection(draft, cursor, "first");
+    CHECK(draft == "first");
+    CHECK(cursor == 5);
+    state.insert_selection(draft, cursor, " second");
+    CHECK(draft == "first second");
+    CHECK(cursor == 12);
+}
+
+TEST_CASE("Inline history replaces only the active token on acceptance", "[tui][prompts]") {
+    auto state = opened();
+    std::string draft = "/prompts then /pro here";
+    int cursor = 18;
+    state.replace_token = inline_prompts_token(draft, cursor);
+    REQUIRE(state.replace_token == "/pro");
+    press(state, Event::ArrowDown);
+    const auto use = handle_prompts_picker_event(state, Event::Return);
+    REQUIRE(use.entry);
+    state.insert_selection(draft, cursor, use.entry->text);
+    CHECK(draft == "/prompts then also add tests here");
+    CHECK(cursor == 28);
+}

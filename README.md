@@ -805,6 +805,7 @@ read-only mode keeps the cache.
 | `/profile` | List, switch, or clear named profiles |
 | `/threads` · `/new` | Switch, rename, create, or close active threads |
 | `/sessions` · `/resume` · `/continue` · `/rename` | Manage and resume saved conversation sessions |
+| `/prompts` · Ctrl+T | Browse previous prompts. In a draft, type `/prompts` and press Enter to replace it with a selection, or press Ctrl+T to insert at the cursor. Enter inserts the selected prompt and Esc keeps your draft unchanged. |
 | `/bookmark [label\|reply\|off]` · `/bookmarks` | Bookmark a conversation (listed first in `/sessions`, kept by retention) or one of its replies; browse bookmarks, this project's first, and open a reply scrolled into view. `B` toggles a bookmark in `/sessions`, `/threads` and the prompts picker (Ctrl+T, `/prompts`), which stars bookmarked threads and lists only them with `*` |
 | `/goal` · `/todo` · `/memory` | Session goal, todos, and durable memory |
 | `/help` | Full command and keyboard shortcut list |
