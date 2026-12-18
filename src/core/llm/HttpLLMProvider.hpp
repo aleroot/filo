@@ -27,6 +27,7 @@
  */
 
 #include "EndpointModelCards.hpp"
+#include "HttpEndpoint.hpp"
 #include "LLMProvider.hpp"
 #include "ModelCatalogDiscovery.hpp"
 #include "ModelCatalogSelector.hpp"
@@ -57,7 +58,7 @@ using HttpStreamTransportOptions = transport::HttpStreamResiliencePolicy;
  *     say about a model.
  *   - fit_to_endpoint() + prepare_wire_request(): the request as the
  *     endpoint serves the model, then as the protocol puts it on the wire.
- *   - HttpStreamExchange: sends it over WebSocket or HTTPS, retries, and
+ *   - stream_exchange(): sends it over WebSocket or HTTPS, retries, and
  *     streams the answer back.
  *
  * @note For Gemini, AuthInfo::query_params are appended to the URL as
@@ -217,9 +218,6 @@ private:
     /// The model a request is served by: the one it names, else the
     /// endpoint's default, in the form the catalog is keyed by.
     [[nodiscard]] std::string request_model(const ChatRequest& request) const;
-    /// The identity of this provider and endpoint. A continuation item
-    /// belongs to it, so another provider or endpoint never replays it.
-    [[nodiscard]] std::string continuation_service() const;
     /// The one place the provider-configured effort (`reasoning_effort`) is
     /// applied: it stands in for an unset session effort on every outbound
     /// request, whatever the wire protocol. Protocols then shape it like any
@@ -238,18 +236,10 @@ private:
     [[nodiscard]] std::function<void(const StreamChunk&)> scope_continuations(
         std::function<void(const StreamChunk&)> callback, std::string model) const;
 
-    std::string                                    base_url_;
-    std::shared_ptr<core::auth::ICredentialSource> cred_source_;
-    std::string                                    default_model_;
+    // Declared before cards_, which borrows both.
+    const HttpEndpoint                             endpoint_;
     std::unique_ptr<protocols::ApiProtocolBase>    protocol_;
-    core::config::ApiType                          api_type_;
-    std::string                                    provider_name_;
-    std::string                                    service_id_;
-    std::shared_ptr<IProviderClientIdentitySource>  client_identity_source_;
-    std::shared_ptr<const IModelCatalogSelector>    model_catalog_selector_;
-    HttpStreamTransportOptions                      transport_options_;
-    std::optional<int32_t>                          context_window_limit_;
-    EndpointModelCards                              cards_;
+    EndpointModelCards                             cards_;
     /// Provider-configured effort, applied when the session names none.
     /// Shared with every fork, so set_configured_effort reaches them all.
     struct ConfiguredEffort {

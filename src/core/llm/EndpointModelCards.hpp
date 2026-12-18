@@ -1,13 +1,10 @@
 #pragma once
 
+#include "HttpEndpoint.hpp"
 #include "ModelCatalogDiscovery.hpp"
-#include "ModelCatalogSelector.hpp"
 #include "ModelMetadata.hpp"
 #include "ModelRegistry.hpp"
-#include "../auth/ICredentialSource.hpp"
-#include "../config/ConfigManager.hpp"
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,22 +33,12 @@ class ApiProtocolBase;
  */
 class EndpointModelCards {
 public:
-    struct Endpoint {
-        std::string catalog_key;
-        std::string provider_name;
-        core::config::ApiType api_type = core::config::ApiType::Unknown;
-        std::string base_url;
-        std::string default_model;
-        std::shared_ptr<core::auth::ICredentialSource> credentials;
-        std::shared_ptr<const IModelCatalogSelector> selector;
-        std::optional<int32_t> context_window_limit;
-    };
+    /// Borrows @p endpoint and @p protocol, which name models and set the
+    /// wire's defaults; both must outlive this object.
+    EndpointModelCards(const HttpEndpoint& endpoint, const protocols::ApiProtocolBase* protocol);
 
-    /// @p protocol names models and sets the wire's defaults; it must outlive
-    /// this object.
-    EndpointModelCards(Endpoint endpoint, const protocols::ApiProtocolBase* protocol);
-
-    [[nodiscard]] std::string_view catalog_key() const noexcept { return endpoint_.catalog_key; }
+    EndpointModelCards(const EndpointModelCards&) = delete("borrows its provider's endpoint");
+    EndpointModelCards& operator=(const EndpointModelCards&) = delete("borrows its provider's endpoint");
 
     /// The id the catalog knows @p model by; empty means the default model.
     [[nodiscard]] std::string card_model(std::string_view model) const;
@@ -89,7 +76,7 @@ private:
         std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const;
     [[nodiscard]] std::optional<ModelInfo> with_configured_window(std::optional<ModelInfo> info) const;
 
-    Endpoint endpoint_;
+    const HttpEndpoint& endpoint_;
     const protocols::ApiProtocolBase* protocol_;
 };
 

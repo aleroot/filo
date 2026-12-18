@@ -11,6 +11,8 @@
 #include "../policy/PolicySnapshot.hpp"
 #include "../utils/UriUtils.hpp"
 #include <exception>
+#include <format>
+#include <ranges>
 
 namespace core::llm {
 
@@ -42,28 +44,20 @@ HttpLLMProvider::HttpLLMProvider(std::string                                    
                                  HttpStreamTransportOptions                     transport_options,
                                  std::optional<int32_t>                         context_window_limit,
                                  std::string                                    configured_effort)
-    : base_url_(std::move(base_url))
-    , cred_source_(std::move(cred_source))
-    , default_model_(std::move(default_model))
+    : endpoint_{
+          .base_url = std::move(base_url),
+          .credentials = std::move(cred_source),
+          .default_model = std::move(default_model),
+          .api_type = api_type,
+          .provider_name = std::move(provider_name),
+          .service_id = std::move(service_id),
+          .client_identity_source = std::move(client_identity_source),
+          .catalog_selector = std::move(model_catalog_selector),
+          .transport = transport_options,
+          .context_window_limit = context_window_limit,
+      }
     , protocol_(std::move(protocol))
-    , api_type_(api_type)
-    , provider_name_(std::move(provider_name))
-    , service_id_(std::move(service_id))
-    , client_identity_source_(std::move(client_identity_source))
-    , model_catalog_selector_(std::move(model_catalog_selector))
-    , transport_options_(transport_options)
-    , context_window_limit_(context_window_limit)
-    , cards_(EndpointModelCards::Endpoint{
-                 .catalog_key = service_id_.empty() ? provider_name_ : service_id_,
-                 .provider_name = provider_name_,
-                 .api_type = api_type_,
-                 .base_url = base_url_,
-                 .default_model = default_model_,
-                 .credentials = cred_source_,
-                 .selector = model_catalog_selector_,
-                 .context_window_limit = context_window_limit_,
-             },
-             protocol_.get())
+    , cards_(endpoint_, protocol_.get())
     // Same parser as a session /effort selection, so a configured level behaves
     // identically: "auto"/"unset"/"default" mean unset, "off" maps to none,
     // case/whitespace are canonicalized, and an unrecognized value is ignored.
@@ -76,10 +70,6 @@ HttpLLMProvider::~HttpLLMProvider() = default;
 
 std::string HttpLLMProvider::request_model(const ChatRequest& request) const {
     return cards_.card_model(request.model.empty() ? cards_.default_model() : request.model);
-}
-
-std::string HttpLLMProvider::continuation_service() const {
-    return provider_name_ + "|" + base_url_;
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +109,7 @@ std::string HttpLLMProvider::catalog_default_effort(std::string_view model) cons
 // ---------------------------------------------------------------------------
 
 int HttpLLMProvider::max_context_size() const noexcept {
-    return max_context_size_for(default_model_);
+    return max_context_size_for(endpoint_.default_model);
 }
 
 int HttpLLMProvider::max_context_size_for(std::string_view model) const noexcept {
@@ -206,7 +196,7 @@ ReasoningCapabilities HttpLLMProvider::reasoning_capabilities(
 
 PromptCacheProfile HttpLLMProvider::prompt_cache_profile(
     std::string_view model) const noexcept {
-    if (!protocol_ || looks_like_loopback_base_url(base_url_)) {
+    if (!protocol_ || looks_like_loopback_base_url(endpoint_.base_url)) {
         return PromptCacheProfile::none();
     }
     auto profile = protocol_->prompt_cache_profile(model);
@@ -232,19 +222,19 @@ protocols::InterruptOutcome HttpLLMProvider::interrupt_outcome() const noexcept 
 
 std::optional<ProviderMetadata> HttpLLMProvider::metadata() const {
     return ProviderMetadata{
-        .api_type = api_type_,
-        .provider_name = provider_name_,
-        .service_id = std::string(cards_.catalog_key()),
-        .base_url = base_url_,
-        .default_model = default_model_,
-        .credential_source = cred_source_,
-        .client_identity_source = client_identity_source_,
+        .api_type = endpoint_.api_type,
+        .provider_name = endpoint_.provider_name,
+        .service_id = std::string(endpoint_.catalog_key()),
+        .base_url = endpoint_.base_url,
+        .default_model = endpoint_.default_model,
+        .credential_source = endpoint_.credentials,
+        .client_identity_source = endpoint_.client_identity_source,
     };
 }
 
 bool HttpLLMProvider::should_estimate_cost() const {
-    return !cred_source_
-        || cred_source_->billing_kind() != core::auth::BillingKind::Subscription;
+    return !endpoint_.credentials
+        || endpoint_.credentials->billing_kind() != core::auth::BillingKind::Subscription;
 }
 
 std::shared_ptr<const IAdvisorSupport> HttpLLMProvider::advisor_support() const {
@@ -255,7 +245,7 @@ ProviderCapabilities HttpLLMProvider::capabilities() const {
     return ProviderCapabilities{
         .supports_tool_calls = true,
         .is_local = protocol_ && protocol_->serves_local_models()
-            && looks_like_loopback_base_url(base_url_),
+            && looks_like_loopback_base_url(endpoint_.base_url),
         .supports_parallel_requests = true,
         .supports_mid_turn_compaction = protocol_ && protocol_->supports_mid_turn_compaction(),
         .supports_native_compaction = protocol_ && protocol_->supports_native_compaction(),
@@ -263,7 +253,7 @@ ProviderCapabilities HttpLLMProvider::capabilities() const {
 }
 
 bool HttpLLMProvider::replays(const ContinuationItem& item, std::string_view model) const noexcept {
-    return !protocol_ || item.replays_on(cards_.card_model(model), continuation_service(),
+    return !protocol_ || item.replays_on(cards_.card_model(model), endpoint_.continuation_service(),
                                          protocol_->accepts_legacy_continuation());
 }
 
@@ -295,7 +285,7 @@ std::vector<ContinuationItem> HttpLLMProvider::conversation_control_items(
 
     auto items = protocol_->conversation_control_items(effective);
     for (auto& item : items) {
-        stamp_continuation_origin(item, model, continuation_service());
+        stamp_continuation_origin(item, model, endpoint_.continuation_service());
     }
     return items;
 }
@@ -308,10 +298,10 @@ void HttpLLMProvider::prepare_account() const {
     if (!protocol_ || !protocol_->account_pending()) return;
     const std::atomic_bool never_cancelled{false};
     // Under the network policy, like the requests a stream's protocol makes.
-    transport::ProviderEgress egress(provider_name_, base_url_, std::string{}, never_cancelled);
+    transport::ProviderEgress egress(endpoint_.provider_name, endpoint_.base_url, std::string{}, never_cancelled);
     if (egress.refusal()) return;
-    const core::auth::AuthInfo auth = cred_source_ ? cred_source_->get_auth() : core::auth::AuthInfo{};
-    protocol_->prepare_account(base_url_, auth, {},
+    const core::auth::AuthInfo auth = endpoint_.credentials ? endpoint_.credentials->get_auth() : core::auth::AuthInfo{};
+    protocol_->prepare_account(endpoint_.base_url, auth, {},
                                [&egress](const protocols::ProtocolRequest& request) {
                                    return egress.post(request);
                                });
@@ -319,11 +309,11 @@ void HttpLLMProvider::prepare_account() const {
 
 std::optional<HttpLLMProvider::OutOfBandRead> HttpLLMProvider::out_of_band_read() const {
     std::lock_guard lock(state_mutex_);
-    if (!protocol_ || !cred_source_) return std::nullopt;
+    if (!protocol_ || !endpoint_.credentials) return std::nullopt;
     return OutOfBandRead{
         .protocol = protocol_->clone(),
-        .credentials = cred_source_,
-        .base_url = base_url_,
+        .credentials = endpoint_.credentials,
+        .base_url = endpoint_.base_url,
     };
 }
 
@@ -375,17 +365,17 @@ std::shared_ptr<LLMProvider> HttpLLMProvider::fork_for_parallel_request() const 
     std::lock_guard lock(state_mutex_);
     if (!protocol_) return {};
     auto fork = std::make_shared<HttpLLMProvider>(
-        base_url_,
-        cred_source_,
-        default_model_,
+        endpoint_.base_url,
+        endpoint_.credentials,
+        endpoint_.default_model,
         protocol_->clone(),
-        api_type_,
-        provider_name_,
-        client_identity_source_,
-        model_catalog_selector_,
-        service_id_,
-        transport_options_,
-        context_window_limit_);
+        endpoint_.api_type,
+        endpoint_.provider_name,
+        endpoint_.client_identity_source,
+        endpoint_.catalog_selector,
+        endpoint_.service_id,
+        endpoint_.transport,
+        endpoint_.context_window_limit);
     fork->share_configured_effort(*this);
     return fork;
 }
@@ -420,7 +410,7 @@ ChatRequest HttpLLMProvider::fit_to_endpoint(ChatRequest request) const {
     if (request.model.empty()) request.model = cards_.default_model();
 
     const std::string model = request_model(request);
-    const std::string service = continuation_service();
+    const std::string service = endpoint_.continuation_service();
     const bool legacy = protocol_->accepts_legacy_continuation();
     for (auto& message : request.messages) {
         std::erase_if(message.continuation_items, [&](const auto& item) {
@@ -467,7 +457,7 @@ ChatRequest HttpLLMProvider::fit_to_endpoint(ChatRequest request) const {
 
 std::function<void(const StreamChunk&)> HttpLLMProvider::scope_continuations(
     std::function<void(const StreamChunk&)> callback, std::string model) const {
-    return [downstream = std::move(callback), service = continuation_service(),
+    return [downstream = std::move(callback), service = endpoint_.continuation_service(),
             model = std::move(model)](const StreamChunk& chunk) {
         if (chunk.continuation_items.empty() && !chunk.open_turn_guidance_item) {
             downstream(chunk);
@@ -502,7 +492,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
     }
 
     // Every request this call sends, the protocol's own included, goes out under the network policy when one is installed.
-    transport::ProviderEgress egress(provider_name_, base_url_, request.session_id, cancel_requested_);
+    transport::ProviderEgress egress(endpoint_.provider_name, endpoint_.base_url, request.session_id, cancel_requested_);
     if (const auto& refusal = egress.refusal()) {
         callback(StreamChunk::make_error("\n[" + *refusal + "]"));
         callback(StreamChunk::make_final());
@@ -513,13 +503,10 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
     try {
         ChatRequest fitted = fit_to_endpoint(request);
         if (const auto errors = validate_request(fitted); !errors.empty()) {
-            std::string message = "\n[Request validation error: ";
-            for (std::size_t i = 0; i < errors.size(); ++i) {
-                if (i > 0) message += "; ";
-                message += errors[i];
-            }
-            message += "]";
-            callback(StreamChunk::make_error(std::move(message)));
+            callback(StreamChunk::make_error(std::format(
+                "\n[Request validation error: {}]",
+                errors | std::views::join_with(std::string_view("; "))
+                    | std::ranges::to<std::string>())));
             return;
         }
         // The provider owns the transport: a request a protocol needs is
@@ -528,8 +515,8 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
             [&egress](const protocols::ProtocolRequest& protocol_request) {
                 return egress.post(protocol_request);
             };
-        wire = prepare_wire_request(std::move(fitted), base_url_, cred_source_, *protocol_,
-                                    cancel_requested_, requester);
+        wire = prepare_wire_request(std::move(fitted), endpoint_, *protocol_, cancel_requested_,
+                                    requester);
         if (cancel_requested_.load(std::memory_order_acquire)) {
             callback(StreamChunk::make_final());
             return;
@@ -553,12 +540,11 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
         return;
     }
 
-    auto scoped_callback = scope_continuations(std::move(callback), wire.request.model);
-    HttpStreamExchange exchange(
+    // Scoped before the call: the wire request moves into it.
+    auto scoped = scope_continuations(std::move(callback), wire.request.model);
+    stream_exchange(
         StreamExchangeContext{
-            .base_url = base_url_,
-            .credentials = cred_source_,
-            .configured = transport_options_,
+            .endpoint = endpoint_,
             .websocket = websocket_,
             .egress = egress,
             .interrupts = interrupts_,
@@ -569,8 +555,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
             },
             .continue_open_turns = request.continue_open_turns,
         },
-        std::move(wire), std::move(scoped_callback));
-    exchange.run();
+        std::move(wire), std::move(scoped));
 }
 
 } // namespace core::llm

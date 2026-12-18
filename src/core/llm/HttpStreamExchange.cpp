@@ -4,6 +4,7 @@
 #include "transport/EventStreamFramer.hpp"
 #include "transport/HttpHeaderUtils.hpp"
 #include "transport/ProviderEgress.hpp"
+#include "transport/StreamResilience.hpp"
 #include "transport/WebSocketLane.hpp"
 #include "../auth/OAuthErrors.hpp"
 #include "../logging/Logger.hpp"
@@ -13,13 +14,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <exception>
+#include <expected>
 #include <format>
 #include <utility>
 
 namespace core::llm {
 
 namespace {
+
+using Callback = std::function<void(const StreamChunk&)>;
 
 // CPR does not populate Response::text when a streaming write callback is
 // installed. Preserve a bounded prefix so non-2xx JSON error bodies remain
@@ -65,68 +70,36 @@ void settle_open_turn(protocols::ParseResult& result, bool continue_open_turns) 
     return chunk;
 }
 
-} // namespace
-
-WireRequest prepare_wire_request(
-    ChatRequest request,
-    std::string_view base_url,
-    const std::shared_ptr<core::auth::ICredentialSource>& credentials,
-    const protocols::ApiProtocolBase& protocol,
-    const std::atomic_bool& cancelled,
-    const protocols::ProtocolRequester& requester) {
-    WireRequest wire;
-    wire.protocol = protocol.clone();
-    if (credentials) wire.auth = credentials->get_auth();
-
-    request.auth_properties = wire.auth.properties;
-    fit_tool_result_media(request, wire.protocol->tool_result_media());
-    conform_tool_ids(request.messages, wire.protocol->tool_id_format());
-    wire.protocol->prepare_request(request);
-    wire.protocol->prepare_media_uploads(request, base_url, wire.auth, requester);
-    wire.protocol->prepare_context(request, base_url, wire.auth,
-        [&] { return cancelled.load(std::memory_order_acquire); }, requester);
-    // The WebSocket path serializes its own frame. Avoid holding a second
-    // complete encoded history for an HTTP fallback that may never run.
-    if (!wire.protocol->supports_websocket_transport()) {
-        wire.payload = wire.protocol->serialize(request);
-    }
-    wire.delimiter = std::string(wire.protocol->event_delimiter());
-    wire.url = core::utils::uri::append_query_params(
-        wire.protocol->build_url(base_url, request.model), wire.auth.query_params);
-    wire.headers = wire.protocol->build_headers(wire.auth);
-    wire.headers["Accept"] = "text/event-stream";
-    wire.protocol->prepare_headers(wire.headers, request, base_url);
-    wire.request = std::move(request);
-    return wire;
-}
-
-StreamChunk reauthentication_chunk(const core::auth::ReauthenticationRequired& error,
-                                   bool retry_safe) {
-    // The reason reaches places with no recovery panel: prompter output
-    // and a subagent's result.
-    const std::string_view reason = error.what();
-    return StreamChunk::make_authentication_error(
-        reason.empty() ? std::string("\n[Authentication required.]\n")
-                       : std::format("\n[Authentication required: {}]\n", reason),
-        AuthenticationRecoveryRequest{
-            .provider_id = std::string(error.provider_id()),
-            .reason = error.what(),
-            .retry_safe = retry_safe,
-        });
-}
-
 // ---------------------------------------------------------------------------
-// Attempt records
+// Records
 // ---------------------------------------------------------------------------
 
-struct HttpStreamExchange::WebSocketTarget {
+/// Where and how a request reaches the endpoint's WebSocket.
+struct WebSocketTarget {
     std::string url;
     protocols::WebSocketRequestFrame frame;
     cpr::Header headers;
     std::string connection_key;
 };
 
-struct HttpStreamExchange::WebSocketAttempt {
+/// What one request has spent on the WebSocket lane.
+struct WebSocketRetryState {
+    transport::RetryController retries;
+    // A socket kept open between requests may have been closed by the
+    // server meanwhile. codex-rs checks is_closed() and opens a new one
+    // before sending (client.rs websocket_connection); a close that only
+    // surfaces on use gets the same single fresh connection here, without
+    // spending a retry.
+    bool reconnected_stale_socket = false;
+};
+
+/// What one WebSocket attempt saw. The transport's message callback writes
+/// it while the attempt runs, so it stays where it was made.
+struct WebSocketAttempt {
+    WebSocketAttempt() = default;
+    WebSocketAttempt(const WebSocketAttempt&) = delete("the transport's callback holds it");
+    WebSocketAttempt& operator=(const WebSocketAttempt&) = delete("the transport's callback holds it");
+
     transport::WebSocketStreamResult result;
     /// Held until stream_text() has returned and the response is committed.
     std::optional<StreamChunk> terminal_chunk;
@@ -138,16 +111,27 @@ struct HttpStreamExchange::WebSocketAttempt {
     std::string error_message;
 };
 
-struct HttpStreamExchange::HttpAttempt {
+/// What one request has spent over HTTPS.
+struct HttpRetryState {
+    transport::RetryController retries;
+    /// Cleared once the server rejects an encoded body, so it is resent plain.
+    bool encode_body = true;
+    int protocol_rebuilds = 0;
+};
+
+/// What one HTTPS attempt saw. The session's callbacks write it while the
+/// attempt runs, so it stays where it was made.
+struct HttpAttempt {
     HttpAttempt(transport::StreamTimeoutPolicy timeouts, std::string delimiter)
         : watchdog(timeouts), framer(std::move(delimiter)) {}
+    HttpAttempt(const HttpAttempt&) = delete("the session's callbacks hold it");
+    HttpAttempt& operator=(const HttpAttempt&) = delete("the session's callbacks hold it");
 
     cpr::Response response;
     std::string body_capture;
     /// The status line seen while streaming; events of an error body are not
     /// parsed.
     int streamed_status = 0;
-    std::optional<std::string> refusal;
     std::optional<protocols::EncodedRequestBody> encoded_body;
     transport::StreamWatchdog watchdog;
     transport::EventStreamFramer framer;
@@ -174,15 +158,102 @@ struct HttpStreamExchange::HttpAttempt {
     [[nodiscard]] bool timed_out() const noexcept {
         return watchdog.timeout_kind() != transport::StreamTimeoutKind::None;
     }
+    [[nodiscard]] bool transport_failed() const noexcept {
+        return (timed_out() || response.error.code != cpr::ErrorCode::OK) && !done_signalled;
+    }
 };
 
 // ---------------------------------------------------------------------------
 // Exchange
 // ---------------------------------------------------------------------------
 
-HttpStreamExchange::HttpStreamExchange(StreamExchangeContext context, WireRequest wire,
-                                       Callback callback)
-    : context_(std::move(context))
+class Exchange {
+public:
+    Exchange(const StreamExchangeContext& context, WireRequest wire, Callback callback);
+    Exchange(const Exchange&) = delete("borrows the provider's state for one call");
+    Exchange& operator=(const Exchange&) = delete("borrows the provider's state for one call");
+
+    void run();
+
+private:
+    enum class WebSocketStep { Finished, NextFrame, Reconnect, UseHttp };
+    enum class HttpStep { Again, Stop };
+
+    // WebSocket lane.
+    /// True when the request finished on the lane; false to go over HTTPS.
+    [[nodiscard]] bool stream_over_websocket();
+    [[nodiscard]] std::optional<WebSocketTarget> websocket_target();
+    void send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& target,
+                        const protocols::WebSocketRequestFrame& frame);
+    [[nodiscard]] WebSocketStep settle_websocket_attempt(
+        WebSocketAttempt& attempt, const WebSocketTarget& target,
+        protocols::WebSocketRequestFrame& frame, WebSocketRetryState& state);
+    [[nodiscard]] std::optional<WebSocketStep> finish_websocket_response(
+        const WebSocketAttempt& attempt, const WebSocketTarget& target,
+        protocols::WebSocketRequestFrame& frame);
+    [[nodiscard]] std::optional<WebSocketStep> reconnect_websocket(
+        const WebSocketAttempt& attempt, WebSocketRetryState& state);
+    [[nodiscard]] WebSocketStep fail_or_retry_websocket(
+        const WebSocketAttempt& attempt, const protocols::WebSocketRequestFrame& frame,
+        WebSocketRetryState& state);
+    [[nodiscard]] WebSocketStep fall_back_to_http(int32_t retry_after);
+    /// Forgets this request's continuation state. It deliberately leaves the
+    /// transport alone: stream_text() already drops a connection that failed,
+    /// while it still owns it, and a reset() issued after it has returned
+    /// could abort another caller's stream that has since taken over.
+    void abandon_websocket();
+
+    // HTTPS.
+    void stream_over_http();
+    /// Sends one attempt; the error is the network policy's refusal.
+    [[nodiscard]] std::expected<void, std::string> send_http(HttpAttempt& attempt, bool encode_body);
+    void forward_http_event(std::string_view event, HttpAttempt& attempt);
+    [[nodiscard]] HttpStep settle_http_attempt(HttpAttempt& attempt, HttpRetryState& state);
+    [[nodiscard]] std::optional<HttpStep> resend_rejected_request(
+        const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state);
+    [[nodiscard]] std::optional<HttpStep> settle_stream_failure(
+        const HttpAttempt& attempt, HttpRetryState& state);
+    [[nodiscard]] std::optional<HttpStep> retry_transport_failure(
+        const HttpAttempt& attempt, HttpRetryState& state);
+    [[nodiscard]] std::optional<HttpStep> recover_authentication(const HttpAttempt& attempt);
+    [[nodiscard]] std::optional<HttpStep> retry_http_status(
+        const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state);
+    void report_http_outcome(const HttpAttempt& attempt, const protocols::HttpResponse& response);
+    /// Waits out @p retry and readies the next attempt; Stop when cancelled.
+    [[nodiscard]] HttpStep prepare_retry(const transport::RetrySchedule& retry);
+    /// Serializes the request again after the protocol or the credentials
+    /// changed it.
+    [[nodiscard]] HttpStep resend_rebuilt_request();
+
+    // Shared.
+    void read_auth();
+    void prepare_http_headers();
+    void emit_retry_reset(const transport::RetrySchedule& retry, std::string_view reason);
+    void enrich_rate_limit(const cpr::Header& request_headers,
+                           const protocols::HttpResponse& response);
+    /// Carries the turn's routing token, and settles a turn the endpoint left
+    /// open that this caller does not continue.
+    void observe_turn(protocols::ParseResult& parsed);
+    [[nodiscard]] bool cancelled() const noexcept;
+
+    const StreamExchangeContext& context_;
+    const HttpEndpoint& endpoint_;
+    std::unique_ptr<protocols::ApiProtocolBase> protocol_;
+    std::string payload_;
+    std::string delimiter_;
+    std::string url_;
+    cpr::Header headers_;
+    ChatRequest request_;
+    core::auth::AuthInfo auth_;
+    Callback callback_;
+    transport::StreamTimeoutPolicy timeouts_;
+    transport::RetryPolicy retries_;
+    bool attempted_auth_recovery_ = false;
+};
+
+Exchange::Exchange(const StreamExchangeContext& context, WireRequest wire, Callback callback)
+    : context_(context)
+    , endpoint_(context.endpoint)
     , protocol_(std::move(wire.protocol))
     , payload_(std::move(wire.payload))
     , delimiter_(std::move(wire.delimiter))
@@ -191,18 +262,16 @@ HttpStreamExchange::HttpStreamExchange(StreamExchangeContext context, WireReques
     , request_(std::move(wire.request))
     , auth_(std::move(wire.auth))
     , callback_(std::move(callback))
-    , timeouts_(context_.configured.timeouts == transport::StreamTimeoutPolicy{}
-                    ? protocol_->stream_timeouts() : context_.configured.timeouts)
-    , retries_(context_.configured.retries == transport::RetryPolicy{}
-                   ? protocol_->stream_retry_policy() : context_.configured.retries) {}
+    , timeouts_(endpoint_.transport.timeouts == transport::StreamTimeoutPolicy{}
+                    ? protocol_->stream_timeouts() : endpoint_.transport.timeouts)
+    , retries_(endpoint_.transport.retries == transport::RetryPolicy{}
+                   ? protocol_->stream_retry_policy() : endpoint_.transport.retries) {}
 
-HttpStreamExchange::~HttpStreamExchange() = default;
-
-bool HttpStreamExchange::cancelled() const noexcept {
+bool Exchange::cancelled() const noexcept {
     return context_.cancelled.load(std::memory_order_acquire);
 }
 
-void HttpStreamExchange::run() {
+void Exchange::run() {
     try {
         if (cancelled()) {
             callback_(StreamChunk::make_final());
@@ -232,38 +301,37 @@ void HttpStreamExchange::run() {
     }
 }
 
-void HttpStreamExchange::abandon_websocket() {
+void Exchange::abandon_websocket() {
     if (protocol_->supports_websocket_transport()) {
         protocol_->abandon_websocket_request(request_);
     }
 }
 
-void HttpStreamExchange::read_auth() {
-    if (context_.credentials) {
-        auth_ = context_.credentials->get_auth();
+void Exchange::read_auth() {
+    if (endpoint_.credentials) {
+        auth_ = endpoint_.credentials->get_auth();
         request_.auth_properties = auth_.properties;
     }
 }
 
-void HttpStreamExchange::prepare_http_headers() {
+void Exchange::prepare_http_headers() {
     headers_ = protocol_->build_headers(auth_);
     headers_["Accept"] = "text/event-stream";
-    protocol_->prepare_headers(headers_, request_, context_.base_url);
+    protocol_->prepare_headers(headers_, request_, endpoint_.base_url);
     url_ = core::utils::uri::append_query_params(
-        protocol_->build_url(context_.base_url, request_.model), auth_.query_params);
+        protocol_->build_url(endpoint_.base_url, request_.model), auth_.query_params);
 }
 
-void HttpStreamExchange::emit_retry_reset(const transport::RetrySchedule& retry,
-                                          std::string_view reason) {
+void Exchange::emit_retry_reset(const transport::RetrySchedule& retry, std::string_view reason) {
     callback_(StreamChunk::make_attempt_reset(std::format(
         "[{} retrying after {} ({}/{})]",
         protocol_->name(), reason, retry.attempt, retry.max_retries)));
 }
 
-void HttpStreamExchange::enrich_rate_limit(const cpr::Header& request_headers,
-                                           const protocols::HttpResponse& response) {
+void Exchange::enrich_rate_limit(const cpr::Header& request_headers,
+                                 const protocols::HttpResponse& response) {
     try {
-        protocol_->enrich_rate_limit(context_.base_url, request_headers, response);
+        protocol_->enrich_rate_limit(endpoint_.base_url, request_headers, response);
     } catch (const std::exception& e) {
         core::logging::warn("Protocol '{}' rate-limit enrichment failed: {}",
                             protocol_->name(), e.what());
@@ -273,7 +341,7 @@ void HttpStreamExchange::enrich_rate_limit(const cpr::Header& request_headers,
     }
 }
 
-void HttpStreamExchange::observe_turn(protocols::ParseResult& parsed) {
+void Exchange::observe_turn(protocols::ParseResult& parsed) {
     // The endpoint named the routing token of the turn: the next request of
     // the same turn carries it back. The protocol that understands the token
     // decides where it lives.
@@ -285,23 +353,17 @@ void HttpStreamExchange::observe_turn(protocols::ParseResult& parsed) {
 // WebSocket lane
 // ---------------------------------------------------------------------------
 
-bool HttpStreamExchange::stream_over_websocket() {
-    transport::RetryController retries(retries_);
-    // A socket kept open between requests may have been closed by the server
-    // meanwhile. codex-rs checks is_closed() and opens a new one before
-    // sending (client.rs websocket_connection); a close that only surfaces on
-    // use gets the same single fresh connection here, without spending a
-    // retry.
-    bool reconnected_stale_socket = false;
+bool Exchange::stream_over_websocket() {
+    WebSocketRetryState state{.retries = transport::RetryController(retries_)};
     while (true) {
         auto target = websocket_target();
         if (!target) return false;
         auto frame = std::move(target->frame);
         auto step = WebSocketStep::UseHttp;
         while (!frame.payload.empty()) {
-            auto attempt = attempt_websocket(*target, frame);
-            step = settle_websocket_attempt(attempt, *target, frame, retries,
-                                            reconnected_stale_socket);
+            WebSocketAttempt attempt;
+            send_websocket(attempt, *target, frame);
+            step = settle_websocket_attempt(attempt, *target, frame, state);
             if (step != WebSocketStep::NextFrame) break;
         }
         if (step == WebSocketStep::Finished) return true;
@@ -309,15 +371,15 @@ bool HttpStreamExchange::stream_over_websocket() {
     }
 }
 
-std::optional<HttpStreamExchange::WebSocketTarget> HttpStreamExchange::websocket_target() {
+std::optional<WebSocketTarget> Exchange::websocket_target() {
     try {
         WebSocketTarget target;
-        target.url = protocol_->build_websocket_url(context_.base_url, request_.model);
+        target.url = protocol_->build_websocket_url(endpoint_.base_url, request_.model);
         if (target.url.empty() || !transport::CurlWebSocketTransport::runtime_supports_url(target.url)) {
             return std::nullopt;
         }
         target.headers = protocol_->build_headers(auth_);
-        protocol_->prepare_websocket_headers(target.headers, request_, context_.base_url);
+        protocol_->prepare_websocket_headers(target.headers, request_, endpoint_.base_url);
         target.connection_key =
             protocol_->websocket_connection_key(target.url, target.headers, request_);
         if (!context_.websocket.client().matches_connection(target.connection_key)) {
@@ -336,9 +398,8 @@ std::optional<HttpStreamExchange::WebSocketTarget> HttpStreamExchange::websocket
     }
 }
 
-HttpStreamExchange::WebSocketAttempt HttpStreamExchange::attempt_websocket(
-    const WebSocketTarget& target, const protocols::WebSocketRequestFrame& frame) {
-    WebSocketAttempt attempt;
+void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& target,
+                              const protocols::WebSocketRequestFrame& frame) {
     auto& client = context_.websocket.client();
     context_.report_usage(TokenUsage{});
     attempt.result = client.stream_text(
@@ -409,16 +470,13 @@ HttpStreamExchange::WebSocketAttempt HttpStreamExchange::attempt_websocket(
             return parsed.done || attempt.terminal_chunk.has_value();
         },
         &context_.cancelled, timeouts_.inactivity);
-    return attempt;
 }
 
-HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
+Exchange::WebSocketStep Exchange::settle_websocket_attempt(
     WebSocketAttempt& attempt, const WebSocketTarget& target,
-    protocols::WebSocketRequestFrame& frame, transport::RetryController& retries,
-    bool& reconnected_stale_socket) {
-    using Status = transport::WebSocketStreamResult::Status;
+    protocols::WebSocketRequestFrame& frame, WebSocketRetryState& state) {
     const auto& result = attempt.result;
-    if (result.status == Status::Busy) {
+    if (result.status == transport::WebSocketStreamResult::Status::Busy) {
         // Re-entered from inside this transport's own callback; the outer
         // stream owns the socket. Nothing was sent, so this request goes over
         // HTTPS and the transport stays enabled.
@@ -427,6 +485,21 @@ HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
         return WebSocketStep::UseHttp;
     }
     protocol_->observe_response_headers(result.response_headers, request_);
+    if (const auto step = finish_websocket_response(attempt, target, frame)) return *step;
+
+    // The attempt failed.
+    abandon_websocket();
+    if (attempt.error_message.empty()) attempt.error_message = result.message;
+    attempt.retry_after =
+        std::max(attempt.retry_after, transport::retry_after_seconds(result.response_headers));
+    if (const auto step = reconnect_websocket(attempt, state)) return *step;
+    return fail_or_retry_websocket(attempt, frame, state);
+}
+
+std::optional<Exchange::WebSocketStep> Exchange::finish_websocket_response(
+    const WebSocketAttempt& attempt, const WebSocketTarget& target,
+    protocols::WebSocketRequestFrame& frame) {
+    const auto& result = attempt.result;
     if (cancelled()) {
         abandon_websocket();
         // The endpoint refused to stop the response: the user asked for
@@ -437,7 +510,8 @@ HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
         callback_(attempt.terminal_chunk.value_or(StreamChunk::make_final()));
         return WebSocketStep::Finished;
     }
-    if (result.status == Status::Aborted && !attempt.stream_error) {
+    if (attempt.stream_error) return std::nullopt;
+    if (result.status == transport::WebSocketStreamResult::Status::Aborted) {
         // reset_conversation_state() ran while this was in flight. The
         // response belongs to discarded state: committing it would chain the
         // new conversation onto it, and retrying it would resend history the
@@ -447,49 +521,59 @@ HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
             "\n[WebSocket stream was reset before the response completed]"));
         return WebSocketStep::Finished;
     }
-    if (result.completed() && !attempt.stream_error) {
-        if (frame.suppress_output) {
-            frame = protocol_->next_websocket_request_frame(request_, frame);
-            return WebSocketStep::NextFrame;
-        }
-        const protocols::HttpResponse response{200, "", result.response_headers};
-        protocol_->on_response(response);
-        enrich_rate_limit(target.headers, response);
-        context_.report_rate_limit(protocol_->last_rate_limit());
-        callback_(attempt.terminal_chunk.value_or(StreamChunk::make_final()));
-        return WebSocketStep::Finished;
+    if (!result.completed()) return std::nullopt;
+    if (frame.suppress_output) {
+        frame = protocol_->next_websocket_request_frame(request_, frame);
+        return WebSocketStep::NextFrame;
     }
-    abandon_websocket();
+    const protocols::HttpResponse response{200, "", result.response_headers};
+    protocol_->on_response(response);
+    enrich_rate_limit(target.headers, response);
+    context_.report_rate_limit(protocol_->last_rate_limit());
+    callback_(attempt.terminal_chunk.value_or(StreamChunk::make_final()));
+    return WebSocketStep::Finished;
+}
+
+std::optional<Exchange::WebSocketStep> Exchange::reconnect_websocket(
+    const WebSocketAttempt& attempt, WebSocketRetryState& state) {
+    const auto& result = attempt.result;
     if (result.connection_reused && !attempt.received_event && !attempt.stream_error
-        && result.status == Status::StreamFailed && !reconnected_stale_socket) {
+        && result.status == transport::WebSocketStreamResult::Status::StreamFailed
+        && !state.reconnected_stale_socket) {
         core::logging::debug("[WebSocket] Reused connection failed before any event ({}); reconnecting",
                              result.message);
-        reconnected_stale_socket = true;
+        state.reconnected_stale_socket = true;
         protocol_ = protocol_->clone();
         return WebSocketStep::Reconnect;
     }
-    if (result.http_status == 401 && !attempted_auth_recovery_ && context_.credentials) {
+    if (result.http_status == 401 && !attempted_auth_recovery_ && endpoint_.credentials) {
         attempted_auth_recovery_ = true;
-        if (context_.credentials->refresh_on_auth_failure()) {
+        if (endpoint_.credentials->refresh_on_auth_failure()) {
             read_auth();
             protocol_ = protocol_->clone();
             return WebSocketStep::Reconnect;
         }
     }
-    if (attempt.error_message.empty()) attempt.error_message = result.message;
-    const int32_t retry_after =
-        std::max(attempt.retry_after, transport::retry_after_seconds(result.response_headers));
-    const bool veto = transport::retry_vetoed(result.response_headers);
-    if (veto || (attempt.stream_error && !attempt.retryable)) {
-        callback_(StreamChunk::make_error("\n[WebSocket stream failed: " + attempt.error_message + "]"));
+    return std::nullopt;
+}
+
+Exchange::WebSocketStep Exchange::fail_or_retry_websocket(
+    const WebSocketAttempt& attempt, const protocols::WebSocketRequestFrame& frame,
+    WebSocketRetryState& state) {
+    const auto& result = attempt.result;
+    const auto fail = [&](std::string message) {
+        callback_(StreamChunk::make_error(std::move(message)));
         return WebSocketStep::Finished;
+    };
+    if (transport::retry_vetoed(result.response_headers)
+        || (attempt.stream_error && !attempt.retryable)) {
+        return fail("\n[WebSocket stream failed: " + attempt.error_message + "]");
     }
     // A server deadline too far off to wait for ends the request on either
     // transport, as it does over HTTPS.
-    if (retries.exceeds_server_delay_limit(std::chrono::seconds(retry_after))) {
-        callback_(StreamChunk::make_error(std::format(
-            "\n[WebSocket stream failed: {} (retry after {} s)]", attempt.error_message, retry_after)));
-        return WebSocketStep::Finished;
+    if (state.retries.exceeds_server_delay_limit(std::chrono::seconds(attempt.retry_after))) {
+        return fail(std::format("\n[WebSocket stream failed: {} (retry after {} s)]",
+                                attempt.error_message, attempt.retry_after));
     }
     // A warmup that failed while streaming, or an unsupported handshake, goes
     // directly to HTTP: no generated model output has been committed. A
@@ -497,16 +581,17 @@ HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
     // ConnectionFailed with backoff before it falls back — so one refused
     // handshake must not disable the transport for the provider's whole
     // lifetime.
-    const bool connect_failed = result.status == Status::ConnectFailed;
+    const bool connect_failed =
+        result.status == transport::WebSocketStreamResult::Status::ConnectFailed;
     if ((result.request_sent && !frame.suppress_output) || connect_failed) {
         // A WebSocket response is committed server-side: the endpoint keeps
         // serving it after the socket drops, so any delivered output blocks a
         // restart here.
-        const auto retry = retries.schedule(
+        const auto retry = state.retries.schedule(
             !attempt.stream_error || attempt.retryable,
             attempt.output_emitted ? transport::StreamOutputState::Visible
                                    : transport::StreamOutputState::None,
-            std::chrono::seconds(retry_after));
+            std::chrono::seconds(attempt.retry_after));
         if (retry) {
             emit_retry_reset(*retry, "a WebSocket failure");
             if (!transport::wait_for_retry(retry->delay, context_.cancelled)) {
@@ -520,11 +605,14 @@ HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
             return WebSocketStep::Reconnect;
         }
         if (attempt.output_emitted && retries_.retry_only_before_output) {
-            callback_(StreamChunk::make_error("\n[WebSocket stream failed: " + attempt.error_message + "]"));
-            return WebSocketStep::Finished;
+            return fail("\n[WebSocket stream failed: " + attempt.error_message + "]");
         }
         callback_(StreamChunk::make_attempt_reset("[WebSocket retries exhausted; continuing over HTTPS]"));
     }
+    return fall_back_to_http(attempt.retry_after);
+}
+
+Exchange::WebSocketStep Exchange::fall_back_to_http(int32_t retry_after) {
     // Handshake errors and warmups can carry server advice too. A transport
     // switch must not bypass its deadline.
     if (!transport::wait_for_retry(std::chrono::seconds(retry_after), context_.cancelled)) {
@@ -540,15 +628,12 @@ HttpStreamExchange::WebSocketStep HttpStreamExchange::settle_websocket_attempt(
 // HTTPS
 // ---------------------------------------------------------------------------
 
-void HttpStreamExchange::stream_over_http() {
-    transport::RetryController retries(retries_);
-    // Cleared once the server rejects an encoded body, so it is resent plain.
-    bool encode_body = true;
-    int protocol_rebuilds = 0;
+void Exchange::stream_over_http() {
+    HttpRetryState state{.retries = transport::RetryController(retries_)};
     while (true) {
-        auto attempt = attempt_http(encode_body);
-        if (attempt.refusal) {
-            callback_(StreamChunk::make_error("\n[" + *attempt.refusal + "]"));
+        HttpAttempt attempt(timeouts_, delimiter_);
+        if (const auto sent = send_http(attempt, state.encode_body); !sent) {
+            callback_(StreamChunk::make_error("\n[" + sent.error() + "]"));
             callback_(StreamChunk::make_final());
             return;
         }
@@ -556,15 +641,11 @@ void HttpStreamExchange::stream_over_http() {
             if (!attempt.done_signalled) callback_(StreamChunk::make_final());
             return;
         }
-        if (settle_http_attempt(attempt, retries, encode_body, protocol_rebuilds) == HttpStep::Stop) {
-            return;
-        }
+        if (settle_http_attempt(attempt, state) == HttpStep::Stop) return;
     }
 }
 
-HttpStreamExchange::HttpAttempt HttpStreamExchange::attempt_http(bool encode_body) {
-    HttpAttempt attempt(timeouts_, delimiter_);
-
+std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, bool encode_body) {
     // Only the wire bytes change; `payload_` stays the retry source.
     if (encode_body) attempt.encoded_body = protocol_->encode_request_body(payload_, url_);
     if (attempt.encoded_body) {
@@ -649,10 +730,7 @@ HttpStreamExchange::HttpAttempt HttpStreamExchange::attempt_http(bool encode_bod
             return !attempt.stream_error_seen && !cancelled();
         }));
 
-    if (auto refusal = context_.egress.admit(session)) {
-        attempt.refusal = std::move(refusal);
-        return attempt;
-    }
+    if (auto refusal = context_.egress.admit(session)) return std::unexpected(std::move(*refusal));
     attempt.response = session.Post();
     // CPR's custom header callback can leave Response::header empty. Give
     // protocol lifecycle/retry hooks the headers we collected.
@@ -666,10 +744,10 @@ HttpStreamExchange::HttpAttempt HttpStreamExchange::attempt_http(bool encode_bod
             : 0,
         .bytes_received = response_bytes_received,
     });
-    return attempt;
+    return {};
 }
 
-void HttpStreamExchange::forward_http_event(std::string_view event, HttpAttempt& attempt) {
+void Exchange::forward_http_event(std::string_view event, HttpAttempt& attempt) {
     if (event.empty() || attempt.streamed_status >= 400) return;
     protocols::ParseResult result = protocol_->parse_event(event);
     observe_turn(result);
@@ -730,9 +808,7 @@ void HttpStreamExchange::forward_http_event(std::string_view event, HttpAttempt&
     }
 }
 
-HttpStreamExchange::HttpStep HttpStreamExchange::settle_http_attempt(
-    HttpAttempt& attempt, transport::RetryController& retries,
-    bool& encode_body, int& protocol_rebuilds) {
+Exchange::HttpStep Exchange::settle_http_attempt(HttpAttempt& attempt, HttpRetryState& state) {
     if (!attempt.done_signalled) {
         // Some providers close the stream without a trailing delimiter. Parse
         // any non-whitespace remainder as one final event.
@@ -742,10 +818,9 @@ HttpStreamExchange::HttpStep HttpStreamExchange::settle_http_attempt(
         }
     }
     const auto& r = attempt.response;
-    const std::string_view response_body = attempt.body();
     if (r.status_code != 200) {
         core::logging::debug("[HTTP] Response status={}, body={}", r.status_code,
-                             response_body.substr(0, 500));
+                             attempt.body().substr(0, 500));
     }
 
     // Fire the response lifecycle hook. Protocols use this to extract
@@ -754,58 +829,34 @@ HttpStreamExchange::HttpStep HttpStreamExchange::settle_http_attempt(
     // the bounded callback capture exists only to recover diagnostic bodies
     // that CPR otherwise drops on HTTP failures.
     const std::string_view lifecycle_body =
-        r.status_code == 200 ? std::string_view(r.text) : response_body;
-    const protocols::HttpResponse http_resp{static_cast<int>(r.status_code), lifecycle_body, r.header};
+        r.status_code == 200 ? std::string_view(r.text) : attempt.body();
+    const protocols::HttpResponse response{static_cast<int>(r.status_code), lifecycle_body, r.header};
     protocol_->observe_response_headers(r.header, request_);
-    protocol_->on_response(http_resp);
+    protocol_->on_response(response);
 
-    if (auto step = resend_rejected_request(attempt, http_resp, encode_body, protocol_rebuilds)) {
-        return *step;
-    }
-    if (auto step = settle_stream_failure(attempt, retries)) return *step;
-
-    const bool transport_failed =
-        (attempt.timed_out() || r.error.code != cpr::ErrorCode::OK) && !attempt.done_signalled;
-    if (const auto retry = retries.schedule(transport_failed && !transport::retry_vetoed(r.header),
-                                            attempt.output_state)) {
-        const std::string_view timeout_label =
-            transport::timeout_log_label(attempt.watchdog.timeout_kind());
-        core::logging::warn("[HTTP] Retrying transport failure '{}' attempt={}/{}",
-                            timeout_label.empty() ? std::string_view(r.error.message) : timeout_label,
-                            retry->attempt, retry->max_retries);
-        emit_retry_reset(*retry, "a transport failure");
-        return prepare_retry(*retry);
-    }
-
-    if (auto step = recover_authentication(attempt, response_body)) return *step;
-
-    // Protocols own status-code semantics (including permanent quota failures
-    // that deliberately bypass retries).
-    if (const auto retry = retries.schedule(
-            protocol_->is_retryable(http_resp), attempt.output_state,
-            std::chrono::seconds(protocol_->last_rate_limit().retry_after))) {
-        emit_retry_reset(*retry, std::format("HTTP {}", r.status_code));
-        return prepare_retry(*retry);
-    }
-
-    report_http_outcome(attempt, http_resp, transport_failed);
+    const auto step = resend_rejected_request(attempt, response, state)
+        .or_else([&] { return settle_stream_failure(attempt, state); })
+        .or_else([&] { return retry_transport_failure(attempt, state); })
+        .or_else([&] { return recover_authentication(attempt); })
+        .or_else([&] { return retry_http_status(attempt, response, state); });
+    if (step) return *step;
+    report_http_outcome(attempt, response);
     return HttpStep::Stop;
 }
 
-std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::resend_rejected_request(
-    const HttpAttempt& attempt, const protocols::HttpResponse& response,
-    bool& encode_body, int& protocol_rebuilds) {
+std::optional<Exchange::HttpStep> Exchange::resend_rejected_request(
+    const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state) {
     if (attempt.output_emitted) return std::nullopt;
     if (attempt.encoded_body && protocol_->rejects_encoded_body(response)) {
         core::logging::warn("[HTTP] {} rejected the {} request body (HTTP {}); resending it unencoded",
                             protocol_->name(), attempt.encoded_body->content_encoding,
                             response.status_code);
-        encode_body = false;
+        state.encode_body = false;
         return HttpStep::Again;
     }
-    if (response.status_code != 200 && protocol_rebuilds < kMaxProtocolRebuilds
+    if (response.status_code != 200 && state.protocol_rebuilds < kMaxProtocolRebuilds
         && protocol_->rebuilds_after_rejection(response)) {
-        ++protocol_rebuilds;
+        ++state.protocol_rebuilds;
         core::logging::info("[HTTP] {} rebuilt a request the server rejected (HTTP {}); sending it again",
                             protocol_->name(), response.status_code);
         // The protocol may have dropped something the server refused. The
@@ -816,8 +867,8 @@ std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::resend_rejected_
     return std::nullopt;
 }
 
-std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::settle_stream_failure(
-    const HttpAttempt& attempt, transport::RetryController& retries) {
+std::optional<Exchange::HttpStep> Exchange::settle_stream_failure(
+    const HttpAttempt& attempt, HttpRetryState& state) {
     const auto& r = attempt.response;
     const bool incomplete_required_stream = protocol_->requires_terminal_event()
         && r.status_code == 200 && !attempt.done_signalled && !attempt.stream_error_seen
@@ -833,7 +884,7 @@ std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::settle_stream_fa
     const bool retryable = !transport::retry_vetoed(r.header)
         && (incomplete_required_stream || attempt.stream_error_retryable);
     const auto rate_limit_info = protocol_->last_rate_limit();
-    if (const auto retry = retries.schedule(
+    if (const auto retry = state.retries.schedule(
             retryable, attempt.output_state,
             std::chrono::seconds(std::max(rate_limit_info.retry_after, attempt.stream_retry_after)))) {
         core::logging::warn(
@@ -881,18 +932,32 @@ std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::settle_stream_fa
     return HttpStep::Stop;
 }
 
-std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::recover_authentication(
-    const HttpAttempt& attempt, std::string_view response_body) {
+std::optional<Exchange::HttpStep> Exchange::retry_transport_failure(
+    const HttpAttempt& attempt, HttpRetryState& state) {
+    const auto& r = attempt.response;
+    const auto retry = state.retries.schedule(
+        attempt.transport_failed() && !transport::retry_vetoed(r.header), attempt.output_state);
+    if (!retry) return std::nullopt;
+    const std::string_view timeout_label =
+        transport::timeout_log_label(attempt.watchdog.timeout_kind());
+    core::logging::warn("[HTTP] Retrying transport failure '{}' attempt={}/{}",
+                        timeout_label.empty() ? std::string_view(r.error.message) : timeout_label,
+                        retry->attempt, retry->max_retries);
+    emit_retry_reset(*retry, "a transport failure");
+    return prepare_retry(*retry);
+}
+
+std::optional<Exchange::HttpStep> Exchange::recover_authentication(const HttpAttempt& attempt) {
     // One forced credential refresh on auth failures (OAuth providers).
     const auto status = attempt.response.status_code;
     const bool oauth_revoked_403 = status == 403
-        && response_body.find("OAuth token has been revoked") != std::string_view::npos;
-    if ((status != 401 && !oauth_revoked_403) || attempted_auth_recovery_ || !context_.credentials) {
+        && attempt.body().find("OAuth token has been revoked") != std::string_view::npos;
+    if ((status != 401 && !oauth_revoked_403) || attempted_auth_recovery_ || !endpoint_.credentials) {
         return std::nullopt;
     }
     attempted_auth_recovery_ = true;
     try {
-        if (!context_.credentials->refresh_on_auth_failure()) return std::nullopt;
+        if (!endpoint_.credentials->refresh_on_auth_failure()) return std::nullopt;
         read_auth();
         const auto step = resend_rebuilt_request();
         if (step == HttpStep::Again) {
@@ -911,15 +976,26 @@ std::optional<HttpStreamExchange::HttpStep> HttpStreamExchange::recover_authenti
     }
 }
 
-void HttpStreamExchange::report_http_outcome(const HttpAttempt& attempt,
-                                             const protocols::HttpResponse& response,
-                                             bool transport_failed) {
+std::optional<Exchange::HttpStep> Exchange::retry_http_status(
+    const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state) {
+    // Protocols own status-code semantics (including permanent quota failures
+    // that deliberately bypass retries).
+    const auto retry = state.retries.schedule(
+        protocol_->is_retryable(response), attempt.output_state,
+        std::chrono::seconds(protocol_->last_rate_limit().retry_after));
+    if (!retry) return std::nullopt;
+    emit_retry_reset(*retry, std::format("HTTP {}", response.status_code));
+    return prepare_retry(*retry);
+}
+
+void Exchange::report_http_outcome(const HttpAttempt& attempt,
+                                   const protocols::HttpResponse& response) {
     enrich_rate_limit(headers_, response);
     // Cached for the status bar.
     context_.report_rate_limit(protocol_->last_rate_limit());
 
     const auto& r = attempt.response;
-    if (transport_failed) {
+    if (attempt.transport_failed()) {
         const std::string_view timeout_message =
             transport::timeout_user_message(attempt.watchdog.timeout_kind());
         const std::string transport_message =
@@ -937,7 +1013,7 @@ void HttpStreamExchange::report_http_outcome(const HttpAttempt& attempt,
     }
 }
 
-HttpStreamExchange::HttpStep HttpStreamExchange::prepare_retry(const transport::RetrySchedule& retry) {
+Exchange::HttpStep Exchange::prepare_retry(const transport::RetrySchedule& retry) {
     if (!transport::wait_for_retry(retry.delay, context_.cancelled)) {
         callback_(StreamChunk::make_final());
         return HttpStep::Stop;
@@ -947,7 +1023,7 @@ HttpStreamExchange::HttpStep HttpStreamExchange::prepare_retry(const transport::
     return HttpStep::Again;
 }
 
-HttpStreamExchange::HttpStep HttpStreamExchange::resend_rebuilt_request() {
+Exchange::HttpStep Exchange::resend_rebuilt_request() {
     protocol_->reset_attempt_state();
     payload_ = protocol_->serialize(request_);
     prepare_http_headers();
@@ -956,6 +1032,59 @@ HttpStreamExchange::HttpStep HttpStreamExchange::resend_rebuilt_request() {
         return HttpStep::Stop;
     }
     return HttpStep::Again;
+}
+
+} // namespace
+
+WireRequest prepare_wire_request(
+    ChatRequest request,
+    const HttpEndpoint& endpoint,
+    const protocols::ApiProtocolBase& protocol,
+    const std::atomic_bool& cancelled,
+    const protocols::ProtocolRequester& requester) {
+    WireRequest wire;
+    wire.protocol = protocol.clone();
+    if (endpoint.credentials) wire.auth = endpoint.credentials->get_auth();
+
+    request.auth_properties = wire.auth.properties;
+    fit_tool_result_media(request, wire.protocol->tool_result_media());
+    conform_tool_ids(request.messages, wire.protocol->tool_id_format());
+    wire.protocol->prepare_request(request);
+    wire.protocol->prepare_media_uploads(request, endpoint.base_url, wire.auth, requester);
+    wire.protocol->prepare_context(request, endpoint.base_url, wire.auth,
+        [&] { return cancelled.load(std::memory_order_acquire); }, requester);
+    // The WebSocket path serializes its own frame. Avoid holding a second
+    // complete encoded history for an HTTP fallback that may never run.
+    if (!wire.protocol->supports_websocket_transport()) {
+        wire.payload = wire.protocol->serialize(request);
+    }
+    wire.delimiter = std::string(wire.protocol->event_delimiter());
+    wire.url = core::utils::uri::append_query_params(
+        wire.protocol->build_url(endpoint.base_url, request.model), wire.auth.query_params);
+    wire.headers = wire.protocol->build_headers(wire.auth);
+    wire.headers["Accept"] = "text/event-stream";
+    wire.protocol->prepare_headers(wire.headers, request, endpoint.base_url);
+    wire.request = std::move(request);
+    return wire;
+}
+
+StreamChunk reauthentication_chunk(const core::auth::ReauthenticationRequired& error,
+                                   bool retry_safe) {
+    // The reason reaches places with no recovery panel: prompter output
+    // and a subagent's result.
+    const std::string_view reason = error.what();
+    return StreamChunk::make_authentication_error(
+        reason.empty() ? std::string("\n[Authentication required.]\n")
+                       : std::format("\n[Authentication required: {}]\n", reason),
+        AuthenticationRecoveryRequest{
+            .provider_id = std::string(error.provider_id()),
+            .reason = error.what(),
+            .retry_safe = retry_safe,
+        });
+}
+
+void stream_exchange(const StreamExchangeContext& context, WireRequest wire, Callback callback) {
+    Exchange(context, std::move(wire), std::move(callback)).run();
 }
 
 } // namespace core::llm

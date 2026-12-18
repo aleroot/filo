@@ -45,8 +45,9 @@ void apply_live_catalog_metadata(ChatRequest& request, const std::optional<Model
 
 } // namespace
 
-EndpointModelCards::EndpointModelCards(Endpoint endpoint, const protocols::ApiProtocolBase* protocol)
-    : endpoint_(std::move(endpoint))
+EndpointModelCards::EndpointModelCards(const HttpEndpoint& endpoint,
+                                       const protocols::ApiProtocolBase* protocol)
+    : endpoint_(endpoint)
     , protocol_(protocol) {}
 
 std::string EndpointModelCards::normalized(std::string_view model) const {
@@ -58,23 +59,23 @@ std::string EndpointModelCards::card_model(std::string_view model) const {
 }
 
 std::string EndpointModelCards::default_model() const {
-    if (!endpoint_.default_model.empty() || !endpoint_.selector) {
+    if (!endpoint_.default_model.empty() || !endpoint_.catalog_selector) {
         return endpoint_.default_model;
     }
 
-    auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_key());
+    auto snapshot = ModelCatalogAvailability::instance().snapshot(endpoint_.catalog_key());
     if (snapshot.models.empty() && snapshot.refresh_due()) {
         discover({.timeout_ms = 2500});
     }
     if (snapshot.models.empty()) {
         snapshot = ModelCatalogAvailability::instance().wait_for_snapshot(
-            catalog_key(), std::chrono::milliseconds{3000});
+            endpoint_.catalog_key(), std::chrono::milliseconds{3000});
     }
 
     const std::vector<ModelInfo> registry_models = ModelRegistry::instance().get_by_provider(
         model_registry_provider_key(endpoint_.provider_name, endpoint_.api_type));
     const ResolvedModelCatalog catalog = resolve_model_catalog(snapshot.models, registry_models);
-    const ModelCatalogSelection selection = endpoint_.selector->select(catalog.models);
+    const ModelCatalogSelection selection = endpoint_.catalog_selector->select(catalog.models);
     if (!selection.ok()) {
         throw std::runtime_error(
             selection.error.empty()
@@ -88,7 +89,7 @@ std::string EndpointModelCards::default_model() const {
 void EndpointModelCards::discover(const ModelCatalogDiscoveryOptions& options) const {
     if (!protocol_ || endpoint_.provider_name.empty()) return;
     discover_and_register_models_in_background(
-        endpoint_.catalog_key, endpoint_.api_type, endpoint_.base_url,
+        std::string(endpoint_.catalog_key()), endpoint_.api_type, endpoint_.base_url,
         endpoint_.credentials, protocol_->clone(), options);
 }
 
@@ -100,7 +101,7 @@ void EndpointModelCards::ensure(std::string_view model) const {
         return;
     }
 
-    auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_key());
+    auto snapshot = ModelCatalogAvailability::instance().snapshot(endpoint_.catalog_key());
     const bool provider_knows_model =
         static_cast<bool>(resolve_model_metadata(model, snapshot.models, nullptr));
     const bool registry_knows_model = ModelRegistry::instance().has_model(model);
@@ -120,20 +121,20 @@ void EndpointModelCards::ensure(std::string_view model) const {
                 targeted_refresh
                 || snapshot.state == ModelCatalogDiscoveryState::Succeeded,
         });
-        snapshot = ModelCatalogAvailability::instance().snapshot(catalog_key());
+        snapshot = ModelCatalogAvailability::instance().snapshot(endpoint_.catalog_key());
     }
     if (snapshot.state != ModelCatalogDiscoveryState::PermanentSkip
         && (targeted_refresh
             || (snapshot.models.empty()
                 && (snapshot.refresh_in_progress || !snapshot.checked)))) {
         (void)ModelCatalogAvailability::instance().wait_for_snapshot(
-            catalog_key(), std::chrono::milliseconds{3000});
+            endpoint_.catalog_key(), std::chrono::milliseconds{3000});
     }
 }
 
 ResolvedModelMetadata EndpointModelCards::metadata(
     std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const {
-    const auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_key());
+    const auto snapshot = ModelCatalogAvailability::instance().snapshot(endpoint_.catalog_key());
     return resolve_served_model_metadata(model, snapshot.models, std::move(registry_model));
 }
 

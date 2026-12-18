@@ -17,8 +17,8 @@ public:
     WebSocketLane();
     ~WebSocketLane();
 
-    WebSocketLane(const WebSocketLane&) = delete;
-    WebSocketLane& operator=(const WebSocketLane&) = delete;
+    WebSocketLane(const WebSocketLane&) = delete("owns one connection");
+    WebSocketLane& operator=(const WebSocketLane&) = delete("owns one connection");
 
     [[nodiscard]] bool available() const noexcept;
     void disable() noexcept;
