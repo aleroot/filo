@@ -59,6 +59,7 @@
 #include "core/session/SessionData.hpp"
 #include "core/session/ThreadCatalog.hpp"
 #include "core/notes/Answers.hpp"
+#include "core/notes/NoteReference.hpp"
 #include "core/notes/NoteStore.hpp"
 #include "core/notes/NotesSource.hpp"
 #include "core/work/WorkSession.hpp"
@@ -1317,6 +1318,7 @@ RunResult run(RunOptions opts) {
     // See tui/PickerState.hpp for the struct definition.
     PickerState mention_picker;
     PickerState session_reference_picker;
+    PickerState note_reference_picker;
     PickerState command_picker;
     PickerState inline_command_picker;
 
@@ -3047,6 +3049,7 @@ RunResult run(RunOptions opts) {
         inline_command_picker.clear();
         mention_picker.clear();
         session_reference_picker.clear();
+        note_reference_picker.clear();
         double_escape_state = {};
         quit_confirm_key.clear();
         quit_confirm_deadline = std::chrono::steady_clock::time_point::min();
@@ -4202,6 +4205,29 @@ RunResult run(RunOptions opts) {
         return reference_catalogue->catalogue;
     };
 
+    // The project's notes for the `$` picker, reused the same way.
+    struct CachedNoteCatalogue {
+        core::notes::NoteReferenceCatalogue catalogue;
+        std::string key;
+        std::chrono::steady_clock::time_point built_at;
+    };
+    std::optional<CachedNoteCatalogue> note_catalogue;
+    auto note_reference_catalogue = [&]() -> const core::notes::NoteReferenceCatalogue& {
+        constexpr auto kTtl = std::chrono::seconds(5);
+        const auto now = std::chrono::steady_clock::now();
+        std::string key = current_runtime->agent()->workspace_snapshot().primary().string();
+        if (!note_catalogue.has_value() || note_catalogue->key != key
+            || now - note_catalogue->built_at > kTtl) {
+            const auto notes = core::notes::NoteStore::for_workspace(key).list();
+            note_catalogue = CachedNoteCatalogue{
+                .catalogue = core::notes::NoteReferenceCatalogue(notes ? *notes : std::vector<core::notes::Note>{}),
+                .key = std::move(key),
+                .built_at = now,
+            };
+        }
+        return note_catalogue->catalogue;
+    };
+
     auto current_mention_snapshot = [&]() -> MentionSnapshot {
         MentionSnapshot snapshot;
         snapshot.active = core::context::find_active_mention(
@@ -4256,6 +4282,62 @@ RunResult run(RunOptions opts) {
         const auto selected = static_cast<std::size_t>(session_reference_picker.selected);
         return core::session::session_reference_accepts_on_enter(
             snapshot.active->query, snapshot.suggestions[selected].session_id);
+    };
+
+    struct NoteReferenceSnapshot {
+        std::optional<core::notes::ActiveNoteReference> active;
+        std::vector<core::notes::NoteReferenceSuggestion> suggestions;
+    };
+
+    // `$` opens the note picker; like `#`, it is only "active" while
+    // something matches, so `$5` or `$HOME` stay quiet.
+    auto current_note_reference_snapshot = [&]() -> NoteReferenceSnapshot {
+        NoteReferenceSnapshot snapshot;
+        auto active = core::notes::find_active_note_reference(
+            input_text,
+            static_cast<std::size_t>(std::max(input_cursor_position, 0)));
+        if (!active.has_value()) {
+            return snapshot;
+        }
+        snapshot.suggestions = note_reference_catalogue().search(active->query, kMaxAutocompleteSuggestions);
+        if (!snapshot.suggestions.empty()) {
+            snapshot.active = std::move(active);
+        }
+        return snapshot;
+    };
+
+    auto sync_note_reference_picker = [&](const NoteReferenceSnapshot& snapshot) {
+        note_reference_picker.sync(
+            snapshot.active.has_value()
+                ? std::format("{}|{}", snapshot.active->replace_begin, snapshot.active->query)
+                : std::string{},
+            static_cast<int>(snapshot.suggestions.size()));
+    };
+
+    auto note_reference_picker_visible = [&](const NoteReferenceSnapshot& snapshot) {
+        return snapshot.active.has_value() && !note_reference_picker.suppressed;
+    };
+
+    auto note_reference_accepts_on_enter = [&](const NoteReferenceSnapshot& snapshot) {
+        const auto selected = static_cast<std::size_t>(note_reference_picker.selected);
+        return core::notes::note_reference_accepts_on_enter(snapshot.active->query,
+                                                            snapshot.suggestions[selected].id);
+    };
+
+    auto accept_selected_note_reference = [&]() -> bool {
+        auto snapshot = current_note_reference_snapshot();
+        sync_note_reference_picker(snapshot);
+        if (!note_reference_picker_visible(snapshot)) {
+            return false;
+        }
+        const auto& suggestion = snapshot.suggestions[static_cast<std::size_t>(note_reference_picker.selected)];
+        const auto completed = core::notes::apply_note_reference_completion(input_text, *snapshot.active,
+                                                                            suggestion.id);
+        input_text = completed.text;
+        input_cursor_position = static_cast<int>(completed.cursor);
+        note_reference_picker.clear();
+        wake_ui();
+        return true;
     };
 
     auto accept_selected_session_reference = [&]() -> bool {
@@ -8894,7 +8976,7 @@ RunResult run(RunOptions opts) {
         case NotesAction::Mention: {
             std::lock_guard lock(ui_mutex);
             insert_token_with_spacing(input_text, input_cursor_position,
-                                      std::format("@\"{}\"", result.note->path.string()));
+                                      core::notes::note_reference_text(result.note->id));
             notes_panel_state.active = false;
             break;
         }
@@ -9499,11 +9581,13 @@ RunResult run(RunOptions opts) {
                 media_snapshots.emplace(std::move(directory));
             }
         }
+        const auto note_store = core::notes::NoteStore::for_workspace(agent->workspace_snapshot().primary());
         const auto expanded_prompt = core::context::expand_prompt(
             text,
             base_dir,
             {.session_store = session_store.get(),
              .current_session_id = runtime->session_id(),
+             .note_store = &note_store,
              .media_snapshots = media_snapshots ? &*media_snapshots : nullptr});
         // An absolute @ mention is an explicit user selection. Finder
         // drag-and-drop arrives through bracketed paste in this form.
@@ -10155,6 +10239,10 @@ RunResult run(RunOptions opts) {
             .conversation_title = [&](const core::session::SessionReferenceToken& token)
                 -> std::optional<std::string> {
                 if (auto row = session_reference_catalogue().resolve(token)) return row->title;
+                return std::nullopt;
+            },
+            .note_title = [&](const core::notes::NoteReferenceToken& token) -> std::optional<std::string> {
+                if (auto row = note_reference_catalogue().resolve(token)) return row->title;
                 return std::nullopt;
             },
             .ultrathink = true,
@@ -12682,6 +12770,29 @@ RunResult run(RunOptions opts) {
                     return true;
                 }
             }
+            auto note_snapshot = current_note_reference_snapshot();
+            sync_note_reference_picker(note_snapshot);
+            if (note_reference_picker_visible(note_snapshot)) {
+                const int count = static_cast<int>(note_snapshot.suggestions.size());
+                if (event == Event::Tab
+                    || (event == Event::Return && note_reference_accepts_on_enter(note_snapshot))) {
+                    return accept_selected_note_reference();
+                }
+                if (event == Event::ArrowDown) {
+                    note_reference_picker.navigate_down(count);
+                    return true;
+                }
+                if (event == Event::ArrowUp) {
+                    note_reference_picker.navigate_up(count);
+                    return true;
+                }
+                // Dismissed until the query changes, so `$TERM` matching a
+                // note's title never blocks sending the prompt.
+                if (event == Event::Escape) {
+                    note_reference_picker.suppress();
+                    return true;
+                }
+            }
         }
 
         // An open document pane is the nearest thing Esc can dismiss once a
@@ -12941,6 +13052,8 @@ RunResult run(RunOptions opts) {
         sync_mention_picker(mention_snapshot);
         auto reference_snapshot = current_session_reference_snapshot();
         sync_session_reference_picker(reference_snapshot);
+        auto note_snapshot = current_note_reference_snapshot();
+        sync_note_reference_picker(note_snapshot);
         
         bool                   perm_active = false;
         bool                   model_picker_active = false;
@@ -13624,6 +13737,14 @@ RunResult run(RunOptions opts) {
                     session_reference_picker.selected,
                     reference_snapshot.active->query,
                     session_reference_accepts_on_enter(reference_snapshot),
+                    std::move(input_el),
+                    input_text);
+            } else if (note_reference_picker_visible(note_snapshot)) {
+                bottom_el = render_note_reference_prompt_panel(
+                    note_snapshot.suggestions,
+                    note_reference_picker.selected,
+                    note_snapshot.active->query,
+                    note_reference_accepts_on_enter(note_snapshot),
                     std::move(input_el),
                     input_text);
             } else {

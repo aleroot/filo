@@ -20,6 +20,10 @@ namespace core::workspace {
 class PathVisibility;
 }
 
+namespace core::notes {
+class NoteStore;
+}
+
 namespace core::context {
 
 struct MentionExpansionOptions {
@@ -35,6 +39,13 @@ struct MentionExpansionOptions {
     /// Aggregate digest budget per prompt, across distinct conversations.
     std::size_t max_total_session_bytes = 64 * 1024;
     std::size_t max_session_references = 16;
+    /// Resolves `$<note-id>` / `$"title"` note references; when null, `$` is
+    /// plain text.
+    const core::notes::NoteStore* note_store = nullptr;
+    std::size_t max_note_bytes = 32 * 1024;
+    /// Aggregate budget per prompt, across distinct notes.
+    std::size_t max_total_note_bytes = 128 * 1024;
+    std::size_t max_note_references = 16;
     /// Where attached videos and recordings are pinned, so later turns resend what was
     /// attached; when null they are read from their file at each request.
     /// Images are always pinned inline.
@@ -56,7 +67,8 @@ struct MentionCompletion {
 struct ExpandedPrompt {
     std::string display_text;
     std::vector<core::llm::ContentPart> content_parts;
-    // Absolute paths explicitly referenced with @. This reports user input;
+    // Absolute paths explicitly referenced with @, and the files of the notes
+    // referenced with $. This reports user input;
     // the caller decides whether those references should change access scope.
     std::vector<std::filesystem::path> explicit_path_mentions;
 };

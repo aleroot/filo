@@ -165,6 +165,8 @@ inline constexpr ThemedColor ColorPromptFile{RgbColor{150, 200, 255}, RgbColor{2
 inline constexpr ThemedColor TintPromptFile{RgbColor{22, 42, 74}, RgbColor{224, 234, 252}};
 inline constexpr ThemedColor ColorPromptConversation{RgbColor{214, 178, 255}, RgbColor{112, 52, 178}};
 inline constexpr ThemedColor TintPromptConversation{RgbColor{52, 30, 78}, RgbColor{240, 230, 253}};
+inline constexpr ThemedColor ColorPromptNote{RgbColor{245, 200, 110}, RgbColor{140, 90, 0}};
+inline constexpr ThemedColor TintPromptNote{RgbColor{66, 48, 16}, RgbColor{252, 240, 214}};
 inline constexpr ThemedColor ColorPromptAgent{RgbColor{140, 228, 150}, RgbColor{16, 112, 44}};
 inline constexpr ThemedColor TintPromptAgent{RgbColor{20, 58, 30}, RgbColor{222, 244, 226}};
 // `ultrathink`, coloured glyph by glyph along these stops.

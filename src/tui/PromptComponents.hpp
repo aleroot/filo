@@ -8,6 +8,7 @@
 #include "core/commands/InlineCommands.hpp"
 #include "core/llm/Models.hpp"
 #include "core/scm/SourceControlProvider.hpp"
+#include "core/notes/NoteReference.hpp"
 #include "core/session/SessionReferenceCatalogue.hpp"
 #include "core/session/SessionStore.hpp"
 #include <ftxui/dom/elements.hpp>
@@ -197,6 +198,17 @@ ftxui::Element render_inline_command_prompt_panel(
 /// date/time. @p enter_accepts picks the key hint (Enter may send instead).
 ftxui::Element render_session_reference_prompt_panel(
     const std::vector<core::session::SessionReferenceSuggestion>& suggestions,
+    int selected_index,
+    std::string_view query,
+    bool enter_accepts,
+    ftxui::Element input_line,
+    std::string_view input_text);
+
+/// The `$` note picker: title (query terms emphasised), status when not
+/// open and relative age, then `$id`, tags and the local date/time.
+/// @p enter_accepts picks the key hint (Enter may send instead).
+ftxui::Element render_note_reference_prompt_panel(
+    const std::vector<core::notes::NoteReferenceSuggestion>& suggestions,
     int selected_index,
     std::string_view query,
     bool enter_accepts,

@@ -5,8 +5,8 @@
 #include <cstddef>
 #include <string_view>
 
-// Token rules shared by every prompt sigil (`@file`, `#conversation`), so the
-// two kinds of reference start and end in exactly the same places.
+// Token rules shared by every prompt sigil (`@file`, `#conversation`, `$note`), so the
+// kinds of reference start and end in exactly the same places.
 namespace core::context {
 
 /// True when a sigil at @p pos starts a token: start of text, whitespace, or

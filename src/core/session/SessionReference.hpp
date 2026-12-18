@@ -2,6 +2,7 @@
 
 #include "SessionData.hpp"
 #include "SessionStore.hpp"
+#include "../context/PromptReference.hpp"
 
 #include <cstddef>
 #include <optional>
@@ -14,10 +15,11 @@ namespace core::session {
 // ---------------------------------------------------------------------------
 // Conversation references: the `#` syntax in a prompt.
 //
-// `@` stays for files; `#` pulls in another saved conversation. Typing `#`
-// opens a picker (SessionReferenceCatalogue) that matches session titles, and
-// accepting a row inserts the session's id. On submit the token is replaced by
-// a digest of that conversation (SessionDigest).
+// `@` stays for files and `$` for notes; `#` pulls in another saved
+// conversation. Typing `#` opens a picker (SessionReferenceCatalogue) that
+// matches session titles, and accepting a row inserts the session's id. On
+// submit the token is replaced by a digest of that conversation
+// (SessionDigest).
 //
 // `#` is common in prose and code (`# Heading`, `#123`, `#include`, `#fff`),
 // so a sent token only becomes a reference when it is exactly an existing
@@ -30,24 +32,15 @@ inline constexpr char kSessionReferenceSigil = '#';
 
 // ---- While typing: the picker ---------------------------------------------
 
-/// The `#query` the cursor is in, for the reference picker. The query may
-/// contain spaces (multi-word title search) but never a newline; it must start
-/// right after `#` (so `# Heading` and `##` never open the picker) and must
-/// not end in whitespace (so the picker closes after an accepted reference).
-struct ActiveSessionReference {
-    std::size_t replace_begin = 0; ///< index of '#'
-    std::size_t replace_end = 0;   ///< end of the reference, excluding punctuation
-    std::string query;             ///< text between '#' and the cursor
-};
+/// The `#query` the cursor is in, for the reference picker (see
+/// core::context::find_active_prompt_reference).
+using ActiveSessionReference = core::context::ActivePromptReference;
 
 [[nodiscard]] std::optional<ActiveSessionReference> find_active_session_reference(
     std::string_view input,
     std::size_t cursor);
 
-struct SessionReferenceCompletion {
-    std::string text;
-    std::size_t cursor = 0;
-};
+using SessionReferenceCompletion = core::context::PromptReferenceCompletion;
 
 /// Replaces the active `#query` with `#<session_id> ` and puts the cursor
 /// after the space.
@@ -77,14 +70,9 @@ struct SessionReferenceCompletion {
 // ---- On submit: resolution ------------------------------------------------
 
 /// A `#...` token that names a session reference at @p pos (which must hold
-/// '#' at a token boundary). Unquoted: an 8-hex id, trailing punctuation
-/// excluded. Quoted: `#"session name"` on one line.
-struct SessionReferenceToken {
-    std::string target;
-    bool quoted = false;
-    std::size_t end = 0;           ///< one past the token in the input
-    std::string trailing_suffix;   ///< punctuation that followed an unquoted id
-};
+/// '#' at a token boundary). Unquoted: an 8-hex id (lowercased), trailing
+/// punctuation excluded. Quoted: `#"session name"` on one line.
+using SessionReferenceToken = core::context::PromptReferenceToken;
 
 [[nodiscard]] std::optional<SessionReferenceToken> parse_session_reference_token(
     std::string_view input,
@@ -92,11 +80,7 @@ struct SessionReferenceToken {
 
 /// A reference-shaped token found in a prompt. Whether it names a saved
 /// conversation is for a store or a catalogue to say.
-struct SessionReferenceSpan {
-    std::size_t begin = 0;  ///< the '#'
-    std::size_t end = 0;    ///< one past the id or the closing quote
-    SessionReferenceToken token;
-};
+using SessionReferenceSpan = core::context::PromptReferenceSpan;
 
 /// Every reference-shaped token outside code, in order.
 [[nodiscard]] std::vector<SessionReferenceSpan> scan_session_references(std::string_view input);

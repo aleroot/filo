@@ -4,6 +4,7 @@
 
 #include "core/commands/InlineCommands.hpp"
 #include "core/context/ContextMentions.hpp"
+#include "core/notes/NoteReference.hpp"
 #include "core/session/SessionReference.hpp"
 
 #include <chrono>
@@ -20,7 +21,7 @@
 // Prompt tokens: what a draft will do when it is sent, shown while it is typed.
 //
 // Each kind of token keeps its own grammar in core (inline commands, `@`
-// mentions, `#` conversation references, `ultrathink`); this layer runs those
+// mentions, `#` conversation references, `$` note references, `ultrathink`); this layer runs those
 // same scanners, asks the session what each token names, and colours the
 // token in place. The styles never change its width, so the cursor stays
 // where the plain text puts it.
@@ -38,6 +39,7 @@ enum class PromptTokenKind : std::uint8_t {
     Attachment,         ///< `@` file, directory, image or video
     Subagent,           ///< `@explore`, `@general`, a configured subagent
     Conversation,       ///< `#<id>` naming a saved conversation
+    Note,               ///< `$<id>` naming one of the project's notes
     Unavailable,        ///< asked for explicitly, but nothing will be attached
     Ultrathink,         ///< raises this turn's effort
 };
@@ -46,7 +48,7 @@ struct PromptToken {
     std::size_t begin = 0;
     std::size_t end = 0;
     PromptTokenKind kind = PromptTokenKind::Command;
-    std::string subject = {};  ///< command name, path, conversation title, subagent
+    std::string subject = {};  ///< command name, path, conversation or note title, subagent
     std::string detail = {};   ///< command value, attachment kind, or why it is unavailable
 };
 
@@ -59,6 +61,9 @@ struct PromptTokenSources {
     /// The title of the conversation a reference names, or nullopt.
     std::function<std::optional<std::string>(const core::session::SessionReferenceToken&)>
         conversation_title = {};
+    /// The title of the note a reference names, or nullopt.
+    std::function<std::optional<std::string>(const core::notes::NoteReferenceToken&)>
+        note_title = {};
     bool ultrathink = false;
 };
 

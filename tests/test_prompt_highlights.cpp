@@ -45,6 +45,10 @@ tui::PromptTokenSources make_sources(const InlineCommandCatalog& catalog) {
             if (token.target == "a1b2c3d4") return "Parser rewrite";
             return std::nullopt;
         },
+        .note_title = [](const core::notes::NoteReferenceToken& token) -> std::optional<std::string> {
+            if (token.target == "2026-12-14-grok") return "Grok stream errors";
+            return std::nullopt;
+        },
         .ultrathink = true,
     };
 }
@@ -87,6 +91,18 @@ TEST_CASE("prompt tokens report what a draft does on send, and only that",
     CHECK(prompt.substr(tokens[4].begin, tokens[4].end - tokens[4].begin) == "#a1b2c3d4");
     CHECK(tokens[5].detail == "not found");
     CHECK(std::ranges::is_sorted(tokens, {}, &tui::PromptToken::begin));
+}
+
+TEST_CASE("a `$` note reference is highlighted only when it names a note",
+          "[prompt-highlights]") {
+    const auto catalog = make_catalog();
+    const std::string prompt = R"(see $2026-12-14-grok, $HOME, `$2026-12-14-grok` and $"gone")";
+    const auto tokens = tui::scan_prompt_tokens(prompt, 0, make_sources(catalog));
+
+    CHECK(kinds(tokens) == std::vector{PromptTokenKind::Note, PromptTokenKind::Unavailable});
+    CHECK(tokens[0].subject == "Grok stream errors");
+    CHECK(prompt.substr(tokens[0].begin, tokens[0].end - tokens[0].begin) == "$2026-12-14-grok");
+    CHECK(tokens[1].detail == "no such note");
 }
 
 TEST_CASE("an inline command is highlighted while typed, then left as prose",

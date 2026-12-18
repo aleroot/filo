@@ -548,6 +548,7 @@ set(FILO_CORE_SOURCES
     src/core/memory/MemorySystem.cpp
     src/core/memory/ToolRecoveryMemory.cpp
     src/core/notes/Answers.cpp
+    src/core/notes/NoteReference.cpp
     src/core/notes/NoteStore.cpp
     src/core/notes/OpenItems.cpp
     src/core/notes/NotesSource.cpp
@@ -564,6 +565,7 @@ set(FILO_CORE_SOURCES
     src/core/workspace/FileAccessScope.cpp
     src/core/context/ContextBuilder.cpp
     src/core/context/ContextMentions.cpp
+    src/core/context/PromptReference.cpp
     src/core/context/CodexInstructions.cpp
     src/core/context/CodexPromptFraming.cpp
     src/core/context/PromptFraming.cpp
@@ -1017,6 +1019,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_session_model_override.cpp
     tests/test_context_mentions.cpp
     tests/test_session_reference.cpp
+    tests/test_note_reference.cpp
     tests/test_context_builder.cpp
     tests/test_model_guidance.cpp
     tests/test_steering_guard.cpp
@@ -1373,6 +1376,7 @@ source_group(
         tests/test_session_model_override.cpp
         tests/test_context_mentions.cpp
         tests/test_session_reference.cpp
+        tests/test_note_reference.cpp
         tests/test_context_window.cpp
         tests/test_openai_provider.cpp
         tests/test_openai_stream_encoder.cpp

@@ -6,6 +6,7 @@
 #include "../llm/MediaSnapshots.hpp"
 #include "../session/SessionDigest.hpp"
 #include "../session/SessionHistory.hpp"
+#include "../notes/NoteReference.hpp"
 #include "../session/SessionReference.hpp"
 #include "../utils/MimeUtils.hpp"
 #include "../workspace/PathVisibility.hpp"
@@ -496,6 +497,8 @@ ExpandedPrompt expand_prompt(std::string_view input,
     std::size_t code_range_index = 0;
     std::unordered_set<std::string> referenced_sessions;
     std::size_t session_bytes = 0;
+    std::unordered_set<std::string> referenced_notes;
+    std::size_t note_bytes = 0;
 
     const auto append_plain_text = [&](std::string_view text) {
         output.display_text += text;
@@ -550,6 +553,40 @@ ExpandedPrompt expand_prompt(std::string_view input,
         return token->end;
     };
 
+    // `$<note-id>` inlines one of the project's notes. Tokens that name no
+    // note (`$5`, `$HOME`) stay plain text.
+    const auto try_expand_note_reference = [&](std::size_t pos) -> std::optional<std::size_t> {
+        if (options.note_store == nullptr) return std::nullopt;
+        const auto token = core::notes::parse_note_reference_token(input, pos);
+        if (!token.has_value()) return std::nullopt;
+        const auto note = core::notes::resolve_note_reference(*options.note_store, *token);
+        if (!note.has_value()) return std::nullopt;
+
+        const std::string reference = core::notes::note_reference_text(note->id);
+        if (!referenced_notes.insert(note->id).second) {
+            append_plain_text(std::format("{} (note included above){}", reference, token->trailing_suffix));
+            return token->end;
+        }
+        // The note's file, so the agent can read past the bound or edit it.
+        output.explicit_path_mentions.push_back(note->path);
+        const auto budget = std::min(options.max_note_bytes,
+                                     options.max_total_note_bytes - std::min(note_bytes, options.max_total_note_bytes));
+        if (referenced_notes.size() > options.max_note_references || budget == 0) {
+            append_plain_text(std::format("{} [Note limit reached; read {} for this note.]{}",
+                                          reference, note->path.string(), token->trailing_suffix));
+            return token->end;
+        }
+        std::string expansion = render_file_contents(
+            note->path,
+            std::format("note {} \"{}\" ({})", reference, note->title, note->path.string()),
+            budget);
+        note_bytes += expansion.size();
+        append_trailing_suffix(expansion, token->trailing_suffix);
+        output.display_text += expansion;
+        append_text_part(output.content_parts, expansion);
+        return token->end;
+    };
+
     std::size_t i = 0;
     while (i < input.size()) {
         while (code_range_index < code_ranges.size() && code_ranges[code_range_index].end <= i) {
@@ -563,6 +600,12 @@ ExpandedPrompt expand_prompt(std::string_view input,
         }
         if (input[i] == core::session::kSessionReferenceSigil) {
             if (const auto next = try_expand_session_reference(i)) {
+                i = *next;
+                continue;
+            }
+        }
+        if (input[i] == core::notes::kNoteReferenceSigil) {
+            if (const auto next = try_expand_note_reference(i)) {
                 i = *next;
                 continue;
             }

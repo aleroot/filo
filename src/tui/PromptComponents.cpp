@@ -1162,6 +1162,67 @@ Element render_session_reference_prompt_panel(
                                              : "↑↓ navigate  Tab reference  ↵ send  Esc dismiss");
 }
 
+Element render_note_reference_prompt_panel(
+    const std::vector<core::notes::NoteReferenceSuggestion>& suggestions,
+    int selected_index,
+    std::string_view query,
+    bool enter_accepts,
+    Element input_line,
+    std::string_view input_text) {
+    constexpr int kTitleWidth = 72;
+    constexpr int kVisibleNotes = 5;
+    const auto now = std::chrono::system_clock::now();
+    const auto terms = core::context::prompt_reference_terms(query);
+
+    std::vector<Element> rows;
+    rows.reserve(suggestions.size());
+    for (std::size_t i = 0; i < suggestions.size(); ++i) {
+        const auto& s = suggestions[i];
+        const bool sel = static_cast<int>(i) == selected_index;
+        const Color muted = sel ? Color{Color::Black} : ColorTextMuted;
+        const Color soft = sel ? Color{Color::Black} : ColorTextSecondary;
+
+        const std::string title = core::utils::str::trim_trailing(fit_column(s.title, kTitleWidth), ' ');
+
+        Elements details;
+        details.push_back(text("   "));
+        details.push_back(text(core::notes::note_reference_text(s.id))
+                          | color(sel ? Color{Color::Black} : static_cast<Color>(ColorYellowDark)));
+        for (const auto& tag : s.tags) {
+            details.push_back(text("  ·  ") | color(muted));
+            details.push_back(text(tag) | color(muted));
+        }
+        details.push_back(filler());
+        details.push_back(text(core::session::format_session_moment(s.updated, now)) | color(soft));
+        details.push_back(text(" "));
+
+        Elements heading{
+            text(sel ? " ▸ " : "   ")
+                | color(sel ? Color{Color::Black} : static_cast<Color>(ColorYellowBright)),
+            hbox(highlighted_title(title, terms, sel)) | xflex,
+        };
+        if (s.status != core::notes::NoteStatus::Open) {
+            heading.push_back(text(std::string(core::notes::to_string(s.status))) | color(muted));
+            heading.push_back(text("  "));
+        }
+        heading.push_back(text(fit_column_right(core::session::format_session_age(s.updated, now), 9))
+                          | color(soft));
+        heading.push_back(text(" "));
+
+        auto row = vbox({hbox(std::move(heading)), hbox(std::move(details))});
+        rows.push_back(sel ? (std::move(row) | bgcolor(FillYellowDark)) : std::move(row));
+    }
+
+    return render_picker_panel("NOTES",
+                               std::move(rows),
+                               std::move(input_line),
+                               input_text,
+                               selected_index,
+                               kVisibleNotes,
+                               enter_accepts ? "↑↓ navigate  ↵/Tab reference  Esc dismiss"
+                                             : "↑↓ navigate  Tab reference  ↵ send  Esc dismiss");
+}
+
 Element render_permission_prompt_panel(std::string_view tool_name,
                                        std::string_view args_preview,
                                        const ToolDiffPreview& diff_preview,

@@ -57,6 +57,8 @@ using core::context::MentionTarget;
         return color(ColorPromptAgent) | bgcolor(TintPromptAgent);
     case PromptTokenKind::Conversation:
         return color(ColorPromptConversation) | bgcolor(TintPromptConversation);
+    case PromptTokenKind::Note:
+        return color(ColorPromptNote) | bgcolor(TintPromptNote);
     case PromptTokenKind::Unavailable:
         return color(ColorWarn) | underlinedDouble;
     case PromptTokenKind::Ultrathink:
@@ -133,6 +135,28 @@ std::vector<PromptToken> scan_prompt_tokens(std::string_view prompt,
                     .kind = PromptTokenKind::Unavailable,
                     .subject = reference.token.target,
                     .detail = "no such conversation",
+                });
+            }
+        }
+    }
+
+    if (sources.note_title) {
+        for (const auto& reference : core::notes::scan_note_references(prompt)) {
+            if (auto title = sources.note_title(reference.token)) {
+                tokens.push_back({
+                    .begin = reference.begin,
+                    .end = reference.end,
+                    .kind = PromptTokenKind::Note,
+                    .subject = std::move(*title),
+                    .detail = reference.token.target,
+                });
+            } else if (reference.token.quoted) {
+                tokens.push_back({
+                    .begin = reference.begin,
+                    .end = reference.end,
+                    .kind = PromptTokenKind::Unavailable,
+                    .subject = reference.token.target,
+                    .detail = "no such note",
                 });
             }
         }
