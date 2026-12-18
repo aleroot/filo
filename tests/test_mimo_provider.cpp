@@ -477,6 +477,18 @@ TEST_CASE("MiMo quota exhaustion points at the console", "[mimo][errors]") {
                Catch::Matchers::ContainsSubstring("platform.xiaomimimo.com"));
 }
 
+TEST_CASE("MiMo explains UltraSpeed on a plan tier without it", "[mimo][errors]") {
+    // Body of the 400 a Token Plan key below Pro returned, 2026-12-18.
+    const std::string message = format_error(400,
+        R"({"error":{"code":"400","message":"Unsupported model mimo-v2.6-pro-ultraspeed"}})");
+    CHECK_THAT(message, Catch::Matchers::ContainsSubstring("Unsupported model"));
+    CHECK_THAT(message, Catch::Matchers::ContainsSubstring("Pro and Max tiers"));
+
+    const std::string other = format_error(400,
+        R"({"error":{"code":"400","message":"Unsupported model mimo-v9"}})");
+    CHECK_THAT(other, !Catch::Matchers::ContainsSubstring("tiers"));
+}
+
 TEST_CASE("MiMo stops retrying only when the plan quota is provably exhausted",
           "[mimo][errors][retry]") {
     const cpr::Header headers;
@@ -511,7 +523,9 @@ TEST_CASE("MiMo flagship models are registered", "[mimo][registry]") {
     CHECK(pro->max_output_tokens == 131'072);
     CHECK(has_capability(pro->capabilities, ModelCapability::Reasoning));
     CHECK(has_capability(pro->capabilities, ModelCapability::Vision));
-    CHECK(has_capability(pro->capabilities, ModelCapability::PdfInput));
+    CHECK(has_capability(pro->capabilities, ModelCapability::VideoInput));
+    // Chat Completions documents no PDF part.
+    CHECK_FALSE(has_capability(pro->capabilities, ModelCapability::PdfInput));
 
     const auto flash = registry.lookup("mimo-v2.6-flash");
     REQUIRE(flash != nullptr);
@@ -559,8 +573,10 @@ TEST_CASE("MiMo Token Plan credits follow the plan's rate card", "[mimo][account
     CHECK(mimo_token_plan_credits(usage, "mimo-v2.6-pro", off_peak) == Catch::Approx(97'600.0));
     // 800 x 2 + 200 x 100 + 100 x 200.
     CHECK(mimo_token_plan_credits(usage, "mimo-v2.6-flash", peak) == Catch::Approx(41'600.0));
-    // UltraSpeed is not served on the plan.
-    CHECK(mimo_token_plan_credits(usage, "mimo-v2.6-pro-ultraspeed", peak) == 0.0);
+    // 800 x 25 + 200 x 3000 + 100 x 6000.
+    CHECK(mimo_token_plan_credits(usage, "mimo-v2.6-pro-ultraspeed", peak)
+          == Catch::Approx(1'220'000.0));
+    CHECK(mimo_token_plan_credits(usage, "mimo-v2.5-pro", peak) == 0.0);
 }
 
 TEST_CASE("Plan credits accumulate only for plan-billed calls", "[mimo][accounting]") {
@@ -608,9 +624,12 @@ TEST_CASE("MiMo keeps Token Plan and pay-as-you-go as separate sources", "[mimo]
     // offered under the pay-as-you-go source.
     CHECK(plan->registry_model_filter.matches("mimo-v2.6-pro"));
     CHECK_FALSE(api->registry_model_filter.matches("mimo-v2.6-pro"));
-    // UltraSpeed is pay-as-you-go only.
+    // UltraSpeed is served by the plan's Pro and Max tiers only, so it stays
+    // reachable through pay-as-you-go as well.
     CHECK(api->registry_model_filter.matches("mimo-v2.6-pro-ultraspeed"));
-    CHECK_FALSE(plan->registry_model_filter.matches("mimo-v2.6-pro-ultraspeed"));
+    CHECK(plan->registry_model_filter.matches("mimo-v2.6-pro-ultraspeed"));
+    CHECK(plan->api_model_filter.matches("mimo-v2.6-pro-ultraspeed"));
+    CHECK_FALSE(plan->registry_model_filter.matches("mimo-v2.5-tts"));
 }
 
 TEST_CASE("MiMo picker keeps every Token Plan endpoint separate",

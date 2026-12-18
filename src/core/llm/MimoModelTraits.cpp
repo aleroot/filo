@@ -17,14 +17,21 @@ using core::utils::ascii::iequals;
 struct TokenPlanModel {
     std::string_view id;
     MimoTokenPlanRates rates;
+    /// False for a model only the Pro and Max tiers serve; Lite and Standard
+    /// keys get HTTP 400 "Unsupported model" for it.
+    bool every_tier = true;
 };
 
-// Credits per token from the Token Plan subscription page. They keep the
-// pay-as-you-go 1 : 120 : 240 (pro) and 1 : 50 : 100 (flash) ratios, which
-// is why a cache hit is the single largest saving available on the plan.
+// Credits per token from the Token Plan subscription page
+// (mimo.mi.com/docs/en-US/price/token-plan.md). They keep the pay-as-you-go
+// 1 : 120 : 240 (pro, ultraspeed) and 1 : 50 : 100 (flash) ratios, which is
+// why a cache hit is the single largest saving available on the plan.
 constexpr std::array kTokenPlanModels{
     TokenPlanModel{"mimo-v2.6-pro", {.cache_hit = 2.5, .cache_miss = 300.0, .output = 600.0}},
     TokenPlanModel{"mimo-v2.6-flash", {.cache_hit = 2.0, .cache_miss = 100.0, .output = 200.0}},
+    TokenPlanModel{"mimo-v2.6-pro-ultraspeed",
+                   {.cache_hit = 25.0, .cache_miss = 3000.0, .output = 6000.0},
+                   false},
 };
 
 constexpr double kOffPeakMultiplier = 0.8;
@@ -157,6 +164,20 @@ std::vector<std::string_view> mimo_token_plan_model_ids() {
     ids.reserve(kTokenPlanModels.size());
     for (const auto& model : kTokenPlanModels) ids.push_back(model.id);
     return ids;
+}
+
+std::vector<std::string_view> mimo_every_tier_model_ids() {
+    std::vector<std::string_view> ids;
+    for (const auto& model : kTokenPlanModels) {
+        if (model.every_tier) ids.push_back(model.id);
+    }
+    return ids;
+}
+
+bool is_mimo_upper_tier_model(std::string_view model) noexcept {
+    return std::ranges::any_of(kTokenPlanModels, [model](const TokenPlanModel& plan) {
+        return !plan.every_tier && iequals(plan.id, model);
+    });
 }
 
 std::optional<MimoTokenPlanRates> mimo_token_plan_rates(

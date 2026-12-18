@@ -141,9 +141,10 @@ constexpr std::array<std::string_view, 7> kQwenTokenPlanTextModels{{
 }
 
 // The MiMo Token Plan gateways and the pay-as-you-go host share one model
-// family but not one catalog: the plan does not serve the UltraSpeed tier.
-// Claiming the plan models on both origins keeps a plan key from being routed
-// to api.xiaomimimo.com, which rejects it.
+// family. Claiming the models every plan tier serves on both origins keeps a
+// plan key from being routed to api.xiaomimimo.com, which rejects it.
+// UltraSpeed is offered on both: only the plan's Pro and Max tiers serve it,
+// so Lite and Standard subscribers reach it through pay-as-you-go.
 [[nodiscard]] ProviderCatalogModelFilter mimo_token_plan_filter() {
     return model_filter(
         ProviderCatalogModelRule::Include, mimo_token_plan_model_ids());
@@ -151,7 +152,7 @@ constexpr std::array<std::string_view, 7> kQwenTokenPlanTextModels{{
 
 [[nodiscard]] ProviderCatalogModelFilter mimo_pay_as_you_go_filter() {
     return model_filter(
-        ProviderCatalogModelRule::Exclude, mimo_token_plan_model_ids());
+        ProviderCatalogModelRule::Exclude, mimo_every_tier_model_ids());
 }
 
 [[nodiscard]] ProviderCatalogModelFilter qwen_public_dashscope_filter() {

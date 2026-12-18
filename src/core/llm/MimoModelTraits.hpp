@@ -79,6 +79,12 @@ struct MimoTokenPlanRates {
 /// Every model id the Token Plan serves, in catalog order.
 [[nodiscard]] std::vector<std::string_view> mimo_token_plan_model_ids();
 
+/// The Token Plan models every tier serves (Lite and Standard included).
+[[nodiscard]] std::vector<std::string_view> mimo_every_tier_model_ids();
+
+/// True for a plan model only the Pro and Max tiers serve (UltraSpeed).
+[[nodiscard]] bool is_mimo_upper_tier_model(std::string_view model) noexcept;
+
 /// True inside the Token Plan off-peak window, 00:00-08:00 Beijing time.
 [[nodiscard]] bool is_mimo_off_peak(
     std::chrono::system_clock::time_point at) noexcept;

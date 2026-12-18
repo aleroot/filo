@@ -190,6 +190,17 @@ std::string MimoProtocol::format_error_message(
             if (!mimo_gateway_code_label(error.code).empty()) {
                 return "[MiMo API Error 400: " + detail + "]";
             }
+            // /models lists UltraSpeed on every plan key, but only the Pro
+            // and Max tiers serve it; other keys get this 400.
+            if (constexpr std::string_view kUnsupported = "Unsupported model ";
+                error.message.starts_with(kUnsupported)
+                && is_mimo_upper_tier_model(
+                    std::string_view(error.message).substr(kUnsupported.size()))) {
+                return "[MiMo API Error 400: " + detail
+                       + ". The Token Plan serves this model only on the Pro "
+                         "and Max tiers; pick mimo-v2.6-pro, upgrade the plan, "
+                         "or use it through pay-as-you-go.]";
+            }
             break;
         case 401:
             return "[MiMo API Error 401: Authentication failed. "

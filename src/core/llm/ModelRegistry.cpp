@@ -969,12 +969,12 @@ std::vector<ModelInfo> build_mimo_catalog() {
         | static_cast<uint32_t>(ModelCapability::Reasoning)
         | static_cast<uint32_t>(ModelCapability::PromptCaching);
 
-    // The pro/flash lines additionally accept image, audio, video and PDF.
+    // Chat Completions documents image, audio and video parts, no PDF.
+    // Audio is left out: Filo sends no audio on Chat Completions.
     constexpr ModelCapabilities CAP_MIMO_MULTIMODAL =
         CAP_MIMO_TEXT
         | static_cast<uint32_t>(ModelCapability::Vision)
-        | static_cast<uint32_t>(ModelCapability::VideoInput)
-        | static_cast<uint32_t>(ModelCapability::PdfInput);
+        | static_cast<uint32_t>(ModelCapability::VideoInput);
 
     return {
         {
@@ -1013,9 +1013,7 @@ std::vector<ModelInfo> build_mimo_catalog() {
             .context_window = 1'048'576,
             .max_output_tokens = 131'072,
             .max_reasoning_tokens = 131'072,
-            .capabilities = CAP_MIMO_TEXT
-                | static_cast<uint32_t>(ModelCapability::Vision)
-                | static_cast<uint32_t>(ModelCapability::VideoInput),
+            .capabilities = CAP_MIMO_MULTIMODAL,
             .tier = ModelTier::Reasoning,
             .pricing = {4.35, 8.70, 0.036, -1.0},
             .knowledge_cutoff = "2024-12",
