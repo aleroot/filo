@@ -83,7 +83,9 @@ ToolDefinition ShellTool::get_definition() const {
         .title = "Run",
         .description =
             "Run a local command in persistent bash. stdout and stderr are merged; check exit_code. "
-            "working_dir uses a per-call subshell. Timeout defaults to 600 seconds. ",
+            "working_dir uses a per-call subshell. Timeout defaults to 600 seconds; a timeout "
+            "stops only that command and keeps the session. Start servers in the background "
+            "with output redirected to a log file: cmd > out.log 2>&1 &",
         .parameters = {
             {"command",          "string", "Bash command.", true},
             {"working_dir",      "string",

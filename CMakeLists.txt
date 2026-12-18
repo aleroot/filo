@@ -653,6 +653,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/OpenDocumentTool.cpp
     src/core/tools/ForkTool.cpp
     src/core/tools/SearchReplaceTool.cpp
+    src/core/tools/NearMatch.cpp
     src/core/tools/AskUserQuestionTool.cpp
     src/core/tools/ActivateSkillTool.cpp
     src/core/tools/MemoryTool.cpp
@@ -971,6 +972,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_issue_queue.cpp
     tests/test_tools.cpp
     tests/test_codex_patch.cpp
+    tests/test_output_capture.cpp
     tests/test_python_namespaces.cpp
     tests/test_tool_diff_utils.cpp
     tests/test_read_image.cpp

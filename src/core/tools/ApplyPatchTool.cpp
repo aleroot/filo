@@ -1,6 +1,7 @@
 #include "ApplyPatchTool.hpp"
 #include "CodexPatch.hpp"
 #include "PatchTargets.hpp"
+#include "ToolDiffUtils.hpp"
 #include "ToolNames.hpp"
 #include "shell/ShellUtils.hpp"
 #include "shell/ShellExecutorFactory.hpp"
@@ -72,6 +73,125 @@ static std::optional<std::string> validate_patch_paths(
 
 [[nodiscard]] std::string json_error(std::string_view message) {
     return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(message));
+}
+
+/// The files a patch names as they were before it ran, so its result can show
+/// what it did: a model told only "Updated x" reads x again to find out.
+class PatchSnapshot {
+public:
+    PatchSnapshot(std::string_view patch, const std::filesystem::path& base_dir) {
+        const auto moves = patch_moves(patch);
+        for (const auto& display : patch_target_paths(patch)) {
+            if (std::ranges::any_of(files_, [&](const File& file) { return file.display == display; })) {
+                continue;
+            }
+            const std::filesystem::path requested(display);
+            File file{display, requested.is_absolute() ? requested : base_dir / requested};
+            if (kept_bytes_ < kMaxSnapshotBytes) {
+                file.before = read_bounded(file.path, file.too_large);
+                if (file.before) kept_bytes_ += file.before->size();
+            } else {
+                // A patch over very many files is shown in part, not held whole.
+                std::error_code ec;
+                file.too_large = std::filesystem::is_regular_file(file.path, ec);
+            }
+            if (const auto move = std::ranges::find(moves, display, &PatchMove::from); move != moves.end()) {
+                file.moved_to = move->to;
+            }
+            files_.push_back(std::move(file));
+        }
+    }
+
+    /// `,"diff":…` for the files the patch changed, and a `diff_omitted` note
+    /// naming those it changed but could not show. Created and deleted files
+    /// are left out: the patch already holds the whole of their text.
+    [[nodiscard]] std::string result_fields() const {
+        std::string diff;
+        std::vector<std::string> omitted;
+        for (const auto& file : files_) {
+            if (std::ranges::any_of(files_, [&](const File& other) {
+                    return other.moved_to == file.display;
+                })) {
+                continue;  // Shown as the second half of its move.
+            }
+            // Follows a chain of moves to where the text ended up.
+            const File* destination = &file;
+            for (std::size_t hops = 0; !destination->moved_to.empty() && hops < files_.size(); ++hops) {
+                const auto it = std::ranges::find(files_, destination->moved_to, &File::display);
+                if (it == files_.end()) break;
+                destination = &*it;
+            }
+            bool after_too_large = false;
+            const auto after = read_bounded(destination->path, after_too_large);
+            if (file.too_large || after_too_large) {
+                omitted.push_back(destination->display);
+                continue;
+            }
+            if (!file.before || !after || *file.before == *after) continue;
+            const auto file_diff = detail::build_unified_diff(destination->display, *file.before, *after);
+            if (!file_diff || diff.size() + file_diff->size() > detail::kMaxToolDiffOutputBytes) {
+                omitted.push_back(destination->display);
+                continue;
+            }
+            diff += *file_diff;
+        }
+        std::string fields;
+        if (!diff.empty()) fields += detail::json_diff_field(diff);
+        if (!omitted.empty()) {
+            std::string names;
+            for (const auto& name : omitted) {
+                if (!names.empty()) names += ", ";
+                names += name;
+            }
+            fields += std::format(
+                R"(,"diff_omitted":"{}")",
+                core::utils::escape_json_string(std::format(
+                    "No diff for {}: too large, binary, or changed too much to show. "
+                    "Read only the part you need to check.",
+                    names)));
+        }
+        return fields;
+    }
+
+private:
+    struct File {
+        std::string display;
+        std::filesystem::path path;
+        std::optional<std::string> before;
+        bool too_large = false;
+        /// The envelope's `*** Move to:` for this file.
+        std::string moved_to;
+    };
+    /// The file's text, or nullopt when it is not a regular file or is too
+    /// large to diff (then @p too_large is set).
+    [[nodiscard]] static std::optional<std::string> read_bounded(
+        const std::filesystem::path& path, bool& too_large) {
+        too_large = false;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec)) return std::nullopt;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec) return std::nullopt;
+        if (size > detail::kMaxToolDiffInputBytes) {
+            too_large = true;
+            return std::nullopt;
+        }
+        return detail::read_whole_file(path);
+    }
+
+    /// Pre-images kept for one patch, at most.
+    static constexpr std::size_t kMaxSnapshotBytes = 16 * 1024 * 1024;
+
+    std::vector<File> files_;
+    std::size_t kept_bytes_ = 0;
+};
+
+/// @p response with the snapshot's diff fields, when the patch applied.
+[[nodiscard]] std::string with_diffs(std::string response, const PatchSnapshot& snapshot) {
+    if (!response.starts_with(R"({"success":true)") || !response.ends_with('}')) return response;
+    response.pop_back();
+    response += snapshot.result_fields();
+    response += '}';
+    return response;
 }
 
 [[nodiscard]] bool blank_line(std::string_view line) noexcept {
@@ -298,7 +418,7 @@ ToolDefinition ApplyPatchTool::get_definition() const {
              "Directory in which to apply the patch; defaults to the workspace.", false}
         },
         .output_schema =
-            R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the patch applied successfully."},"output":{"type":"string","description":"Combined stdout and stderr from the patch command."}},"required":["success","output"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the patch applied successfully."},"output":{"type":"string","description":"Combined stdout and stderr from the patch command."},"diff":{"type":"string","description":"Unified diff of each file the patch modified, as written to disk."},"diff_omitted":{"type":"string","description":"Files modified without a diff shown: too large, binary, or changed too much."}},"required":["success","output"],"additionalProperties":false})",
         .annotations = {
             .destructive_hint = true,  // modifies files on disk
         },
@@ -354,7 +474,8 @@ std::string ApplyPatchTool::execute(const std::string& json_args, const core::co
     }
 
     if (is_codex_patch(patch_view)) {
-        return apply_codex_envelope(patch_view, patch_base_dir, context);
+        const PatchSnapshot snapshot(patch_view, patch_base_dir);
+        return with_diffs(apply_codex_envelope(patch_view, patch_base_dir, context), snapshot);
     }
     std::string repaired_patch;
     if (const auto diagnostic = unified_diff_diagnostic(patch_view)) {
@@ -368,6 +489,7 @@ std::string ApplyPatchTool::execute(const std::string& json_args, const core::co
         patch_view = repaired_patch;
     }
 
+    const PatchSnapshot snapshot(patch_view, patch_base_dir);
     if (kPatchBin.empty()) {
         return R"({"error":"'patch' binary not found. On macOS it is at /usr/bin/patch (always present). On Linux install it with: apt install patch  or  dnf install patch"})";
     }
@@ -413,7 +535,7 @@ std::string ApplyPatchTool::execute(const std::string& json_args, const core::co
     if (execution.exit_code != 0) {
         return std::format(R"({{"error":"Patch failed","output":"{}"}})", escaped_output);
     }
-    return std::format(R"({{"success":true,"output":"{}"}})", escaped_output);
+    return with_diffs(std::format(R"({{"success":true,"output":"{}"}})", escaped_output), snapshot);
 }
 
 } // namespace core::tools

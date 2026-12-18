@@ -247,6 +247,23 @@ bool is_codex_patch(std::string_view patch_text) noexcept {
     return is_codex_envelope(patch_text);
 }
 
+std::vector<PatchMove> patch_moves(std::string_view patch_text) {
+    std::vector<PatchMove> moves;
+    if (!is_codex_patch(patch_text)) return moves;
+    std::optional<std::string> updated;
+    for (const auto& line : split_lines(patch_text)) {
+        if (auto path = codex_path(line.text, "*** Update File: ")) {
+            updated = std::move(path);
+        } else if (auto to = codex_path(line.text, "*** Move to: "); to && updated) {
+            if (*to != *updated) moves.push_back({std::move(*updated), std::move(*to)});
+            updated.reset();
+        } else {
+            updated.reset();
+        }
+    }
+    return moves;
+}
+
 std::optional<std::string> unified_diff_diagnostic(std::string_view patch_text) {
     if (is_codex_patch(patch_text)) return std::nullopt;
 

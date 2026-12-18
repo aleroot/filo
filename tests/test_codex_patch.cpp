@@ -296,3 +296,83 @@ TEST_CASE("patch_target_paths reads Codex file operations and not unified header
     CHECK(paths == std::vector<std::string>{
         "created.txt", "old.txt", "nested/new.txt", "gone.txt"});
 }
+
+TEST_CASE("apply_patch shows the diff it wrote, so the file need not be read again", "[tools][patch]") {
+    TempDir dir("test_artifact_patch_diff_");
+    { std::ofstream out(dir.path / "note.txt"); out << "alpha\nbeta\ngamma\n"; }
+    { std::ofstream out(dir.path / "old.txt"); out << "one\ntwo\n"; }
+    { std::ofstream out(dir.path / "gone.txt"); out << "bye\n"; }
+
+    const char* patch =
+        "*** Begin Patch\n"
+        "*** Update File: note.txt\n"
+        "@@\n"
+        " alpha\n"
+        "-beta\n"
+        "+BETA\n"
+        " gamma\n"
+        "*** Update File: old.txt\n"
+        "*** Move to: new.txt\n"
+        "@@\n"
+        " one\n"
+        "-two\n"
+        "+TWO\n"
+        "*** Add File: added.txt\n"
+        "+fresh\n"
+        "*** Delete File: gone.txt\n"
+        "*** End Patch\n";
+
+    ApplyPatchTool tool;
+    const auto result = apply(tool, patch, dir.path);
+    REQUIRE_THAT(result, ContainsSubstring(R"("success":true)"));
+    CHECK_THAT(result, ContainsSubstring(R"(--- a/note.txt\n+++ b/note.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n)"));
+    // A move is diffed against the file it came from, not shown whole.
+    CHECK_THAT(result, ContainsSubstring(R"(+++ b/new.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n)"));
+    // Created and deleted files: their text is already in the patch.
+    CHECK_THAT(result, !ContainsSubstring("+fresh"));
+    CHECK_THAT(result, !ContainsSubstring("-bye"));
+    CHECK_THAT(result, !ContainsSubstring("diff_omitted"));
+}
+
+TEST_CASE("apply_patch shows the diff a unified patch produced where it landed", "[tools][patch]") {
+    TempDir dir("test_artifact_patch_unified_diff_");
+    { std::ofstream out(dir.path / "a.txt"); out << "zero\nalpha\nbeta\ngamma\n"; }
+
+    // The hunk claims line 1; patch(1) finds it one line lower.
+    const char* patch =
+        "--- a/a.txt\n"
+        "+++ b/a.txt\n"
+        "@@ -1,3 +1,3 @@\n"
+        " alpha\n"
+        "-beta\n"
+        "+BETA\n"
+        " gamma\n";
+
+    ApplyPatchTool tool;
+    const auto result = apply(tool, patch, dir.path);
+    REQUIRE_THAT(result, ContainsSubstring(R"("success":true)"));
+    CHECK_THAT(result, ContainsSubstring(R"(@@ -1,4 +1,4 @@\n zero\n alpha\n-beta\n+BETA\n gamma\n)"));
+    CHECK(read_file(dir.path / "a.txt") == "zero\nalpha\nBETA\ngamma\n");
+}
+
+TEST_CASE("apply_patch names a modified file it cannot show", "[tools][patch]") {
+    TempDir dir("test_artifact_patch_diff_omitted_");
+    {
+        std::ofstream out(dir.path / "big.txt");
+        for (int i = 0; i < 60000; ++i) out << "line " << i << "\n";
+    }
+
+    const char* patch =
+        "*** Begin Patch\n"
+        "*** Update File: big.txt\n"
+        "@@\n"
+        "-line 5\n"
+        "+LINE 5\n"
+        "*** End Patch\n";
+
+    ApplyPatchTool tool;
+    const auto result = apply(tool, patch, dir.path);
+    REQUIRE_THAT(result, ContainsSubstring(R"("success":true)"));
+    CHECK_THAT(result, ContainsSubstring(R"("diff_omitted":"No diff for big.txt: too large)"));
+    CHECK_THAT(result, !ContainsSubstring(R"("diff":)"));
+}

@@ -1346,7 +1346,7 @@ TEST_CASE("ReplaceTool rejects multiple occurrences", "[tools]") {
     std::string args = "{\"file_path\": \"" + test_file + "\", \"old_string\": \"Duplicate\", \"new_string\": \"Replaced\"}";
     auto res = tool.execute(args);
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("error"));
-    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("multiple locations"));
+    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("matches 2 locations, starting at lines 1, 2."));
 
     std::filesystem::remove(test_file);
 }
@@ -1358,6 +1358,53 @@ TEST_CASE("ReplaceTool returns error when old_string not found", "[tools]") {
     ReplaceTool tool;
     auto res = tool.execute("{\"file_path\": \"" + test_file + "\", \"old_string\": \"xyz\", \"new_string\": \"abc\"}");
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("error"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("Read the file again"));
+
+    std::filesystem::remove(test_file);
+}
+
+TEST_CASE("ReplaceTool names the closest match when old_string is slightly off", "[tools]") {
+    const std::string test_file = "test_artifact_replace_near_miss.txt";
+    { std::ofstream ofs(test_file); ofs << "int main() {\n    return compute(1, 2);\n}\n"; }
+
+    ReplaceTool tool;
+    const auto res = tool.execute("{\"file_path\": \"" + test_file
+        + "\", \"old_string\": \"  return compute(1,2);\", \"new_string\": \"x\"}");
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("old_string not found in file."));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("similarity) at lines 2–2:\\n    return compute(1, 2);"));
+
+    std::filesystem::remove(test_file);
+}
+
+TEST_CASE("ReplaceTool rejects an empty old_string", "[tools]") {
+    const std::string test_file = "test_artifact_replace_empty_old.txt";
+    { std::ofstream ofs(test_file); ofs << "abc\n"; }
+
+    ReplaceTool tool;
+    const auto res = tool.execute(
+        "{\"file_path\": \"" + test_file + "\", \"old_string\": \"\", \"new_string\": \"x\"}");
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("old_string is empty"));
+
+    std::filesystem::remove(test_file);
+}
+
+TEST_CASE("ReplaceTool says why a successful edit has no diff", "[tools]") {
+    const std::string test_file = "test_artifact_replace_no_diff.txt";
+    {
+        std::ofstream ofs(test_file, std::ios::binary);
+        const char bytes[] = {'a', '\0', 'b', '\n'};
+        ofs.write(bytes, sizeof(bytes));
+    }
+
+    ReplaceTool tool;
+    const auto changed = tool.execute(
+        "{\"file_path\": \"" + test_file + "\", \"old_string\": \"b\", \"new_string\": \"B\"}");
+    CHECK_THAT(changed, Catch::Matchers::ContainsSubstring(R"("diff_omitted":"The edit was applied)"));
+    // Replacing a text by itself changes nothing, so nothing is missing.
+    const auto unchanged = tool.execute(
+        "{\"file_path\": \"" + test_file + "\", \"old_string\": \"B\", \"new_string\": \"B\"}");
+    CHECK_THAT(unchanged, Catch::Matchers::ContainsSubstring(R"("success":true)"));
+    CHECK_THAT(unchanged, !Catch::Matchers::ContainsSubstring("diff_omitted"));
 
     std::filesystem::remove(test_file);
 }

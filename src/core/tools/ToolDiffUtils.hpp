@@ -234,4 +234,9 @@ struct DiffOutcome {
         + '"';
 }
 
+/// Said instead of a diff that could not be built, so an edit's result never
+/// reads as a bare success the model has to verify by reading the file.
+inline constexpr std::string_view kJsonDiffOmittedField =
+    R"(,"diff_omitted":"The edit was applied, but the file is too large, binary, or changed too much to show a diff. Read only the part you need to check.")";
+
 } // namespace core::tools::detail

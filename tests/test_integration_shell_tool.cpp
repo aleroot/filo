@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <signal.h>
 #include <unistd.h>
 
 using namespace core::tools;
@@ -249,6 +250,75 @@ TEST_CASE("ShellTool session recovers cleanly after a timeout",
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
 }
 
+TEST_CASE("ShellTool timeout keeps the shell session and the servers earlier commands started",
+          "[integration][tools][shell]") {
+    ShellTool tool;
+    // A long-lived background process, as a dev server would be.
+    const auto started = tool.execute(
+        R"({"command":"sleep 120 > /dev/null 2>&1 & echo \"bg=$!\"; export FILO_KEPT=yes; cd /tmp"})");
+    REQUIRE_THAT(started, Catch::Matchers::ContainsSubstring("bg="));
+    const auto pid_at = started.find("bg=") + 3;
+    const int background = std::stoi(started.substr(pid_at));
+    REQUIRE(background > 0);
+
+    const auto timed_out = std::chrono::steady_clock::now();
+    const auto res = tool.execute(R"({"command":"sleep 60","timeout_seconds":1})");
+    CHECK(std::chrono::steady_clock::now() - timed_out < std::chrono::seconds{4});
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("TIMEOUT after 1s"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("shell session was kept"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":-1"));
+
+    CHECK(::kill(background, 0) == 0);
+    const auto state = tool.execute(R"({"command":"echo \"kept=$FILO_KEPT\"; pwd -P"})");
+    CHECK_THAT(state, Catch::Matchers::ContainsSubstring("kept=yes"));
+    CHECK_THAT(state, Catch::Matchers::ContainsSubstring("/tmp"));
+    std::ignore = tool.execute(std::format(R"({{"command":"kill {}"}})", background));
+}
+
+TEST_CASE("ShellTool timeout stops each process a looping command keeps starting",
+          "[integration][tools][shell]") {
+    ShellTool tool;
+    const auto res = tool.execute(
+        R"({"command":"for i in 1 2 3 4 5 6 7 8 9 10; do sleep 30; done; echo loop_finished","timeout_seconds":1})");
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("shell session was kept"));
+    CHECK_THAT(res, !Catch::Matchers::ContainsSubstring("loop_finished"));
+    const auto next = tool.execute(R"({"command":"echo after_loop"})");
+    CHECK(next == R"({"output":"after_loop\n","exit_code":0})");
+}
+
+TEST_CASE("ShellTool timeout never lets a command that ignores the stop signal go on",
+          "[integration][tools][shell]") {
+    ShellTool tool;
+    const auto marker = std::filesystem::temp_directory_path()
+        / std::format("filo_usr1_marker_{}", ::getpid());
+    std::filesystem::remove(marker);
+    // Named, or hidden from a reading of the command text: the kernel's
+    // view of the shell's signal handlers still shows it.
+    const std::string ignore = GENERATE(std::string("trap '' USR1"), std::string("t=tr; ${t}ap '' $(kill -l USR1)"));
+    INFO(ignore);
+    const auto res = tool.execute(std::format(
+        R"({{"command":"{}; sleep 30; touch {}","timeout_seconds":1}})", ignore, marker.string()));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("the shell was restarted"));
+    ::sleep(1);
+    CHECK_FALSE(std::filesystem::exists(marker));
+    const auto next = tool.execute(R"({"command":"echo after_tamper"})");
+    CHECK(next == R"({"output":"after_tamper\n","exit_code":0})");
+}
+
+TEST_CASE("ShellTool restarts a shell that does not return from a timed-out command",
+          "[integration][tools][shell]") {
+    ShellTool tool;
+    std::ignore = tool.execute(R"({"command":"export FILO_LOST=yes"})");
+    // A loop of builtins runs in bash itself: there is no process to kill.
+    const auto started = std::chrono::steady_clock::now();
+    const auto res = tool.execute(R"({"command":"while :; do :; done","timeout_seconds":1})");
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{8});
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("the shell was restarted"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":-1"));
+    const auto next = tool.execute(R"({"command":"echo \"lost=$FILO_LOST\""})");
+    CHECK(next == R"({"output":"lost=\n","exit_code":0})");
+}
+
 TEST_CASE("ShellTool interrupt_mcp_session cancels a running command",
           "[integration][tools][shell]") {
     ShellTool tool;
@@ -446,11 +516,31 @@ TEST_CASE("ShellTool recovers after output truncation drains to sentinel",
     auto res = tool.execute(
         R"({"command":"awk 'BEGIN{for (i=0;i<4300000;i++) printf \"x\"}'","timeout_seconds":10})");
     REQUIRE(res.find("OUTPUT TRUNCATED AT 4MB") != std::string::npos);
-    REQUIRE(res.find("\"exit_code\":-1") != std::string::npos);
+    REQUIRE(res.find("\"exit_code\":0") != std::string::npos);
 
     auto next = tool.execute(R"({"command":"echo recovered_after_truncation"})");
     REQUIRE_THAT(next, Catch::Matchers::ContainsSubstring("recovered_after_truncation"));
     REQUIRE_THAT(next, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
+}
+
+TEST_CASE("ShellTool keeps the end and the exit status of output past the cap",
+          "[integration][tools][shell]") {
+    ShellTool tool;
+    // 7 MB of output, then the line that explains the failure.
+    const auto res = tool.execute(
+        R"({"command":"seq 1 700000 | sed 's/^/build line /'; echo 'error: FINAL_ERROR at foo.cpp:42'; exit 3","timeout_seconds":60})");
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("build line 1\\n"));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("OUTPUT TRUNCATED AT 4MB: "));
+    CHECK_THAT(res, Catch::Matchers::ContainsSubstring("build line 700000\\nerror: FINAL_ERROR at foo.cpp:42\\n"));
+    CHECK_THAT(res, Catch::Matchers::EndsWith(R"(","exit_code":3})"));
+    // The kept output stays within the cap.
+    simdjson::dom::parser parser;
+    std::string_view output;
+    REQUIRE(parser.parse(res)["output"].get(output) == simdjson::SUCCESS);
+    CHECK(output.size() < 4 * 1024 * 1024 + 256);
+
+    const auto next = tool.execute(R"({"command":"echo clean_after_tail"})");
+    CHECK(next == R"({"output":"clean_after_tail\n","exit_code":0})");
 }
 
 TEST_CASE("ShellTool does not wait for a sentinel read together with the output that crosses the cap",

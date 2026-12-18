@@ -3,6 +3,7 @@
 #include "../../landrun/LandrunLaunch.hpp"
 #include "../../landrun/LandrunPolicy.hpp"
 #include "../../landrun/LandrunEnvironment.hpp"
+#include "OutputCapture.hpp"
 #include "ShellUtils.hpp"
 #include "../../utils/ProcessUtils.hpp"
 
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <format>
 #include <functional>
+#include <optional>
 #include <poll.h>
 #include <spawn.h>
 #include <random>
@@ -23,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -102,8 +105,11 @@ template <typename WriteFn>
  * The child bash is started in a new session (setsid via POSIX_SPAWN_SETSID,
  * falling back to a dedicated process group where the flag is unavailable),
  * so it has no controlling terminal and is its own process-group leader
- * (pgid == pid).  killpg() on timeout therefore terminates bash and every
- * sub-process it spawned (compilers, linkers, sub-makes, etc.) atomically.
+ * (pgid == pid).  killpg() therefore terminates bash and every sub-process
+ * it spawned (compilers, linkers, sub-makes, etc.) atomically when the
+ * session is torn down.  A timeout kills less: only the processes the
+ * timed-out command started (see stop_command_processes), so the session's
+ * state and the servers earlier commands left running survive it.
  * Having no controlling terminal is also what makes interactive prompts
  * fail fast for ANY program: opening /dev/tty fails (ENXIO), so passphrase,
  * credential, or confirmation prompts error out immediately instead of
@@ -136,6 +142,11 @@ public:
     /// stopped: nothing it writes is kept, and draining it would otherwise
     /// busy a core until the timeout. Even a very noisy build stays far below.
     static constexpr std::size_t               kMaxDrainedOutput{256 * 1024 * 1024};
+    /// Bytes of the output's end kept once it passes kMaxOutput.
+    static constexpr std::size_t               kTailBytes{1024 * 1024};
+    /// How long a timed-out command's shell gets to return to its prompt once
+    /// the command's processes are killed, before the shell is restarted.
+    static constexpr std::chrono::milliseconds kForegroundStopGrace{3000};
     /// Bytes read from the shell per syscall.
     static constexpr std::size_t               kReadChunkBytes{64 * 1024};
     /// Appended to the sentinel's status by the EXIT trap only.
@@ -162,8 +173,9 @@ public:
      * @brief Execute a shell command and return its merged stdout+stderr.
      *
      * Starts (or restarts) the bash session as needed.  If the command
-     * exceeds @p timeout the bash process group is killed and the session is
-     * reset; the next call gets a fresh session.
+     * exceeds @p timeout, the processes it started are killed and the
+     * session is kept; only a shell that then does not return to its prompt
+     * (a loop in bash itself) has its process group killed and is reset.
      *
      * @param command  Arbitrary bash command string.
      * @param timeout  Maximum time to wait for the command to complete.
@@ -189,7 +201,15 @@ public:
         // absorb the sentinel or leave bash reading the persistent stdin pipe.
         // eval is a builtin and executes in this shell, preserving cd/export,
         // functions, aliases, and activated-environment state.
-        std::string full = "command eval '";
+        // A command that sets traps or extdebug could undo the timeout's skip
+        // of the rest of a command, or be clobbered by it: such a session
+        // keeps its own traps and gets the full reset on timeout instead.
+        for (const std::string_view token : {"trap", "extdebug"}) {
+            if (command.find(token) != std::string_view::npos) owns_debug_traps_ = true;
+        }
+        // Otherwise the trap is set again first, in case it was replaced.
+        std::string full = owns_debug_traps_ ? std::string{} : usr1_trap();
+        full += "command eval '";
         full += shell_single_quote(command);
         full += "' < /dev/null\n";
 
@@ -212,12 +232,25 @@ public:
             return write_all(stdin_fd_, full) == WriteAllResult::success;
         };
 
+        // Whatever earlier commands left running started before they
+        // finished. Start this one on a later clock reading so it tells them
+        // apart from its own processes even at /proc's 10 ms resolution. The
+        // wait is bounded: macOS reads the wall clock, which can step back.
+        auto started = core::utils::process::process_clock_now();
+        const auto wait_until = std::chrono::steady_clock::now() + std::chrono::milliseconds{20};
+        while (started <= previous_finished_ && std::chrono::steady_clock::now() < wait_until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            started = core::utils::process::process_clock_now();
+        }
+        command_started_ = started;
         if (!send_command()) {
             stop();
             return {"[ShellSession] Write to bash stdin failed.\n", -1};
         }
 
-        return read_until_done(timeout, cancelled);
+        auto result = read_until_done(timeout, cancelled);
+        previous_finished_ = core::utils::process::process_clock_now();
+        return result;
     }
 
     /// Returns true if the bash process is still running.
@@ -416,10 +449,21 @@ private:
         // away, so only that case waits to reap it.
         std::string trap_cmd = "trap 'printf \"\\n" + sentinel_ + ":%d"
                                + kExitMarker + "\\n\" \"$?\"' EXIT\n";
+        owns_debug_traps_ = false;
         if (write_all(stdin_fd_, trap_cmd) != WriteAllResult::success) {
             stop();
             return;
         }
+    }
+
+    /// SIGUSR1 is sent when a command times out. Its processes are killed,
+    /// but bash would go on with the rest of the command: `make; git commit`
+    /// would commit. The trap makes a DEBUG trap skip every command
+    /// (extdebug: a failing DEBUG trap skips the command) until the sentinel
+    /// line, which then runs and removes the trap again.
+    [[nodiscard]] std::string usr1_trap() const {
+        return "trap 'shopt -s extdebug; trap \"if [[ \\$BASH_COMMAND == *" + sentinel_
+             + "* ]]; then trap - DEBUG; shopt -u extdebug; else false; fi\" DEBUG' USR1\n";
     }
 
     void close_pipes() noexcept {
@@ -533,115 +577,102 @@ private:
         return {std::move(raw), -1};
     }
 
-    // Drain stdout until the sentinel appears.
-    // Called after output truncation to keep the session synchronised so the
-    // next command can be run cleanly.
-    /// @p already_read is output consumed before the drain started; the
-    /// sentinel line may begin, or even be complete, inside it.
-    enum class DrainOutcome { synced, timed_out, runaway, cancelled };
+    /// Whether bash will skip the rest of a timed-out command when told to:
+    /// no command touched its traps, and the kernel says SIGUSR1 is still
+    /// caught (a `trap '' 10` would have it ignored, and bash go on).
+    [[nodiscard]] bool can_skip_rest() const noexcept {
+        return !owns_debug_traps_
+            && core::utils::process::catches_signal(pid_.load(std::memory_order_acquire), SIGUSR1);
+    }
 
-    [[nodiscard]] DrainOutcome drain_sentinel_until(
-        std::chrono::steady_clock::time_point deadline,
-        std::string already_read = {},
-        const std::function<bool()>& cancelled = {}) {
-        if (stdout_fd_ < 0) return DrainOutcome::timed_out;
-
-        const std::string prefix = "\n" + sentinel_ + ":";
-        // Complete sentinel line: the prefix, then the exit code and newline.
-        const auto has_sentinel_line = [&prefix](const std::string& text) {
-            const auto pos = text.find(prefix);
-            return pos != std::string::npos
-                && text.find('\n', pos + prefix.size()) != std::string::npos;
-        };
-        // Rolling tail — only needs to be large enough to detect the sentinel
-        // across two consecutive read() chunks.
-        std::string tail = std::move(already_read);
-        if (has_sentinel_line(tail)) return DrainOutcome::synced;
-        std::size_t drained = 0;
-
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (cancelled && cancelled()) return DrainOutcome::cancelled;
-            const auto remaining_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - std::chrono::steady_clock::now()).count();
-            if (remaining_ms <= 0) break;
-
-            const int poll_ms = static_cast<int>(std::min<std::int64_t>(remaining_ms, 250));
-            struct pollfd pfd{stdout_fd_, POLLIN | POLLHUP, 0};
-            const int ret = ::poll(&pfd, 1, poll_ms);
-            if (ret < 0 && errno == EINTR) continue;
-            if (ret < 0) break;
-            if (ret == 0) {
-                int ignored_exit_code = -1;
-                if (reap_if_exited(ignored_exit_code, true)) break;
-                continue;
-            }
-
-            std::array<char, 4096> buf{};
-            const ssize_t n = ::read(stdout_fd_, buf.data(), buf.size());
-            if (n <= 0) {
-                int ignored_exit_code = -1;
-                [[maybe_unused]] const bool reaped = reap_if_exited_for(
-                    ignored_exit_code,
-                    true,
-                    std::chrono::milliseconds{50});
-                break;  // bash closed its end (exited)
-            }
-
-            tail.append(buf.data(), static_cast<std::size_t>(n));
-            if (has_sentinel_line(tail)) return DrainOutcome::synced;
-            drained += static_cast<std::size_t>(n);
-            if (drained > kMaxDrainedOutput) return DrainOutcome::runaway;
-            // Keep a rolling window just large enough to detect the sentinel
-            // even when it spans two consecutive reads. Searched before this
-            // trim, so a sentinel in the middle of a read is never discarded.
-            const std::size_t keep = prefix.size() + 32;
-            if (tail.size() > keep * 2)
-                tail = tail.substr(tail.size() - keep);
+    /// Kills what the running command started — every member of the session
+    /// group that started after it, except descendants of older members —
+    /// and spares the shell and what earlier commands left running, such as a
+    /// server started in the background. With @p skip_rest, bash is also told
+    /// to skip the rest of the command (see usr1_trap()). Returns how many it
+    /// killed, or -1 when the group cannot be listed.
+    int stop_command_processes(bool skip_rest = false) {
+        const pid_t shell = pid_.load(std::memory_order_acquire);
+        const pid_t group = pgid_.load(std::memory_order_acquire);
+        if (shell <= 0 || group <= 0) return -1;
+        const auto members = core::utils::process::group_members(group);
+        if (members.empty()) return -1;  // The shell itself is always one.
+        // Before the kills: bash acts on the signal once the command it waits
+        // for is gone.
+        if (skip_rest) ::kill(shell, SIGUSR1);
+        std::unordered_set<int> spared;
+        for (const auto& member : members) {
+            if (member.pid != shell && member.started < command_started_) spared.insert(member.pid);
         }
-        return DrainOutcome::timed_out;
+        // A server's worker forked while this command ran is still the server's.
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto& member : members) {
+                if (member.pid != shell && !spared.contains(member.pid)
+                    && spared.contains(member.parent)) {
+                    spared.insert(member.pid);
+                    grew = true;
+                }
+            }
+        }
+        int killed = 0;
+        for (const auto& member : members) {
+            if (member.pid != shell && !spared.contains(member.pid)) {
+                ::kill(member.pid, SIGKILL);
+                ++killed;
+            }
+        }
+        return killed;
+    }
+
+    [[nodiscard]] static std::string timeout_note(std::chrono::milliseconds timeout,
+                                                  bool session_kept) {
+        const double seconds = static_cast<double>(timeout.count()) / 1000.0;
+        if (session_kept) {
+            return std::format(
+                "\n[TIMEOUT after {:g}s: the command was stopped. The shell session was kept: "
+                "its working directory, environment and background processes from earlier "
+                "commands are unchanged. Run servers and other long-lived processes in the "
+                "background with their output redirected to a log file (cmd > out.log 2>&1 &), or raise "
+                "timeout_seconds.]\n",
+                seconds);
+        }
+        return std::format(
+            "\n[TIMEOUT after {:g}s: the command did not stop, so the shell was restarted. "
+            "Its working directory and environment were reset, and background processes it "
+            "had started were stopped.]\n",
+            seconds);
     }
 
     Result read_until_done(std::chrono::milliseconds timeout,
                            const std::function<bool()>& cancelled = {}) {
-        // Reserved up to the cap once: growing by doubling instead copies the
-        // output at every step and leaves the outgrown blocks cached by the
-        // allocator. Pages that are never written are never resident, so a
-        // short output still costs only what it uses.
-        std::string raw;
-        raw.reserve(kMaxOutput + kReadChunkBytes);
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        OutputCapture capture(kMaxOutput, kTailBytes, kMaxDrainedOutput);
+        auto deadline = std::chrono::steady_clock::now() + timeout;
         const std::string prefix = "\n" + sentinel_ + ":";
-        // Output before this offset is known not to start the sentinel.
-        // Rescanning all of it after every read is quadratic in its size.
-        std::size_t scan_from = 0;
+        // Set once the command timed out and its processes are being killed:
+        // the shell then gets kForegroundStopGrace to return to its prompt.
+        bool stopping = false;
+        auto last_sweep = std::chrono::steady_clock::time_point{};
+        // The shell is gone; a timed-out command's result still says so.
+        const auto ended = [&](int exit_code) -> Result {
+            std::string out = capture.take();
+            if (!stopping) return {std::move(out), exit_code};
+            out += timeout_note(timeout, false);
+            return {std::move(out), -1};
+        };
 
         while (true) {
-            // Check for sentinel in accumulated output.
-            const auto pos = raw.find(prefix, scan_from);
-            if (pos == std::string::npos && raw.size() >= prefix.size()) {
-                // The sentinel may straddle this read and the next one.
-                scan_from = raw.size() - prefix.size() + 1;
-            }
-            // The exit code line can also be split across reads; parsing it
-            // early would misreport the code and leak the rest of the line
-            // into the next command's output.
-            const std::size_t code_end = pos == std::string::npos
-                ? std::string::npos
-                : raw.find('\n', pos + prefix.size());
-            if (pos != std::string::npos && code_end == std::string::npos) {
-                scan_from = pos;
-            }
-            if (code_end != std::string::npos) {
-                const std::size_t code_start = pos + prefix.size();
+            if (const auto sentinel = capture.find(prefix)) {
+                std::string& text = capture.active();
+                const std::size_t code_start = sentinel->start + prefix.size();
                 const std::string_view code_text(
-                    raw.data() + code_start, code_end - code_start);
+                    text.data() + code_start, sentinel->end - code_start);
                 const bool shell_exiting = code_text.ends_with(kExitMarker);
 
                 int exit_code = 0;
                 std::from_chars(code_text.data(), code_text.data() + code_text.size(), exit_code);
 
-                raw.resize(pos);
+                text.resize(sentinel->start);
 
                 // If the command exited the persistent shell, tear the session
                 // down now. Descendants can keep stdout open after bash exits,
@@ -654,44 +685,68 @@ private:
                     ? reap_if_exited_for(ignored_exit_code, true, std::chrono::milliseconds{10})
                     : reap_if_exited(ignored_exit_code, true);
 
-                return {std::move(raw), exit_code};
+                if (stopping) {
+                    // Whatever the command forked as it was being killed: a
+                    // process listed, then killed, may have forked between.
+                    for (int sweep = 0; !shell_exiting && sweep < 5; ++sweep) {
+                        if (stop_command_processes() <= 0) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                    }
+                    std::string out = capture.take();
+                    out += timeout_note(timeout, !shell_exiting);
+                    return {std::move(out), -1};
+                }
+                return {capture.take(), exit_code};
             }
 
-            // Timeout check.
             const auto now = std::chrono::steady_clock::now();
             if (cancelled && cancelled()) {
                 kill_session();
-                return interrupted_result(std::move(raw));
+                return interrupted_result(capture.take());
             }
             if (now >= deadline) {
+                if (!stopping && can_skip_rest() && stop_command_processes(true) >= 0) {
+                    stopping = true;
+                    last_sweep = now;
+                    deadline = now + kForegroundStopGrace;
+                    continue;
+                }
                 // Hard-kill the bash process group — the running command
                 // (e.g. a compiler) may still be alive and must not corrupt
                 // subsequent commands with its leftover output.
                 // The next run() call will transparently start a fresh session.
                 kill_session();
-                raw += "\n[TIMEOUT: command exceeded time limit]\n";
-                return {std::move(raw), -1};
+                std::string out = capture.take();
+                out += timeout_note(timeout, false);
+                return {std::move(out), -1};
+            }
+            // A loop in the command keeps starting processes; each is killed
+            // as it appears, until the shell gets back to its prompt.
+            if (stopping && now - last_sweep >= std::chrono::milliseconds{20}) {
+                stop_command_processes();
+                last_sweep = now;
             }
 
             const auto remaining_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     deadline - now).count();
 
-            const int poll_ms = static_cast<int>(std::min<std::int64_t>(remaining_ms, 250));
+            const int poll_ms = static_cast<int>(
+                std::min<std::int64_t>(remaining_ms, stopping ? 20 : 250));
             struct pollfd pfd{stdout_fd_, POLLIN | POLLHUP, 0};
             const int ret = ::poll(&pfd, 1, poll_ms);
             if (ret < 0 && errno == EINTR) continue;
             if (ret < 0) {
                 kill_session();
-                return {std::move(raw), -1};
+                return ended(-1);
             }
             if (ret == 0) {
                 int shell_exit_code = -1;
                 if (reap_if_exited(shell_exit_code, true)) {
                     if (consume_interrupt_requested()) {
-                        return interrupted_result(std::move(raw));
+                        return interrupted_result(capture.take());
                     }
-                    return {std::move(raw), shell_exit_code};
+                    return ended(shell_exit_code);
                 }
                 continue;
             }
@@ -700,9 +755,9 @@ private:
                 int shell_exit_code = -1;
                 if (reap_if_exited(shell_exit_code, true)) {
                     if (consume_interrupt_requested()) {
-                        return interrupted_result(std::move(raw));
+                        return interrupted_result(capture.take());
                     }
-                    return {std::move(raw), shell_exit_code};
+                    return ended(shell_exit_code);
                 }
                 continue;
             }
@@ -717,52 +772,27 @@ private:
                         true,
                         std::chrono::milliseconds{50})) {
                     if (consume_interrupt_requested()) {
-                        return interrupted_result(std::move(raw));
+                        return interrupted_result(capture.take());
                     }
-                    return {std::move(raw), shell_exit_code};
+                    return ended(shell_exit_code);
                 }
                 // stdout closed before the sentinel while the shell still
                 // appears alive; reset instead of blocking in waitpid().
                 kill_session();
-                return {std::move(raw), -1};
+                return ended(-1);
             }
 
-            const auto chunk = static_cast<std::size_t>(n);
-            if (raw.size() + chunk > kMaxOutput) {
-                // The read that crosses the cap may already contain the
-                // sentinel (or its start). Hand what is past the cap to the
-                // drain, so it never waits for a sentinel that already went by.
-                std::string carry = raw.substr(raw.size() - std::min(raw.size(), prefix.size()));
-                carry.append(buf.data(), chunk);
-                raw.append(buf.data(), kMaxOutput - raw.size());
-                raw += "\n... [OUTPUT TRUNCATED AT 4MB] ...";
-                // Drain the remaining output up to the sentinel so the session
-                // stays synchronised for the next command. If the command never
-                // reaches the sentinel, reset the shell so future calls cannot
-                // receive stale output.
-                switch (drain_sentinel_until(deadline, std::move(carry), cancelled)) {
-                    case DrainOutcome::synced:
-                        break;
-                    case DrainOutcome::cancelled:
-                        kill_session();
-                        return interrupted_result(std::move(raw));
-                    case DrainOutcome::runaway:
-                        kill_session();
-                        raw += std::format(
-                            "\n[STOPPED: command kept writing past {} MB of output]\n",
-                            (kMaxOutput + kMaxDrainedOutput) / (1024 * 1024));
-                        break;
-                    case DrainOutcome::timed_out:
-                        kill_session();
-                        raw += "\n[TIMEOUT: command exceeded time limit while draining "
-                               "truncated output]\n";
-                        break;
-                }
-                // Exit code is unknown after truncation — report -1 so callers
-                // do not mistakenly treat a failed command as successful.
-                return {std::move(raw), -1};
+            capture.append(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+            if (capture.runaway()) {
+                // Nothing a command writes past this is kept, and reading it
+                // would busy a core until the timeout.
+                kill_session();
+                std::string out = capture.take();
+                out += std::format(
+                    "\n[STOPPED: command kept writing past {} MB of output]\n",
+                    (kMaxOutput + kMaxDrainedOutput) / (1024 * 1024));
+                return {std::move(out), -1};
             }
-            raw.append(buf.data(), chunk);
         }
     }
 
@@ -775,6 +805,12 @@ private:
     std::atomic<pid_t> pgid_{-1};   // process group id (== pid_ while alive)
     std::atomic<bool>  interrupted_{false};
     std::string        sentinel_;
+    /// When the running command was sent, on process_clock_now()'s clock.
+    std::uint64_t      command_started_{0};
+    /// When the previous command finished, on the same clock.
+    std::uint64_t      previous_finished_{0};
+    /// A command of this session mentioned USR1, DEBUG or extdebug.
+    bool               owns_debug_traps_{false};
     core::landrun::LandrunPolicy landrun_policy_;
 };
 

@@ -17,6 +17,16 @@ namespace core::tools {
 /// True when the first non-empty line is `*** Begin Patch` at column 0.
 [[nodiscard]] bool is_codex_patch(std::string_view patch_text) noexcept;
 
+/// A file an envelope renames: `*** Update File: from` then `*** Move to: to`.
+struct PatchMove {
+    std::string from;
+    std::string to;
+};
+
+/// The renames of a Codex envelope, paths as patch_target_paths() yields
+/// them. Unified diffs and moves of a file onto itself yield none.
+[[nodiscard]] std::vector<PatchMove> patch_moves(std::string_view patch_text);
+
 /// A reason to refuse a unified diff before invoking `patch`, or nullopt when
 /// the text has no counted hunks or every hunk body agrees with its header.
 /// Apple patch 2.0 reports a bad count as "No file found" because the repair
