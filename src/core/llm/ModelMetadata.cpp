@@ -237,6 +237,22 @@ ResolvedModelMetadata resolve_model_metadata(
     return {};
 }
 
+std::optional<ModelInfo> default_card_for_unknown_model(
+    std::string_view model_id,
+    std::span<const ModelInfo> provider_api_models) {
+    const ModelInfo* first = nullptr;
+    for (const auto& model : provider_api_models) {
+        if (!model.catalog_priority) continue;
+        if (!first || *model.catalog_priority < *first->catalog_priority) first = &model;
+    }
+    if (!first) return std::nullopt;
+    ModelInfo card = *first;
+    card.canonical_id = std::string(model_id);
+    card.display_name = card.canonical_id;
+    card.aliases.clear();
+    return card;
+}
+
 std::string model_registry_provider_key(
     std::string_view provider_name,
     config::ApiType api_type) {

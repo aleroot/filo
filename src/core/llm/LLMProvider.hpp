@@ -20,6 +20,7 @@ class ICredentialSource;
 namespace core::llm {
 
 class IProviderClientIdentitySource;
+struct ModelInfo;
 
 struct ProviderCapabilities {
     bool supports_tool_calls = true;
@@ -262,6 +263,11 @@ public:
     /// waiting as the first request for it would. A turn calls it before it
     /// frames its prompt, so the first turn reads the same card as the rest.
     virtual void prepare_model_metadata([[maybe_unused]] std::string_view model) const {}
+
+    /// The card the endpoint serves @p model with, from its live catalog;
+    /// nullopt when it publishes none. The prompt is framed from it, so the
+    /// instructions match the request format the same card selects.
+    [[nodiscard]] virtual std::optional<ModelInfo> catalog_card(std::string_view model) const;
 
     /// Optional provider catalog limit for automatic compaction of this model.
     [[nodiscard]] virtual std::optional<int> auto_compaction_limit(

@@ -425,6 +425,7 @@ TEST_CASE("CodexModelCatalogProvider parses the subscription model catalog", "[l
           "default_reasoning_summary": "detailed",
           "auto_compact_token_limit": 120000,
           "use_responses_lite": true,
+          "priority": 3,
           "experimental_supported_tools": ["apply_patch"]
         },
         {
@@ -476,6 +477,8 @@ TEST_CASE("CodexModelCatalogProvider parses the subscription model catalog", "[l
     CHECK(codex.wire_protocol == "responses_lite");
     // codex-rs incremental_tools: Lite takes tool changes as items.
     CHECK(codex.declares_tools_in_messages);
+    CHECK(codex.catalog_priority == 3);
+    CHECK_FALSE(result.models[1].catalog_priority.has_value());
     CHECK(result.models[1].declares_tools_in_messages
           == (result.models[1].wire_protocol == "responses_lite"));
     CHECK(codex.tier == ModelTier::Reasoning);
@@ -3073,4 +3076,53 @@ TEST_CASE("Codex catalog describes what ultra means for each model",
     CHECK(round_tripped->reasoning.ultra->effort == "xhigh");
     CHECK(round_tripped->reasoning.ultra->proactive_delegation);
     CHECK(round_tripped->reasoning.ultra->explicit_delegation);
+}
+
+TEST_CASE("An unknown model takes the card of the model the catalog ranks first",
+          "[llm][model-catalog][openai]") {
+    // codex-rs #68654: instructions, tools and request format stay together.
+    std::vector<ModelInfo> catalog(3);
+    catalog[0] = {.canonical_id = "unranked"};
+    catalog[1] = {.canonical_id = "second", .catalog_priority = 2};
+    catalog[2] = {.canonical_id = "first", .aliases = {"first-alias"}, .display_name = "First",
+                  .wire_protocol = "responses_lite", .catalog_priority = 1};
+    const auto card = default_card_for_unknown_model("gpt-next", catalog);
+    REQUIRE(card.has_value());
+    CHECK(card->canonical_id == "gpt-next");
+    CHECK(card->display_name == "gpt-next");
+    CHECK(card->aliases.empty());
+    CHECK(card->wire_protocol == "responses_lite");
+    CHECK_FALSE(default_card_for_unknown_model("gpt-next", std::span(catalog).first(1)).has_value());
+}
+
+TEST_CASE("Only a ChatGPT session serves an unknown model with the default card",
+          "[llm][model-catalog][openai]") {
+    ModelInfo first{.canonical_id = "gpt-default-card", .provider = "chatgpt-default-card",
+                    .catalog_priority = 1, .instructions_template = "Default template."};
+    ModelCatalogDiscoveryResult discovery;
+    discovery.attempted = true;
+    discovery.fetched = 1;
+    for (const auto* name : {"chatgpt-default-card", "openai-default-card"}) {
+        first.provider = name;
+        ModelCatalogAvailability::instance().record_result(name, discovery, {first});
+    }
+    const auto provider = [](std::unique_ptr<protocols::ApiProtocolBase> protocol,
+                             std::string name) {
+        return HttpLLMProvider("https://chatgpt.com/backend-api/codex",
+                               core::auth::ApiKeyCredentialSource::as_bearer("test"),
+                               "gpt-default-card", std::move(protocol),
+                               core::config::ApiType::OpenAI, std::move(name));
+    };
+    const auto chatgpt = provider(std::make_unique<protocols::CodexResponsesProtocol>(),
+                                  "chatgpt-default-card");
+    const auto card = chatgpt.catalog_card("gpt-unlisted-9");
+    REQUIRE(card.has_value());
+    CHECK(card->canonical_id == "gpt-unlisted-9");
+    CHECK(card->instructions_template == "Default template.");
+    // A model Filo's registry knows keeps its own card.
+    CHECK_FALSE(chatgpt.catalog_card("gpt-6.2-sol").has_value());
+    // API-key sessions keep generic settings.
+    const auto api = provider(std::make_unique<protocols::OfficialOpenAIResponsesProtocol>(),
+                              "openai-default-card");
+    CHECK_FALSE(api.catalog_card("gpt-unlisted-9").has_value());
 }

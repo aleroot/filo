@@ -5,20 +5,14 @@
 
 #include <algorithm>
 #include <ranges>
-#include <utility>
 
 namespace core::llm {
 
 namespace {
 
-[[nodiscard]] auto find_tool(std::vector<Tool>& tools, std::string_view name) {
+/// Where @p name is in @p tools, for erasing it.
+[[nodiscard]] auto position_of(std::vector<Tool>& tools, std::string_view name) {
     return std::ranges::find_if(tools, [&](const Tool& tool) { return tool.function.name == name; });
-}
-
-[[nodiscard]] const Tool* find_tool(const std::vector<Tool>& tools, std::string_view name) {
-    const auto it = std::ranges::find_if(
-        tools, [&](const Tool& tool) { return tool.function.name == name; });
-    return it == tools.end() ? nullptr : &*it;
 }
 
 [[nodiscard]] bool same_change(const ToolDeclarationChange& a, const ToolDeclarationChange& b) {
@@ -53,15 +47,20 @@ namespace {
     return change;
 }
 
-/// Index of the latest message that starts a record, or nullopt.
-[[nodiscard]] std::optional<std::size_t> latest_baseline(std::span<const Message> messages) {
+} // namespace
+
+const Tool* find_tool(std::span<const Tool> tools, std::string_view name) {
+    const auto it = std::ranges::find_if(
+        tools, [&](const Tool& tool) { return tool.function.name == name; });
+    return it == tools.end() ? nullptr : &*it;
+}
+
+std::optional<std::size_t> latest_tool_baseline(std::span<const Message> messages) {
     for (std::size_t i = messages.size(); i-- > 0;) {
         if (messages[i].tool_declarations.baseline) return i;
     }
     return std::nullopt;
 }
-
-} // namespace
 
 bool same_tool_declaration(const Tool& a, const Tool& b) {
     return a.type == b.type && a.function.name == b.function.name
@@ -76,18 +75,18 @@ bool same_tool_declaration(const Tool& a, const Tool& b) {
 }
 
 std::optional<std::vector<Tool>> declared_tools(std::span<const Message> messages) {
-    const auto start = latest_baseline(messages);
+    const auto start = latest_tool_baseline(messages);
     if (!start) return std::nullopt;
     std::vector<Tool> declared = messages[*start].tool_declarations.declared;
     for (const auto& message : messages.subspan(*start + 1)) {
         const auto& change = message.tool_declarations;
         for (const auto& name : change.removed) {
-            const auto it = find_tool(declared, name);
+            const auto it = position_of(declared, name);
             if (it == declared.end()) return std::nullopt;
             declared.erase(it);
         }
         for (const auto& tool : change.declared) {
-            if (find_tool(declared, tool.function.name) != declared.end()) return std::nullopt;
+            if (find_tool(declared, tool.function.name)) return std::nullopt;
             declared.push_back(tool);
         }
     }
@@ -125,13 +124,13 @@ bool apply_tool_declarations(ChatRequest& request, bool declares_in_messages) {
     if (declares_in_messages && !request.tools.empty()) {
         if (const auto declared = declared_tools(request.messages);
             declared && same_tool_set(*declared, request.tools)) {
-            const std::size_t start = *latest_baseline(request.messages);
+            const std::size_t start = *latest_tool_baseline(request.messages);
             for (std::size_t i = 0; i < start; ++i) request.messages[i].tool_declarations = {};
             // A baseline tool still offered unchanged is sent as offered: a
             // record read back from a session keeps only the declaration.
             std::vector<Tool> baseline = request.messages[start].tool_declarations.declared;
             for (auto& tool : baseline) {
-                if (const Tool* offered = find_tool(std::as_const(request.tools), tool.function.name);
+                if (const Tool* offered = find_tool(request.tools, tool.function.name);
                     offered && same_tool_declaration(tool, *offered)) {
                     tool = *offered;
                 }

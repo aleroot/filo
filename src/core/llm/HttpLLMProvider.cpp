@@ -544,15 +544,25 @@ void HttpLLMProvider::ensure_model_metadata(std::string_view model) const {
     }
 }
 
+ResolvedModelMetadata HttpLLMProvider::catalog_metadata(
+    std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const {
+    const auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_id());
+    auto resolved = resolve_model_metadata(model, snapshot.models, registry_model);
+    if (resolved || !protocol_ || !protocol_->unknown_models_use_default_card()
+        || ModelRegistry::instance().has_model(model)) {
+        return resolved;
+    }
+    if (auto card = default_card_for_unknown_model(model, snapshot.models)) {
+        return {.model = std::move(card), .origin = ModelMetadataOrigin::ProviderApi};
+    }
+    return resolved;
+}
+
 std::optional<ModelInfo> HttpLLMProvider::resolved_model_info(
     std::string_view model) const {
-    const auto snapshot =
-        ModelCatalogAvailability::instance().snapshot(catalog_id());
-    const ResolvedModelMetadata resolved = resolve_model_metadata(
-        model,
-        snapshot.models,
-        ModelRegistry::instance().lookup_served_at(model, base_url_));
-    return effective_model_info(resolved.model);
+    return effective_model_info(
+        catalog_metadata(model, ModelRegistry::instance().lookup_served_at(model, base_url_))
+            .model);
 }
 
 std::optional<ModelInfo> HttpLLMProvider::effective_model_info(
@@ -567,17 +577,17 @@ std::optional<ModelInfo> HttpLLMProvider::effective_model_info(
 }
 
 std::optional<ModelInfo> HttpLLMProvider::provider_model_info(std::string_view model) const {
-    const auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_id());
-    return effective_model_info(
-        resolve_model_metadata(model, snapshot.models, nullptr).model);
+    return effective_model_info(catalog_metadata(model, nullptr).model);
+}
+
+std::optional<ModelInfo> HttpLLMProvider::catalog_card(std::string_view model) const {
+    return catalog_metadata(normalize_metadata_model(model, protocol_.get()), nullptr).model;
 }
 
 std::optional<ModelReasoningProfile> HttpLLMProvider::resolved_reasoning_profile(
     std::string_view model) const {
     if (protocol_ && protocol_->uses_provider_reasoning_catalog()) {
-        const auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_id());
-        const auto resolved = resolve_model_metadata(model, snapshot.models, nullptr);
-        if (resolved.model) return resolved.model->reasoning;
+        if (const auto resolved = catalog_metadata(model, nullptr)) return resolved.model->reasoning;
         return std::nullopt;
     }
     if (const auto info = resolved_model_info(model)) return info->reasoning;

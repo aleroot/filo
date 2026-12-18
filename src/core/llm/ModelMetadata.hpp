@@ -82,6 +82,15 @@ struct ResolvedModelMetadata {
     std::shared_ptr<const ModelInfo> registry_model);
 
 /**
+ * The card an endpoint's unknown @p model_id is served with: that of the
+ * model its catalog ranks first (ModelInfo::catalog_priority), under the
+ * requested id and display name. nullopt when no listed model is ranked.
+ */
+[[nodiscard]] std::optional<ModelInfo> default_card_for_unknown_model(
+    std::string_view model_id,
+    std::span<const ModelInfo> provider_api_models);
+
+/**
  * Map a configured provider instance to the built-in registry family used as
  * its fallback tier. Custom provider names are preserved.
  */

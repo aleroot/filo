@@ -307,6 +307,9 @@ struct ModelInfo {
     /// The serving endpoint accepts tools declared in the conversation (Kimi
     /// `supports_dynamic_tools`). Provider-scoped like wire_protocol.
     bool declares_tools_in_messages = false;
+    /// Rank in the serving endpoint's live catalog; the lowest is its default
+    /// model (Codex `priority`). Provider-scoped like wire_protocol.
+    std::optional<int32_t> catalog_priority = {};
     /// `text.verbosity` the serving endpoint's live catalog asks clients to
     /// send (Codex: `default_verbosity` when `support_verbosity`). Empty means
     /// omit the field. Provider-scoped like wire_protocol.

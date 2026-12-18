@@ -29,6 +29,7 @@
 #include "LLMProvider.hpp"
 #include "ModelCatalogDiscovery.hpp"
 #include "ModelCatalogSelector.hpp"
+#include "ModelMetadata.hpp"
 #include "ModelRegistry.hpp"
 #include "protocols/ApiProtocol.hpp"
 #include "transport/StreamResilience.hpp"
@@ -155,6 +156,7 @@ public:
     [[nodiscard]] int usable_context_percent(std::string_view model) const noexcept override;
     [[nodiscard]] std::optional<int> auto_compaction_limit(std::string_view model) const noexcept override;
     void prepare_model_metadata(std::string_view model) const override;
+    [[nodiscard]] std::optional<ModelInfo> catalog_card(std::string_view model) const override;
 
     /**
      * @brief Get API-first model information with registry fallback.
@@ -202,6 +204,11 @@ protected:
 
 private:
     [[nodiscard]] std::string_view catalog_id() const noexcept;
+    /// resolve_model_metadata against this endpoint's catalog. A model that
+    /// neither it nor the registry knows takes the catalog's default card
+    /// when the protocol asks for it (unknown_models_use_default_card).
+    [[nodiscard]] ResolvedModelMetadata catalog_metadata(
+        std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const;
 
     [[nodiscard]] std::string resolve_default_model() const;
     void ensure_model_metadata(std::string_view model) const;

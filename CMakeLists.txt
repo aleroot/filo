@@ -344,6 +344,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/QwenModelTraits.cpp
     src/core/llm/QwenSubscription.cpp
     src/core/llm/ZaiModelTraits.cpp
+    src/core/llm/LLMProvider.cpp
     src/core/llm/HttpLLMProvider.cpp
     src/core/llm/MediaSnapshots.cpp
     src/core/llm/transport/StreamResilience.cpp

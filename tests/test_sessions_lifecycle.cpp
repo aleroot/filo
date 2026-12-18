@@ -214,6 +214,56 @@ TEST_CASE("Agent compacts before a prompt that would push the conversation past 
     CHECK(events == std::vector<std::string>{"request", "compaction", "request with prompt"});
 }
 
+TEST_CASE("Agent counts the context updates a prompt brings toward pre-turn compaction",
+          "[agent][session][compaction]") {
+    // A task-state update joins the conversation with the prompt; together
+    // they push it past the threshold, and the update is summarized with it.
+    auto provider = std::make_shared<MockProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    agent->set_auto_compact_threshold(0);
+    std::mutex mutex;
+    std::vector<std::string> events;
+    provider->on_stream = [&](const core::llm::ChatRequest& req, auto callback) {
+        const bool compaction = is_compaction_request(req);
+        {
+            std::lock_guard lock(mutex);
+            const bool goal = std::ranges::any_of(req.messages, [](const auto& message) {
+                return message.content.contains("GOAL-MARKER");
+            });
+            events.push_back(std::string(compaction ? "compaction" : "request")
+                             + (goal ? " with goal" : ""));
+        }
+        if (compaction) agent->set_auto_compact_threshold(0);
+        callback(core::llm::StreamChunk::make_content(
+            compaction ? "Checkpoint for continuing." : "ok"));
+        callback(core::llm::StreamChunk::make_final());
+    };
+    const auto send = [&](const std::string& text) {
+        std::promise<void> done;
+        auto future = done.get_future();
+        agent->send_message(text, [](const std::string&) {},
+                            [](const std::string&, const std::string&) {},
+                            [&] { done.set_value(); });
+        REQUIRE(future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    };
+
+    send("hi");
+    const auto before = agent->context_window_snapshot().estimated_context_tokens;
+    agent->set_session_goal(core::session::SessionGoal{
+        .objective = "GOAL-MARKER " + long_answer(4000)});
+    // The prompt alone stays far below the margin; the update does not.
+    agent->set_auto_compact_threshold(static_cast<int>(before) + 300);
+    send("go");
+
+    std::lock_guard lock(mutex);
+    REQUIRE(events.size() == 3);
+    CHECK(events[0] == "request");
+    CHECK(events[1] == "compaction with goal");
+    CHECK(events[2].starts_with("request"));
+}
+
 TEST_CASE("Context overflow errors are recognized in each provider's wording",
           "[agent][compaction][overflow]") {
     using core::llm::is_context_overflow_error;

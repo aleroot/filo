@@ -203,6 +203,9 @@ namespace {
             // it first declared and receives later changes as items.
             info.declares_tools_in_messages = true;
         }
+        if (const auto priority = model.integer("priority", -1); priority >= 0) {
+            info.catalog_priority = priority;
+        }
         info.reasoning.summary_supported = model.optional_boolean("supports_reasoning_summary_parameter");
         std::string summary;
         if (model.string("default_reasoning_summary", summary)) {

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <format>
-#include <optional>
 #include <ranges>
 
 namespace core::llm::codex_tool_updates {
@@ -25,13 +24,6 @@ constexpr std::string_view kExecToolsUpdateHint =
 constexpr std::string_view kExecToolsRemovedHeader =
     "Listed `Tool:` entries are unavailable until redefined or rediscovered. `Namespace "
     "instructions:` removes guidance only. Unlisted entries are unchanged.";
-
-[[nodiscard]] const Tool* find_tool(std::span<const Tool> tools, std::string_view name) {
-    const auto it = std::ranges::find(tools, name, [](const Tool& tool) -> std::string_view {
-        return tool.function.name;
-    });
-    return it == tools.end() ? nullptr : &*it;
-}
 
 /// The tools @p change leaves of @p tools.
 [[nodiscard]] std::vector<Tool> applied(std::vector<Tool> tools, const ToolDeclarationChange& change) {
@@ -119,17 +111,10 @@ void append_exec_updates(const std::vector<Tool>& before, const std::vector<Tool
     if (!removed.empty()) out.push_back(developer_text(notice(kExecToolsRemovedHeader, removed)));
 }
 
-[[nodiscard]] std::optional<std::size_t> baseline_index(const std::vector<Message>& messages) {
-    for (std::size_t i = messages.size(); i-- > 0;) {
-        if (messages[i].tool_declarations.baseline) return i;
-    }
-    return std::nullopt;
-}
-
 } // namespace
 
 bool has_tool_changes(const std::vector<Message>& messages) {
-    const auto start = baseline_index(messages);
+    const auto start = latest_tool_baseline(messages);
     return start && std::ranges::any_of(messages | std::views::drop(*start + 1),
                                         [](const Message& message) {
                                             return !message.tool_declarations.empty();
@@ -138,7 +123,7 @@ bool has_tool_changes(const std::vector<Message>& messages) {
 
 std::vector<Message> with_tool_updates(const std::vector<Message>& messages,
                                        std::span<const Tool> baseline, const Layout& layout) {
-    const auto start = baseline_index(messages);
+    const auto start = latest_tool_baseline(messages);
     if (!start) return messages;
     std::vector<Message> result;
     result.reserve(messages.size() + 4);

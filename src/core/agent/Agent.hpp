@@ -819,6 +819,31 @@ private:
                         std::function<void()> done_callback,
                         TurnCallbacks turn_callbacks,
                         std::shared_ptr<TurnState> turn_state);
+    /// A prompt waiting for its turn to open, once any pre-turn compaction ends.
+    struct PendingPrompt {
+        core::llm::Message message;
+        core::llm::Message hook_message;
+        std::string objective;
+        bool boost_requested = false;
+        core::context::SessionContext session_context;
+        std::optional<core::context::ProjectFactsSnapshot> project_facts;
+        std::string auto_repository_context;
+        std::shared_ptr<TurnState> turn_state;
+        TurnCallbacks turn_callbacks;
+        std::function<void(const std::string&)> text_callback;
+        std::function<void(const std::string&, const std::string&)> tool_callback;
+        std::function<void()> finish_turn;
+    };
+    /// Appends the prompt to the conversation and takes the turn's first
+    /// step. A turn @p stopped while compacting keeps its prompt, as any
+    /// stopped turn does, but ends there.
+    void open_turn(PendingPrompt prompt, bool stopped);
+    /// Announces what changed since the last request: the repository, the
+    /// session settings and the task state. Repeating it changes nothing.
+    void append_context_updates_unlocked(
+        std::optional<core::context::ProjectFactsSnapshot> project_facts);
+    /// The conversation already holds a prompt of the user's.
+    [[nodiscard]] bool continues_conversation_unlocked() const;
     /// When a compaction may start.
     enum class CompactionTrigger {
         /// Once the history has grown past the auto-compact threshold.

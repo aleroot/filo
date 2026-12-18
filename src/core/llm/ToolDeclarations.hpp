@@ -33,6 +33,12 @@ namespace core::llm {
 /// canonical input schema.
 [[nodiscard]] bool same_tool_declaration(const Tool& a, const Tool& b);
 
+/// The tool named @p name in @p tools, or nullptr.
+[[nodiscard]] const Tool* find_tool(std::span<const Tool> tools, std::string_view name);
+
+/// Index of the latest of @p messages that starts a record, or nullopt.
+[[nodiscard]] std::optional<std::size_t> latest_tool_baseline(std::span<const Message> messages);
+
 /// The tools @p messages declare from their latest baseline on, or nullopt
 /// when they hold no baseline or a change an endpoint would refuse (unloading
 /// a tool not declared, declaring one still declared).

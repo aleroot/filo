@@ -554,6 +554,12 @@ public:
     /// Whether deployment metadata takes precedence over model-family rules.
     [[nodiscard]] virtual bool uses_provider_reasoning_catalog() const noexcept { return false; }
 
+    /// Whether a model neither the endpoint's catalog nor Filo's registry
+    /// knows is served with the card of the model the catalog ranks first,
+    /// so its instructions, tools and request format still match one
+    /// another. Otherwise such a model gets generic settings.
+    [[nodiscard]] virtual bool unknown_models_use_default_card() const noexcept { return false; }
+
     /**
      * What the endpoint's prompt cache does with an idle conversation.
      *
