@@ -391,9 +391,6 @@ public:
         const noexcept override {
         return codex_stream_retry_policy();
     }
-    /// codex-rs #68654: a ChatGPT session serves an unknown slug with the
-    /// default model's card; API-key sessions keep generic settings.
-    [[nodiscard]] bool unknown_models_use_default_card() const noexcept override { return true; }
 
     [[nodiscard]] cpr::Header build_headers(
         const core::auth::AuthInfo& auth) const override;

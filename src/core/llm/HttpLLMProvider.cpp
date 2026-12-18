@@ -569,15 +569,7 @@ void HttpLLMProvider::ensure_model_metadata(std::string_view model) const {
 ResolvedModelMetadata HttpLLMProvider::catalog_metadata(
     std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const {
     const auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog_id());
-    auto resolved = resolve_model_metadata(model, snapshot.models, registry_model);
-    if (resolved || !protocol_ || !protocol_->unknown_models_use_default_card()
-        || ModelRegistry::instance().has_model(model)) {
-        return resolved;
-    }
-    if (auto card = default_card_for_unknown_model(model, snapshot.models)) {
-        return {.model = std::move(card), .origin = ModelMetadataOrigin::ProviderApi};
-    }
-    return resolved;
+    return resolve_served_model_metadata(model, snapshot.models, std::move(registry_model));
 }
 
 std::optional<ModelInfo> HttpLLMProvider::resolved_model_info(

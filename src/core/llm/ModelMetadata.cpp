@@ -253,6 +253,18 @@ std::optional<ModelInfo> default_card_for_unknown_model(
     return card;
 }
 
+ResolvedModelMetadata resolve_served_model_metadata(
+    std::string_view model_id,
+    std::span<const ModelInfo> provider_api_models,
+    std::shared_ptr<const ModelInfo> registry_model) {
+    auto resolved = resolve_model_metadata(model_id, provider_api_models, std::move(registry_model));
+    if (resolved || ModelRegistry::instance().has_model(model_id)) return resolved;
+    if (auto card = default_card_for_unknown_model(model_id, provider_api_models)) {
+        return {.model = std::move(card), .origin = ModelMetadataOrigin::ProviderApi};
+    }
+    return resolved;
+}
+
 std::string model_registry_provider_key(
     std::string_view provider_name,
     config::ApiType api_type) {

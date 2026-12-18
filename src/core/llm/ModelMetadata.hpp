@@ -91,6 +91,17 @@ struct ResolvedModelMetadata {
     std::span<const ModelInfo> provider_api_models);
 
 /**
+ * resolve_model_metadata for a model an endpoint serves. A catalog that ranks
+ * its models names a default (codex-rs #68654): a model neither that catalog
+ * nor Filo's registry knows is served with the default's card, so its
+ * instructions, tools and request format still match one another.
+ */
+[[nodiscard]] ResolvedModelMetadata resolve_served_model_metadata(
+    std::string_view model_id,
+    std::span<const ModelInfo> provider_api_models,
+    std::shared_ptr<const ModelInfo> registry_model);
+
+/**
  * Map a configured provider instance to the built-in registry family used as
  * its fallback tier. Custom provider names are preserved.
  */

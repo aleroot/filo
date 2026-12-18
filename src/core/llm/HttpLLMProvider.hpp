@@ -217,9 +217,7 @@ private:
         std::string base_url;
     };
     [[nodiscard]] std::optional<OutOfBandRead> out_of_band_read() const;
-    /// resolve_model_metadata against this endpoint's catalog. A model that
-    /// neither it nor the registry knows takes the catalog's default card
-    /// when the protocol asks for it (unknown_models_use_default_card).
+    /// resolve_served_model_metadata against this endpoint's catalog.
     [[nodiscard]] ResolvedModelMetadata catalog_metadata(
         std::string_view model, std::shared_ptr<const ModelInfo> registry_model) const;
 

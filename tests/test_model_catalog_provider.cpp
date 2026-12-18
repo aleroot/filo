@@ -3160,15 +3160,16 @@ TEST_CASE("An unknown model takes the card of the model the catalog ranks first"
 
 TEST_CASE("Only a ChatGPT session serves an unknown model with the default card",
           "[llm][model-catalog][openai]") {
+    // The ChatGPT catalog ranks its models; the public API's does not.
     ModelInfo first{.canonical_id = "gpt-default-card", .provider = "chatgpt-default-card",
                     .catalog_priority = 1, .instructions_template = "Default template."};
     ModelCatalogDiscoveryResult discovery;
     discovery.attempted = true;
     discovery.fetched = 1;
-    for (const auto* name : {"chatgpt-default-card", "openai-default-card"}) {
-        first.provider = name;
-        ModelCatalogAvailability::instance().record_result(name, discovery, {first});
-    }
+    ModelCatalogAvailability::instance().record_result("chatgpt-default-card", discovery, {first});
+    first.provider = "openai-default-card";
+    first.catalog_priority.reset();
+    ModelCatalogAvailability::instance().record_result("openai-default-card", discovery, {first});
     const auto provider = [](std::unique_ptr<protocols::ApiProtocolBase> protocol,
                              std::string name) {
         return HttpLLMProvider("https://chatgpt.com/backend-api/codex",
