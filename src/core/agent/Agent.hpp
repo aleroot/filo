@@ -41,6 +41,7 @@
 #include "ToolCallDeduplicator.hpp"
 #include "ToolResultStore.hpp"
 #include "TurnCacheKeeper.hpp"
+#include "TurnRateLimitMark.hpp"
 
 namespace core::budget {
 class BudgetTracker;
@@ -234,6 +235,13 @@ public:
 
     /// Check if the current/last turn ended with an error (provider, transport, or configuration failure). Reset when a new turn starts.
     [[nodiscard]] bool last_turn_failed() const;
+
+    /// What the provider reported about rate limits during the current/last
+    /// turn; nullopt when it reported nothing since the turn began (the turn
+    /// failed before reaching it, or the provider was switched since). Read
+    /// this, not get_provider()->get_last_rate_limit_info(), to tell why a
+    /// turn failed: an older 429 must not explain a later, unrelated failure.
+    [[nodiscard]] std::optional<core::llm::protocols::RateLimitInfo> last_turn_rate_limit() const;
 
     /// Names of the tools offered by the latest model request that offered
     /// any, in request order. Empty until a request offers tools.
@@ -1381,6 +1389,8 @@ private:
     std::atomic<bool> turn_in_progress_{false};
     // Turn outcome: set when a turn ends through an error path.
     std::atomic<bool> turn_failed_{false};
+    // What the provider said about rate limits during the turn.
+    TurnRateLimitMark turn_rate_limit_;
     std::atomic<std::uint64_t> next_transport_turn_id_{1};
 };
 

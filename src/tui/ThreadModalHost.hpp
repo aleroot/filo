@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -159,6 +160,9 @@ public:
 
     [[nodiscard]] bool waiting(std::string_view session_id) const;
     [[nodiscard]] std::unordered_set<std::string> waiting_session_ids() const;
+    /// How many questions and approvals this session has been asked since
+    /// its slot opened, so a caller can tell a new one from one it has seen.
+    [[nodiscard]] std::uint64_t asked(std::string_view session_id) const;
 
     /// Waiters blocked in post_question / acquire_permission_slot for this
     /// session. Useful for happens-before tests and diagnostics.
@@ -195,6 +199,8 @@ private:
         std::optional<PermissionPrompt> permission;
         bool permission_busy = false;
         std::size_t permission_waiters = 0;
+        /// Questions and approvals posted, for asked().
+        std::uint64_t asked = 0;
     };
 
     using SlotMap = std::unordered_map<std::string,

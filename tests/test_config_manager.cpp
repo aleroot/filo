@@ -129,6 +129,8 @@ const std::optional<std::string>& managed_overlay_value(
             return settings.work_pick;
         case core::config::ManagedSettingKey::WorkEndTime:
             return settings.work_end_time;
+        case core::config::ManagedSettingKey::ForkTabAutoClose:
+            return settings.fork_tab_auto_close;
     }
     return settings.default_mode;
 }
@@ -197,6 +199,8 @@ std::string effective_managed_value(const core::config::AppConfig& config,
             return config.work_pick;
         case core::config::ManagedSettingKey::WorkEndTime:
             return config.work_end_time;
+        case core::config::ManagedSettingKey::ForkTabAutoClose:
+            return config.fork_tab_auto_close;
     }
     return config.default_mode;
 }
@@ -1777,6 +1781,11 @@ TEST_CASE("ConfigManager managed settings table covers every persisted setting",
             core::config::ManagedSettingKey::PromptCacheKeepWarm,
             "prompt_cache_keep_warm",
             "auto",
+        },
+        ManagedSettingCase{
+            core::config::ManagedSettingKey::ForkTabAutoClose,
+            "fork_tab_auto_close",
+            "600",
         },
     };
 

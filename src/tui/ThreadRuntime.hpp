@@ -175,6 +175,18 @@ public:
     /// thread browser's recency grouping for live, unsaved threads.
     [[nodiscard]] std::chrono::system_clock::time_point last_activity() const noexcept;
 
+    /// Who keeps this thread's tab. A tab Filo opened for a fork the model
+    /// started is the model's until the user takes it over (switches to it,
+    /// sends it a prompt); only such a tab may close by itself once its fork
+    /// is done (ForkTabCloser). Every other tab is the user's from the start.
+    void entrust_tab_to_model() noexcept;
+    void claim_tab() noexcept;
+    [[nodiscard]] bool tab_kept_by_model() const noexcept;
+    /// When this thread last left or came on screen; the epoch if never.
+    /// ThreadRuntimeRegistry::select() stamps both threads of a switch.
+    [[nodiscard]] std::chrono::system_clock::time_point last_seen() const noexcept;
+    void mark_seen() noexcept;
+
     [[nodiscard]] std::uint64_t request_save() noexcept;
     [[nodiscard]] bool is_latest_save(std::uint64_t generation) const noexcept;
     [[nodiscard]] std::mutex& save_mutex() noexcept;
@@ -208,6 +220,8 @@ private:
     ErrorInbox errors_;
     std::atomic<std::chrono::system_clock::time_point> last_activity_{
         std::chrono::system_clock::now()};
+    std::atomic_bool tab_kept_by_model_{false};
+    std::atomic<std::chrono::system_clock::time_point> last_seen_{};
 
     void touch() noexcept;
 

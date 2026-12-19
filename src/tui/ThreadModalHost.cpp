@@ -113,6 +113,7 @@ void ThreadModalHost::post_question(core::tools::QuestionRequest request) {
             return;
         }
         ready->question_busy = true;
+        ++ready->asked;
         if (!ready->question) {
             ready->question = std::make_shared<QuestionDialogController>();
         }
@@ -273,6 +274,7 @@ void ThreadModalHost::post_permission(PermissionPrompt prompt) {
         } else {
             auto& slot = slot_locked(prompt.session_id);
             slot.permission = std::move(prompt);
+            ++slot.asked;
         }
     }
     if (cancelled) {
@@ -386,6 +388,12 @@ bool ThreadModalHost::waiting(std::string_view session_id) const {
         return false;
     }
     return slot->question_busy || slot->permission.has_value();
+}
+
+std::uint64_t ThreadModalHost::asked(std::string_view session_id) const {
+    std::lock_guard lock(mutex_);
+    const auto* slot = find_slot_locked(session_id);
+    return slot == nullptr ? 0 : slot->asked;
 }
 
 std::unordered_set<std::string> ThreadModalHost::waiting_session_ids() const {

@@ -731,6 +731,73 @@ TEST_CASE("A fork that stops without delivering tells its parent why", "[fork][f
     world.forker->reconcile(parent);
     world.forker->turn_ended(fork);
     CHECK(world.told_to("parent01").size() == 1);
+
+    // Continued by anyone (here: the user wrote to it) and stopped again: that
+    // is a new halt, and the parent hears it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(fork->begin_turn());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    static_cast<void>(fork->finish_turn(false));
+    world.forker->turn_ended(fork);
+    CHECK(world.told_to("parent01").size() == 2);
+    world.forker->reconcile(parent);
+    CHECK(world.told_to("parent01").size() == 2);
+}
+
+TEST_CASE("A fork blocked on a question has halted, asking, though its turn holds on",
+          "[fork][forker][halt][regression]") {
+    // A permission prompt or a question keeps the fork's turn open, so it read
+    // as running: the parent's wait sat out its whole timeout on a fork that
+    // would not move until someone answered in a tab nobody was looking at.
+    World world;
+    const auto parent = world.parent();
+    REQUIRE(world.forker->start("parent01", order("worker")));
+    const auto fork = world.threads.find("fork0001");
+    REQUIRE(fork->turn_active());
+    {
+        std::lock_guard lock(world.mutex);
+        world.signal_table["fork0001"].waiting_for_user = true;
+        world.signal_table["fork0001"].asked = 1;
+    }
+
+    const auto report = world.forker->status("parent01", {});
+    REQUIRE(report.has_value());
+    REQUIRE(report->forks.size() == 1);
+    CHECK_FALSE(report->forks[0].running);
+    REQUIRE(report->forks[0].halt.has_value());
+    CHECK(*report->forks[0].halt == forks::Halt::asking);
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = world.forker->wait(
+        "parent01", forks::WaitOrder{.timeout = std::chrono::seconds(60)}, [] { return false; });
+    REQUIRE(result.has_value());
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(30));
+    CHECK(result->stopped);
+
+    // The parent hears it asks, without waiting for the turn to end.
+    world.forker->reconcile(parent);
+    const auto told = world.told_to("parent01");
+    REQUIRE(told.size() == 1);
+
+    // A resume cannot answer for the user: the fork is left asking.
+    const auto resumed = world.forker->resume("parent01", {});
+    REQUIRE(resumed.has_value());
+    REQUIRE(resumed->forks.size() == 1);
+    CHECK(resumed->forks[0].asking);
+    CHECK_FALSE(resumed->forks[0].resumed);
+    CHECK_FALSE(resumed->forks[0].running);
+
+    // Heard once while it waits on that question...
+    world.forker->reconcile(parent);
+    CHECK(world.told_to("parent01").size() == 1);
+    // ...but answered, and asking something new in the same turn, it has
+    // halted again.
+    {
+        std::lock_guard lock(world.mutex);
+        world.signal_table["fork0001"].asked = 2;
+    }
+    world.forker->reconcile(parent);
+    CHECK(world.told_to("parent01").size() == 2);
 }
 
 TEST_CASE("An idle fork is surfaced when its turn ends, not between turns", "[fork][forker][halt]") {

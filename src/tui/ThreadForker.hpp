@@ -146,6 +146,9 @@ private:
     /// A plain idle halt is only surfaced when @p include_idle (a turn just
     /// ended), so a fork momentarily between turns is not cried wolf.
     void announce_halts_locked(const ThreadRuntime::Ptr& parent, bool include_idle = false);
+    /// The parent heard this halt of @p fork_id: it was announced and the
+    /// fork has not run since. A closed fork's earlier notice stands.
+    [[nodiscard]] bool halt_heard(const std::string& fork_id) const;
     [[nodiscard]] ThreadRuntime::Ptr parent_of(const ThreadRuntime::Ptr& fork,
                                                const core::fork::Origin& origin) const;
     void reconcile_locked(const ThreadRuntime::Ptr& parent);
@@ -176,9 +179,18 @@ private:
     /// Parents inside `wait`: their forks' news goes to the wait, not to
     /// their conversation as well.
     std::unordered_set<std::string> waiting_;
+    /// Where a fork stood when its parent heard it halt: a fork that ran
+    /// again since (whoever continued it: a resume, the user, work mode) or
+    /// was asked something new halts anew.
+    struct HaltMark {
+        std::chrono::system_clock::time_point last_activity;
+        std::uint64_t asked = 0;
+        bool operator==(const HaltMark&) const = default;
+    };
+    [[nodiscard]] HaltMark halt_mark(const std::string& fork_id) const;
     /// Forks whose halt the parent has already heard, so a notice is not
     /// repeated every reconcile. Cleared when a fork resumes or delivers.
-    std::unordered_set<std::string> halt_notified_;
+    std::unordered_map<std::string, HaltMark> halt_notified_;
     bool closed_ = false;
 };
 

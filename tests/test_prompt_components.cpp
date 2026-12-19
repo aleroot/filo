@@ -433,6 +433,20 @@ TEST_CASE("thread tabs spin while working and flag unseen finished work",
         true, 0);
     CHECK_THAT(visible_done, Catch::Matchers::ContainsSubstring(" main "));
     CHECK_THAT(visible_done, !Catch::Matchers::ContainsSubstring("●"));
+
+    // A finished fork's tab on its way out shows its dot emptying instead of
+    // the finished dot.
+    const auto closing = render_tabs(
+        {
+            {.label = "main", .active = true},
+            {.label = "fresh", .activity = TurnActivityState::Completed, .closing = 1.0},
+            {.label = "half", .activity = TurnActivityState::Completed, .closing = 0.5},
+            {.label = "last", .closing = 0.1},
+        },
+        true, 0);
+    CHECK_THAT(closing, Catch::Matchers::ContainsSubstring("● fresh"));
+    CHECK_THAT(closing, Catch::Matchers::ContainsSubstring("◑ half"));
+    CHECK_THAT(closing, Catch::Matchers::ContainsSubstring("◔ last"));
 }
 
 TEST_CASE("turn activity indicator mirrors the tool rows and settles on an outcome glyph",

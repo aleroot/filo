@@ -3,6 +3,7 @@
 #include "SessionPicker.hpp"
 #include "Constants.hpp"
 #include "Conversation.hpp"
+#include "ForkTabCloser.hpp"
 #include "StringUtils.hpp"
 #include "TextLayout.hpp"
 #include "TuiTheme.hpp"
@@ -636,6 +637,12 @@ Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) 
     } else if (turn_running(tab.activity)) {
         add_marker(single_cell(turn_signal_glyph(tab.activity, animate, tick))
                    | color(label_color));
+    } else if (!tab.active && tab.closing) {
+        // A finished fork's tab on its way out fades, and its dot empties
+        // as the wait runs out.
+        label_color = *tab.closing > 0.25 ? static_cast<Color>(ColorTextSecondary)
+                                          : static_cast<Color>(ColorTextMuted);
+        add_marker(single_cell(fork_tab_closing_glyph(*tab.closing)) | color(label_color));
     } else if (!tab.active && tab.activity != TurnActivityState::Idle) {
         // Finished work wears the tab's own colour; only a failure stands out.
         const Color dot_color = tab.activity == TurnActivityState::Failed

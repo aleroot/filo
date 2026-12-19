@@ -10,6 +10,8 @@
 #include "CodeBlockRunner.hpp"
 #include "CodeBlockRunServices.hpp"
 #include "FileSystemPicker.hpp"
+#include "ForkTabCloser.hpp"
+#include "ForkTabSweeper.hpp"
 #include "FileSystemPickerView.hpp"
 #include "WorkspaceFolderPicker.hpp"
 #include "KeyInput.hpp"
@@ -1872,6 +1874,23 @@ RunResult run(RunOptions opts) {
             },
         });
         settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::ForkTabAutoClose,
+            .category = "Session",
+            .label = "Close Finished Forks",
+            .description = "When the tab of a fork the model started closes by itself, once "
+                           "the fork delivered and nobody touched its tab. Its dot empties as "
+                           "the time runs out. Tabs you opened, switched to or wrote in, /fork "
+                           "copies, and forks still working, asking, halted or blocked stay. "
+                           "/resume reopens a closed one.",
+            .choices = {
+                SettingsChoice{.value = std::string(kForkTabAutoCloseOff), .label = "Never"},
+                SettingsChoice{.value = "60",   .label = "After 1 min"},
+                SettingsChoice{.value = "180",  .label = "After 3 min (Default)"},
+                SettingsChoice{.value = "600",  .label = "After 10 min"},
+                SettingsChoice{.value = "1800", .label = "After 30 min"},
+            },
+        });
+        settings_definitions.push_back(SettingsDefinition{
             .key = core::config::ManagedSettingKey::WorkParallelForks,
             .category = "Work mode",
             .label = "Forks at Once",
@@ -3275,7 +3294,10 @@ RunResult run(RunOptions opts) {
 
     // Open tabs already own a session lease and a live agent. Switching
     // needs neither a copy of the destination history nor a session reopen.
-    auto switch_thread_tab = [&](const ThreadRuntime::Ptr& target) {
+    // bring_thread_tab_up is Filo bringing a tab on screen (a fork the model
+    // opened); switch_thread_tab is the user going there, which makes the
+    // tab theirs: it no longer closes by itself (ForkTabCloser).
+    auto bring_thread_tab_up = [&](const ThreadRuntime::Ptr& target) {
         if (!target || target == current_runtime) return;
         {
             std::lock_guard lock(ui_mutex);
@@ -3283,6 +3305,10 @@ RunResult run(RunOptions opts) {
         }
         park_current_thread();
         show_thread(target);
+    };
+    auto switch_thread_tab = [&](const ThreadRuntime::Ptr& target) {
+        if (target) target->claim_tab();
+        bring_thread_tab_up(target);
     };
 
     auto resume_session = [&](const core::session::SessionData& data)
@@ -6414,6 +6440,8 @@ RunResult run(RunOptions opts) {
                 return settings.work_pick;
             case core::config::ManagedSettingKey::WorkEndTime:
                 return settings.work_end_time;
+            case core::config::ManagedSettingKey::ForkTabAutoClose:
+                return settings.fork_tab_auto_close;
         }
         return std::nullopt;
     };
@@ -6508,6 +6536,8 @@ RunResult run(RunOptions opts) {
             case core::config::ManagedSettingKey::WorkEndTime:
                 return effective.work_end_time.empty() ? std::string(core::work::kDefaultEndTime)
                                                         : effective.work_end_time;
+            case core::config::ManagedSettingKey::ForkTabAutoClose:
+                return fork_tab_close_token(fork_tab_close_delay(effective.fork_tab_auto_close));
         }
         return {};
     };
@@ -6571,6 +6601,7 @@ RunResult run(RunOptions opts) {
         config.prompt_cache_guard_tokens = after.prompt_cache_guard_tokens;
         config.prompt_cache_notice_seconds = after.prompt_cache_notice_seconds;
         config.prompt_cache_keep_warm = after.prompt_cache_keep_warm;
+        config.fork_tab_auto_close = after.fork_tab_auto_close;
         prompt_cache_settings.store(core::agent::prompt_cache_guard_settings(after));
         config.auto_compact_threshold = after.auto_compact_threshold;
         config.auto_compact_threshold_explicit = after.auto_compact_threshold_explicit;
@@ -8220,6 +8251,27 @@ RunResult run(RunOptions opts) {
         return std::nullopt;
     };
 
+    // ── Finished fork tabs ───────────────────────────────────────────────────
+    // Each fork the model starts opens a tab; once the fork delivered and its
+    // tab sat untouched for the configured delay, the tab closes by itself.
+    ForkTabSweeper fork_tab_sweeper(thread_runtimes, ForkTabSweeper::Port{
+        .delay = [&] { return fork_tab_close_delay(config.fork_tab_auto_close); },
+        .busy =
+            [&](const ThreadRuntime::Ptr& runtime) {
+                return thread_has_active_work(runtime)
+                    || thread_modals.waiting(runtime->session_id())
+                    || !runtime->prompt_draft().text.empty();
+            },
+        .close = [&](std::string_view id) { return close_thread(id); },
+        .notify =
+            [&](const ThreadRuntime::Ptr& runtime, std::string line) {
+                append_runtime_history(runtime, line);
+            },
+        .repaint = [&] { wake_ui(); },
+        .post = [&](std::function<void()> task) { return post_ui_task(std::move(task)); },
+    });
+    fork_tab_sweeper.start();
+
     // Ctrl+D on an empty prompt closes the visible tab, like a terminal.
     // The last remaining thread is quit, not close. Closing the queue head
     // promotes the successor, which then owns saved model defaults.
@@ -9243,22 +9295,36 @@ RunResult run(RunOptions opts) {
 
     // What work mode's runner asks of this app about the fork threads.
     core::work::FunctionWorkHost work_host;
+    // What a fork's agent says about its last turn, read alike by work mode
+    // and the fork tool; nullopt when its thread is not open.
+    auto fork_turn_signals = [&](std::string_view fork_id) -> std::optional<core::fork::TurnSignals> {
+        const auto runtime = thread_runtimes.find(std::string(fork_id));
+        if (!runtime) return std::nullopt;
+        core::fork::TurnSignals signals;
+        signals.waiting_for_user = thread_modals.waiting(fork_id);
+        signals.asked = thread_modals.asked(fork_id);
+        const auto fork_agent = runtime->agent();
+        signals.failed = fork_agent && fork_agent->last_turn_failed();
+        // A usage limit the provider reported in that turn says when it
+        // lifts; other failures, and older limits, do not.
+        if (signals.failed && !signals.waiting_for_user) {
+            if (const auto limit = fork_agent->last_turn_rate_limit()) {
+                signals.quota_back = core::llm::routing::rate_limit_cooldown_deadline(
+                    *limit, std::chrono::system_clock::now());
+            }
+        }
+        return signals;
+    };
     work_host.on_turn = [&](std::string_view fork_id) {
         core::work::WorkHost::Turn turn;
         const auto runtime = thread_runtimes.find(std::string(fork_id));
         if (!runtime) return turn;
+        const auto signals = fork_turn_signals(fork_id).value_or(core::fork::TurnSignals{});
         turn.exists = true;
         turn.active = runtime->turn_active();
-        turn.waiting_for_user = thread_modals.waiting(fork_id);
-        const auto fork_agent = runtime->agent();
-        turn.failed = fork_agent->last_turn_failed();
-        if (turn.failed) {
-            if (const auto provider = fork_agent->get_provider()) {
-                // A usage limit says when it lifts; other failures do not.
-                turn.quota_back = core::llm::routing::rate_limit_cooldown_deadline(
-                    provider->get_last_rate_limit_info(), std::chrono::system_clock::now());
-            }
-        }
+        turn.waiting_for_user = signals.waiting_for_user;
+        turn.failed = signals.failed;
+        turn.quota_back = signals.quota_back;
         return turn;
     };
     work_host.on_send = [&](std::string_view fork_id, std::string prompt) {
@@ -9283,6 +9349,9 @@ RunResult run(RunOptions opts) {
             if (const auto data = session_store->load_by_id(id)) {
                 if (const auto opened = open_thread(*data, std::nullopt, nullptr); !opened) {
                     append_work_history(std::format("\n⚠  Work mode could not open fork {}: {}\n", id, opened.error()));
+                } else {
+                    // Work mode opened it to continue it, not the user.
+                    (*opened)->entrust_tab_to_model();
                 }
             }
         });
@@ -10127,6 +10196,8 @@ RunResult run(RunOptions opts) {
             }
 
             auto runtime = current_runtime;
+            // A prompt the user sends makes the tab theirs.
+            runtime->claim_tab();
             // A plain prompt sent while a turn runs joins that turn when the
             // model's prompt tells it how to treat such a message; a command
             // that sets its own model, effort, or tools always waits.
@@ -10512,13 +10583,10 @@ RunResult run(RunOptions opts) {
         const auto parent_agent = parent->agent();
         const auto fork_agent = fork->agent();
         const auto from = parent->metadata();
+        // The approvals follow the parent whatever the provider does.
         fork->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
-            metadata.model_selection = from.model_selection;
-            metadata.recent_model_selections = from.recent_model_selections;
             metadata.yolo_enabled = from.yolo_enabled;
             metadata.permission_rules = from.permission_rules;
-            metadata.provider = from.provider;
-            metadata.model = from.model;
         });
         if (!parent_agent || !fork_agent) return;
         try {
@@ -10527,14 +10595,26 @@ RunResult run(RunOptions opts) {
                 ? provider_manager.get_provider(provider_name)
                 : parent_agent->get_provider();
             if (!base) return;
-            if (auto isolated = base->fork_for_parallel_request()) {
-                fork_agent->set_provider(isolated);
-                fork_agent->set_active_provider_name(provider_name);
-                fork_agent->set_active_model(parent_agent->get_active_model_name());
-            }
+            auto isolated = base->fork_for_parallel_request();
+            // Keep the fork's own provider, and the record of it, when the
+            // parent's cannot be cloned.
+            if (!isolated) return;
+            fork_agent->set_provider(isolated);
+            fork_agent->set_active_provider_name(provider_name);
+            fork_agent->set_active_model(parent_agent->get_active_model_name());
+            // The effort the parent runs at now, as a new fork starts with it.
+            fork_agent->set_effort_level(core::llm::spawned_conversation_effort(
+                *isolated, fork_agent->get_active_model_name(), parent_agent->get_effort_level()));
         } catch (const std::exception&) {
-            // Keep the fork's own provider when the parent's cannot be cloned.
+            return;
         }
+        // The record says what the fork now runs on, and only once it does.
+        fork->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
+            metadata.model_selection = from.model_selection;
+            metadata.recent_model_selections = from.recent_model_selections;
+            metadata.provider = from.provider;
+            metadata.model = from.model;
+        });
     };
     thread_forker = std::make_shared<ThreadForker>(thread_runtimes, ThreadForker::Port{
         .snapshot = [&](const ThreadRuntime::Ptr& runtime) { return live_session_data(runtime); },
@@ -10566,6 +10646,8 @@ RunResult run(RunOptions opts) {
                 metadata.yolo_enabled = from.yolo_enabled;
                 metadata.permission_rules = from.permission_rules;
             });
+            // The model opened this tab, not the user.
+            (*opened)->entrust_tab_to_model();
             wake_ui();
             return opened;
         },
@@ -10597,7 +10679,7 @@ RunResult run(RunOptions opts) {
             [&](const ThreadRuntime::Ptr& runtime) {
                 static_cast<void>(post_ui_task([&, runtime] {
                     if (runtime && thread_runtimes.find(runtime->session_id()) == runtime) {
-                        switch_thread_tab(runtime);
+                        bring_thread_tab_up(runtime);
                     }
                 }));
             },
@@ -10605,21 +10687,8 @@ RunResult run(RunOptions opts) {
             [](const ThreadRuntime::Ptr& parent, const ThreadRuntime::Ptr& fork) {
                 fork->agent()->adopt_prompt_seed(parent->agent()->prompt_seed());
             },
-        .signals = [&](std::string_view fork_id) -> core::fork::TurnSignals {
-            core::fork::TurnSignals signals;
-            const auto runtime = thread_runtimes.find(std::string(fork_id));
-            if (!runtime) return signals;
-            signals.waiting_for_user = thread_modals.waiting(fork_id);
-            if (const auto agent = runtime->agent()) {
-                signals.failed = agent->last_turn_failed();
-                if (signals.failed && !signals.waiting_for_user) {
-                    if (const auto provider = agent->get_provider()) {
-                        signals.quota_back = core::llm::routing::rate_limit_cooldown_deadline(
-                            provider->get_last_rate_limit_info(), std::chrono::system_clock::now());
-                    }
-                }
-            }
-            return signals;
+        .signals = [&](std::string_view fork_id) {
+            return fork_turn_signals(fork_id).value_or(core::fork::TurnSignals{});
         },
         .reopen =
             [&](std::string_view fork_id, const ThreadRuntime::Ptr& parent)
@@ -10627,7 +10696,10 @@ RunResult run(RunOptions opts) {
             const auto data = session_store->load_by_id(fork_id);
             if (!data) return std::unexpected("its conversation no longer exists");
             auto opened = open_thread(*data, std::nullopt, parent->agent());
-            if (opened) adopt_parent_model(parent, *opened);
+            if (opened) {
+                adopt_parent_model(parent, *opened);
+                (*opened)->entrust_tab_to_model();
+            }
             return opened;
         },
         .adopt_model = adopt_parent_model,
@@ -14099,6 +14171,7 @@ RunResult run(RunOptions opts) {
                     .active = runtime == selected_runtime,
                     .activity = turn_activity_state(*runtime, runtime->unseen_completion()),
                     .waiting = thread_modals.waiting(tab.session_id),
+                    .closing = fork_tab_sweeper.closing(runtime),
                 });
                 thread_tab_session_ids.push_back(std::move(tab.session_id));
             }

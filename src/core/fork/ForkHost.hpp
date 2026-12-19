@@ -135,6 +135,9 @@ struct ResumedFork {
     bool resumed = false;
     /// It was already running; there was nothing to do.
     bool running = false;
+    /// It waits for the user (a question or an approval): only an answer in
+    /// its thread moves it on, so it is left as it is.
+    bool asking = false;
     /// It already delivered; there is nothing to resume.
     bool delivered = false;
     /// Why it could not be resumed; empty when it was.

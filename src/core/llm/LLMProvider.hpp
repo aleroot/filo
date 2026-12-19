@@ -232,7 +232,9 @@ public:
             // Only the latest of overlapping readings is published.
             std::lock_guard lock(quota_read_mutex_);
             if (quota_read_generation_ == generation) {
-                if (reading == protocols::QuotaReading::Read) set_last_rate_limit_info(info);
+                if (reading == protocols::QuotaReading::Read) {
+                    publish_rate_limit(info, /*answered_request=*/false);
+                }
                 quota_read_outcome_.store(
                     reading == protocols::QuotaReading::Read        ? QuotaReadState::Read
                     : reading == protocols::QuotaReading::Unavailable ? QuotaReadState::Unavailable
@@ -349,6 +351,20 @@ public:
         return snap ? *snap : protocols::RateLimitInfo{};
     }
 
+    /// Counts the rate-limit reports that came with answers to model
+    /// requests (not quota reads), so a caller can tell a report that arrived
+    /// after a moment from one older than it.
+    [[nodiscard]] std::uint64_t rate_limit_revision() const noexcept {
+        return rate_limit_revision_.load(std::memory_order_acquire);
+    }
+
+    /// The last rate-limit report that came with an answer to a model
+    /// request; a quota read published since does not replace it.
+    [[nodiscard]] protocols::RateLimitInfo last_response_rate_limit() const noexcept {
+        auto snap = core::utils::atomic_load_acquire(last_response_rate_limit_snapshot_);
+        return snap ? *snap : protocols::RateLimitInfo{};
+    }
+
 protected:
     /// The reading behind refresh_rate_limit(): fill @p info and say what
     /// happened; refresh_rate_limit() publishes a `Read`. Default: none.
@@ -386,6 +402,25 @@ protected:
      *        noexcept: if make_shared throws (OOM), the old snapshot is retained.
      */
     void set_last_rate_limit_info(const protocols::RateLimitInfo& info) noexcept {
+        publish_rate_limit(info, /*answered_request=*/true);
+    }
+
+    /// Shows @p source's rate-limit state as this provider's (a router passing
+    /// on its target's). It counts as a report answering this request only
+    /// when @p source received one since its revision was @p source_revision.
+    void relay_rate_limit_info(const LLMProvider& source, std::uint64_t source_revision) noexcept {
+        // The report that answered the request, then whatever @p source
+        // shows now (a quota read may have landed since), for display.
+        if (source.rate_limit_revision() != source_revision) {
+            publish_rate_limit(source.last_response_rate_limit(), /*answered_request=*/true);
+        }
+        publish_rate_limit(source.get_last_rate_limit_info(), /*answered_request=*/false);
+    }
+
+private:
+    /// @p answered_request: the report came with an answer to a model request
+    /// rather than from a quota read.
+    void publish_rate_limit(const protocols::RateLimitInfo& info, bool answered_request) noexcept {
         try {
             protocols::RateLimitInfo merged = info;
             const auto previous = load_last_rate_limit_snapshot();
@@ -402,6 +437,10 @@ protected:
 
             auto snapshot = std::make_shared<const protocols::RateLimitInfo>(
                 std::move(merged));
+            if (answered_request) {
+                core::utils::atomic_store_release(last_response_rate_limit_snapshot_, snapshot);
+                rate_limit_revision_.fetch_add(1, std::memory_order_acq_rel);
+            }
             store_last_rate_limit_snapshot(std::move(snapshot));
         } catch (...) {
             // OOM: silently retain the previous snapshot.
@@ -436,6 +475,10 @@ private:
     // render thread via get_last_rate_limit_info().
     core::utils::AtomicSharedPtr<const protocols::RateLimitInfo> last_rate_limit_snapshot_{
         std::make_shared<const protocols::RateLimitInfo>()};
+    // The last report that answered a model request, and how many came.
+    core::utils::AtomicSharedPtr<const protocols::RateLimitInfo> last_response_rate_limit_snapshot_{
+        std::make_shared<const protocols::RateLimitInfo>()};
+    std::atomic<std::uint64_t> rate_limit_revision_{0};
 
     std::mutex quota_read_mutex_;
     std::uint64_t quota_read_generation_ = 0; // guarded by quota_read_mutex_

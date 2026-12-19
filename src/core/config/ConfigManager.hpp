@@ -56,6 +56,7 @@ enum class ManagedSettingKey {
     WorkListMode,
     WorkPick,
     WorkEndTime,
+    ForkTabAutoClose,
 };
 
 /// The managed `prompt_cache_notice_seconds` value that selects the lead
@@ -107,6 +108,8 @@ struct ManagedSettings {
     std::optional<std::string> work_list_mode;
     std::optional<std::string> work_pick;
     std::optional<std::string> work_end_time;
+    /// See AppConfig::fork_tab_auto_close.
+    std::optional<std::string> fork_tab_auto_close;
     /// One provider's own effort, by provider name. Stored the way
     /// config.json spells it: `"providers": {"<name>": {"reasoning_effort": …}}`.
     std::map<std::string, std::string, std::less<>> provider_efforts;
@@ -447,6 +450,10 @@ struct AppConfig {
     std::string work_list_mode;
     std::string work_pick;
     std::string work_end_time;
+    // How long the tab of a fork the model started stays open once the fork
+    // delivered and nobody touched it: whole seconds, "off" (or "0") for
+    // never, empty for the default (tui::fork_tab_close_delay).
+    std::string fork_tab_auto_close;
     // The advisor the session asks for ("model" or "provider/model"),
     // empty for none.
     std::string advisor_model;

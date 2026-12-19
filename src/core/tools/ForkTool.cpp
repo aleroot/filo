@@ -308,6 +308,8 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
             if (entry.resumed) {
                 w.comma().kv_bool("resumed", true);
                 ++n_resumed;
+            } else if (entry.asking) {
+                w.comma().kv_str("state", "asking");
             } else if (entry.running) {
                 w.comma().kv_str("state", "running");
             } else if (entry.delivered) {
@@ -318,9 +320,11 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
         }
         w.comma().kv_str("note", n_resumed > 0
             ? "Resumed forks continue their assignment and deliver when done; their deliveries "
-              "reach this conversation. A fork already running or delivered is left as it is."
-            : "No fork was resumed: each was already running, already delivered, or could not be "
-              "opened. A halted fork whose thread is closed must be opened to continue.");
+              "reach this conversation. A fork already running or delivered is left as it is; one "
+              "asking waits for the user's answer in its thread."
+            : "No fork was resumed: each was already running, asking the user (only their answer "
+              "in its thread moves it on), already delivered, or could not be opened. A halted "
+              "fork whose thread is closed must be opened to continue.");
     }
     return std::move(w).take();
 }

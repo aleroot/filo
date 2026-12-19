@@ -114,6 +114,10 @@ struct ThreadTab {
     TurnActivityState activity = TurnActivityState::Idle;
     /// True when a hidden thread is waiting on a question or permission.
     bool waiting = false;
+    /// Set on the tab of a finished fork the model started that will close
+    /// by itself: the share of its wait still ahead, 1 down to 0. The tab
+    /// fades and its dot empties as the time runs out.
+    std::optional<double> closing = std::nullopt;
 };
 
 using ReviewBaseRef = core::scm::BranchRef;

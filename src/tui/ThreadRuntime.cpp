@@ -110,6 +110,26 @@ std::chrono::system_clock::time_point ThreadRuntime::last_activity() const noexc
     return last_activity_.load(std::memory_order_acquire);
 }
 
+void ThreadRuntime::entrust_tab_to_model() noexcept {
+    tab_kept_by_model_.store(true, std::memory_order_release);
+}
+
+void ThreadRuntime::claim_tab() noexcept {
+    tab_kept_by_model_.store(false, std::memory_order_release);
+}
+
+bool ThreadRuntime::tab_kept_by_model() const noexcept {
+    return tab_kept_by_model_.load(std::memory_order_acquire);
+}
+
+std::chrono::system_clock::time_point ThreadRuntime::last_seen() const noexcept {
+    return last_seen_.load(std::memory_order_acquire);
+}
+
+void ThreadRuntime::mark_seen() noexcept {
+    last_seen_.store(std::chrono::system_clock::now(), std::memory_order_release);
+}
+
 bool ThreadRuntime::begin_turn() {
     // Admission, queueing, and completion share one lock. An atomic-only CAS
     // here can otherwise race finish_turn() and lose a newly admitted retry
@@ -313,8 +333,10 @@ ThreadRuntime::Ptr ThreadRuntimeRegistry::select(std::string_view session_id) {
     if (const auto previous = runtimes_.find(current_session_id_);
         previous != runtimes_.end()) {
         previous->second->acknowledge_completion();
+        previous->second->mark_seen();
     }
     it->second->acknowledge_completion();
+    it->second->mark_seen();
     current_session_id_ = it->first;
     return it->second;
 }

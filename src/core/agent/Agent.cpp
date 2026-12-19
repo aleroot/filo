@@ -912,6 +912,10 @@ bool Agent::last_turn_failed() const {
     return turn_failed_.load(std::memory_order_acquire);
 }
 
+std::optional<core::llm::protocols::RateLimitInfo> Agent::last_turn_rate_limit() const {
+    return turn_rate_limit_.heard(get_provider());
+}
+
 std::vector<std::string> Agent::offered_tool_names() const {
     std::lock_guard lock(history_mutex_);
     return offered_tool_names_;
@@ -3361,6 +3365,7 @@ void Agent::send_message(core::llm::Message user_message,
 
     clear_stop_request();  // Reset cancellation flag for new turn
     turn_failed_.store(false, std::memory_order_release);  // Reset outcome for new turn
+    turn_rate_limit_.begin(get_provider());
     if (turn_callbacks.allowed_tools.empty()) {
         turn_callbacks.withheld_tools = tool_selection().withheld();
     }

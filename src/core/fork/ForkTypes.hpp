@@ -74,6 +74,9 @@ struct TurnSignals {
     bool failed = false;
     /// The turn waits for the user: an approval or a question.
     bool waiting_for_user = false;
+    /// How many questions and approvals the fork has been asked, so a new
+    /// one within the same turn is told apart from one already reported.
+    std::uint64_t asked = 0;
     /// When a usage limit lifts; set only when it failed on a quota.
     std::optional<std::chrono::system_clock::time_point> quota_back = std::nullopt;
 };

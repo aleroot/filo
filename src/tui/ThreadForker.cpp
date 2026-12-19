@@ -378,13 +378,12 @@ std::expected<fork::WaitResult, std::string> ThreadForker::wait(
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) return fork::WaitResult{.forks = views(members)};
         // A fork whose turn ended without delivering does not deliver on its
-        // own: its provider failed, its turn was interrupted, or it asked the
-        // user something. Waiting out the timeout for it only stalls this
+        // own: its provider failed, its turn was interrupted, or it asks the
+        // user something (its turn holds on, but nothing moves until someone
+        // answers). Waiting out the timeout for it only stalls this
         // conversation too.
         const bool all_stopped = std::ranges::none_of(members, [&](const fork::Member& member) {
-            if (member.delivery) return false;
-            const auto runtime = threads_.find(member.child.session_id);
-            return runtime && runtime->turn_active();
+            return !member.delivery && view_of(member).running;
         });
         if (!all_stopped) {
             idle_since.reset();
@@ -477,10 +476,12 @@ std::expected<fork::Resumed, std::string> ThreadForker::resume(std::string_view 
     for (const auto& member : targets) {
         const auto& child = member.child;
         fork::ResumedFork entry{.fork_id = child.session_id, .title = child.title};
+        const auto view = view_of(member);
         if (member.delivery) {
             entry.delivered = true;
-        } else if (const auto running = threads_.find(child.session_id);
-                   running && running->turn_active()) {
+        } else if (view.halt == fork::Halt::asking) {
+            entry.asking = true;
+        } else if (view.running) {
             entry.running = true;
         } else {
             auto runtime = threads_.find(child.session_id);
@@ -685,7 +686,7 @@ void ThreadForker::announce_halts_locked(const ThreadRuntime::Ptr& parent, bool 
     const auto metadata = parent->metadata();
     std::vector<fork::ForkView> halted;
     for (const auto& child : metadata.forks.children) {
-        if (halt_notified_.contains(child.session_id)) continue;
+        if (halt_heard(child.session_id)) continue;
         const auto view = view_of(fork::Member{.child = child, .delivery = delivery_of(child.session_id)});
         if (view.running || view.member.delivery || !view.halt) continue;
         if (*view.halt == fork::Halt::idle && !include_idle) continue;
@@ -700,7 +701,25 @@ void ThreadForker::announce_halts_locked(const ThreadRuntime::Ptr& parent, bool 
         return;  // The turn is ending; its end brings this back.
     }
     port_.notify(parent, transcript_line(fork::halt_notice(halted)));
-    for (const auto& view : halted) halt_notified_.insert(view.member.child.session_id);
+    for (const auto& view : halted) {
+        const auto& id = view.member.child.session_id;
+        halt_notified_[id] = halt_mark(id);
+    }
+}
+
+ThreadForker::HaltMark ThreadForker::halt_mark(const std::string& fork_id) const {
+    const auto runtime = threads_.find(fork_id);
+    if (!runtime) return {};
+    return HaltMark{
+        .last_activity = runtime->last_activity(),
+        .asked = port_.signals ? port_.signals(fork_id).asked : 0,
+    };
+}
+
+bool ThreadForker::halt_heard(const std::string& fork_id) const {
+    const auto heard = halt_notified_.find(fork_id);
+    if (heard == halt_notified_.end()) return false;
+    return !threads_.find(fork_id) || halt_mark(fork_id) == heard->second;
 }
 
 void ThreadForker::settle(const ThreadRuntime::Ptr& parent,
@@ -823,30 +842,31 @@ fork::DeliveryLookup ThreadForker::lookup() {
 
 fork::ForkView ThreadForker::view_of(const fork::Member& member) const {
     const auto runtime = threads_.find(member.child.session_id);
+    // A fork blocked on a question or an approval still holds its turn, but
+    // it does not work again until someone answers: it has halted, asking.
+    const auto signals = runtime && !member.delivery && port_.signals
+        ? port_.signals(member.child.session_id)
+        : fork::TurnSignals{};
     fork::ForkView view{
         .member = member,
         .thread = runtime ? label_of(runtime) : std::string{},
-        .running = runtime && runtime->turn_active(),
+        .running = runtime && runtime->turn_active() && !signals.waiting_for_user,
     };
     // A fork that neither runs nor delivered has halted: name why, so the
     // parent can tell a failed fork from one waiting on a prompt.
     if (!view.running && !member.delivery) {
         if (!runtime) {
             view.halt = fork::Halt::closed;
+        } else if (signals.waiting_for_user) {
+            view.halt = fork::Halt::asking;
+        } else if (signals.quota_back) {
+            view.halt = fork::Halt::quota;
+            view.halt_detail =
+                "back " + core::utils::time::local_text(*signals.quota_back, "%H:%M");
+        } else if (signals.failed) {
+            view.halt = fork::Halt::failed;
         } else {
-            const auto signals = port_.signals ? port_.signals(member.child.session_id)
-                                               : fork::TurnSignals{};
-            if (signals.waiting_for_user) {
-                view.halt = fork::Halt::asking;
-            } else if (signals.quota_back) {
-                view.halt = fork::Halt::quota;
-                view.halt_detail =
-                    "back " + core::utils::time::local_text(*signals.quota_back, "%H:%M");
-            } else if (signals.failed) {
-                view.halt = fork::Halt::failed;
-            } else {
-                view.halt = fork::Halt::idle;
-            }
+            view.halt = fork::Halt::idle;
         }
     }
     return view;

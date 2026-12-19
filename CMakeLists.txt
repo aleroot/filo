@@ -290,6 +290,8 @@ set(FILO_CORE_SOURCES
     src/tui/WorkActivity.cpp
     src/tui/ThreadRuntime.cpp
     src/tui/ThreadForker.cpp
+    src/tui/ForkTabCloser.cpp
+    src/tui/ForkTabSweeper.cpp
     src/tui/ThreadModalHost.cpp
     src/tui/PromptCacheDialogs.cpp
     src/tui/PromptCacheWatch.cpp
@@ -1143,6 +1145,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_open_document_tool.cpp
     tests/test_fork.cpp
     tests/test_thread_forker.cpp
+    tests/test_fork_tab_closer.cpp
     tests/test_agent_permissions.cpp
     tests/test_command_policy.cpp
     tests/test_subagent_orchestrator.cpp

@@ -5059,3 +5059,105 @@ TEST_CASE("A tool selection withholds built-in tools from requests, prompt and e
     CHECK(offers_tool(requests.back(), core::tools::names::kTask));
     CHECK(requests.back().messages.front().content.find("`task` tool") != std::string::npos);
 }
+
+namespace {
+
+/// Fails every request; the first one with a 429 it reports, the later ones
+/// before any response arrives (as a dropped connection would).
+class RateLimitedThenOfflineProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        if (calls_.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            core::llm::protocols::RateLimitInfo info;
+            info.is_rate_limited = true;
+            info.retry_after = 600;
+            set_last_rate_limit_info(info);
+            callback(core::llm::StreamChunk::make_error("\n[HTTP 429: rate limited]"));
+            return;
+        }
+        callback(core::llm::StreamChunk::make_error("\n[connection reset]"));
+    }
+
+protected:
+    core::llm::protocols::QuotaReading read_rate_limit(
+        std::string_view, core::llm::protocols::RateLimitInfo& info) override {
+        info.is_rate_limited = true;
+        info.retry_after = 3600;
+        return core::llm::protocols::QuotaReading::Read;
+    }
+
+private:
+    std::atomic<int> calls_{0};
+};
+
+} // namespace
+
+TEST_CASE("A turn's rate limit is the one reported during it, not an older one",
+          "[agent][rate-limit][fork][regression]") {
+    // A fork that hit a quota, was continued and then failed for another
+    // reason read as still out of quota: the provider's last report was the
+    // old 429, and nothing told it apart from the new failure.
+    auto provider = std::make_shared<RateLimitedThenOfflineProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    CHECK_FALSE(agent->last_turn_rate_limit().has_value());
+
+    send_and_wait(agent, "first");
+    REQUIRE(agent->last_turn_failed());
+    const auto limited = agent->last_turn_rate_limit();
+    REQUIRE(limited.has_value());
+    CHECK(limited->is_rate_limited);
+
+    send_and_wait(agent, "second");
+    REQUIRE(agent->last_turn_failed());
+    CHECK_FALSE(agent->last_turn_rate_limit().has_value());
+    // The provider still remembers the 429; only the turn's own report counts.
+    CHECK(provider->get_last_rate_limit_info().is_rate_limited);
+    // Nor does a quota read that lands after the turn explain its failure.
+    REQUIRE(provider->refresh_rate_limit({}) == core::llm::protocols::QuotaReading::Read);
+    CHECK(provider->get_last_rate_limit_info().retry_after == 3600);
+    CHECK_FALSE(agent->last_turn_rate_limit().has_value());
+}
+
+namespace {
+
+/// Passes on another provider's rate-limit state, as RouterProvider does.
+class RelayingProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        callback(core::llm::StreamChunk::make_final());
+    }
+    void relay(const core::llm::LLMProvider& source, std::uint64_t revision) {
+        relay_rate_limit_info(source, revision);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A relayed rate limit counts as a report only when its source got a new one",
+          "[agent][rate-limit][router][regression]") {
+    // A router passed on its target's cached 429 after a request the target
+    // never got an answer to, so that old limit read as this request's.
+    auto target = std::make_shared<RateLimitedThenOfflineProvider>();
+    target->stream_response({}, [](const core::llm::StreamChunk&) {});  // the 429
+    RelayingProvider router;
+
+    const auto before = target->rate_limit_revision();
+    router.relay(*target, before);
+    CHECK(router.rate_limit_revision() == 0);
+    CHECK(router.get_last_rate_limit_info().is_rate_limited);  // still shown
+
+    router.relay(*target, before - 1);
+    CHECK(router.rate_limit_revision() == 1);
+    CHECK(router.last_response_rate_limit().is_rate_limited);
+
+    // A quota read that landed after the answer is shown, but is not what
+    // answered the request.
+    REQUIRE(target->refresh_rate_limit({}) == core::llm::protocols::QuotaReading::Read);
+    router.relay(*target, before - 1);
+    CHECK(router.last_response_rate_limit().retry_after == 600);
+    CHECK(router.get_last_rate_limit_info().retry_after == 3600);
+}

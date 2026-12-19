@@ -397,6 +397,9 @@ void RouterProvider::stream_response(
             bool terminal_overflow = false;
             const auto started_at = std::chrono::steady_clock::now();
             std::optional<std::chrono::steady_clock::time_point> first_output_at;
+            // The target's reports before this request: only a newer one
+            // answered it.
+            const auto reports_before = target_provider->rate_limit_revision();
 
             try {
                 target_provider->stream_response(
@@ -433,7 +436,7 @@ void RouterProvider::stream_response(
                             // status bar, then suppress the chunk: when no
                             // output was streamed we can still fall back to
                             // the next candidate cleanly.
-                            set_last_rate_limit_info(tp->get_last_rate_limit_info());
+                            relay_rate_limit_info(*tp, reports_before);
                             terminal_error_text = inner_chunk.content;
                             terminal_overflow = inner_chunk.context_overflow;
                             if (saw_output) callback(inner_chunk);
@@ -451,7 +454,7 @@ void RouterProvider::stream_response(
                             const auto usage = tp->get_last_usage();
                             set_last_usage(usage);
                             const auto info = tp->get_last_rate_limit_info();
-                            set_last_rate_limit_info(info);
+                            relay_rate_limit_info(*tp, reports_before);
                             health_->observe_success(dec.provider, info);
 
                             if (router_engine_) {
