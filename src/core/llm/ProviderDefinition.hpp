@@ -80,11 +80,13 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         {"MINIMAX_M_PLAN_API_KEY", "MINIMAX_SUBSCRIPTION_KEY"},
         ProviderAuthStyle::XApiKey, {}, core::auth::BillingKind::Subscription,
         kMiniMaxPlanConsoleUrl,
+        "MiniMax",
     },
     BuiltinProviderDefinition{
         "minimax", "minimax", "minimax", config::ApiType::Anthropic,
         kMiniMaxBaseUrl, {"MINIMAX_API_KEY"},
-        ProviderAuthStyle::XApiKey, {},
+        ProviderAuthStyle::XApiKey, {}, core::auth::BillingKind::Metered,
+        {}, "MiniMax",
     },
     BuiltinProviderDefinition{
         "zai-coding", "zai", "zai", config::ApiType::Anthropic,
@@ -92,6 +94,7 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         { "ZAI_CODING_API_KEY", "ZAI_API_KEY" },
         ProviderAuthStyle::XApiKey, {},
         core::auth::BillingKind::Subscription,
+        {}, "Z.ai",
     },
     // MiMo Token Plan is one subscription served by three regional gateways.
     // The bare "mimo-token-plan" name is the Europe (Amsterdam) gateway, so
@@ -103,7 +106,7 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         ProviderAuthStyle::ApiKey, "chat_completions",
         core::auth::BillingKind::Subscription,
         "https://platform.xiaomimimo.com/console/plan-manage",
-        "mimo-token-plan",
+        "Xiaomi",
     },
     BuiltinProviderDefinition{
         "mimo-token-plan-sgp", "mimo", "xiaomi", config::ApiType::OpenAI,
@@ -112,7 +115,7 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         ProviderAuthStyle::ApiKey, "chat_completions",
         core::auth::BillingKind::Subscription,
         "https://platform.xiaomimimo.com/console/plan-manage",
-        "mimo-token-plan",
+        "Xiaomi",
     },
     BuiltinProviderDefinition{
         "mimo-token-plan", "mimo", "xiaomi", config::ApiType::OpenAI,
@@ -121,7 +124,7 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         ProviderAuthStyle::ApiKey, "chat_completions",
         core::auth::BillingKind::Subscription,
         "https://platform.xiaomimimo.com/console/plan-manage",
-        "mimo-token-plan",
+        "Xiaomi",
     },
     BuiltinProviderDefinition{
         "qwen-token-plan", "qwen", "qwen", config::ApiType::DashScope,
@@ -130,6 +133,7 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         ProviderAuthStyle::Bearer, "chat_completions",
         core::auth::BillingKind::Subscription,
         "https://home.qwencloud.com/analytics/token-plan/individual",
+        "Alibaba Cloud",
     },
     BuiltinProviderDefinition{
         "qwen-coding", "qwen", "qwen", config::ApiType::DashScope,
@@ -137,6 +141,7 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         { "QWEN_CODING_PLAN_API_KEY", "BAILIAN_CODING_PLAN_API_KEY" },
         ProviderAuthStyle::Bearer, "chat_completions",
         core::auth::BillingKind::Subscription,
+        {}, "Alibaba Cloud",
     },
     // Qwen Account with a Plus/Pro subscription: OAuth only, fixed gateway
     // (QwenSubscription.hpp). Its own registry key keeps API-key Qwen models
@@ -149,58 +154,68 @@ inline constexpr std::array kBuiltinProviderDefinitions{
         ProviderAuthStyle::Bearer, "chat_completions",
         core::auth::BillingKind::Subscription,
         {},
-        qwen_subscription::kDisplayName,
+        "Alibaba Cloud",
     },
     BuiltinProviderDefinition{
         "grok", "grok", "grok", config::ApiType::OpenAI,
         "https://api.x.ai/v1", { "XAI_API_KEY" },
-        ProviderAuthStyle::Bearer, "responses",
+        ProviderAuthStyle::Bearer, "responses", core::auth::BillingKind::Metered,
+        {}, "xAI",
     },
     BuiltinProviderDefinition{
         "openai", "openai", {}, config::ApiType::OpenAI,
         "https://api.openai.com/v1", { "OPENAI_API_KEY" },
-        ProviderAuthStyle::Bearer, "responses",
+        ProviderAuthStyle::Bearer, "responses", core::auth::BillingKind::Metered,
+        {}, "OpenAI",
     },
     BuiltinProviderDefinition{
         "claude", "anthropic", "claude", config::ApiType::Anthropic,
         "https://api.anthropic.com", { "ANTHROPIC_API_KEY" },
-        ProviderAuthStyle::XApiKey, {},
+        ProviderAuthStyle::XApiKey, {}, core::auth::BillingKind::Metered,
+        {}, "Anthropic",
     },
     BuiltinProviderDefinition{
         "gemini", "gemini", "gemini", config::ApiType::Gemini,
         "https://generativelanguage.googleapis.com", { "GEMINI_API_KEY" },
-        ProviderAuthStyle::QueryParam, {},
+        ProviderAuthStyle::QueryParam, {}, core::auth::BillingKind::Metered,
+        {}, "Google",
     },
     BuiltinProviderDefinition{
         "mistral", "mistral", {}, config::ApiType::OpenAI,
         "https://api.mistral.ai/v1", { "MISTRAL_API_KEY" },
-        ProviderAuthStyle::Bearer, "chat_completions",
+        ProviderAuthStyle::Bearer, "chat_completions", core::auth::BillingKind::Metered,
+        {}, "Mistral AI",
     },
     BuiltinProviderDefinition{
         "kimi", "kimi", "kimi", config::ApiType::Kimi,
         "https://api.moonshot.ai/v1", { "KIMI_API_KEY", "MOONSHOT_API_KEY" },
-        ProviderAuthStyle::Bearer, {},
+        ProviderAuthStyle::Bearer, {}, core::auth::BillingKind::Metered,
+        {}, "Moonshot AI",
     },
     BuiltinProviderDefinition{
         "ollama", "local", {}, config::ApiType::Ollama,
         "http://localhost:11434", {}, ProviderAuthStyle::None, {},
+        core::auth::BillingKind::Metered, {}, "Ollama",
     },
     BuiltinProviderDefinition{
         "zai", "zai", "zai", config::ApiType::OpenAI,
         "https://api.z.ai/api/paas/v4", { "ZAI_API_KEY" },
-        ProviderAuthStyle::Bearer, "chat_completions",
+        ProviderAuthStyle::Bearer, "chat_completions", core::auth::BillingKind::Metered,
+        {}, "Z.ai",
     },
     BuiltinProviderDefinition{
         "mimo", "mimo", "xiaomi", config::ApiType::OpenAI,
         "https://api.xiaomimimo.com/v1",
         { "XIAOMI_API_KEY", "MIMO_API_KEY" },
-        ProviderAuthStyle::Bearer, "chat_completions",
+        ProviderAuthStyle::Bearer, "chat_completions", core::auth::BillingKind::Metered,
+        {}, "Xiaomi",
     },
     BuiltinProviderDefinition{
         "qwen", "qwen", "qwen", config::ApiType::DashScope,
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
         { "QWEN_API_KEY", "DASHSCOPE_API_KEY" },
-        ProviderAuthStyle::Bearer, "chat_completions",
+        ProviderAuthStyle::Bearer, "chat_completions", core::auth::BillingKind::Metered,
+        {}, "Alibaba Cloud",
     },
 };
 
@@ -216,7 +231,8 @@ find_builtin_provider_definition(std::string_view provider_name) noexcept {
         : &*it;
 }
 
-/// Resolves a configured provider key to its compact user-facing name.
+/// Resolves a configured provider key or built-in catalog group to its compact
+/// user-facing name.
 /// Unknown and custom providers preserve the configured name unchanged.
 [[nodiscard]] constexpr std::string_view provider_display_name(
     std::string_view provider_name) noexcept {
@@ -224,6 +240,15 @@ find_builtin_provider_definition(std::string_view provider_name) noexcept {
         return definition->display_name.empty()
             ? provider_name
             : definition->display_name;
+    }
+    const auto group = std::ranges::find_if(
+        kBuiltinProviderDefinitions,
+        [provider_name](const BuiltinProviderDefinition& definition) {
+            return definition.catalog_group == provider_name
+                && !definition.display_name.empty();
+        });
+    if (group != kBuiltinProviderDefinitions.end()) {
+        return group->display_name;
     }
     return provider_name;
 }

@@ -208,7 +208,7 @@ TEST_CASE("summarize_model_catalogs — failure notes are safe to draw",
 
 TEST_CASE("model picker — no status draws no chip", "[tui][model][catalog][picker]") {
     const auto output = render_panel({});
-    CHECK_THAT(output, Catch::Matchers::ContainsSubstring("Select a claude model."));
+    CHECK_THAT(output, Catch::Matchers::ContainsSubstring("Select a model from Anthropic."));
     CHECK_THAT(output, !Catch::Matchers::ContainsSubstring("updating list"));
     CHECK_THAT(output, !Catch::Matchers::ContainsSubstring("live list"));
     CHECK_THAT(output, !Catch::Matchers::ContainsSubstring("built-in list"));
@@ -226,7 +226,7 @@ TEST_CASE("model picker — refreshing spins with the animation tick",
     const auto line_start = frame_one.rfind('\n', chip_pos) + 1;
     const auto line_end = frame_one.find('\n', chip_pos);
     const auto purpose_line = frame_one.substr(line_start, line_end - line_start);
-    CHECK_THAT(purpose_line, Catch::Matchers::ContainsSubstring("Select a claude model."));
+    CHECK_THAT(purpose_line, Catch::Matchers::ContainsSubstring("Select a model from Anthropic."));
     const auto frame_two = render_panel(status, true, 2);
     CHECK_THAT(frame_two, Catch::Matchers::ContainsSubstring("◑ updating list…"));
 

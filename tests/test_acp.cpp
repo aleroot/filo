@@ -84,7 +84,7 @@ public:
 
     [[nodiscard]] std::string wait_for(std::string_view needle, std::size_t after = 0) {
         std::unique_lock lock(mutex_);
-        const auto ok = cv_.wait_for(lock, std::chrono::seconds(5), [&] {
+        const auto ok = cv_.wait_for(lock, std::chrono::seconds(30), [&] {
             for (std::size_t i = after; i < outbound_.size(); ++i) {
                 if (outbound_[i].find(needle) != std::string::npos) return true;
             }

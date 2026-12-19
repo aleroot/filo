@@ -570,8 +570,24 @@ TEST_CASE("Built-in provider definitions are ordered, boundary-aware data",
     CHECK(find_builtin_provider_definition("kimiko") == nullptr);
     CHECK(find_builtin_provider_definition("zaire") == nullptr);
 
-    // A presentation alias is opt-in: matching a built-in provider must not
-    // collapse unrelated user-visible variants such as grok-fast.
-    CHECK(core::llm::provider_display_name("grok-fast") == "grok-fast");
+    CHECK(core::llm::provider_display_name("minimax") == "MiniMax");
+    CHECK(core::llm::provider_display_name("zai") == "Z.ai");
+    CHECK(core::llm::provider_display_name("xiaomi") == "Xiaomi");
+    CHECK(core::llm::provider_display_name("mimo") == "Xiaomi");
+    CHECK(core::llm::provider_display_name("qwen") == "Alibaba Cloud");
+    CHECK(core::llm::provider_display_name("qwen-subscription") == "Alibaba Cloud");
+    CHECK(core::llm::provider_display_name("grok") == "xAI");
+    CHECK(core::llm::provider_display_name("openai") == "OpenAI");
+    CHECK(core::llm::provider_display_name("claude") == "Anthropic");
+    CHECK(core::llm::provider_display_name("gemini") == "Google");
+    CHECK(core::llm::provider_display_name("gemini-antigravity") == "Google");
+    CHECK(core::llm::provider_display_name("mistral") == "Mistral AI");
+    CHECK(core::llm::provider_display_name("kimi") == "Moonshot AI");
+    CHECK(core::llm::provider_display_name("ollama") == "Ollama");
+
+    // Built-in routing variants share their vendor label. Unknown custom
+    // providers keep the configured name unchanged.
+    CHECK(core::llm::provider_display_name("grok-fast") == "xAI");
+    CHECK(core::llm::provider_display_name("grokker") == "grokker");
     CHECK(core::llm::provider_display_name("custom-provider") == "custom-provider");
 }

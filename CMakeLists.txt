@@ -1335,17 +1335,38 @@ foreach(filo_ftxui_consumer ${filo_ftxui_consumers})
     )
 endforeach()
 
-list(APPEND CMAKE_MODULE_PATH ${Catch2_SOURCE_DIR}/extras)
-include(Catch)
-if(NOT FILO_BUILD_INTEGRATION_TESTS)
-    set(FILO_UNIT_TEST_SPEC TEST_SPEC "~[integration]")
+set(FILO_TEST_SHARDS 4 CACHE STRING "Number of independent filo_tests processes used by CTest")
+if(FILO_TEST_SHARDS LESS 1)
+    message(FATAL_ERROR "FILO_TEST_SHARDS must be at least 1")
 endif()
-catch_discover_tests(filo_tests
-    DISCOVERY_MODE PRE_TEST
-    ${FILO_UNIT_TEST_SPEC}
-    ADD_TAGS_AS_LABELS
-    PROPERTIES TIMEOUT 60
-)
+
+# One CTest entry per Catch2 test made CTest launch filo_tests more than 5,000
+# times. Every shard uses the same randomized order and seed: Catch2 requires
+# that to guarantee disjoint, complete coverage when tests contain sections.
+math(EXPR filo_test_last_shard "${FILO_TEST_SHARDS} - 1")
+foreach(filo_test_shard RANGE 0 ${filo_test_last_shard})
+    math(EXPR filo_test_number "${filo_test_shard} + 1")
+    add_test(NAME filo_unit_shard_${filo_test_number}
+        COMMAND filo_tests "~[integration]"
+            --order rand
+            --rng-seed 1
+            --shard-count ${FILO_TEST_SHARDS}
+            --shard-index ${filo_test_shard}
+            --reporter compact)
+    set_tests_properties(filo_unit_shard_${filo_test_number} PROPERTIES
+        LABELS unit
+        TIMEOUT 600
+    )
+endforeach()
+
+if(FILO_BUILD_INTEGRATION_TESTS)
+    add_test(NAME filo_integration_unit
+        COMMAND filo_tests "[integration]" --reporter compact)
+    set_tests_properties(filo_integration_unit PROPERTIES
+        LABELS integration
+        TIMEOUT 600
+    )
+endif()
 
 if(FILO_BUILD_INTEGRATION_TESTS)
     add_custom_target(run_integration_tests

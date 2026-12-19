@@ -821,6 +821,7 @@ TEST_CASE("render_model_provider_picker_panel — renders providers and active m
           "[tui][picker][model]") {
     std::vector<ModelProviderPickerRow> rows = {
         {.name = "claude", .description = "Default: claude-opus-4-8", .active = true},
+        {.name = "gemini", .description = "Default: gemini-3-pro-preview", .active = false},
         {.name = "kimi", .description = "Default: kimi-k2.7-code", .active = false},
     };
 
@@ -831,8 +832,9 @@ TEST_CASE("render_model_provider_picker_panel — renders providers and active m
 
     const auto output = strip_ansi(screen.ToString());
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("MODEL PROVIDER"));
-    REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("claude (active)"));
+    REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Anthropic (active)"));
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Default: claude-opus-4-8"));
+    REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Google"));
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("kimi"));
 }
 
@@ -860,9 +862,29 @@ TEST_CASE("render_provider_model_picker_panel — renders model choices",
 
     const auto output = strip_ansi(screen.ToString());
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("MODEL"));
-    REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("claude"));
+    REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Anthropic"));
+    REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Select a model from Anthropic."));
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("claude-opus-4-8 (active)"));
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Claude Opus 4.8"));
+}
+
+TEST_CASE("Authentication providers show vendor names without hiding endpoint IDs",
+          "[tui][picker][provider]") {
+    const std::vector<std::string> providers{
+        "gemini",
+        "qwen-subscription",
+        "custom-provider",
+    };
+    auto panel = render_provider_selection_panel(providers, 0);
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(100),
+                                        ftxui::Dimension::Fixed(16));
+    ftxui::Render(screen, panel);
+
+    const auto output = strip_ansi(screen.ToString());
+    CHECK_THAT(output, Catch::Matchers::ContainsSubstring("Google (gemini)"));
+    CHECK_THAT(output, Catch::Matchers::ContainsSubstring(
+                           "Alibaba Cloud (qwen-subscription)"));
+    CHECK_THAT(output, Catch::Matchers::ContainsSubstring("custom-provider"));
 }
 
 TEST_CASE("Model pickers keep descriptions and the selected row visible in long catalogs",

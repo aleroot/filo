@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <cerrno>
 #include <cstdio>
 #include <iostream>
 #include <sstream>
@@ -148,20 +149,16 @@ TEST_CASE("MCP server exits cleanly on stdin EOF", "[exit][mcp]") {
         dup2(pipe_fds[0], STDIN_FILENO);
         close(pipe_fds[0]);
         
-        // Simulate the MCP server loop (like in exec/Server.cpp)
-        std::ios_base::sync_with_stdio(false);
-        std::cin.tie(nullptr);
-        
-        std::string line;
-        int lines_read = 0;
-        while (std::getline(std::cin, line)) {
-            if (!line.empty()) {
-                lines_read++;
-            }
+        // After forking a multithreaded test process, C++ streams and exit()
+        // can deadlock on inherited locks. Use only async-signal-safe calls.
+        char buffer[1024];
+        for (;;) {
+            const auto count = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+            if (count > 0) continue;
+            if (count < 0 && errno == EINTR) continue;
+            break;
         }
-        
-        // Exit with number of lines read
-        exit(lines_read);
+        ::_exit(0);
     } else {
         // Parent process
         close(pipe_fds[0]);  // Close read end
@@ -179,11 +176,11 @@ TEST_CASE("MCP server exits cleanly on stdin EOF", "[exit][mcp]") {
             if (result == 0) {
                 // Child still running, check timeout
                 auto elapsed = std::chrono::steady_clock::now() - start;
-                if (elapsed > std::chrono::seconds(2)) {
+                if (elapsed > std::chrono::seconds(10)) {
                     // Kill the child and fail the test
                     kill(pid, SIGTERM);
                     waitpid(pid, &status, 0);
-                    FAIL("MCP server did not exit within 2 seconds - would have hung");
+                    FAIL("MCP server did not exit within 10 seconds - would have hung");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }

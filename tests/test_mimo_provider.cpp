@@ -104,9 +104,10 @@ TEST_CASE("MiMo Token Plan presets resolve their regional gateways",
     CHECK(europe->usage_dashboard_url
           == "https://platform.xiaomimimo.com/console/plan-manage");
     CHECK(europe->has_usage_dashboard());
-    CHECK(europe->display_name_or_prefix() == "mimo-token-plan");
-    CHECK(core::llm::provider_display_name("mimo-token-plan-sgp")
-          == "mimo-token-plan");
+    CHECK(europe->display_name_or_prefix() == "Xiaomi");
+    CHECK(core::llm::provider_display_name("mimo-token-plan-sgp") == "Xiaomi");
+    CHECK(core::llm::provider_display_name("mimo-token-plan-ams") == "Xiaomi");
+    CHECK(core::llm::provider_display_name("xiaomi") == "Xiaomi");
 
     const auto* singapore = find_builtin_provider_definition("mimo-token-plan-sgp");
     REQUIRE(singapore != nullptr);

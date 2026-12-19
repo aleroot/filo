@@ -8,6 +8,7 @@
 #include "TuiTheme.hpp"
 #include "core/budget/TokenUsageFormatters.hpp"
 #include "core/llm/MiniMaxEndpoints.hpp"
+#include "core/llm/ProviderDefinition.hpp"
 #include "core/session/SessionReference.hpp"
 #include "core/session/SessionStore.hpp"
 #include "core/session/ThreadCatalog.hpp"
@@ -1573,7 +1574,8 @@ Element render_model_provider_picker_panel(
     for (int index = first; index < last; ++index) {
         const auto i = static_cast<std::size_t>(index);
         const auto& provider = providers[i];
-        std::string label = std::format("[{}] {}", i + 1, provider.name);
+        std::string label = std::format(
+            "[{}] {}", i + 1, core::llm::provider_display_name(provider.name));
         if (provider.active) {
             label += " (active)";
         }
@@ -1713,10 +1715,11 @@ Element render_provider_model_picker_panel(
         rows.push_back(text(std::format("↓ {} more below", models.size() - last)) | dim);
     }
 
+    const std::string_view display_name = core::llm::provider_display_name(provider_name);
     return vbox({
         hbox({
             text(" MODEL ") | ftxui::bold | color(Color::Black) | bgcolor(FillYellowBright),
-            text("  " + std::string(provider_name)) | ftxui::bold | color(ColorYellowBright),
+            text("  " + std::string(display_name)) | ftxui::bold | color(ColorYellowBright),
             filler(),
             text(purpose.empty() ? "Up/Down: select  Enter: switch  1-9: quick choose"
                                  : "Up/Down: select  Enter: choose  1-9: quick choose")
@@ -1724,7 +1727,7 @@ Element render_provider_model_picker_panel(
         }),
         separator(),
         hbox({
-            text(purpose.empty() ? std::format("Select a {} model.", provider_name)
+            text(purpose.empty() ? std::format("Select a model from {}.", display_name)
                                  : std::string(purpose)) | color(ColorText),
             filler(),
             model_catalog_status_chip(catalog_status, animate, tick),
@@ -1793,9 +1796,14 @@ Element render_provider_selection_panel(const std::vector<std::string>& provider
     rows.reserve(providers.size());
     for (std::size_t i = 0; i < providers.size(); ++i) {
         const bool sel = (static_cast<int>(i) == selected_index);
+        const auto& provider_name = providers[i];
+        const std::string_view display_name = core::llm::provider_display_name(provider_name);
+        const std::string label = display_name == provider_name
+            ? provider_name
+            : std::format("{} ({})", display_name, provider_name);
         auto row = hbox({
             text(std::format(" [{}] ", i + 1)) | color(ColorYellowBright),
-            text(providers[i]) | ftxui::bold
+            text(label) | ftxui::bold
         });
         rows.push_back(sel ? (row | bgcolor(FillYellowDark) | color(Color::Black))
                            : (row | color(ColorText)));
