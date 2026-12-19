@@ -189,12 +189,16 @@ int estimate_height(const UiMessage& message, int width) {
     }
     lines += 2 * static_cast<int>(message.tools.size());
     if (!message.turn_changes.empty()) {
-        // The file-change box: its header, one row per listed file, the
-        // "more not listed" row, one row per caveat, and the border.
+        // The file-change box: its header, one row per listed file of the
+        // project, the "more not listed" row, the two edges of the closed
+        // group box that holds what the turn changed elsewhere, one row per
+        // caveat, and the border.
         const auto& changes = message.turn_changes;
-        const auto listed = std::min(changes.files.size(), kMaxRenderedFileChanges);
+        const auto groups = group_turn_changes_by_project(changes);
+        const auto listed = std::min(groups.project.size(), kMaxRenderedFileChanges);
         lines += static_cast<int>(listed) + 3
-            + (listed < changes.files.size() ? 1 : 0)
+            + (listed < groups.project.size() ? 1 : 0)
+            + (groups.outside.empty() ? 0 : 2)
             + (changes.partial_enumeration ? 1 : 0)
             + (changes.unscoped_mutations ? 1 : 0)
             + (changes.ambiguous_ownership ? 1 : 0);

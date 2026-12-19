@@ -132,14 +132,43 @@ std::string box_content(std::string_view line) {
 }
 
 /// The column of the sign of every count token of @p sign in @p line.
+///
+/// A column counts the glyphs of the line, not its bytes: a line of the box
+/// carries box-drawing characters, so two lines can hold the same column at
+/// very different offsets in their text.
 std::vector<std::size_t> count_sign_columns(std::string_view line, char sign) {
     std::vector<std::size_t> columns;
+    std::size_t column = 0;
     for (std::size_t i = 0; i + 1 < line.size(); ++i) {
-        if (line[i] != sign) continue;
-        if (!std::isdigit(static_cast<unsigned char>(line[i + 1]))) continue;
-        columns.push_back(i);
+        if (line[i] == sign && std::isdigit(static_cast<unsigned char>(line[i + 1]))) {
+            columns.push_back(column);
+        }
+        // Every glyph of the line is one cell wide, however many bytes it
+        // takes: only the bytes that start one advance the column.
+        if ((static_cast<unsigned char>(line[i]) & 0xC0) != 0x80) ++column;
     }
     return columns;
+}
+
+/// Whether a line of the turn's box opens a frame of its own, with @p label
+/// set into the frame's top edge: a group box, not a row of the table.
+[[nodiscard]] bool opens_group_box(std::string_view text, std::string_view label) {
+    for (const auto& line : split_lines(text)) {
+        const std::string content = box_content(line);
+        if (content.starts_with("\u250c " + std::string(label))
+            || content.starts_with("\u256d " + std::string(label))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a line of the turn's box is the bottom edge of a frame drawn
+/// inside it.
+[[nodiscard]] bool closes_group_box(std::string_view line) {
+    const std::string content = box_content(line);
+    return (content.starts_with("\u2514") || content.starts_with("\u2570"))
+        && (content.ends_with("\u2518") || content.ends_with("\u256f"));
 }
 
 /// The column of the kind letter of @p line, if it has one.
@@ -475,6 +504,145 @@ TEST_CASE("A long file list is counted past the rows the box draws",
     // read off the summary.
     CHECK_THAT(text, ContainsSubstring("+525"));
     CHECK_THAT(text, ContainsSubstring("-275"));
+}
+
+namespace {
+
+/// A turn that changed the project it ran in and another loaded one.
+[[nodiscard]] UiMessage multi_project_answer() {
+    auto answer = make_assistant_message("All done.", "", false);
+    answer.turn_changes.files = sample_changes();
+    answer.turn_changes.files.push_back(FileChange{
+        .kind = FileChangeKind::Modified,
+        .path = "/Users/dev/other-project/src/lib.cpp",
+        .diff = "--- a/src/lib.cpp\n+++ b/src/lib.cpp\n@@ -1 +1 @@\n-old-lib-line\n+new-lib-line\n",
+        .added = 1,
+        .deleted = 1,
+    });
+    return answer;
+}
+
+} // namespace
+
+TEST_CASE("What a turn changed outside the project waits in a closed group box",
+          "[tui][turn_file_changes]") {
+    const auto answer = multi_project_answer();
+    std::unordered_map<std::string, ftxui::Box> hitboxes;
+    ConversationRenderOptions options;
+    options.system_disclosure_hitboxes = &hitboxes;
+
+    const auto text = render_text({answer}, options);
+    // The summary still counts the whole turn; the project's own files are
+    // the ones it lists.
+    CHECK_THAT(text, ContainsSubstring("4 files changed"));
+    CHECK_THAT(text, ContainsSubstring("▶ src/app.cpp"));
+    CHECK_THAT(text, ContainsSubstring("▶ docs/guide.md"));
+    // A frame of its own, with its label set into its top edge: nothing
+    // about it reads as one more changed file.
+    CHECK(opens_group_box(text, "▶ 1 file outside this project"));
+    CHECK(text.find("other-project") == std::string::npos);
+    CHECK(text.find("new-lib-line") == std::string::npos);
+    // Closed, it is two edges and the label between them.
+    const auto lines = split_lines(text);
+    const auto label = std::ranges::find_if(lines, [](const std::string& line) {
+        return line.find("outside this project") != std::string::npos;
+    });
+    REQUIRE(label != lines.end());
+    REQUIRE(label + 1 != lines.end());
+    CHECK(closes_group_box(*(label + 1)));
+    // The top edge is a target of its own, and what the box holds is not drawn.
+    CHECK(hitboxes.contains(turn_file_change_group_key(answer.id)));
+    CHECK_FALSE(hitboxes.contains(
+        turn_file_change_key(answer.id, "/Users/dev/other-project/src/lib.cpp")));
+}
+
+TEST_CASE("Opening the group box that holds the other projects lists their files",
+          "[tui][turn_file_changes]") {
+    const auto answer = multi_project_answer();
+    std::unordered_map<std::string, bool> expanded{
+        {turn_file_change_group_key(answer.id), true},
+    };
+    ConversationRenderOptions options;
+    options.system_disclosure_expanded = &expanded;
+
+    const auto text = render_text({answer}, options);
+    CHECK(opens_group_box(text, "▼ 1 file outside this project"));
+    // The file it holds is drawn inside the frame, clear of its edge.
+    CHECK_THAT(text, ContainsSubstring("│ ▶ /Users/dev/other-project/src/lib.cpp"));
+    // Opening the group is not opening every file in it.
+    CHECK(text.find("new-lib-line") == std::string::npos);
+
+    // Two tables: the turn's own rows, then the label and the file the group
+    // holds. Each lines up with itself.
+    std::vector<std::size_t> added;
+    for (const auto& line : split_lines(text)) {
+        for (const auto column : count_sign_columns(line, '+')) added.push_back(column);
+    }
+    REQUIRE(added.size() == 5);
+    CHECK(added[0] == added[1]);
+    CHECK(added[1] == added[2]);
+    CHECK(added[3] == added[4]);
+
+    // Opening the box moves nothing that was already read: the rows above it
+    // and the label's own counts stay where they were.
+    std::vector<std::size_t> closed;
+    for (const auto& line : split_lines(render_text({answer}))) {
+        for (const auto column : count_sign_columns(line, '+')) closed.push_back(column);
+    }
+    REQUIRE(closed.size() == 4);
+    CHECK(closed[0] == added[0]);
+    CHECK(closed[1] == added[1]);
+    CHECK(closed[2] == added[2]);
+    CHECK(closed[3] == added[3]);
+}
+
+TEST_CASE("A group with no counts of its own keeps the edge of its box whole",
+          "[tui][turn_file_changes]") {
+    auto answer = make_assistant_message("All done.", "", false);
+    answer.turn_changes.files = {
+        FileChange{.kind = FileChangeKind::Modified, .path = "src/app.cpp",
+                   .added = 2, .deleted = 1},
+        FileChange{.kind = FileChangeKind::Modified,
+                   .content = FileChangeContent::Binary,
+                   .path = "/Users/dev/other/assets/logo.png"},
+    };
+
+    const auto text = render_text({answer});
+    CHECK(opens_group_box(text, "▶ 1 file outside this project"));
+    // The turn has counts and the group has none: the label leaves them out
+    // instead of breaking its edge with the blank columns they would take.
+    const auto lines = split_lines(text);
+    const auto label = std::ranges::find_if(lines, [](const std::string& line) {
+        return line.find("outside this project") != std::string::npos;
+    });
+    REQUIRE(label != lines.end());
+    const std::string content = box_content(*label);
+    CHECK((content.ends_with("\u2500\u2510") || content.ends_with("\u2500\u256e")));
+}
+
+TEST_CASE("Revealing a change outside the project opens the box that holds it",
+          "[tui][turn_file_changes][diff_comparer]") {
+    const auto answer = multi_project_answer();
+    const auto group = turn_file_change_group_key(answer.id);
+
+    const auto turn = turn_comparison(answer);
+    REQUIRE(turn.has_value());
+    CHECK(std::ranges::find(turn->disclosure_keys, group) != turn->disclosure_keys.end());
+
+    const auto file = turn_comparison(answer, "/Users/dev/other-project/src/lib.cpp");
+    REQUIRE(file.has_value());
+    CHECK(std::ranges::find(file->disclosure_keys, group) != file->disclosure_keys.end());
+
+    const auto turns = conversation_turns({answer});
+    CHECK(std::ranges::find(turns.disclosure_keys, group) != turns.disclosure_keys.end());
+
+    // A turn that stayed in its project has no such box to open.
+    auto local = make_assistant_message("All done.", "", false);
+    local.turn_changes.files = sample_changes();
+    const auto local_turn = turn_comparison(local);
+    REQUIRE(local_turn.has_value());
+    CHECK(std::ranges::find(local_turn->disclosure_keys, turn_file_change_group_key(local.id))
+          == local_turn->disclosure_keys.end());
 }
 
 TEST_CASE("A file that cannot be diffed still shows how large the change was",

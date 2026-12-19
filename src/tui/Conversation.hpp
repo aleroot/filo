@@ -374,6 +374,29 @@ void stamp_user_turn_elapsed(std::vector<UiMessage>& messages,
 [[nodiscard]] std::string turn_file_change_key(std::string_view message_id,
                                                std::string_view path);
 
+/// Disclosure key of what a turn changed outside the project it ran in. The
+/// box lists the project's own files and keeps these in one closed group
+/// box of its own.
+[[nodiscard]] std::string turn_file_change_group_key(std::string_view message_id);
+
+/// A turn's changes split the way the change box draws them: the files of
+/// the project it ran in, and everything else. The pointers refer to the
+/// changes they were split from, so the groups must not outlive them.
+///
+/// The tracker reports a path beneath the project relative to it, and every
+/// other path — another loaded project, or none at all — in full, so a rooted
+/// path is the one that does not belong to the project the box lists.
+struct TurnChangeGroups {
+    std::vector<const core::changes::FileChange*> project;
+    std::vector<const core::changes::FileChange*> outside;
+};
+
+/// Split a turn's changes by the project they belong to. One rule, shared by
+/// the box that draws them and the height it is measured at, so what the box
+/// lists and what it groups cannot disagree.
+[[nodiscard]] TurnChangeGroups group_turn_changes_by_project(
+    const core::changes::TurnChanges& changes);
+
 /// What a file row's affordance does.
 enum class FileChangeAction {
     compare,  ///< Open the change in the configured external comparer.

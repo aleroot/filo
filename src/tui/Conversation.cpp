@@ -2146,6 +2146,10 @@ std::string turn_file_change_key(std::string_view message_id, std::string_view p
     return std::format("file-change:{}:{}", message_id, path);
 }
 
+std::string turn_file_change_group_key(std::string_view message_id) {
+    return std::format("file-change-group:{}", message_id);
+}
+
 namespace {
 
 constexpr std::string_view kFileChangeOpenPrefix = "file-change-open:";
@@ -2159,7 +2163,54 @@ constexpr std::string_view kFileChangeViewPrefix = "file-change-view:";
 [[nodiscard]] std::vector<std::string> turn_change_caveats(
     const core::changes::TurnChanges& changes);
 
+/// Whether a change lies outside the project the session opened in.
+[[nodiscard]] bool file_change_is_outside_project(const core::changes::FileChange& change) {
+    // A path anchored at a filesystem root is one the tracker could not make
+    // relative to the project, whether or not it names a drive.
+    return std::filesystem::path(change.path).has_root_directory();
+}
+
+/// The disclosures that must stand open for a change to be on screen: its own
+/// row, and the group box when the box keeps that row inside it.
+[[nodiscard]] std::vector<std::string> turn_change_disclosure_keys(
+    const UiMessage& message, const core::changes::FileChange& change) {
+    std::vector<std::string> keys{turn_file_change_key(message.id, change.path)};
+    if (file_change_is_outside_project(change)) {
+        keys.push_back(turn_file_change_group_key(message.id));
+    }
+    return keys;
+}
+
+/// The disclosures that must stand open for a turn's changes to be on screen:
+/// the row of every change that has a diff, plus the group box once when any
+/// of those rows is kept inside it.
+[[nodiscard]] std::vector<std::string> turn_change_disclosure_keys(const UiMessage& message) {
+    std::vector<std::string> keys;
+    keys.reserve(message.turn_changes.files.size() + 1);
+    bool grouped = false;
+    for (const auto& change : message.turn_changes.files) {
+        if (change.diff.empty()) {
+            continue;
+        }
+        keys.push_back(turn_file_change_key(message.id, change.path));
+        grouped = grouped || file_change_is_outside_project(change);
+    }
+    if (grouped) {
+        keys.push_back(turn_file_change_group_key(message.id));
+    }
+    return keys;
+}
+
 } // namespace
+
+TurnChangeGroups group_turn_changes_by_project(const core::changes::TurnChanges& changes) {
+    TurnChangeGroups groups;
+    for (const auto& change : changes.files) {
+        (file_change_is_outside_project(change) ? groups.outside : groups.project)
+            .push_back(&change);
+    }
+    return groups;
+}
 
 std::string turn_file_change_open_key(std::string_view message_id,
                                       std::string_view path,
@@ -2242,12 +2293,7 @@ std::optional<TurnComparison> turn_comparison(const UiMessage& message) {
     comparison.caveats = turn_change_caveats(changes);
     comparison.turn_id = changes.id;
     comparison.annotations = changes.annotations;
-    comparison.disclosure_keys.reserve(exported.files);
-    for (const auto& change : changes.files) {
-        if (!change.diff.empty()) {
-            comparison.disclosure_keys.push_back(turn_file_change_key(message.id, change.path));
-        }
-    }
+    comparison.disclosure_keys = turn_change_disclosure_keys(message);
     return comparison;
 }
 
@@ -2262,7 +2308,7 @@ std::optional<TurnComparison> turn_comparison(const UiMessage& message, std::str
         }
         TurnComparison comparison{
             .patch = std::move(exported.patch),
-            .disclosure_keys = {turn_file_change_key(message.id, change.path)},
+            .disclosure_keys = turn_change_disclosure_keys(message, change),
             .undiffed = exported.undiffed,
             .caveats = {},
             .turn_id = message.turn_changes.id,
@@ -2288,11 +2334,8 @@ ConversationTurns conversation_turns(const std::vector<UiMessage>& messages) {
             source.first_index = index;
         }
         source.turns.push_back(message.turn_changes);
-        for (const auto& change : message.turn_changes.files) {
-            if (!change.diff.empty()) {
-                source.disclosure_keys.push_back(turn_file_change_key(message.id, change.path));
-            }
-        }
+        const auto keys = turn_change_disclosure_keys(message);
+        source.disclosure_keys.insert(source.disclosure_keys.end(), keys.begin(), keys.end());
     }
     return source;
 }
@@ -3089,6 +3132,9 @@ struct FileChangeColumns {
     std::size_t deleted = 0;  ///< Width of the "-N" column.
     bool view = false;        ///< Whether the document affordance column is drawn.
     bool arrow = false;       ///< Whether the comparer affordance column is drawn.
+
+    /// Whether the box has a count to draw, so the columns exist at all.
+    [[nodiscard]] bool has_counts() const { return added > 0 || deleted > 0; }
 };
 
 /// The width of a signed count, e.g. "+20" is three cells wide.
@@ -3101,6 +3147,46 @@ constexpr std::size_t kFileChangeKindColumn = 5;
 
 /// The width of an affordance column: two spaces and the glyph.
 constexpr std::size_t kFileChangeArrowColumn = 3;
+
+/// What a set of changes adds up to.
+struct ChangeTotals {
+    std::size_t added = 0;
+    std::size_t deleted = 0;
+
+    /// Whether the set has a count to show at all.
+    [[nodiscard]] bool has_counts() const { return added > 0 || deleted > 0; }
+};
+
+/// The counts of a set of changes, the rows the box draws and the ones it
+/// leaves out alike: a list too long to draw still has a size to state.
+[[nodiscard]] ChangeTotals sum_changes(std::span<const core::changes::FileChange* const> files) {
+    ChangeTotals totals;
+    for (const auto* change : files) {
+        totals.added += change->added;
+        totals.deleted += change->deleted;
+    }
+    return totals;
+}
+
+[[nodiscard]] constexpr ChangeTotals operator+(ChangeTotals lhs, const ChangeTotals& rhs) {
+    return {.added = lhs.added + rhs.added, .deleted = lhs.deleted + rhs.deleted};
+}
+
+/// A list of changes and the rows the box draws from it: capped so a long
+/// list does not bury the answer under it, the rest counted as unlisted.
+struct ChangeList {
+    std::span<const core::changes::FileChange* const> files;
+    std::size_t shown = 0;
+
+    [[nodiscard]] std::span<const core::changes::FileChange* const> rows() const {
+        return files.first(shown);
+    }
+    [[nodiscard]] std::size_t unlisted() const { return files.size() - shown; }
+};
+
+[[nodiscard]] ChangeList list_changes(std::span<const core::changes::FileChange* const> files) {
+    return {.files = files, .shown = std::min(files.size(), kMaxRenderedFileChanges)};
+}
 
 /// Whether a row offers to compare its change: only a change with a diff has
 /// anything to compare.
@@ -3124,24 +3210,32 @@ constexpr std::size_t kFileChangeArrowColumn = 3;
 /// The summary's totals belong to the same table, so they widen the count
 /// columns and the numbers of the rows below line up under them.
 [[nodiscard]] FileChangeColumns file_change_columns(
-    const std::vector<core::changes::FileChange>& files,
-    std::size_t shown,
-    std::size_t total_added,
-    std::size_t total_deleted,
+    std::span<const core::changes::FileChange* const> rows,
+    const ChangeTotals& totals,
     const ConversationRenderOptions& options) {
     FileChangeColumns columns;
     // The totals are the sum of the rows, so no row has a wider count.
-    if (total_added > 0) {
-        columns.added = count_token_width(total_added);
+    if (totals.added > 0) {
+        columns.added = count_token_width(totals.added);
     }
-    if (total_deleted > 0) {
-        columns.deleted = count_token_width(total_deleted);
+    if (totals.deleted > 0) {
+        columns.deleted = count_token_width(totals.deleted);
     }
-    for (std::size_t i = 0; i < shown; ++i) {
-        columns.view = columns.view || offers_document(files[i], options);
-        columns.arrow = columns.arrow || offers_comparison(files[i], options);
+    for (const auto* change : rows) {
+        columns.view = columns.view || offers_document(*change, options);
+        columns.arrow = columns.arrow || offers_comparison(*change, options);
     }
     return columns;
+}
+
+/// The room the affordance columns of the rows take, so a line that carries
+/// none of them still ends where the rows do.
+[[nodiscard]] std::size_t affordance_columns_width(const FileChangeColumns& columns) {
+    return ((columns.view ? 1 : 0) + (columns.arrow ? 1 : 0)) * kFileChangeArrowColumn;
+}
+
+[[nodiscard]] Element render_affordance_columns(const FileChangeColumns& columns) {
+    return ftxui::text(std::string(affordance_columns_width(columns), ' '));
 }
 
 /// A count in a fixed-width column.
@@ -3249,6 +3343,20 @@ constexpr std::size_t kFileChangeArrowColumn = 3;
     return summary;
 }
 
+/// Whether the disclosure @p key stands open: the reader opened it, or the
+/// whole transcript is expanded.
+[[nodiscard]] bool disclosure_is_open(const ConversationRenderOptions& options,
+                                      const std::string& key) {
+    if (options.expand_system_details) {
+        return true;
+    }
+    if (options.system_disclosure_expanded == nullptr) {
+        return false;
+    }
+    const auto it = options.system_disclosure_expanded->find(key);
+    return it != options.system_disclosure_expanded->end() && it->second;
+}
+
 // One disclosure per changed file: the header names the file and its line
 // counts; opening it shows the turn's net diff for that file.
 [[nodiscard]] Element render_file_change(const UiMessage& msg,
@@ -3257,22 +3365,15 @@ constexpr std::size_t kFileChangeArrowColumn = 3;
                                          const FileChangeColumns& columns) {
     const std::string key = turn_file_change_key(msg.id, change.path);
     const bool expandable = !change.diff.empty();
-    bool expanded = options.expand_system_details;
-    if (options.system_disclosure_expanded != nullptr) {
-        if (const auto it = options.system_disclosure_expanded->find(key);
-            it != options.system_disclosure_expanded->end()) {
-            expanded = expanded || it->second;
-        }
-    }
-    expanded = expanded && expandable;
+    const bool expanded = expandable && disclosure_is_open(options, key);
 
-    Elements header{
-        ftxui::text(expandable ? (expanded ? "▼ " : "▶ ") : "• ")
-            | ftxui::color(ColorYellowDark),
+    Elements header;
+    header.push_back(ftxui::text(expandable ? (expanded ? "▼ " : "▶ ") : "• ")
+                     | ftxui::color(ColorYellowDark));
+    header.push_back(
         // A path that has to be shortened keeps its tail: the name of the
         // file is what tells two of them apart.
-        elided_path_text(change.path) | ftxui::color(ColorTextSecondary) | ftxui::xflex_shrink,
-    };
+        elided_path_text(change.path) | ftxui::color(ColorTextSecondary) | ftxui::xflex_shrink);
     if (const auto note = file_change_note(change); !note.empty()) {
         header.push_back(elided_text("  " + note)
                          | ftxui::color(ColorTextMuted) | dim | ftxui::xflex_shrink);
@@ -3284,8 +3385,7 @@ constexpr std::size_t kFileChangeArrowColumn = 3;
     // letter, the numbers and the affordance line up down the list. A row
     // without a count leaves its column blank instead of shifting the ones
     // below it.
-    const bool has_counts = columns.added > 0 || columns.deleted > 0;
-    if (has_counts) {
+    if (columns.has_counts()) {
         header.push_back(ftxui::text("  "));
         header.push_back(render_change_counts(change.added, change.deleted, columns));
     }
@@ -3326,61 +3426,159 @@ constexpr std::size_t kFileChangeArrowColumn = 3;
     });
 }
 
-// The turn's file changes, pinned below its final answer. A summary states
+/// The row that says how many changes of a list the box leaves out.
+[[nodiscard]] Element render_unlisted_changes(std::size_t unlisted) {
+    return ftxui::text(std::format("… {} more not listed", unlisted))
+        | ftxui::color(ColorTextMuted) | dim;
+}
+
+/// The label set into the top edge of the group box: what it holds and how
+/// much. Its counts end where the counts of the rows below end, so the label
+/// reads as the header of the table it holds, and opening the box moves
+/// nothing that was already read.
+[[nodiscard]] Element render_outside_project_title(const ChangeList& changes,
+                                                   bool expanded,
+                                                   const FileChangeColumns& columns) {
+    const std::size_t count = changes.files.size();
+    Elements legend{
+        ftxui::text(" "),
+        ftxui::text(expanded ? "▼ " : "▶ ") | ftxui::color(ColorYellowDark),
+        elided_text(std::format("{} {} outside this project", count, count == 1 ? "file" : "files"))
+            | ftxui::color(ColorTextSecondary) | ftxui::xflex_shrink,
+        ftxui::text(" "),
+        // The frame is drawn under the label and nothing is drawn here, so
+        // the edge of the box runs on between the label and the counts.
+        ftxui::filler(),
+    };
+    const ChangeTotals totals = sum_changes(changes.files);
+    if (totals.has_counts()) {
+        // A group with no count in a direction leaves that column blank, as
+        // its rows do, and the frame keeps running under the columns that
+        // hold no glyph of the label.
+        std::string edge;
+        for (std::size_t i = 0; i < affordance_columns_width(columns); ++i) {
+            edge += "\u2500";
+        }
+        legend.push_back(ftxui::text(" "));
+        legend.push_back(render_change_counts(totals.added, totals.deleted, columns));
+        legend.push_back(ftxui::text(" "));
+        legend.push_back(ftxui::text(std::move(edge)));
+    }
+    return hbox(std::move(legend));
+}
+
+/// What the group box holds: its files, each behind a disclosure of its own,
+/// and the count of the ones it leaves out. The rows keep a cell clear of
+/// the frame on either side, and the label's counts end at that same cell:
+/// the numbers of the group line up with the numbers of the files it holds.
+[[nodiscard]] Element render_outside_project_rows(const UiMessage& msg,
+                                                  const ChangeList& changes,
+                                                  const ConversationRenderOptions& options,
+                                                  const FileChangeColumns& columns) {
+    Elements rows;
+    for (const auto* change : changes.rows()) {
+        rows.push_back(render_file_change(msg, *change, options, columns));
+    }
+    if (changes.unlisted() > 0) {
+        rows.push_back(render_unlisted_changes(changes.unlisted()));
+    }
+    return hbox({
+        ftxui::text(" "),
+        vbox(std::move(rows)) | ftxui::xflex,
+        ftxui::text(" "),
+    });
+}
+
+// What the turn changed outside the project it ran in: another loaded
+// project, or a path that belongs to none. It is a group box of its own —
+// a frame with its label set into the top edge — because a row that named
+// files would be read as one more changed file. It stays closed until the
+// reader asks for it; its counts ride on the label, so a closed box still
+// says how much it holds.
+[[nodiscard]] Element render_outside_project_changes(
+    const UiMessage& msg,
+    const ChangeList& changes,
+    const ConversationRenderOptions& options,
+    const FileChangeColumns& columns) {
+    const std::string key = turn_file_change_group_key(msg.id);
+    const bool expanded = disclosure_is_open(options, key);
+
+    Element title = render_outside_project_title(changes, expanded, columns);
+    if (options.system_disclosure_hitboxes != nullptr) {
+        // The whole top edge is the target, the label and the line around it
+        // alike, so the box is as easy to open as the row it replaces.
+        title = std::move(title) | reflect((*options.system_disclosure_hitboxes)[key]);
+    }
+
+    // Closed, the frame holds nothing: two edges and the label between them.
+    Element content = vbox(Elements{});
+    if (expanded) {
+        content = render_outside_project_rows(msg, changes, options, columns);
+    }
+    // The frame takes the ink of the box it sits in; painting it under the
+    // content leaves every row inside with its own colours.
+    return UiWindow(std::move(title), std::move(content)) | ftxui::color(graphic(ColorTextMuted));
+}
+
+// The turn's file changes, pinned below its final answer. The box lists what
+// the turn changed in the project it ran in; what it changed elsewhere waits
+// in a closed group box of its own, so a turn that touched several trees
+// does not bury the answer under rows of the other ones. A summary states
 // what it could not establish rather than letting a short list read as a
 // complete one.
 [[nodiscard]] Element render_turn_file_changes(const UiMessage& msg,
                                                const ConversationRenderOptions& options) {
-    const auto& files = msg.turn_changes.files;
-    std::size_t added = 0;
-    std::size_t deleted = 0;
-    for (const auto& change : files) {
-        added += change.added;
-        deleted += change.deleted;
-    }
-    const std::size_t count = files.size();
-    const std::size_t shown = std::min(count, kMaxRenderedFileChanges);
-    const auto columns = file_change_columns(files, shown, added, deleted, options);
+    const auto& changes = msg.turn_changes;
+    const auto groups = group_turn_changes_by_project(changes);
+    // The summary states the size of the whole turn, the files the group box
+    // holds included.
+    const ChangeTotals totals = sum_changes(groups.project) + sum_changes(groups.outside);
+    const ChangeList project = list_changes(groups.project);
+    const ChangeList outside = list_changes(groups.outside);
+    // Every row the box can draw shares the columns, the ones behind the
+    // closed group included: opening it must not move what is already read.
+    const auto project_rows = project.rows();
+    const auto outside_rows = outside.rows();
+    std::vector<const core::changes::FileChange*> drawn(project_rows.begin(), project_rows.end());
+    drawn.insert(drawn.end(), outside_rows.begin(), outside_rows.end());
+    const auto columns = file_change_columns(drawn, totals, options);
+    const std::size_t count = changes.files.size();
     Elements summary{
         ftxui::text(std::format("{} {} changed", count, count == 1 ? "file" : "files"))
             | ftxui::color(ColorTextSecondary) | ftxui::bold,
     };
-    if (const auto breakdown = file_change_kind_summary(files); !breakdown.empty()) {
+    if (const auto breakdown = file_change_kind_summary(changes.files); !breakdown.empty()) {
         summary.push_back(elided_text("  " + breakdown)
                           | ftxui::color(ColorTextMuted) | dim | ftxui::xflex_shrink);
     }
-    if (msg.turn_changes.reverted) {
+    if (changes.reverted) {
         // The summary is still what the turn did; this says the workspace is
         // no longer what it left behind.
         summary.push_back(ftxui::text("  "));
         summary.push_back(ftxui::text("\u21b6 undone")
                           | ftxui::color(ColorTextMuted) | dim);
     }
-    if (columns.added > 0 || columns.deleted > 0) {
+    if (columns.has_counts()) {
         // The totals sit in the same columns as the numbers of the rows
         // below, so the box reads as one table: the totals line up over the
         // counts they are the sum of.
         summary.push_back(ftxui::filler());
         summary.push_back(ftxui::text(std::string(kFileChangeKindColumn, ' ')));
-        summary.push_back(render_change_counts(added, deleted, columns));
-        if (columns.view || columns.arrow) {
-            // The affordance columns belong to the rows, but the totals end
-            // where the rows' numbers end, so the space is reserved here too.
-            const std::size_t affordances = (columns.view ? 1 : 0) + (columns.arrow ? 1 : 0);
-            summary.push_back(
-                ftxui::text(std::string(affordances * kFileChangeArrowColumn, ' ')));
-        }
+        summary.push_back(render_change_counts(totals.added, totals.deleted, columns));
+        summary.push_back(render_affordance_columns(columns));
     }
 
     Elements rows{hbox(std::move(summary))};
-    for (std::size_t i = 0; i < shown; ++i) {
-        rows.push_back(render_file_change(msg, files[i], options, columns));
+    for (const auto* change : project_rows) {
+        rows.push_back(render_file_change(msg, *change, options, columns));
     }
-    if (shown < count) {
-        rows.push_back(ftxui::text(std::format("… {} more not listed", count - shown))
-                       | ftxui::color(ColorTextMuted) | dim);
+    if (project.unlisted() > 0) {
+        rows.push_back(render_unlisted_changes(project.unlisted()));
     }
-    for (const auto& caveat : turn_change_caveats(msg.turn_changes)) {
+    if (!outside.files.empty()) {
+        rows.push_back(render_outside_project_changes(msg, outside, options, columns));
+    }
+    for (const auto& caveat : turn_change_caveats(changes)) {
         rows.push_back(hbox({
             ftxui::text("⚠ ") | ftxui::color(ColorYellowDark),
             ftxui::text(caveat) | ftxui::color(ColorTextMuted) | dim,
