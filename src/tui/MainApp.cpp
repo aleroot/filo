@@ -1108,17 +1108,22 @@ RunResult run(RunOptions opts) {
     std::vector<Box> agents_tab_hitboxes;
     // Lines of the selected file the popover showed in the last frame.
     int agents_visualizer_page = 1;
-    // The status badge's provider/model/effort segments are clickable: each
-    // reflects its own hitbox, and a press opens a quick-pick popover that
-    // rises from it (the status bar has no room below). Hover lifts a segment
-    // and shows its chevron; the open one inverts. Guarded by ui_mutex.
+    // The status bar's mode pill and the badge's provider/model/effort segments
+    // are clickable: each reflects its own hitbox, and a press opens a
+    // quick-pick popover that rises from it (the status bar has no room below).
+    // Every clickable footer element shows a chevron on hover; the badge
+    // segments also lift, and the open one inverts. Guarded by ui_mutex.
+    Box mode_badge_box = kEmptyBox;
     Box provider_badge_box = kEmptyBox;
     Box model_badge_box = kEmptyBox;
     Box effort_badge_box = kEmptyBox;
+    // "83% Context Left" opens the context popover the same way.
+    Box context_status_box = kEmptyBox;
     Box status_quick_pick_box = kEmptyBox;
     std::vector<Box> status_quick_pick_row_boxes;
     tui::StatusQuickPickState status_quick_pick_state;
-    std::optional<tui::StatusBadgeKind> hovered_badge_segment;
+    // The footer hitbox under the mouse, one of the boxes above or a pill's.
+    const Box* hovered_status_box = nullptr;
     // Files opened from a link, a command, or the turn's changes, beside the
     // transcript. Touched only on the UI thread; the flag tells the animation
     // thread to keep a slow redraw going so a file edited on disk refreshes.
@@ -1629,6 +1634,17 @@ RunResult run(RunOptions opts) {
         }
     }
     agent->set_mode(modes[current_mode_idx].first);
+    // Points the mode pill at `mode` and sets it on the agent; an unknown
+    // name changes nothing.
+    auto switch_agent_mode = [&](std::string_view mode) {
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            if (modes[i].first == mode) {
+                current_mode_idx = static_cast<int>(i);
+                agent->set_mode(modes[i].first);
+                return;
+            }
+        }
+    };
 
     std::vector<SettingsDefinition> settings_definitions;
     {
@@ -3238,7 +3254,7 @@ RunResult run(RunOptions opts) {
         {
             std::lock_guard lock(ui_mutex);
             status_quick_pick_state = {};
-            hovered_badge_segment.reset();
+            hovered_status_box = nullptr;
             adopt_thread_composer(outgoing_runtime, target_runtime);
             current_runtime = target_runtime;
             agent = target_runtime->agent();
@@ -4467,16 +4483,7 @@ RunResult run(RunOptions opts) {
             activate_manual_mode();
         }
 
-        {
-            std::string desired_mode = normalize_mode(config.default_mode);
-            for (std::size_t i = 0; i < modes.size(); ++i) {
-                if (modes[i].first == desired_mode) {
-                    current_mode_idx = static_cast<int>(i);
-                    agent->set_mode(modes[current_mode_idx].first);
-                    break;
-                }
-            }
-        }
+        switch_agent_mode(normalize_mode(config.default_mode));
 
         set_yolo_mode_enabled(
             parse_approval_mode(config.default_approval_mode) == ApprovalMode::Yolo);
@@ -6064,9 +6071,21 @@ RunResult run(RunOptions opts) {
         open_provider_model_page(provider_name, focus, opened_from_providers, history_position);
     };
 
-    // One builder per badge segment. Provider and model rows come from the
+    // One builder per status quick-pick. Provider and model rows come from the
     // same builders as the picker pages, so both lists agree; the effort
     // ladder is its own, read through the shared effort resolution.
+    auto fill_quick_pick_modes = [&](tui::StatusQuickPickState& next) {
+        next.title = "Agent mode";
+        for (std::size_t i = 0; i < core::agent::kAgentModes.size(); ++i) {
+            const auto& descriptor = core::agent::kAgentModes[i];
+            next.rows.push_back(tui::StatusQuickPickRow{
+                .label = std::string(descriptor.name),
+                .hint = std::string(descriptor.description),
+                .value = std::string(descriptor.name),
+                .active = static_cast<int>(i) == current_mode_idx,
+            });
+        }
+    };
     auto fill_quick_pick_providers = [&](tui::StatusQuickPickState& next) {
         next.title = "Switch provider";
         for (const auto& row : model_provider_rows()) {
@@ -6155,16 +6174,27 @@ RunResult run(RunOptions opts) {
             session_effort_value == core::llm::kPersistentEffort);
     };
 
+    auto fill_quick_pick_context = [&](tui::StatusQuickPickState& next) {
+        next.title = agent->get_active_model_name();
+        next.rows.push_back(tui::StatusQuickPickRow{
+            .label = "Compact now",
+            .hint = "summarize older turns to free space",
+            .value = "compact",
+        });
+    };
+
     // The status badge's quick-pick: a lightweight sibling of Ctrl+P that
     // applies on Enter or a row click; the deep picker keeps the history walk
     // and compact-then-switch. Opens over the transcript, rising from the
     // clicked segment, and closes every sibling popover.
-    auto open_status_quick_pick = [&](tui::StatusBadgeKind kind, std::string_view focus = {}) {
+    auto open_status_quick_pick = [&](tui::StatusPopoverKind kind, std::string_view focus = {}) {
         tui::StatusQuickPickState next{.active = true, .kind = kind};
         switch (kind) {
-            case tui::StatusBadgeKind::Provider: fill_quick_pick_providers(next); break;
-            case tui::StatusBadgeKind::Model: fill_quick_pick_models(next); break;
-            case tui::StatusBadgeKind::Effort: fill_quick_pick_efforts(next); break;
+            case tui::StatusPopoverKind::Mode: fill_quick_pick_modes(next); break;
+            case tui::StatusPopoverKind::Provider: fill_quick_pick_providers(next); break;
+            case tui::StatusPopoverKind::Model: fill_quick_pick_models(next); break;
+            case tui::StatusPopoverKind::Effort: fill_quick_pick_efforts(next); break;
+            case tui::StatusPopoverKind::Context: fill_quick_pick_context(next); break;
         }
         next.focus(focus);
         bool close_usage = false;
@@ -6189,10 +6219,10 @@ RunResult run(RunOptions opts) {
         {
             std::lock_guard lock(ui_mutex);
             const auto& page = status_quick_pick_state;
-            if (!page.active || page.kind != tui::StatusBadgeKind::Model) return;
+            if (!page.active || page.kind != tui::StatusPopoverKind::Model) return;
             if (!page.rows.empty()) focus = page.rows[page.selected].value;
         }
-        open_status_quick_pick(tui::StatusBadgeKind::Model, focus);
+        open_status_quick_pick(tui::StatusPopoverKind::Model, focus);
     };
 
     // The model page of `selection`'s provider, with its row selected.
@@ -6609,14 +6639,7 @@ RunResult run(RunOptions opts) {
         agent->apply_auto_compact_setting(after);
 
         if (before.default_mode != after.default_mode) {
-            const std::string desired_mode = normalize_mode(after.default_mode);
-            for (std::size_t i = 0; i < modes.size(); ++i) {
-                if (modes[i].first == desired_mode) {
-                    current_mode_idx = static_cast<int>(i);
-                    agent->set_mode(modes[current_mode_idx].first);
-                    break;
-                }
-            }
+            switch_agent_mode(normalize_mode(after.default_mode));
         }
 
         if (before.default_approval_mode != after.default_approval_mode) {
@@ -11603,15 +11626,26 @@ RunResult run(RunOptions opts) {
 
         // The topmost popover gets the event before the document pane and
         // controls under it. An outside press dismisses it and passes through.
-        const auto badge_at = [&](int x, int y) -> std::optional<tui::StatusBadgeKind> {
-            if (provider_badge_box.Contain(x, y)) return tui::StatusBadgeKind::Provider;
-            if (model_badge_box.Contain(x, y)) return tui::StatusBadgeKind::Model;
-            if (effort_badge_box.Contain(x, y)) return tui::StatusBadgeKind::Effort;
+        const auto badge_at = [&](int x, int y) -> std::optional<tui::StatusPopoverKind> {
+            if (mode_badge_box.Contain(x, y)) return tui::StatusPopoverKind::Mode;
+            if (provider_badge_box.Contain(x, y)) return tui::StatusPopoverKind::Provider;
+            if (model_badge_box.Contain(x, y)) return tui::StatusPopoverKind::Model;
+            if (effort_badge_box.Contain(x, y)) return tui::StatusPopoverKind::Effort;
+            if (context_status_box.Contain(x, y)) return tui::StatusPopoverKind::Context;
             return std::nullopt;
         };
-        std::optional<tui::StatusBadgeKind> open_badge;
+        const auto status_box_at = [&](int x, int y) -> const Box* {
+            for (const Box* box : {&mode_badge_box, &provider_badge_box, &model_badge_box,
+                                   &effort_badge_box, &usage_status_box, &review_status_box,
+                                   &remote_activity_pill_box, &security_status_box,
+                                   &workspace_status_box, &context_status_box}) {
+                if (box->Contain(x, y)) return box;
+            }
+            return nullptr;
+        };
+        std::optional<tui::StatusPopoverKind> open_badge;
         std::optional<std::string> apply_value;
-        bool apply_effort = false;
+        tui::StatusPopoverKind apply_kind = tui::StatusPopoverKind::Model;
         bool consumed = false;
         bool redraw = false;
         {
@@ -11620,12 +11654,13 @@ RunResult run(RunOptions opts) {
                 && blocks_status_quick_pick_locked();
             if (blocked) {
                 status_quick_pick_state.active = false;
-                hovered_badge_segment.reset();
+                hovered_status_box = nullptr;
             } else if (event.is_mouse()) {
                 const auto& mouse = event.mouse();
+                const Box* hovered = status_box_at(mouse.x, mouse.y);
+                redraw = hovered_status_box != hovered;
+                hovered_status_box = hovered;
                 const auto over = badge_at(mouse.x, mouse.y);
-                redraw = hovered_badge_segment != over;
-                hovered_badge_segment = over;
                 if (over && mouse.button == Mouse::Left && mouse.motion == Mouse::Pressed) {
                     if (status_quick_pick_state.active && status_quick_pick_state.kind == *over) {
                         status_quick_pick_state.active = false;
@@ -11636,7 +11671,7 @@ RunResult run(RunOptions opts) {
                 }
             }
             if (!consumed && status_quick_pick_state.active) {
-                apply_effort = status_quick_pick_state.kind == tui::StatusBadgeKind::Effort;
+                apply_kind = status_quick_pick_state.kind;
                 consumed = tui::handle_status_quick_pick_event(
                     status_quick_pick_state, event, status_quick_pick_box,
                     status_quick_pick_row_boxes, apply_value);
@@ -11648,10 +11683,25 @@ RunResult run(RunOptions opts) {
             return true;
         }
         if (apply_value) {
-            if (apply_effort) {
-                append_history("\n" + switch_effort(*apply_value) + "\n");
-            } else {
-                append_model_switch_result(apply_model_selector(*apply_value, true));
+            switch (apply_kind) {
+                case tui::StatusPopoverKind::Mode:
+                    switch_agent_mode(*apply_value);
+                    break;
+                case tui::StatusPopoverKind::Effort:
+                    append_history("\n" + switch_effort(*apply_value) + "\n");
+                    break;
+                case tui::StatusPopoverKind::Context: {
+                    const auto origin_runtime = current_runtime;
+                    agent->compact_history_async(
+                        [origin_runtime, &append_runtime_history](const std::string& str) {
+                            append_runtime_history(origin_runtime, str);
+                        });
+                    break;
+                }
+                case tui::StatusPopoverKind::Provider:
+                case tui::StatusPopoverKind::Model:
+                    append_model_switch_result(apply_model_selector(*apply_value, true));
+                    break;
             }
         }
         if (redraw || consumed) wake_ui();
@@ -13998,7 +14048,7 @@ RunResult run(RunOptions opts) {
         McpServersPanelState            mcp_servers_panel_snapshot;
         AgentsVisualizerPanelState      agents_visualizer_snapshot;
         tui::StatusQuickPickState       status_quick_pick_render;
-        std::optional<tui::StatusBadgeKind> hovered_badge_render;
+        const Box*                      hovered_status_render = nullptr;
         std::size_t                     queued_steering_count = 0;
         std::string                     external_session_status;
         const int mcp_server_count = static_cast<int>(
@@ -14126,13 +14176,13 @@ RunResult run(RunOptions opts) {
                 mcp_servers_panel_snapshot.active = false;
             }
             agents_visualizer_snapshot = agents_visualizer_panel_state;
-            if ((status_quick_pick_state.active || hovered_badge_segment)
+            if ((status_quick_pick_state.active || hovered_status_box)
                 && blocks_status_quick_pick_locked()) {
                 status_quick_pick_state.active = false;
-                hovered_badge_segment.reset();
+                hovered_status_box = nullptr;
             }
             if (status_quick_pick_state.active) status_quick_pick_render = status_quick_pick_state;
-            hovered_badge_render = hovered_badge_segment;
+            hovered_status_render = hovered_status_box;
             queued_steering_count = current_runtime->queued_turn_count();
         }
         auto remote_activity_snapshot = opts.remote_mcp_server_enabled
@@ -14229,9 +14279,7 @@ RunResult run(RunOptions opts) {
         const auto context_window = agent->context_window_snapshot();
         const int32_t ctx_pct = context_window.remaining_pct;
 
-        Color ctx_color = Color::Green;
-        if (ctx_pct >= 0 && ctx_pct < 25)       ctx_color = Color::Red;
-        else if (ctx_pct >= 0 && ctx_pct < 50)  ctx_color = ColorWarn;
+        const Color ctx_color = context_left_color(ctx_pct);
         
         // Get rate limit info from the current provider (for Anthropic/OAuth users)
         auto rate_limit_info = llm_provider->get_last_rate_limit_info();
@@ -14657,6 +14705,19 @@ RunResult run(RunOptions opts) {
             }
         };
 
+        // A clickable footer element: hovering it shows ▾, an open one ▴.
+        const auto footer_hotspot = [&](Box& box, bool open) {
+            return tui::StatusHotspot{
+                .hitbox = &box,
+                .hovered = hovered_status_render == &box,
+                .open = open,
+            };
+        };
+        const auto quick_pick_hotspot = [&](Box& box, tui::StatusPopoverKind kind) {
+            return footer_hotspot(box, status_quick_pick_render.active
+                                           && status_quick_pick_render.kind == kind);
+        };
+
         // Build right side of status bar: current folder + context left.
         // How much of it is spelled out depends on the footer density, which
         // is picked once the width is known (see first_that_fits below).
@@ -14670,11 +14731,12 @@ RunResult run(RunOptions opts) {
             const bool sandbox_active = core::landrun::LandrunSettings::instance().enabled();
             const auto security_label = format_security_status_label(sandbox_active, policy_active);
             if (!security_label.empty()) {
+                const bool open = workspace_panel_snapshot.active
+                    && workspace_panel_snapshot.security;
                 security_el =
-                    text(security_label)
-                    | color(workspace_panel_snapshot.active && workspace_panel_snapshot.security
-                                ? Color(ColorYellowBright) : ColorTextSecondary)
-                    | reflect(security_status_box);
+                    render_status_hotspot(security_label,
+                                          footer_hotspot(security_status_box, open))
+                    | color(open ? Color(ColorYellowBright) : ColorTextSecondary);
             }
             cwd_str = format_cwd();
             const auto workspace_count = workspace_details_workspace_count(
@@ -14693,18 +14755,22 @@ RunResult run(RunOptions opts) {
                 right_items.push_back(security_el);
             }
             if (!cwd_str.empty() && density.show_workspace) {
+                const bool open = workspace_panel_snapshot.active
+                    && !workspace_panel_snapshot.security;
                 right_items.push_back(
-                    text(format_workspace_status_label(
-                        elide_workspace_path(cwd_str, density.workspace_kept_components)
-                        + workspace_suffix))
-                    | color(workspace_panel_snapshot.active && !workspace_panel_snapshot.security
-                                ? Color(ColorYellowBright) : ColorTextSecondary)
-                    | reflect(workspace_status_box));
+                    render_status_hotspot(
+                        format_workspace_status_label(
+                            elide_workspace_path(cwd_str, density.workspace_kept_components)
+                            + workspace_suffix),
+                        footer_hotspot(workspace_status_box, open))
+                    | color(open ? Color(ColorYellowBright) : ColorTextSecondary));
             }
             // Context left percentage
             if (ui_show_context_usage && ctx_pct >= 0) {
                 right_items.push_back(
-                    text(format_context_left_label(ctx_pct, density.context_label))
+                    render_status_hotspot(
+                        format_context_left_label(ctx_pct, density.context_label),
+                        quick_pick_hotspot(context_status_box, tui::StatusPopoverKind::Context))
                     | color(ctx_color));
             }
             if (right_items.empty()) {
@@ -14813,7 +14879,9 @@ RunResult run(RunOptions opts) {
                 | color(ColorYellowBright)
                 | reflect(usage_status_box);
         } else if (rate_limit_info.has_data()) {
-            rate_limit_el = std::move(rate_limit_el) | reflect(usage_status_box);
+            rate_limit_el = render_status_hotspot(
+                std::move(rate_limit_el),
+                footer_hotspot(usage_status_box, usage_panel_visible));
         } else {
             usage_status_box = {0, -1, 0, -1};
         }
@@ -14834,13 +14902,12 @@ RunResult run(RunOptions opts) {
         if (review_activity_active) {
             // The status-bar review widget is deliberately static. Progress
             // events update its count; activity animation belongs elsewhere.
-            review_activity_el = hbox({
-                text(" "),
-                text(" " + review_status_pill_label(review_view_snapshot) + " ")
-                    | color(review_details_panel_visible
-                                ? Color(ColorYellowBright)
-                                : Color(ColorTextSecondary)),
-            }) | reflect(review_status_box);
+            review_activity_el = render_status_hotspot(
+                "  " + review_status_pill_label(review_view_snapshot) + " ",
+                footer_hotspot(review_status_box, review_details_panel_visible))
+                | color(review_details_panel_visible
+                            ? Color(ColorYellowBright)
+                            : Color(ColorTextSecondary));
         } else {
             review_status_box = {0, -1, 0, -1};
         }
@@ -14854,7 +14921,8 @@ RunResult run(RunOptions opts) {
         }
         
         const Element mode_el =
-            text(std::string(" ") + modes[current_mode_idx].first + " ")
+            render_status_hotspot(std::string(" ") + modes[current_mode_idx].first + " ",
+                                  quick_pick_hotspot(mode_badge_box, tui::StatusPopoverKind::Mode))
                 | ftxui::bold | bgcolor(modes[current_mode_idx].second) | color(Color::White);
         const Element turn_activity_el = render_turn_activity_indicator(
             turn_activity_state(*current_runtime,
@@ -14886,14 +14954,7 @@ RunResult run(RunOptions opts) {
                 Elements left_items;
                 left_items.push_back(mode_el);
                 if (ui_show_model_info) {
-                    const auto badge_segment = [&](Box& box, tui::StatusBadgeKind kind) {
-                        return tui::ModelBadgeSegment{
-                            .hitbox = &box,
-                            .hovered = hovered_badge_render == kind,
-                            .open = status_quick_pick_render.active
-                                && status_quick_pick_render.kind == kind,
-                        };
-                    };
+                    using tui::StatusPopoverKind;
                     left_items.push_back(render_model_status_badge(
                         density.show_provider
                             ? core::llm::provider_display_name(active_provider_name)
@@ -14903,9 +14964,9 @@ RunResult run(RunOptions opts) {
                                             : std::string_view{},
                         density.show_provider,
                         density.show_effort,
-                        badge_segment(provider_badge_box, tui::StatusBadgeKind::Provider),
-                        badge_segment(model_badge_box, tui::StatusBadgeKind::Model),
-                        badge_segment(effort_badge_box, tui::StatusBadgeKind::Effort)));
+                        quick_pick_hotspot(provider_badge_box, StatusPopoverKind::Provider),
+                        quick_pick_hotspot(model_badge_box, StatusPopoverKind::Model),
+                        quick_pick_hotspot(effort_badge_box, StatusPopoverKind::Effort)));
                 }
                 left_items.push_back(usage_dashboard_el);
                 left_items.push_back(density.show_usage_totals ? budget_el : text(""));
@@ -14922,8 +14983,9 @@ RunResult run(RunOptions opts) {
             if (!remote_mcp_status.label.empty()) {
                 return render_centered_footer(
                     std::move(left_el),
-                    render_remote_footer_status(remote_mcp_status, density.remote_detail)
-                        | reflect(remote_activity_pill_box),
+                    render_status_hotspot(
+                        render_remote_footer_status(remote_mcp_status, density.remote_detail),
+                        footer_hotspot(remote_activity_pill_box, remote_activity_panel_active)),
                     render_right(density));
             }
             return hbox({
@@ -14967,6 +15029,8 @@ RunResult run(RunOptions opts) {
         status_quick_pick_box = kEmptyBox;
         // Only the density that fits lays its badge out (FirstThatFits), so
         // the segments start empty each frame and hidden ones claim no clicks.
+        mode_badge_box = kEmptyBox;
+        context_status_box = kEmptyBox;
         provider_badge_box = kEmptyBox;
         model_badge_box = kEmptyBox;
         effort_badge_box = kEmptyBox;
@@ -15013,19 +15077,34 @@ RunResult run(RunOptions opts) {
             // segment, over the transcript. Chrome takes 6 rows and the two
             // overflow notes up to 2 more; the rest goes to the rows.
             const Box* anchor = &model_badge_box;
-            if (status_quick_pick_render.kind == tui::StatusBadgeKind::Provider) {
+            if (status_quick_pick_render.kind == tui::StatusPopoverKind::Mode) {
+                anchor = &mode_badge_box;
+            } else if (status_quick_pick_render.kind == tui::StatusPopoverKind::Context) {
+                anchor = &context_status_box;
+            } else if (status_quick_pick_render.kind == tui::StatusPopoverKind::Provider) {
                 anchor = &provider_badge_box;
-            } else if (status_quick_pick_render.kind == tui::StatusBadgeKind::Effort) {
+            } else if (status_quick_pick_render.kind == tui::StatusPopoverKind::Effort) {
                 anchor = &effort_badge_box;
             }
+            const bool context_report =
+                status_quick_pick_render.kind == tui::StatusPopoverKind::Context;
             const int body_rows = std::clamp(Terminal::Size().dimy - 11, 1, 10);
             app_window = overlay_popover_above(
                 std::move(app_window),
                 render_status_quick_pick(status_quick_pick_render, body_rows,
                                          &status_quick_pick_row_boxes,
-                                         ui_show_spinner.load(std::memory_order_relaxed), tick),
+                                         ui_show_spinner.load(std::memory_order_relaxed), tick,
+                                         context_report
+                                             // The breakdown's 6 rows need a tall
+                                             // terminal; the rest fits a short one.
+                                             ? render_context_window_summary(
+                                                   context_window, Terminal::Size().dimy >= 26)
+                                             : nullptr),
                 anchor,
-                PopoverPlacement{.preferred_width = 76, .min_width = 56},
+                // The context label sits at the right end of the bar.
+                PopoverPlacement{.preferred_width = 76, .min_width = 56,
+                                 .align = context_report ? PopoverAlign::end
+                                                         : PopoverAlign::start},
                 &status_quick_pick_box);
         }
         return with_terminal_images(std::move(app_window));

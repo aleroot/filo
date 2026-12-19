@@ -10,6 +10,16 @@
 
 namespace core::context {
 
+/// Where the counted context goes: the estimate shared out by the kind of
+/// text each message carries, so the parts add up to the whole.
+struct ContextComposition {
+    std::size_t instructions = 0;  ///< system prompt and context records
+    std::size_t prompts = 0;       ///< the user's messages
+    std::size_t replies = 0;       ///< assistant text, reasoning, provider state
+    std::size_t tool_calls = 0;    ///< tool call names and arguments
+    std::size_t tool_results = 0;  ///< what the tools returned
+};
+
 struct ContextWindowSnapshot {
     std::size_t estimated_context_tokens = 0;
     int32_t     max_context_tokens = 0;
@@ -19,6 +29,10 @@ struct ContextWindowSnapshot {
     /// Share of the usable window still free, ceiled; -1 when the window
     /// is unknown.
     int32_t     remaining_pct = -1;
+    ContextComposition composition;
+    /// Where auto-compaction starts, in tokens; 0 when it is off. Filled by
+    /// the agent, which owns the policy.
+    int32_t     auto_compact_tokens = 0;
 };
 
 struct CompactionTriggerPolicy {
@@ -102,6 +116,19 @@ public:
     [[nodiscard]] static int effective_compaction_threshold(
         const CompactionTriggerPolicy& policy,
         int32_t max_context_tokens) noexcept;
+
+    /// The token count at which @p policy compacts for @p model on
+    /// @p provider, the provider's own limit included; 0 or less when off.
+    [[nodiscard]] static int compaction_threshold(
+        const CompactionTriggerPolicy& policy,
+        const std::shared_ptr<core::llm::LLMProvider>& provider,
+        std::string_view model,
+        int32_t max_context_tokens) noexcept;
+
+    /// @p total_tokens shared out over @p history by the kind of text.
+    [[nodiscard]] static ContextComposition composition(
+        const std::vector<core::llm::Message>& history,
+        std::size_t total_tokens) noexcept;
 
     /// Whether @p history is due for compaction. @p incoming_tokens is a
     /// prompt about to join it: it counts toward the threshold unless it alone

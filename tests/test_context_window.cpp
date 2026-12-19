@@ -388,3 +388,59 @@ TEST_CASE("A recording of unknown length reserves the context one recording may 
     }};
     CHECK(core::context::ContextWindowTracker::estimate_tokens(history) == 2 + 12'000);
 }
+
+TEST_CASE("The context composition shares the estimate out by the kind of text",
+          "[context][window]") {
+    using core::context::ContextWindowTracker;
+    std::vector<core::llm::Message> history{
+        {.role = "system", .content = std::string(400, 's')},
+        {.role = "user", .content = std::string(100, 'u')},
+        {.role = "user", .content = std::string(100, 'r'), .synthetic = true},
+        {.role = "assistant", .content = std::string(100, 'a'),
+         .tool_calls = {core::llm::ToolCall{.function = {.name = "read",
+                                                         .arguments = std::string(96, 'x')}}},
+         .reasoning_content = std::string(100, 'h')},
+        {.role = "tool", .content = std::string(1100, 't')},
+    };
+    const auto parts = ContextWindowTracker::composition(history, 1'000);
+    // 2000 chars: system + synthetic 500, prompt 100, reply 200, call 100, result 1100.
+    CHECK(parts.instructions == 250);
+    CHECK(parts.prompts == 50);
+    CHECK(parts.replies == 100);
+    CHECK(parts.tool_calls == 50);
+    CHECK(parts.tool_results == 550);
+
+    // Rounding never loses a token: the parts add up to the whole.
+    const auto odd = ContextWindowTracker::composition(history, 997);
+    CHECK(odd.instructions + odd.prompts + odd.replies + odd.tool_calls + odd.tool_results
+          == 997);
+    CHECK(ContextWindowTracker::composition({}, 0).tool_results == 0);
+
+    // A recording counts by its length, as the estimate does.
+    const std::vector<core::llm::Message> recording{core::llm::Message{
+        .role = "user",
+        .content_parts = {core::llm::ContentPart::make_audio("/nonexistent/call.mp3",
+                                                             "audio/mpeg")},
+    }};
+    const auto estimate = ContextWindowTracker::estimate_tokens(recording);
+    CHECK(ContextWindowTracker::composition(recording, estimate).prompts == estimate);
+
+    // The snapshot carries it, against the same estimate it reports.
+    const auto snapshot = ContextWindowTracker::snapshot(history, nullptr, {});
+    CHECK(snapshot.composition.instructions + snapshot.composition.prompts
+              + snapshot.composition.replies + snapshot.composition.tool_calls
+              + snapshot.composition.tool_results
+          == snapshot.estimated_context_tokens);
+}
+
+TEST_CASE("The compaction threshold includes the provider's own limit",
+          "[context][window]") {
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 272'000;
+    provider->compact_limit = 244'800;
+    using core::context::ContextWindowTracker;
+    CHECK(ContextWindowTracker::compaction_threshold({}, provider, "model", 272'000) == 244'800);
+    CHECK(ContextWindowTracker::compaction_threshold(
+              {.configured_token_threshold = 0}, provider, "model", 272'000)
+          <= 0);
+}

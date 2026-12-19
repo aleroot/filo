@@ -605,6 +605,8 @@ public:
     void set_auto_compact_policy(core::context::CompactionTriggerPolicy policy) {
         std::lock_guard lock(history_mutex_);
         auto_compact_policy_ = policy;
+        // Only the threshold changes: the history and its revision stay.
+        context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
     }
 
     /// Applies the `auto_compact_threshold` setting @p app_config holds.
@@ -1156,6 +1158,8 @@ private:
     void refresh_stable_prompt_prefix_unlocked();
     void mark_stable_prompt_prefix_dirty() noexcept { stable_prompt_prefix_dirty_ = true; }
     void refresh_context_window_snapshot_unlocked() noexcept;
+    /// Where auto-compaction starts for the snapshot's window; 0 when off.
+    [[nodiscard]] int32_t auto_compact_tokens_unlocked() const noexcept;
     /// Records what a provider measured for the request @p measurement
     /// describes, on the last message that request carried as well.
     void record_prompt_measurement_unlocked(

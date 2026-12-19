@@ -1942,7 +1942,15 @@ void Agent::refresh_context_window_snapshot_unlocked() noexcept {
         provider_,
         active_model_,
         context_calibration_unlocked());
+    context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
     ++history_revision_;
+}
+
+int32_t Agent::auto_compact_tokens_unlocked() const noexcept {
+    return std::max(core::context::ContextWindowTracker::compaction_threshold(
+                        auto_compact_policy_, provider_, active_model_,
+                        context_window_snapshot_.max_context_tokens),
+                    0);
 }
 
 void Agent::record_prompt_measurement_unlocked(

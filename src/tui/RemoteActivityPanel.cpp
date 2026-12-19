@@ -376,7 +376,7 @@ Element render_remote_footer_status(const RemoteFooterStatus& status,
     } else if (detail == RemoteFooterDetail::glyph) {
         label = {};
     }
-    return text(label.empty() ? std::string("⚡ ") : std::format("⚡ {} ", label))
+    return text(label.empty() ? std::string("⚡") : std::format("⚡ {}", label))
         | color(foreground);
 }
 

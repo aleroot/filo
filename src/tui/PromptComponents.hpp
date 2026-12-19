@@ -7,6 +7,7 @@
 #include "ModelCatalogStatus.hpp"
 #include "RewindPicker.hpp"
 #include "core/commands/InlineCommands.hpp"
+#include "core/context/ContextWindowTracker.hpp"
 #include "core/llm/Models.hpp"
 #include "core/scm/SourceControlProvider.hpp"
 #include "core/notes/NoteReference.hpp"
@@ -148,32 +149,42 @@ enum class ReviewPickerMode {
     std::string_view model_name,
     std::string_view effort_level = {});
 
-/// Which status-badge segment a quick-pick popover serves.
-enum class StatusBadgeKind { Provider, Model, Effort };
+/// Which status-bar element a quick-pick popover serves. Context shows a
+/// report of the context window above its one action.
+enum class StatusPopoverKind { Mode, Provider, Model, Effort, Context };
 
-/// One clickable segment of the status badge. `hitbox` receives its cells
-/// during layout (reset it to kEmptyBox each frame); `hovered`/`open` draw a
-/// chevron (▾ on hover, ▴ while open) in the segment's trailing padding cell
-/// and lift its fill, without changing the badge's width.
-struct ModelBadgeSegment {
+/// One clickable status-bar element. `hitbox` receives its cells during layout
+/// (reset it to kEmptyBox each frame); `hovered`/`open` draw a chevron (▾ on
+/// hover, ▴ while open) in the element's trailing cell, which is blank at
+/// rest, so the status bar's width never changes.
+struct StatusHotspot {
     ftxui::Box* hitbox = nullptr;
     bool hovered = false;
     bool open = false;
 };
 
+/// `label` followed by the hotspot's chevron cell, reflecting its hitbox.
+[[nodiscard]] ftxui::Element render_status_hotspot(ftxui::Element label,
+                                                   const StatusHotspot& hotspot);
+/// The same for a text label, whose trailing padding space becomes the
+/// chevron cell, so a padded pill keeps its width.
+[[nodiscard]] ftxui::Element render_status_hotspot(std::string_view label,
+                                                   const StatusHotspot& hotspot);
+
 /// The status badge split into clickable provider/model/effort segments. At
 /// rest it reads exactly as `format_model_status_badge`; an empty label (or a
 /// false `show_*`) drops that segment. Each segment reflects its own hitbox so
-/// a click can open the matching quick-pick popover.
+/// a click can open the matching quick-pick popover; hover also lifts its
+/// fill, and the open one inverts.
 [[nodiscard]] ftxui::Element render_model_status_badge(
     std::string_view provider_name,
     std::string_view model_name,
     std::string_view effort_level,
     bool show_provider,
     bool show_effort,
-    const ModelBadgeSegment& provider,
-    const ModelBadgeSegment& model,
-    const ModelBadgeSegment& effort);
+    const StatusHotspot& provider,
+    const StatusHotspot& model,
+    const StatusHotspot& effort);
 
 /// One row of a status quick-pick popover.
 struct StatusQuickPickRow {
@@ -192,7 +203,7 @@ struct StatusQuickPickRow {
 /// bordered list that applies a choice on Enter or a row click.
 struct StatusQuickPickState {
     bool active = false;
-    StatusBadgeKind kind = StatusBadgeKind::Model;
+    StatusPopoverKind kind = StatusPopoverKind::Model;
     std::string title;
     std::vector<StatusQuickPickRow> rows;
     int selected = 0;
@@ -205,12 +216,23 @@ struct StatusQuickPickState {
 /// Renders the popover body, windowed to `max_visible_rows`. When `row_boxes`
 /// is given it is resized to the row count and each visible row's cells are
 /// reflected into its slot (the rest stay empty), so a click maps to a row.
+/// A `summary` is drawn above the rows, under its own separator.
 [[nodiscard]] ftxui::Element render_status_quick_pick(
     const StatusQuickPickState& state,
     int max_visible_rows,
     std::vector<ftxui::Box>* row_boxes = nullptr,
     bool animate = false,
-    std::size_t tick = 0);
+    std::size_t tick = 0,
+    ftxui::Element summary = nullptr);
+
+/// The colour of a "N% left" reading: red under 25%, amber under 50%.
+[[nodiscard]] ftxui::Color context_left_color(int32_t remaining_pct);
+
+/// The context popover's report: how full the window is, what fills it, and
+/// where auto-compaction starts. Without `detailed` (short terminals) the
+/// breakdown of what fills it is left out.
+[[nodiscard]] ftxui::Element render_context_window_summary(
+    const core::context::ContextWindowSnapshot& snapshot, bool detailed = true);
 
 /// The popover's keyboard/mouse contract, mirroring the MCP popover: arrows /
 /// j/k / wheel move (skipping disabled rows), Home/End jump, Return or a row

@@ -774,20 +774,28 @@ std::string format_model_status_badge(std::string_view provider_name,
     return " " + label + " ";
 }
 
+// The chevron cell is always present, so a hover never changes the width and
+// the footer's density choice cannot oscillate.
+Element render_status_hotspot(Element label, const StatusHotspot& hotspot) {
+    const std::string slot = hotspot.open ? "▴" : (hotspot.hovered ? "▾" : " ");
+    auto element = hbox({std::move(label), text(slot)});
+    if (hotspot.hitbox) element = element | reflect(*hotspot.hitbox);
+    return element;
+}
+
+Element render_status_hotspot(std::string_view label, const StatusHotspot& hotspot) {
+    if (label.ends_with(' ')) label.remove_suffix(1);
+    return render_status_hotspot(text(std::string(label)), hotspot);
+}
+
 namespace {
 
-/// One badge segment: its label plus a trailing padding cell that becomes the
-/// chevron on hover/open. The cell is always present, so the badge's width
-/// never changes and the footer's density choice cannot oscillate.
-Element model_badge_segment(std::string_view label, const ModelBadgeSegment& segment) {
-    const std::string slot = segment.open ? "▴" : (segment.hovered ? "▾" : " ");
-    auto element = hbox({text(std::string(label)), text(slot)});
+Element model_badge_segment(std::string_view label, const StatusHotspot& segment) {
+    auto element = render_status_hotspot(text(std::string(label)), segment);
     if (segment.open) {
-        element = element | bgcolor(Color::Black) | color(ColorYellowBright) | ftxui::bold;
-    } else if (segment.hovered) {
-        element = element | bgcolor(FillYellowBright);
+        return element | bgcolor(Color::Black) | color(ColorYellowBright) | ftxui::bold;
     }
-    if (segment.hitbox) element = element | reflect(*segment.hitbox);
+    if (segment.hovered) return element | bgcolor(FillYellowBright);
     return element;
 }
 
@@ -798,9 +806,9 @@ Element render_model_status_badge(std::string_view provider_name,
                                   std::string_view effort_level,
                                   bool show_provider,
                                   bool show_effort,
-                                  const ModelBadgeSegment& provider,
-                                  const ModelBadgeSegment& model,
-                                  const ModelBadgeSegment& effort) {
+                                  const StatusHotspot& provider,
+                                  const StatusHotspot& model,
+                                  const StatusHotspot& effort) {
     Elements parts;
     parts.push_back(text(" "));
     if (show_provider && !provider_name.empty()) {
@@ -860,7 +868,8 @@ Element render_status_quick_pick(const StatusQuickPickState& state,
                                  int max_visible_rows,
                                  std::vector<Box>* row_boxes,
                                  bool animate,
-                                 std::size_t tick) {
+                                 std::size_t tick,
+                                 Element summary) {
     const int total = static_cast<int>(state.rows.size());
     const auto [first, last] = picker_visible_range(total, state.selected, max_visible_rows);
     if (row_boxes) {
@@ -877,10 +886,12 @@ Element render_status_quick_pick(const StatusQuickPickState& state,
     if (last < total) rows.push_back(text(std::format("↓ {} more below", total - last)) | dim);
     if (rows.empty()) rows.push_back(text(" Nothing to choose.") | color(ColorTextMuted));
 
-    const std::string_view tag = state.kind == StatusBadgeKind::Provider ? " PROVIDER "
-        : state.kind == StatusBadgeKind::Effort ? " EFFORT "
+    const std::string_view tag = state.kind == StatusPopoverKind::Mode ? " MODE "
+        : state.kind == StatusPopoverKind::Provider ? " PROVIDER "
+        : state.kind == StatusPopoverKind::Effort ? " EFFORT "
+        : state.kind == StatusPopoverKind::Context ? " CONTEXT "
         : " MODEL ";
-    return vbox({
+    Elements body{
         hbox({
             text(tag) | ftxui::bold | color(Color::Black) | bgcolor(FillYellowBright),
             text("  " + state.title) | ftxui::bold | color(ColorYellowBright),
@@ -888,14 +899,96 @@ Element render_status_quick_pick(const StatusQuickPickState& state,
             text("Enter: apply") | color(ColorTextMuted),
         }),
         separator(),
-        vbox(std::move(rows)),
-        separator(),
-        hbox({
-            text("↑↓: move  ·  Esc: close") | dim,
-            filler(),
-            model_catalog_status_chip(state.catalog_status, animate, tick) | xflex_shrink,
-        }),
-    }) | UiBorder(ColorYellowBright);
+    };
+    if (summary) {
+        body.push_back(std::move(summary));
+        body.push_back(separator());
+    }
+    body.push_back(vbox(std::move(rows)));
+    body.push_back(separator());
+    body.push_back(hbox({
+        text("↑↓: move  ·  Esc: close") | dim,
+        filler(),
+        model_catalog_status_chip(state.catalog_status, animate, tick) | xflex_shrink,
+    }));
+    return vbox(std::move(body)) | UiBorder(ColorYellowBright);
+}
+
+Color context_left_color(int32_t remaining_pct) {
+    if (remaining_pct >= 0 && remaining_pct < 25) return Color::Red;
+    if (remaining_pct >= 0 && remaining_pct < 50) return ColorWarn;
+    return Color::Green;
+}
+
+Element render_context_window_summary(const core::context::ContextWindowSnapshot& snapshot,
+                                      bool detailed) {
+    const core::budget::formatters::CompactTokenCountFormatter tokens;
+    const auto count = [&](std::int64_t value) { return tokens.format(value); };
+    const auto used = static_cast<std::int64_t>(snapshot.estimated_context_tokens);
+    Elements lines;
+
+    if (snapshot.usable_context_tokens > 0) {
+        const float fill = std::clamp(
+            static_cast<float>(used) / static_cast<float>(snapshot.usable_context_tokens),
+            0.0f, 1.0f);
+        const Color tone = context_left_color(snapshot.remaining_pct);
+        lines.push_back(hbox({
+            gauge(fill) | color(tone) | xflex,
+            text(std::format("  {}% left", snapshot.remaining_pct)) | ftxui::bold | color(tone),
+        }));
+        std::string scale = std::format("{} of {} used", count(used),
+                                        count(snapshot.usable_context_tokens));
+        if (snapshot.max_context_tokens > snapshot.usable_context_tokens) {
+            scale += std::format("  ·  {} window, {} kept for the reply",
+                                 count(snapshot.max_context_tokens),
+                                 count(snapshot.max_context_tokens
+                                       - snapshot.usable_context_tokens));
+        }
+        lines.push_back(text(scale) | color(ColorTextSecondary));
+    } else {
+        lines.push_back(text(std::format("{} used  ·  this model's window size is unknown",
+                                         count(used)))
+                        | color(ColorTextSecondary));
+    }
+
+    // What fills it, each part against the whole.
+    if (detailed) {
+        const auto& parts = snapshot.composition;
+        const std::array<std::pair<std::string_view, std::size_t>, 5> rows{{
+            {"Instructions", parts.instructions},
+            {"Your prompts", parts.prompts},
+            {"Replies", parts.replies},
+            {"Tool calls", parts.tool_calls},
+            {"Tool results", parts.tool_results},
+        }};
+        lines.push_back(text(""));
+        for (const auto& [label, part] : rows) {
+            const float share =
+                used > 0 ? static_cast<float>(part) / static_cast<float>(used) : 0.0f;
+            lines.push_back(hbox({
+                text(std::format("{:<14}", label)) | color(ColorText),
+                gauge(share) | color(ColorYellowBright) | xflex,
+                text(std::format(" {:>7} {:>4}", count(static_cast<std::int64_t>(part)),
+                                 std::format("{:.0f}%", share * 100.0f)))
+                    | color(ColorTextSecondary),
+            }));
+        }
+    }
+    lines.push_back(text(""));
+
+    if (snapshot.auto_compact_tokens <= 0) {
+        lines.push_back(text("Auto-compact is off") | color(ColorTextMuted));
+    } else if (used >= snapshot.auto_compact_tokens) {
+        lines.push_back(text(std::format("Auto-compact at {}  ·  due before the next request",
+                                         count(snapshot.auto_compact_tokens)))
+                        | color(ColorWarn));
+    } else {
+        lines.push_back(text(std::format("Auto-compact at {}  ·  {} to go",
+                                         count(snapshot.auto_compact_tokens),
+                                         count(snapshot.auto_compact_tokens - used)))
+                        | color(ColorTextSecondary));
+    }
+    return hbox({text(" "), vbox(std::move(lines)) | xflex, text(" ")});
 }
 
 bool handle_status_quick_pick_event(StatusQuickPickState& state,

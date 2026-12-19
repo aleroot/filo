@@ -9,7 +9,7 @@
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
-using tui::StatusBadgeKind;
+using tui::StatusPopoverKind;
 using tui::StatusQuickPickRow;
 using tui::StatusQuickPickState;
 
@@ -42,7 +42,7 @@ ftxui::Event mouse_event(ftxui::Mouse::Button button, int x, int y,
 StatusQuickPickState model_state() {
     StatusQuickPickState state;
     state.active = true;
-    state.kind = StatusBadgeKind::Model;
+    state.kind = StatusPopoverKind::Model;
     state.title = "Anthropic";
     state.rows = {
         {.label = "claude-opus-5", .hint = "cache warm, 4m left",
@@ -202,6 +202,94 @@ TEST_CASE("Hover and open chevrons never change the badge's width",
     auto hover_as_rest = hovered;
     hover_as_rest.replace(hover_as_rest.find("\u25be"), std::string("\u25be").size(), " ");
     CHECK(hover_as_rest == rest);
+}
+
+TEST_CASE("Every footer hotspot shows the badge's chevron in its padding cell",
+          "[tui][status_quick_pick]") {
+    const auto render_with = [](auto label, bool hovered, bool open) {
+        ftxui::Box box = tui::kEmptyBox;
+        auto element = tui::render_status_hotspot(label, {&box, hovered, open});
+        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fit(element),
+                                            ftxui::Dimension::Fit(element));
+        ftxui::Render(screen, element);
+        CHECK(box.x_max - box.x_min + 1 == screen.dimx());
+        return strip_sgr(screen.ToString());
+    };
+
+    // A padded pill gives its trailing space to the chevron: same width.
+    CHECK(render_with(" BUILD ", false, false) == " BUILD ");
+    CHECK(render_with(" BUILD ", true, false) == " BUILD\u25be");
+    CHECK(render_with(" BUILD ", false, true) == " BUILD\u25b4");
+    // An unpadded element gains the cell, blank at rest.
+    CHECK(render_with(ftxui::text(" 5h:21%"), false, false) == " 5h:21% ");
+    CHECK(render_with(ftxui::text(" 5h:21%"), true, false) == " 5h:21%\u25be");
+}
+
+TEST_CASE("The mode quick-pick is titled MODE", "[tui][status_quick_pick]") {
+    StatusQuickPickState state{.active = true, .kind = StatusPopoverKind::Mode,
+                               .title = "Agent mode"};
+    state.rows = {{.label = "BUILD", .value = "BUILD", .active = true},
+                  {.label = "RESEARCH", .value = "RESEARCH"}};
+    auto element = tui::render_status_quick_pick(state, 6);
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(60),
+                                        ftxui::Dimension::Fit(element));
+    ftxui::Render(screen, element);
+    const auto output = strip_sgr(screen.ToString());
+    CHECK_THAT(output, ContainsSubstring(" MODE "));
+    CHECK_THAT(output, ContainsSubstring("Agent mode"));
+    CHECK_THAT(output, ContainsSubstring("[2] RESEARCH"));
+}
+
+TEST_CASE("The context popover reports the window above its compact action",
+          "[tui][status_quick_pick]") {
+    core::context::ContextWindowSnapshot snapshot{
+        .estimated_context_tokens = 80'000,
+        .max_context_tokens = 210'000,
+        .usable_context_tokens = 200'000,
+        .remaining_pct = 60,
+        .composition = {.instructions = 10'000, .prompts = 4'000, .replies = 16'000,
+                        .tool_calls = 2'000, .tool_results = 48'000},
+        .auto_compact_tokens = 150'000,
+    };
+    StatusQuickPickState state{.active = true, .kind = StatusPopoverKind::Context,
+                               .title = "claude-opus-5"};
+    state.rows = {{.label = "Compact now", .value = "compact"}};
+    const auto render = [&] {
+        auto element = tui::render_status_quick_pick(
+            state, 6, nullptr, false, 0, tui::render_context_window_summary(snapshot));
+        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(76),
+                                            ftxui::Dimension::Fit(element));
+        ftxui::Render(screen, element);
+        return strip_sgr(screen.ToString());
+    };
+
+    auto output = render();
+    CHECK_THAT(output, ContainsSubstring(" CONTEXT "));
+    CHECK_THAT(output, ContainsSubstring("60% left"));
+    CHECK_THAT(output, ContainsSubstring("80k of 200k used"));
+    CHECK_THAT(output, ContainsSubstring("210k window, 10k kept for the reply"));
+    CHECK_THAT(output, ContainsSubstring("Tool results"));
+    CHECK_THAT(output, ContainsSubstring("48k  60%"));
+    CHECK_THAT(output, ContainsSubstring("Auto-compact at 150k  \u00b7  70k to go"));
+    CHECK_THAT(output, ContainsSubstring("[1] Compact now"));
+    // The report comes before the action.
+    CHECK(output.find("Auto-compact") < output.find("Compact now"));
+
+    // A short terminal keeps the reading and the action, not the breakdown.
+    auto brief = tui::render_context_window_summary(snapshot, false);
+    auto brief_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(76),
+                                              ftxui::Dimension::Fit(brief));
+    ftxui::Render(brief_screen, brief);
+    const auto brief_output = strip_sgr(brief_screen.ToString());
+    CHECK_THAT(brief_output, ContainsSubstring("60% left"));
+    CHECK_THAT(brief_output, !ContainsSubstring("Tool results"));
+    CHECK_THAT(brief_output, ContainsSubstring("Auto-compact at 150k"));
+
+    snapshot.auto_compact_tokens = 0;
+    CHECK_THAT(render(), ContainsSubstring("Auto-compact is off"));
+    snapshot.usable_context_tokens = 0;
+    snapshot.max_context_tokens = 0;
+    CHECK_THAT(render(), ContainsSubstring("window size is unknown"));
 }
 
 TEST_CASE("Hidden badge segments claim no clicks and narrow bars stay plain",

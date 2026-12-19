@@ -36,9 +36,10 @@ struct RemoteFooterStatus {
     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 /// Render the compact footer status pill. It is hosted in its own centered
-/// slot in the status bar, so it carries no leading gap: padding would offset
-/// it from the middle. Tone is communicated with foreground color only so the
-/// persistent status remains visually lightweight.
+/// slot in the status bar, so it carries no padding: a leading gap would
+/// offset it from the middle, and the caller adds the chevron cell. Tone is
+/// communicated with foreground color only so the persistent status remains
+/// visually lightweight.
 [[nodiscard]] ftxui::Element render_remote_footer_status(
     const RemoteFooterStatus& status,
     RemoteFooterDetail detail = RemoteFooterDetail::full);

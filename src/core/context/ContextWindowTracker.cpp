@@ -4,6 +4,7 @@
 #include "../llm/ContextTokenEstimator.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace core::context {
@@ -131,6 +132,7 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
         .max_context_tokens = max_context_tokens,
         .usable_context_tokens = usable_context_tokens,
         .remaining_pct = remaining_pct,
+        .composition = composition(history, estimated_context_tokens),
     };
 }
 
@@ -155,6 +157,67 @@ int ContextWindowTracker::effective_compaction_threshold(
     return std::min(policy.configured_token_threshold, ratio_threshold);
 }
 
+int ContextWindowTracker::compaction_threshold(
+    const CompactionTriggerPolicy& policy,
+    const std::shared_ptr<core::llm::LLMProvider>& provider,
+    std::string_view model,
+    int32_t max_context_tokens) noexcept {
+    int threshold = effective_compaction_threshold(policy, max_context_tokens);
+    if (threshold > 0 && provider) {
+        if (const auto limit = provider->auto_compaction_limit(model); limit && *limit > 0) {
+            threshold = policy.is_default() ? *limit : std::min(threshold, *limit);
+        }
+    }
+    return threshold;
+}
+
+ContextComposition ContextWindowTracker::composition(
+    const std::vector<core::llm::Message>& history,
+    std::size_t total_tokens) noexcept {
+    std::array<std::size_t, 5> chars{};
+    enum Part { Instructions, Prompts, Replies, ToolCalls, ToolResults };
+    for (const auto& msg : history) {
+        std::size_t text = msg.content.size() + msg.reasoning_content.size();
+        for (const auto& item : msg.continuation_items) {
+            if (item.kind != "assistant_content") text += item.payload.size();
+        }
+        const Part part = msg.role == "system" ? Instructions
+            : msg.role == "tool" ? ToolResults
+            : msg.role == "user" ? (msg.synthetic ? Instructions : Prompts)
+            : Replies;
+        chars[part] += text;
+        // A recording costs tokens by its length: count it as that much text.
+        for (const auto& content : msg.content_parts) {
+            if (content.type == core::llm::ContentPartType::Audio) {
+                chars[part] += core::llm::estimated_audio_tokens(content) * 4;
+            }
+        }
+        for (const auto& tc : msg.tool_calls) {
+            chars[ToolCalls] += tc.function.name.size() + tc.function.arguments.size();
+        }
+    }
+    std::size_t all_chars = 0;
+    for (const auto count : chars) all_chars += count;
+    std::array<std::size_t, 5> tokens{};
+    if (all_chars > 0) {
+        std::size_t shared = 0;
+        for (std::size_t i = 0; i < chars.size(); ++i) {
+            tokens[i] = static_cast<std::size_t>(
+                static_cast<long double>(total_tokens) * chars[i] / all_chars);
+            shared += tokens[i];
+        }
+        // Rounding remainder goes to the largest part, so the parts add up.
+        *std::ranges::max_element(tokens) += total_tokens - shared;
+    }
+    return ContextComposition{
+        .instructions = tokens[Instructions],
+        .prompts = tokens[Prompts],
+        .replies = tokens[Replies],
+        .tool_calls = tokens[ToolCalls],
+        .tool_results = tokens[ToolResults],
+    };
+}
+
 CompactionDecision ContextWindowTracker::compaction_decision(
     const std::vector<core::llm::Message>& history,
     const std::shared_ptr<core::llm::LLMProvider>& provider,
@@ -166,13 +229,8 @@ CompactionDecision ContextWindowTracker::compaction_decision(
         resolve_max_context_tokens(provider, model);
     const std::size_t estimated_context_tokens =
         context_tokens(history, provider, model, calibration);
-    int effective_threshold =
-        effective_compaction_threshold(policy, max_context_tokens);
-    if (effective_threshold > 0 && provider) {
-        if (const auto limit = provider->auto_compaction_limit(model); limit && *limit > 0) {
-            effective_threshold = policy.is_default() ? *limit : std::min(effective_threshold, *limit);
-        }
-    }
+    const int effective_threshold =
+        compaction_threshold(policy, provider, model, max_context_tokens);
 
     const auto threshold = static_cast<std::size_t>(std::max(effective_threshold, 0));
     const std::size_t counted = incoming_tokens < threshold
