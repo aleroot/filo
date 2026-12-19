@@ -386,16 +386,56 @@ TEST_CASE("#N picks this project's conversations newest first, #-N from the olde
     CHECK(catalogue.search("12345", 10).empty());
 
     const auto all = catalogue.search("", 10);
-    REQUIRE(all.size() == 5);
+    REQUIRE(all.size() == 3); // other directories are not browsed
     CHECK(all[0].ordinal == 1);
-    CHECK(all[1].ordinal == 0); // other project: reachable by title, not by number
-    CHECK(all[2].ordinal == 2);
-    CHECK(all[3].ordinal == 0);
-    CHECK(all[4].ordinal == 3);
+    CHECK(all[1].ordinal == 2);
+    CHECK(all[2].ordinal == 3);
 
     // Positions are a picker affordance: a sent `#2` stays plain text.
     CHECK_FALSE(core::session::parse_session_reference_token("see #2", 4).has_value());
     CHECK_FALSE(core::session::parse_session_reference_token("see #-1", 4).has_value());
+}
+
+TEST_CASE("the # picker browses the workspace, primary project first",
+          "[session][reference]") {
+    TempDir tmp("filo_session_scope");
+    const auto primary = (tmp.path / "app").string();
+    const auto library = (tmp.path / "lib").string();
+    const auto elsewhere = (tmp.path / "other").string();
+    for (const auto& dir : {primary, library, elsewhere}) fs::create_directories(dir);
+
+    using core::session::SessionReferenceScope;
+    // Most recent first: recency alone would put the library and the
+    // unrelated project ahead of the primary one.
+    const std::vector<core::session::SessionInfo> sessions{
+        {.session_id = "bbbb0001", .working_dir = elsewhere, .preview = "retry elsewhere"},
+        {.session_id = "llll0001", .working_dir = library, .preview = "retry in the library"},
+        {.session_id = "aaaa0001", .working_dir = primary, .preview = "retry in the app"},
+        {.session_id = "cccc0001", .preview = "retry with no dir"},
+    };
+    const core::session::SessionReferenceCatalogue catalogue{
+        sessions, primary, "current1", {fs::path(library)}, {"llll0001"}};
+
+    const auto rows = catalogue.search("retry", 10);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].session_id == "aaaa0001");
+    CHECK(rows[0].scope == SessionReferenceScope::Primary);
+    CHECK(rows[1].session_id == "llll0001");
+    CHECK(rows[1].scope == SessionReferenceScope::Workspace);
+    CHECK(rows[1].ordinal == 0);
+    CHECK_FALSE(rows[0].bookmarked);
+    CHECK(rows[1].bookmarked);
+    CHECK(catalogue.search("", 10).size() == 2);
+
+    // Another project's conversation is offered only for its full id ...
+    CHECK(catalogue.search("bbbb", 10).empty());
+    const auto pasted = catalogue.search("bbbb0001", 10);
+    REQUIRE(pasted.size() == 1);
+    CHECK(pasted.front().scope == SessionReferenceScope::Outside);
+    // ... and an accepted reference to it still resolves.
+    const auto spans = core::session::scan_session_references("see #bbbb0001");
+    REQUIRE(spans.size() == 1);
+    CHECK(catalogue.resolve(spans.front().token).has_value());
 }
 
 TEST_CASE("picker timestamps scale from clock time to a dated label",

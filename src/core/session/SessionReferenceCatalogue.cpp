@@ -73,24 +73,43 @@ enum class MatchTier : std::size_t { IdPrefix, TitlePrefix, WordStarts, Anywhere
 
 SessionReferenceCatalogue::SessionReferenceCatalogue(std::vector<SessionInfo> sessions,
                                                      std::string_view project_dir,
-                                                     std::string_view current_session_id)
-    : sessions_(std::move(sessions)) {
+                                                     std::string_view current_session_id,
+                                                     const std::vector<std::filesystem::path>& additional_dirs,
+                                                     std::unordered_set<std::string> bookmarked)
+    : sessions_(std::move(sessions)), bookmarked_(std::move(bookmarked)) {
     std::erase_if(sessions_, [&](const SessionInfo& info) {
         return info.session_id.empty() || info.session_id == current_session_id;
     });
     ordinals_.assign(sessions_.size(), 0);
-    if (project_dir.empty()) return;
+    if (project_dir.empty()) {
+        scopes_.assign(sessions_.size(), SessionReferenceScope::Primary);
+        return;
+    }
+    scopes_.assign(sessions_.size(), SessionReferenceScope::Outside);
+
+    const auto project = SessionStore::canonicalize_working_dir(project_dir);
+    std::vector<std::filesystem::path> workspace;
+    workspace.reserve(additional_dirs.size());
+    for (const auto& dir : additional_dirs) {
+        workspace.push_back(SessionStore::canonicalize_working_dir(dir.string()));
+    }
+    const auto scope_of = [&](std::string_view dir) {
+        const auto canonical = SessionStore::canonicalize_working_dir(dir);
+        if (canonical == project) return SessionReferenceScope::Primary;
+        if (std::ranges::contains(workspace, canonical)) return SessionReferenceScope::Workspace;
+        return SessionReferenceScope::Outside;
+    };
 
     // Canonicalising touches the filesystem; sessions share a handful of
     // working dirs, so resolve each distinct one once.
-    const auto project = SessionStore::canonicalize_working_dir(project_dir);
-    std::unordered_map<std::string_view, bool> in_project;
+    std::unordered_map<std::string_view, SessionReferenceScope> scope_by_dir;
     for (std::size_t i = 0; i < sessions_.size(); ++i) {
         const std::string_view dir = sessions_[i].working_dir;
         if (dir.empty()) continue;
-        auto [it, inserted] = in_project.try_emplace(dir, false);
-        if (inserted) it->second = SessionStore::canonicalize_working_dir(dir) == project;
-        if (!it->second) continue;
+        auto [it, inserted] = scope_by_dir.try_emplace(dir, SessionReferenceScope::Outside);
+        if (inserted) it->second = scope_of(dir);
+        scopes_[i] = it->second;
+        if (it->second != SessionReferenceScope::Primary) continue;
         project_rows_.push_back(i);
         ordinals_[i] = static_cast<int>(project_rows_.size());
     }
@@ -129,12 +148,22 @@ std::vector<SessionReferenceSuggestion> SessionReferenceCatalogue::search_terms(
         phrase += term;
     }
 
-    std::array<std::vector<SessionReferenceSuggestion>, std::to_underlying(MatchTier::Count)> tiers;
+    // One bucket per (match tier, scope): the primary project leads each tier.
+    constexpr std::size_t kScopes = 2;  // Primary, then Workspace (and a pasted Outside id)
+    std::array<std::vector<SessionReferenceSuggestion>,
+               std::to_underlying(MatchTier::Count) * kScopes> tiers;
     for (std::size_t i = 0; i < sessions_.size(); ++i) {
+        // Outside the workspace only an exact, complete id is an intent.
+        if (scopes_[i] == SessionReferenceScope::Outside
+            && (terms.size() != 1 || sessions_[i].session_id != terms.front())) {
+            continue;
+        }
         auto suggestion = row(i);
         const auto tier = terms.empty() ? std::optional{MatchTier::IdPrefix}
                                         : match_tier(suggestion, terms, phrase);
-        if (tier.has_value()) tiers[std::to_underlying(*tier)].push_back(std::move(suggestion));
+        if (!tier.has_value()) continue;
+        const std::size_t scope = scopes_[i] == SessionReferenceScope::Primary ? 0 : 1;
+        tiers[std::to_underlying(*tier) * kScopes + scope].push_back(std::move(suggestion));
     }
 
     std::vector<SessionReferenceSuggestion> out;
@@ -158,6 +187,8 @@ SessionReferenceSuggestion SessionReferenceCatalogue::row(std::size_t index) con
         .last_active_at = thread_activity_timestamp(info),
         .turn_count = info.turn_count,
         .ordinal = ordinals_[index],
+        .scope = scopes_[index],
+        .bookmarked = bookmarked_.contains(info.session_id),
     };
 }
 

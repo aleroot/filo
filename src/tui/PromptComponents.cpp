@@ -1275,7 +1275,8 @@ namespace {
 // ASCII-lowercased title, so spans always split on UTF-8 boundaries.
 Elements highlighted_title(std::string_view title,
                            const std::vector<std::string>& terms,
-                           bool selected) {
+                           bool selected,
+                           bool dimmed = false) {
     const std::string lowered = core::utils::str::to_lower_ascii_copy(title);
     std::vector<bool> marked(title.size(), false);
     for (const std::string& needle : terms) {
@@ -1285,14 +1286,17 @@ Elements highlighted_title(std::string_view title,
         }
     }
 
-    const Color base = selected ? Color{Color::Black} : ColorText;
+    const Color base = selected ? Color{Color::Black}
+                       : dimmed ? static_cast<Color>(ColorTextSecondary)
+                                : static_cast<Color>(ColorText);
     const Color accent = selected ? Color::Black : static_cast<Color>(ColorYellowBright);
     Elements spans;
     std::size_t start = 0;
     while (start < title.size()) {
         std::size_t end = start;
         while (end < title.size() && marked[end] == marked[start]) ++end;
-        auto span = text(std::string(title.substr(start, end - start))) | ftxui::bold;
+        auto span = text(std::string(title.substr(start, end - start)));
+        if (!dimmed) span = std::move(span) | ftxui::bold;
         spans.push_back(marked[start] ? (std::move(span) | color(accent) | underlined)
                                       : (std::move(span) | color(base)));
         start = end;
@@ -1310,7 +1314,8 @@ Element render_session_reference_prompt_panel(
     Element input_line,
     std::string_view input_text) {
     // Two lines per conversation: what it was about and how much happened,
-    // then where it lives and exactly when.
+    // then where it lives and exactly when. The primary project's rows read at
+    // full strength; another workspace directory's are greyed one step.
     constexpr int kTitleWidth = 72;
     constexpr int kVisibleConversations = 5;
     const auto now = std::chrono::system_clock::now();
@@ -1321,8 +1326,9 @@ Element render_session_reference_prompt_panel(
     for (std::size_t i = 0; i < suggestions.size(); ++i) {
         const auto& s = suggestions[i];
         const bool sel = static_cast<int>(i) == selected_index;
+        const bool primary = s.scope == core::session::SessionReferenceScope::Primary;
         const Color muted = sel ? Color{Color::Black} : ColorTextMuted;
-        const Color soft = sel ? Color{Color::Black} : ColorTextSecondary;
+        const Color soft = sel ? Color{Color::Black} : primary ? ColorTextSecondary : ColorTextMuted;
 
         const std::string title = core::utils::str::trim_trailing(fit_column(s.title, kTitleWidth), ' ');
         const std::string turns = s.turn_count == 1
@@ -1332,15 +1338,18 @@ Element render_session_reference_prompt_panel(
         Elements details;
         details.push_back(text("   "));
         details.push_back(text(s.session_id)
-                          | color(sel ? Color{Color::Black} : static_cast<Color>(ColorYellowDark)));
+                          | color(sel       ? Color{Color::Black}
+                                  : primary ? static_cast<Color>(ColorYellowDark)
+                                            : static_cast<Color>(ColorTextMuted)));
         // The positional shortcut, so `#2` is discoverable from the list.
         if (s.ordinal > 0) {
             details.push_back(text(std::format("  #{}", s.ordinal)) | color(soft));
         }
-        for (const std::string& part : {s.project, s.model}) {
-            if (part.empty()) continue;
+        // The project name reads brighter on the primary project's rows.
+        for (const auto& [part, tone] : {std::pair{&s.project, soft}, std::pair{&s.model, muted}}) {
+            if (part->empty()) continue;
             details.push_back(text("  ·  ") | color(muted));
-            details.push_back(text(part) | color(muted));
+            details.push_back(text(*part) | color(tone));
         }
         details.push_back(filler());
         details.push_back(text(core::session::format_session_moment(s.last_active_at, now))
@@ -1351,7 +1360,10 @@ Element render_session_reference_prompt_panel(
             hbox({
                 text(sel ? " ▸ " : "   ")
                     | color(sel ? Color{Color::Black} : static_cast<Color>(ColorYellowBright)),
-                hbox(highlighted_title(title, terms, sel)) | xflex,
+                s.bookmarked
+                    ? text("★ ") | color(sel ? Color{Color::Black} : static_cast<Color>(ColorYellowBright))
+                    : text(""),
+                hbox(highlighted_title(title, terms, sel, !primary)) | xflex,
                 text(turns) | color(muted),
                 text("  "),
                 text(fit_column_right(core::session::format_session_age(s.last_active_at, now), 9))

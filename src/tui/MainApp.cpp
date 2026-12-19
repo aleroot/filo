@@ -4512,13 +4512,20 @@ RunResult run(RunOptions opts) {
         constexpr auto kTtl = std::chrono::seconds(5);
         const auto now = std::chrono::steady_clock::now();
         const std::string session_id = current_runtime->session_id();
-        const std::string project =
-            current_runtime->agent()->workspace_snapshot().primary().string();
+        const auto workspace = current_runtime->agent()->workspace_snapshot();
+        const std::string project = workspace.primary().string();
+        // Workspace directories, without the single files granted as attachments.
+        const auto additional = workspace.additional_directories();
         std::string key = std::format("{}\n{}", session_id, project);
+        for (const auto& dir : additional) {
+            key += '\n';
+            key += dir.string();
+        }
         if (!reference_catalogue.has_value() || reference_catalogue->key != key
             || now - reference_catalogue->built_at > kTtl) {
             reference_catalogue = CachedReferenceCatalogue{
-                .catalogue = {session_store->list(), project, session_id},
+                .catalogue = {session_store->list(), project, session_id, additional,
+                              bookmarked_session_ids()},
                 .key = std::move(key),
                 .built_at = now,
             };
