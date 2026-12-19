@@ -280,6 +280,14 @@ TEST_CASE("model status badge includes effort only when non-default",
           == " openai · gpt-5 · off ");
 }
 
+TEST_CASE("model status badge shows the provider's display name in lowercase",
+          "[tui][status-bar]") {
+    CHECK(format_model_status_badge("Anthropic", "claude-opus-5")
+          == " anthropic · claude-opus-5 ");
+    CHECK(format_model_status_badge("xAI", "grok-4") == " xai · grok-4 ");
+    CHECK(format_model_status_badge("Z.ai", "glm-5") == " z.ai · glm-5 ");
+}
+
 TEST_CASE("Grok setup hint treats OAuth as a usable credential",
           "[tui][authentication][grok]") {
     CHECK(format_provider_setup_hint("grok", "", "oauth_xai").empty());

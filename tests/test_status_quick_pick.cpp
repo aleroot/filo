@@ -196,8 +196,8 @@ TEST_CASE("Hover and open chevrons never change the badge's width",
     CHECK(hovered_width == rest_width);
     CHECK(open_width == rest_width);
     CHECK(rest.find("\u25be") == std::string::npos);
-    CHECK_THAT(hovered, ContainsSubstring("Anthropic\u25be"));
-    CHECK_THAT(open, ContainsSubstring("Anthropic\u25b4"));
+    CHECK_THAT(hovered, ContainsSubstring("anthropic\u25be"));
+    CHECK_THAT(open, ContainsSubstring("anthropic\u25b4"));
     // The chevron occupies the padding cell the rest state already had.
     auto hover_as_rest = hovered;
     hover_as_rest.replace(hover_as_rest.find("\u25be"), std::string("\u25be").size(), " ");

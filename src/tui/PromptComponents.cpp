@@ -766,7 +766,7 @@ std::string format_model_status_badge(std::string_view provider_name,
                                       std::string_view effort_level) {
     std::string label = badge_model_label(model_name);
     if (!provider_name.empty()) {
-        label = std::format("{} · {}", provider_name, label);
+        label = std::format("{} · {}", core::utils::str::to_lower_ascii_copy(provider_name), label);
     }
     if (!effort_level.empty()) {
         label += std::format(" · {}", badge_effort_label(effort_level));
@@ -804,7 +804,8 @@ Element render_model_status_badge(std::string_view provider_name,
     Elements parts;
     parts.push_back(text(" "));
     if (show_provider && !provider_name.empty()) {
-        parts.push_back(model_badge_segment(provider_name, provider));
+        parts.push_back(model_badge_segment(
+            core::utils::str::to_lower_ascii_copy(provider_name), provider));
         parts.push_back(text("· "));
     }
     parts.push_back(model_badge_segment(badge_model_label(model_name), model));
