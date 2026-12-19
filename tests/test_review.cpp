@@ -179,6 +179,29 @@ public:
     std::atomic<int> calls{0};
 };
 
+// Answers with a review and records the scopes each request carried.
+class ScopeRecordingProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        {
+            std::lock_guard lock(mutex);
+            conversation_scopes.push_back(request.conversation_scope);
+            continuation_scopes.push_back(request.continuation_scope);
+            prompt_cache_keys.push_back(request.prompt_cache_key);
+        }
+        callback(core::llm::StreamChunk::make_content(
+            R"({"findings":[],"overall_correctness":"patch is correct","overall_explanation":"ok"})"));
+        callback(core::llm::StreamChunk::make_final());
+    }
+
+    std::mutex mutex;
+    std::vector<std::string> conversation_scopes;
+    std::vector<std::string> continuation_scopes;
+    std::vector<std::string> prompt_cache_keys;
+};
+
 // Fails exactly one unit and reviews the rest, so a campaign can be observed
 // surviving a single bad file instead of collapsing with it.
 class OneBadGroupRunner final : public TurnRunner {
@@ -1262,6 +1285,33 @@ TEST_CASE("AgentTurnRunner waits for a turn that continues through tool calls",
     CHECK(provider->calls.load(std::memory_order_acquire) == 2);
     REQUIRE(parse_review_json(response.text).has_value());
     CHECK_FALSE(agent->turn_in_progress());
+}
+
+TEST_CASE("Isolated review agents each continue their own conversation",
+          "[review][engine][regression]") {
+    // Parallel review units used to share the session's conversation, so on
+    // the Codex WebSocket one unit continued a response a sibling held on
+    // another socket and failed with "Invalid previous_response_id".
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto provider = std::make_shared<ScopeRecordingProvider>();
+    const auto context = test_support::make_workspace_session_context();
+    auto session_agent = std::make_shared<core::agent::Agent>(provider, tool_manager, context);
+
+    for (int unit = 0; unit < 2; ++unit) {
+        AgentTurnRunner runner(session_agent->make_isolated_agent(provider));
+        const auto response = runner.run(TurnRunner::Request{.prompt = "review this"});
+        CHECK(response.error.empty());
+    }
+
+    std::lock_guard lock(provider->mutex);
+    REQUIRE(provider->conversation_scopes.size() == 2);
+    CHECK(provider->conversation_scopes[0].starts_with("isolated:"));
+    CHECK(provider->conversation_scopes[1].starts_with("isolated:"));
+    CHECK(provider->conversation_scopes[0] != provider->conversation_scopes[1]);
+    CHECK(provider->continuation_scopes == provider->conversation_scopes);
+    // Their prompts share a prefix, so they keep the session's cache key.
+    CHECK(provider->prompt_cache_keys[0] == context.session_id);
+    CHECK(provider->prompt_cache_keys[1] == context.session_id);
 }
 
 TEST_CASE("parse_review_json rejects prose and accepts embedded JSON", "[review][findings]") {

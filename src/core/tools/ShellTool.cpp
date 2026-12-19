@@ -84,8 +84,11 @@ ToolDefinition ShellTool::get_definition() const {
         .description =
             "Run a local command in persistent bash. stdout and stderr are merged; check exit_code. "
             "working_dir uses a per-call subshell. Timeout defaults to 600 seconds; a timeout "
-            "stops only that command and keeps the session. Start servers in the background "
-            "with output redirected to a log file: cmd > out.log 2>&1 &",
+            "stops only that command and keeps the session. Start servers in the background: "
+            "cmd > out.log 2>&1 &. Run finite work that may take minutes (test suites, "
+            "xcodebuild, CI waits) as (cmd; echo \"exit=$?\") > out.log 2>&1 & and poll with "
+            "short calls (sleep 60; tail -5 out.log) until the exit line appears: the user "
+            "sees no output until a call returns.",
         .parameters = {
             {"command",          "string", "Bash command.", true},
             {"working_dir",      "string",

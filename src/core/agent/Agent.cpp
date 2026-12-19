@@ -812,13 +812,18 @@ std::shared_ptr<Agent> Agent::make_isolated_agent(
     std::string provider_name;
     std::string model;
     std::string mode;
+    std::string prompt_cache_key;
     {
         std::lock_guard lock(history_mutex_);
         provider_name = active_provider_name_;
         model = active_model_;
         mode = std::string(to_string(current_mode_));
+        prompt_cache_key = !prompt_cache_key_.empty() ? prompt_cache_key_
+            : !conversation_scope_.empty()            ? conversation_scope_
+                                                      : session_context.session_id;
     }
 
+    const std::string id = core::session::SessionStore::generate_id();
     auto isolated = std::make_shared<Agent>(
         std::move(provider),
         skill_manager_,
@@ -829,8 +834,13 @@ std::shared_ptr<Agent> Agent::make_isolated_agent(
         budget_tracker_,
         memory_system_,
         workspace_leases_);
-    isolated->set_execution_journal(execution_journal(),
-        "isolated_" + core::session::SessionStore::generate_id());
+    isolated->set_execution_journal(execution_journal(), "isolated_" + id);
+    // Isolated agents run side by side in one session, so each owns its
+    // conversation: sharing the session's would let one continue a response
+    // a sibling holds on another socket ("Invalid previous_response_id").
+    // They keep the session's cache key: their prompts share a prefix.
+    isolated->set_conversation_scope("isolated:" + id);
+    isolated->set_prompt_cache_key(std::move(prompt_cache_key));
     isolated->set_active_provider_name(std::move(provider_name));
     isolated->set_active_model(std::move(model));
     isolated->set_mode(mode);

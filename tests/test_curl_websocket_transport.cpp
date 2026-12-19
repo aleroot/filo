@@ -718,6 +718,52 @@ TEST_CASE("Codex WebSocket retries a failure that names no error class",
 #endif
 }
 
+TEST_CASE("Codex WebSocket resends the full input when the continued response is refused",
+          "[transport][websocket][codex][regression][retry]") {
+#if defined(_WIN32)
+    SKIP("loopback websocket transport test is POSIX-only");
+#else
+    if (!CurlWebSocketTransport::runtime_supports_url("ws://127.0.0.1/")) {
+        SKIP("WebSocket transport unavailable");
+    }
+    // Observed on the ChatGPT backend: a request continuing a response the
+    // socket does not hold fails with "Invalid `previous_response_id`." and
+    // a terminal class. The request itself is fine with its full input.
+    LoopbackWebSocketServer server({
+        {R"({"type":"response.completed","response":{"id":"warm_lost"}})"},
+        {R"({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_request_error","message":"Invalid `previous_response_id`.","param":"previous_response_id"}})"},
+        {R"({"type":"response.completed","response":{"id":"warm_new"}})"},
+        {R"({"type":"response.output_text.delta","delta":"complete"})",
+         R"({"type":"response.completed","response":{"id":"resp_ok","usage":{"input_tokens":2,"output_tokens":1}}})"},
+    }, {1});
+    auto provider = std::make_shared<core::llm::HttpLLMProvider>(
+        "http://127.0.0.1:" + std::to_string(server.port()), nullptr, "gpt-5.6-sol",
+        std::make_unique<core::llm::protocols::CodexResponsesProtocol>(),
+        core::config::ApiType::Unknown, "", nullptr, nullptr, "", fast_ws_retry_options());
+    core::llm::ChatRequest request;
+    request.model = "gpt-5.6-sol";
+    request.session_id = "ws-lost";
+    request.continuation_scope = "ws-lost";
+    request.transport_turn_id = "ws-lost:0";
+    request.messages = {{.role = "user", .content = "inspect"}};
+    std::string text;
+    bool error = false;
+    provider->stream_response(request, [&](const auto& chunk) {
+        if (chunk.reset_attempt) { text.clear(); return; }
+        text += chunk.content;
+        error |= chunk.is_error;
+    });
+    CHECK_FALSE(error);
+    CHECK(text == "complete");
+    const auto payloads = server.received_payloads();
+    REQUIRE(payloads.size() == 4);
+    CHECK(payloads[1].find("\"previous_response_id\":\"warm_lost\"") != std::string::npos);
+    CHECK(payloads[2].find("generate\":false") != std::string::npos);
+    CHECK(payloads[2].find("inspect") != std::string::npos);
+    CHECK(payloads[3].find("\"previous_response_id\":\"warm_new\"") != std::string::npos);
+#endif
+}
+
 TEST_CASE("Codex WebSocket retries a refused handshake and stays enabled",
           "[transport][websocket][codex][regression][retry]") {
 #if defined(_WIN32)

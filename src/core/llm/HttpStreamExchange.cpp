@@ -91,6 +91,10 @@ struct WebSocketRetryState {
     // surfaces on use gets the same single fresh connection here, without
     // spending a retry.
     bool reconnected_stale_socket = false;
+    // An incremental request names the response it continues. When the
+    // endpoint no longer knows that response, the request is sent once more
+    // with its full input, also without spending a retry.
+    bool resent_full_input = false;
 };
 
 /// What one WebSocket attempt saw. The transport's message callback writes
@@ -110,6 +114,18 @@ struct WebSocketAttempt {
     int32_t retry_after = 0;
     std::string error_message;
 };
+
+/// Whether @p attempt failed because the endpoint refused the response
+/// @p frame continued ("Invalid `previous_response_id`",
+/// previous_response_not_found) before producing anything.
+[[nodiscard]] bool lost_continuation(const WebSocketAttempt& attempt,
+                                     const protocols::WebSocketRequestFrame& frame) {
+    return attempt.stream_error && !attempt.output_emitted
+        && frame.payload.find(R"("previous_response_id")") != std::string::npos
+        && (attempt.error_message.find("previous_response_id") != std::string::npos
+            || attempt.error_message.find("previous_response_not_found") != std::string::npos
+            || attempt.error_message.find("Previous response") != std::string::npos);
+}
 
 /// What one request has spent over HTTPS.
 struct HttpRetryState {
@@ -492,6 +508,15 @@ Exchange::WebSocketStep Exchange::settle_websocket_attempt(
     if (attempt.error_message.empty()) attempt.error_message = result.message;
     attempt.retry_after =
         std::max(attempt.retry_after, transport::retry_after_seconds(result.response_headers));
+    if (lost_continuation(attempt, frame) && !state.resent_full_input) {
+        // abandon_websocket() forgot the continuation, so the next frame
+        // carries the whole input.
+        core::logging::debug("[WebSocket] Continued response refused ({}); resending full input",
+                             attempt.error_message);
+        state.resent_full_input = true;
+        protocol_ = protocol_->clone();
+        return WebSocketStep::Reconnect;
+    }
     if (const auto step = reconnect_websocket(attempt, state)) return *step;
     return fail_or_retry_websocket(attempt, frame, state);
 }
