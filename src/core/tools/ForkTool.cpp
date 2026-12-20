@@ -587,7 +587,7 @@ std::string ForkTool::run(const std::string& json_args,
         return *invalid;
     }
     simdjson::dom::object args;
-    static_cast<void>(doc.get(args));
+    if (doc.get(args) != simdjson::SUCCESS) args = simdjson::dom::object{};
     // Read exactly as sent: the permission gate asks the user about
     // `"action":"start"` and `"action":"land"` alone, so no other spelling
     // may start or land a fork.

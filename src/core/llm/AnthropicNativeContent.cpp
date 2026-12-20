@@ -18,7 +18,8 @@ std::optional<AnthropicNativeBlock> native_block(simdjson::dom::element block) {
         if (block["text"].get(result.text) != simdjson::SUCCESS) return std::nullopt;
     } else if (type == "thinking") {
         result.kind = AnthropicNativeBlock::Kind::Thinking;
-        static_cast<void>(block["thinking"].get(result.text));
+        // The thinking text is optional; a missing field leaves it empty.
+        if (block["thinking"].get(result.text) != simdjson::SUCCESS) result.text = {};
     } else if (type == "redacted_thinking") {
         result.kind = AnthropicNativeBlock::Kind::RedactedThinking;
     } else if (type == "tool_use" || type == "server_tool_use") {
