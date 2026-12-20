@@ -1,4 +1,4 @@
-#include "ManagedToolPolicy.hpp"
+#include "ClaudePermissionRules.hpp"
 
 #include "CommandPolicy.hpp"
 #include "core/tools/PatchTargets.hpp"
@@ -453,17 +453,14 @@ std::optional<std::string> matching_rule(
 
 } // namespace
 
-ManagedPermissionResult evaluate_managed_permission(
-    const core::config::RemoteConfiguration& policy,
+ManagedPermissionResult ClaudePermissionRules::evaluate(
     std::string_view tool_name,
     std::string_view tool_args_json,
-    const std::vector<std::filesystem::path>& workspace_roots) {
-    if (const auto rule = matching_rule(
-            policy.permission_deny, tool_name, tool_args_json, workspace_roots)) {
+    const std::vector<std::filesystem::path>& workspace_roots) const {
+    if (const auto rule = matching_rule(deny_, tool_name, tool_args_json, workspace_roots)) {
         return {.decision = ManagedPermissionDecision::Deny, .rule = *rule};
     }
-    if (const auto rule = matching_rule(
-            policy.permission_ask, tool_name, tool_args_json, workspace_roots)) {
+    if (const auto rule = matching_rule(ask_, tool_name, tool_args_json, workspace_roots)) {
         return {.decision = ManagedPermissionDecision::Ask, .rule = *rule};
     }
     return {};

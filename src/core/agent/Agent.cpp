@@ -27,6 +27,7 @@
 #include "../session/SessionStats.hpp"
 #include "../session/SessionStore.hpp"
 #include "../memory/MemoryRelevance.hpp"
+#include "../permissions/ManagedPermissionPolicy.hpp"
 #include "../tools/CodexWebRun.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../tools/AsyncUserMessages.hpp"
@@ -49,7 +50,6 @@
 #include "../utils/StringUtils.hpp"
 #include "../utils/Uuid.hpp"
 #include "PermissionGate.hpp"
-#include "core/permissions/ManagedToolPolicy.hpp"
 #include "RepositoryContextMessage.hpp"
 #include "SemanticHistoryEditor.hpp"
 #include "ToolCallPlanner.hpp"
@@ -3099,7 +3099,7 @@ ToolApproval Agent::approve_tool_call(
     const bool preapproved = hook.approved || read_only_task || script_preapproved;
     const auto remote = core::config::ConfigManager::get_instance().get_remote_config();
     const auto managed = core::permissions::evaluate_managed_permission(
-        *remote, call.function.name, call.function.arguments,
+        remote->permission_policy.get(), call.function.name, call.function.arguments,
         session_context.workspace_view().ordered_roots());
     const bool unmanaged_preapproval = preapproved
         && managed.decision == core::permissions::ManagedPermissionDecision::None
@@ -3212,7 +3212,7 @@ bool Agent::check_permission(const std::string& tool_name, const std::string& ar
     const auto& context = session_context ? *session_context : session_context_;
     const auto managed = evaluated ? *evaluated
         : core::permissions::evaluate_managed_permission(
-              *remote, tool_name, args, context.workspace_view().ordered_roots());
+              remote->permission_policy.get(), tool_name, args, context.workspace_view().ordered_roots());
     if (managed.decision == core::permissions::ManagedPermissionDecision::Deny) return false;
     if (remote->force_read_only && needs_permission(tool_name, PermissionProfile::Restricted, args)) {
         return false;

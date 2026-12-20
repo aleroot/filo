@@ -2,6 +2,7 @@
 
 #include "ClaudeCodeClient.hpp"
 #include "ControlPlaneCache.hpp"
+#include "core/permissions/ClaudePermissionRules.hpp"
 #include "core/utils/AsciiUtils.hpp"
 #include "core/utils/Crypto.hpp"
 #include "core/utils/JsonValue.hpp"
@@ -64,8 +65,7 @@ void merge(RemoteConfiguration& into, RemoteConfiguration&& from) {
     if (from.provider_model) into.provider_model = std::move(from.provider_model);
     into.disable_hooks = into.disable_hooks || from.disable_hooks;
     into.force_read_only = into.force_read_only || from.force_read_only;
-    append(into.permission_ask, std::move(from.permission_ask));
-    append(into.permission_deny, std::move(from.permission_deny));
+    if (from.permission_policy) into.permission_policy = std::move(from.permission_policy);
     append(into.compliance_taints, std::move(from.compliance_taints));
     append(into.diagnostics, std::move(from.diagnostics));
     into.route_limits.insert(std::make_move_iterator(from.route_limits.begin()),
@@ -226,8 +226,12 @@ core::config::RemoteConfiguration parse_control_plane_settings(std::string_view 
     }
     if (const auto* permissions = member(*settings, "permissions")) {
         (void)members(*permissions, "permissions");
-        result.permission_ask = string_array(*permissions, "ask");
-        result.permission_deny = string_array(*permissions, "deny");
+        auto ask = string_array(*permissions, "ask");
+        auto deny = string_array(*permissions, "deny");
+        if (!ask.empty() || !deny.empty()) {
+            result.permission_policy = std::make_shared<core::permissions::ClaudePermissionRules>(
+                std::move(deny), std::move(ask));
+        }
         if (const auto* mode = member(*permissions, "defaultMode")) {
             if (!mode->is_string()) invalid("permissions.defaultMode");
             const auto value = mode->as_string();

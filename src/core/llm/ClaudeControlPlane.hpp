@@ -5,6 +5,8 @@
 #include "core/llm/protocols/ProtocolRequest.hpp"
 
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <string_view>
 
 namespace core::llm::claude {
@@ -29,11 +31,36 @@ namespace core::llm::claude {
     const std::filesystem::path& cache_directory);
 
 /**
- * Builds the ConfigManager dependency for the active first-party OAuth Claude
- * provider. Other providers, API-key sessions and custom endpoints do not
- * cause control-plane traffic.
+ * Claude's account control plane as a provider-neutral configuration source.
+ * It applies only to the first-party OAuth Claude provider; other providers,
+ * API-key sessions and custom endpoints cause no control-plane traffic.
+ *
+ * Credentials and transport are injected, so the source holds no knowledge of
+ * how Filo stores logins or opens sockets.
  */
-[[nodiscard]] core::config::ConfigManager::RemoteConfigLoader
-make_control_plane_loader();
+class ClaudeControlPlaneSource final : public core::config::IRemoteConfigSource {
+public:
+    /// The provider's credential source, or null when it has no login.
+    using CredentialFactory = std::function<std::shared_ptr<core::auth::ICredentialSource>(
+        const core::config::AppConfig&, const std::filesystem::path& config_directory)>;
+    /// Performs one request to @p base_url under the provider's egress policy.
+    using Transport = std::function<protocols::ProtocolResponse(
+        const core::config::AppConfig&, std::string_view base_url,
+        const protocols::ProtocolRequest&)>;
+
+    ClaudeControlPlaneSource(CredentialFactory credentials, Transport transport);
+
+    [[nodiscard]] bool applies_to(const core::config::AppConfig& config) const override;
+    [[nodiscard]] core::config::RemoteConfiguration fetch(
+        const core::config::AppConfig& config,
+        const std::filesystem::path& config_directory) override;
+
+private:
+    CredentialFactory credentials_;
+    Transport transport_;
+};
+
+/// The production source: Filo's authentication manager and provider egress.
+[[nodiscard]] std::shared_ptr<core::config::IRemoteConfigSource> make_control_plane_source();
 
 } // namespace core::llm::claude

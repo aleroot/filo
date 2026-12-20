@@ -12,6 +12,7 @@
 #include <mutex>
 #include "core/llm/ResponseFormat.hpp"
 #include "core/llm/routing/PolicyConfig.hpp"
+#include "core/permissions/ManagedPermissionPolicy.hpp"
 #include "core/tools/ToolLoading.hpp"
 #include "ModelChain.hpp"
 #include "SubagentOverlay.hpp"
@@ -151,9 +152,10 @@ inline constexpr std::string_view kMcpToolsAutomatic =
 }
 
 /// Account-delivered configuration, kept separate from persisted user files.
-/// A loader is installed by the composition root; ConfigManager itself never
-/// opens a socket. Remote allow rules are informational only: they may not
-/// widen local permissions.
+/// Provider-neutral: each provider that has such a control plane supplies an
+/// IRemoteConfigSource through the composition root, and ConfigManager itself
+/// never opens a socket. Remote rules can only restrict: they may not widen
+/// local permissions.
 struct RemoteRouteLimit {
     bool allowed = true;
     std::string reason;
@@ -164,11 +166,34 @@ struct RemoteConfiguration {
     std::optional<std::string> provider_model;
     bool disable_hooks = false;
     bool force_read_only = false;
-    std::vector<std::string> permission_ask;
-    std::vector<std::string> permission_deny;
+    /// Managed tool-call rules, in the delivering provider's own dialect.
+    std::shared_ptr<const core::permissions::IManagedPermissionPolicy> permission_policy;
     std::map<std::string, RemoteRouteLimit> route_limits;
     std::vector<std::string> compliance_taints;
     std::vector<std::string> diagnostics;
+};
+
+struct AppConfig;
+
+/**
+ * @brief Where one provider's account-managed configuration comes from.
+ *
+ * Implemented per provider (Claude's remote settings and policy limits today)
+ * and registered at the composition root. ConfigManager asks the first source
+ * that applies to the active configuration; a provider without a control plane
+ * simply has no source. A fetch that fails must fail open: return an empty
+ * configuration, or throw, and the session runs unmanaged.
+ */
+class IRemoteConfigSource {
+public:
+    virtual ~IRemoteConfigSource() = default;
+
+    /// Whether the active default provider is one this source manages.
+    [[nodiscard]] virtual bool applies_to(const AppConfig& config) const = 0;
+
+    /// Fetches the account's configuration. May block on the network.
+    [[nodiscard]] virtual RemoteConfiguration fetch(
+        const AppConfig& config, const std::filesystem::path& config_directory) = 0;
 };
 
 /// What decides the effort a provider applies when the session names none.
@@ -560,12 +585,11 @@ public:
 
     const AppConfig& get_config() const { return config_; }
 
-    using RemoteConfigLoader = std::function<RemoteConfiguration(
-        const AppConfig&, const std::filesystem::path&)>;
-    /// Installs the account-settings source. The loader runs on the first
-    /// load() and again only when the default provider changes, never on a
-    /// reload that keeps it, so settings writes do not touch the network.
-    void set_remote_config_loader(RemoteConfigLoader loader);
+    /// Registers the providers' account-configuration sources. The applicable
+    /// source runs on the first load() and again only when the default
+    /// provider changes, never on a reload that keeps it, so settings writes
+    /// do not touch the network.
+    void set_remote_config_sources(std::vector<std::shared_ptr<IRemoteConfigSource>> sources);
     /// A snapshot that stays valid however the configuration reloads; readers
     /// on other threads must hold it rather than a reference into the manager.
     [[nodiscard]] std::shared_ptr<const RemoteConfiguration> get_remote_config() const;
@@ -686,7 +710,8 @@ private:
     std::filesystem::path last_working_dir_;
     std::shared_ptr<const ConfigSource> config_source_;
     void publish_remote_config(RemoteConfiguration config);
-    RemoteConfigLoader remote_config_loader_;
+    [[nodiscard]] RemoteConfiguration fetch_remote_config(const std::filesystem::path& config_dir);
+    std::vector<std::shared_ptr<IRemoteConfigSource>> remote_sources_;
     mutable std::mutex remote_mutex_;
     std::shared_ptr<const RemoteConfiguration> remote_config_ =
         std::make_shared<const RemoteConfiguration>();

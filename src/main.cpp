@@ -707,8 +707,9 @@ static int run_filo(int argc, char** argv) {
 
     try {
         auto& config_manager = core::config::ConfigManager::get_instance();
-        config_manager.set_remote_config_loader(
-            core::llm::claude::make_control_plane_loader());
+        // Providers with an account control plane register their source here.
+        config_manager.set_remote_config_sources(
+            {core::llm::claude::make_control_plane_source()});
         config_manager.load();
     } catch (const std::exception& e) {
         if (config_opt->count() > 0) {

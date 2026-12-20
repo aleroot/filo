@@ -2,10 +2,11 @@
 
 #include "TestEnvironment.hpp"
 #include "core/llm/ClaudeControlPlane.hpp"
-#include "core/permissions/ManagedToolPolicy.hpp"
+#include "core/permissions/ClaudePermissionRules.hpp"
 #include "core/utils/JsonValue.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <unistd.h>
 #include <vector>
@@ -54,9 +55,45 @@ const std::string kPolicy = R"JSON({
 
 struct ScopedLoaderReset {
     ~ScopedLoaderReset() {
-        core::config::ConfigManager::get_instance().set_remote_config_loader({});
+        core::config::ConfigManager::get_instance().set_remote_config_sources({});
     }
 };
+
+/// A provider-neutral source that any provider's control plane could be.
+class FakeSource final : public core::config::IRemoteConfigSource {
+public:
+    using Fetch = std::function<core::config::RemoteConfiguration(const core::config::AppConfig&)>;
+    explicit FakeSource(Fetch fetch, std::string provider = "claude")
+        : fetch_(std::move(fetch)), provider_(std::move(provider)) {}
+    bool applies_to(const core::config::AppConfig& config) const override {
+        return config.default_provider == provider_;
+    }
+    core::config::RemoteConfiguration fetch(const core::config::AppConfig& config,
+                                            const std::filesystem::path&) override {
+        return fetch_(config);
+    }
+private:
+    Fetch fetch_;
+    std::string provider_;
+};
+
+void install(FakeSource::Fetch fetch, std::string provider = "claude") {
+    core::config::ConfigManager::get_instance().set_remote_config_sources(
+        {std::make_shared<FakeSource>(std::move(fetch), std::move(provider))});
+}
+
+/// Claude-dialect rules, evaluated through the neutral policy contract.
+struct RulePolicy {
+    std::vector<std::string> permission_deny;
+    std::vector<std::string> permission_ask;
+};
+
+core::permissions::ManagedPermissionResult evaluate_managed_permission(
+    const RulePolicy& policy, std::string_view tool, std::string_view args,
+    const std::vector<std::filesystem::path>& roots = {}) {
+    return core::permissions::ClaudePermissionRules(policy.permission_deny, policy.permission_ask)
+        .evaluate(tool, args, roots);
+}
 
 core::config::RemoteConfiguration fetch_with_responses(
     const std::filesystem::path& directory,
@@ -85,8 +122,11 @@ TEST_CASE("Claude remote settings parse the versioned organization envelope",
     REQUIRE(parsed.force_read_only);
     REQUIRE(parsed.managed.default_mode == std::optional<std::string>{"PLAN"});
     REQUIRE(parsed.managed.default_approval_mode == std::optional<std::string>{"prompt"});
-    REQUIRE(parsed.permission_ask == std::vector<std::string>{"Bash(git status)", "Edit(//workspace/**)"});
-    REQUIRE(parsed.permission_deny.size() == 3);
+    const auto* rules = dynamic_cast<const core::permissions::ClaudePermissionRules*>(
+        parsed.permission_policy.get());
+    REQUIRE(rules != nullptr);
+    REQUIRE(rules->ask() == std::vector<std::string>{"Bash(git status)", "Edit(//workspace/**)"});
+    REQUIRE(rules->deny().size() == 3);
 
     CHECK_NOTHROW(core::llm::claude::parse_control_plane_settings(R"({
       "uuid":"u","checksum":"c","settings":{
@@ -283,9 +323,8 @@ TEST_CASE("Claude control-plane cache does not overwrite a newer nested update",
 TEST_CASE("Managed Claude tool rules match native tools and compound commands",
           "[claude][control-plane][permissions]") {
     using Decision = core::permissions::ManagedPermissionDecision;
-    using core::permissions::evaluate_managed_permission;
     const std::vector<std::filesystem::path> roots{"/workspace", "/mnt/attached"};
-    core::config::RemoteConfiguration policy;
+    RulePolicy policy;
     policy.permission_deny = {"Bash(git commit:*)", "Read(//etc/**)", "Read(//secret/**)"};
     policy.permission_ask = {"Edit(//workspace/**)", "WebFetch(domain:example.com)"};
 
@@ -306,13 +345,13 @@ TEST_CASE("Managed Claude tool rules match native tools and compound commands",
             R"JSON({"source":"text('ok')"})JSON", roots);
         CHECK(result.decision == Decision::None);
 
-        core::config::RemoteConfiguration exact;
+        RulePolicy exact;
         exact.permission_deny = {"Bash(rm foo)"};
         result = evaluate_managed_permission(exact, "run_terminal_command",
             R"({"command":"rm foo >out"})", roots);
         CHECK(result.decision == Decision::Deny);
 
-        core::config::RemoteConfiguration prefix;
+        RulePolicy prefix;
         prefix.permission_deny = {"Bash(ls:*)"};
         CHECK(evaluate_managed_permission(prefix, "run_terminal_command",
             R"({"command":"ls"})", roots).decision == Decision::Deny);
@@ -365,14 +404,14 @@ TEST_CASE("Managed Claude tool rules match native tools and compound commands",
             R"({"working_dir":"/secret","patch":"*** Begin Patch\n*** Update File: key.txt\n@@\n-a\n+b\n*** End Patch"})", roots);
         CHECK(result.decision == Decision::Deny);
 
-        core::config::RemoteConfiguration anchored;
+        RulePolicy anchored;
         anchored.permission_deny = {"Read(/etc/*)"};
         CHECK(evaluate_managed_permission(anchored, "read",
             R"({"path":"/etc/passwd"})", roots).decision == Decision::None);
         CHECK(evaluate_managed_permission(anchored, "read",
             R"({"path":"/workspace/etc/passwd"})", roots).decision == Decision::Deny);
 
-        core::config::RemoteConfiguration write;
+        RulePolicy write;
         write.permission_deny = {"Write(//workspace/**)"};
         CHECK(evaluate_managed_permission(write, "write_file",
             R"({"file_path":"/workspace/test.txt"})", roots).decision == Decision::None);
@@ -423,8 +462,7 @@ TEST_CASE("ConfigManager applies remote configuration after local layers without
     })";
 
     auto& manager = core::config::ConfigManager::get_instance();
-    manager.set_remote_config_loader([](const core::config::AppConfig& config,
-                                        const std::filesystem::path&) {
+    install([](const core::config::AppConfig& config) {
         REQUIRE(config.default_provider == "claude");
         core::config::RemoteConfiguration remote;
         remote.provider_model = "claude-sonnet-5-5";
@@ -432,7 +470,8 @@ TEST_CASE("ConfigManager applies remote configuration after local layers without
         remote.force_read_only = true;
         remote.managed.default_mode = "PLAN";
         remote.managed.default_approval_mode = "prompt";
-        remote.permission_deny = {"Bash(git commit:*)"};
+        remote.permission_policy = std::make_shared<core::permissions::ClaudePermissionRules>(
+            std::vector<std::string>{"Bash(git commit:*)"}, std::vector<std::string>{});
         remote.route_limits["permissions"] = {.allowed = false};
         remote.route_limits["model"] = {.allowed = false};
         remote.route_limits["mcp"] = {.allowed = false};
@@ -475,8 +514,7 @@ TEST_CASE("ConfigManager preserves account model precedence after model writes",
     })";
 
     auto& manager = core::config::ConfigManager::get_instance();
-    manager.set_remote_config_loader([](const core::config::AppConfig&,
-                                        const std::filesystem::path&) {
+    install([](const core::config::AppConfig&) {
         core::config::RemoteConfiguration remote;
         remote.provider_model = "claude-sonnet-5-5";
         return remote;
@@ -537,11 +575,11 @@ TEST_CASE("ConfigManager fetches remote configuration once, not on every reload"
 
     int fetches = 0;
     auto& manager = core::config::ConfigManager::get_instance();
-    manager.set_remote_config_loader([&](const core::config::AppConfig&,
-                                         const std::filesystem::path&) {
+    install([&](const core::config::AppConfig&) {
         ++fetches;
         core::config::RemoteConfiguration remote;
-        remote.permission_deny = {"Bash(rm:*)"};
+        remote.permission_policy = std::make_shared<core::permissions::ClaudePermissionRules>(
+            std::vector<std::string>{"Bash(rm:*)"}, std::vector<std::string>{});
         return remote;
     });
     manager.load(directory.path);
@@ -551,6 +589,74 @@ TEST_CASE("ConfigManager fetches remote configuration once, not on every reload"
 
     CHECK(fetches == 1);
     // The policy is never empty across a reload, and a held snapshot stays valid.
-    CHECK(manager.get_remote_config()->permission_deny == std::vector<std::string>{"Bash(rm:*)"});
-    CHECK(before->permission_deny.size() == 1);
+    CHECK(manager.get_remote_config()->permission_policy != nullptr);
+    CHECK(before->permission_policy != nullptr);
+}
+
+TEST_CASE("ConfigManager asks only the source that applies to the provider",
+          "[claude][control-plane][config]") {
+    TempDir directory;
+    const auto xdg = directory.path / "xdg";
+    ScopedEnvVar config_home("XDG_CONFIG_HOME", xdg.string());
+    ScopedLoaderReset reset;
+    std::filesystem::create_directories(xdg / "filo");
+    std::ofstream(xdg / "filo" / "config.json") << R"({
+      "default_provider":"other",
+      "providers":{"other":{"api_type":"openai","auth_type":"api_key","model":"m"}}
+    })";
+
+    int claude_fetches = 0;
+    int other_fetches = 0;
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.set_remote_config_sources({
+        std::make_shared<FakeSource>([&](const core::config::AppConfig&) {
+            ++claude_fetches;
+            return core::config::RemoteConfiguration{};
+        }, "claude"),
+        std::make_shared<FakeSource>([&](const core::config::AppConfig&) {
+            ++other_fetches;
+            core::config::RemoteConfiguration remote;
+            remote.force_read_only = true;
+            return remote;
+        }, "other"),
+    });
+    manager.load(directory.path);
+
+    CHECK(claude_fetches == 0);
+    CHECK(other_fetches == 1);
+    CHECK(manager.get_remote_config()->force_read_only);
+}
+
+TEST_CASE("Claude control-plane source applies only to first-party OAuth Claude",
+          "[claude][control-plane][config]") {
+    int credential_requests = 0;
+    core::llm::claude::ClaudeControlPlaneSource source(
+        [&](const core::config::AppConfig&, const std::filesystem::path&)
+            -> std::shared_ptr<core::auth::ICredentialSource> {
+            ++credential_requests;
+            return nullptr;
+        },
+        [](const core::config::AppConfig&, std::string_view,
+           const core::llm::protocols::ProtocolRequest&) -> core::llm::protocols::ProtocolResponse {
+            FAIL("no request may be sent");
+            return {};
+        });
+
+    core::config::AppConfig config;
+    config.default_provider = "claude";
+    config.providers["claude"].auth_type = "oauth_claude";
+    CHECK(source.applies_to(config));
+
+    config.providers["claude"].base_url = "https://gateway.example.com";
+    CHECK_FALSE(source.applies_to(config));
+    CHECK(source.fetch(config, ".").route_limits.empty());
+    CHECK(credential_requests == 0);
+
+    config.providers["claude"].base_url.clear();
+    config.providers["claude"].auth_type = "api_key";
+    CHECK_FALSE(source.applies_to(config));
+
+    config.providers["claude"].auth_type = "oauth_claude";
+    CHECK(source.fetch(config, ".").route_limits.empty());   // no login: unmanaged
+    CHECK(credential_requests == 1);
 }

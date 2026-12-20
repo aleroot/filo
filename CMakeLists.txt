@@ -423,7 +423,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/ClaudeBilling.cpp
     src/core/llm/ClaudeCodeClient.cpp
     src/core/llm/ClaudeControlPlane.cpp
-    src/core/llm/ClaudeControlPlaneLoader.cpp
+    src/core/llm/ClaudeControlPlaneSource.cpp
     src/core/llm/ControlPlaneCache.cpp
     src/core/llm/protocols/MiniMaxProtocol.cpp
     src/core/llm/protocols/MiniMaxImage.cpp
@@ -767,7 +767,7 @@ set(FILO_CORE_SOURCES
     src/core/task/WorkStore.cpp
     src/core/history/PromptHistoryStore.cpp
     src/core/history/PromptTree.cpp
-    src/core/permissions/ManagedToolPolicy.cpp
+    src/core/permissions/ClaudePermissionRules.cpp
     src/core/permissions/PermissionSystem.cpp
     src/core/permissions/ShellCommandParser.cpp
     src/core/permissions/CommandPolicy.cpp

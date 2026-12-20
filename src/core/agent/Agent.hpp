@@ -11,6 +11,7 @@
 #include "../llm/advisor/ConversationAdvisor.hpp"
 #include "../llm/ProviderManager.hpp"
 #include "../memory/MemoryPolicy.hpp"
+#include "../permissions/ManagedPermissionPolicy.hpp"
 #include "../power/SleepInhibitor.hpp"
 #include "../power/WakeHold.hpp"
 #include "../session/GoalManager.hpp"
@@ -57,7 +58,6 @@ class SessionStatsRegistry;
 #include <vector>
 #include <string>
 #include <functional>
-#include "core/permissions/ManagedToolPolicy.hpp"
 #include <mutex>
 #include <atomic>
 #include <optional>
