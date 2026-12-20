@@ -36,6 +36,11 @@ public:
                                             bool before_turn) const noexcept override {
         return drop_before_turn && before_turn ? 0 : item.payload.size();
     }
+    bool drop_foreign = false;
+    [[nodiscard]] bool replays(const core::llm::ContinuationItem& item,
+                               std::string_view) const noexcept override {
+        return !drop_foreign || item.provider == "test";
+    }
 };
 
 core::llm::Message message_with_chars(std::size_t chars) {
@@ -431,6 +436,77 @@ TEST_CASE("The context composition shares the estimate out by the kind of text",
               + snapshot.composition.replies + snapshot.composition.tool_calls
               + snapshot.composition.tool_results
           == snapshot.estimated_context_tokens);
+}
+
+TEST_CASE("The estimate and the breakdown count only the state the target replays",
+          "[context][window][provider-switching]") {
+    using core::context::ContextWindowTracker;
+    // A turn Anthropic signed: the display reasoning and the signed block
+    // hold the same thinking, so the request pays for it once.
+    core::llm::Message reply{.role = "assistant",
+                             .content = std::string(100, 'a'),
+                             .reasoning_content = std::string(100, 'h')};
+    reply.continuation_items.push_back({.provider = "anthropic",
+                                        .kind = "thinking",
+                                        .payload = std::string(1000, 'x')});
+    const std::vector<core::llm::Message> history{
+        {.role = "user", .content = std::string(100, 'u')}, reply};
+
+    CHECK(ContextWindowTracker::estimate_tokens(history) == (100 + 100 + 1000) / 4 + 1);
+
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 100'000;
+    provider->drop_foreign = true;
+    // Another provider's opaque state is sent nowhere: the display copy
+    // stands in for it, and the blob stops crowding out the user's prompt.
+    CHECK(ContextWindowTracker::estimate_for(history, provider, "model")
+          == (100 + 100 + 100) / 4 + 1);
+
+    const auto snapshot = ContextWindowTracker::snapshot(history, provider, "model");
+    // The breakdown adds up to the total it decorates...
+    CHECK(snapshot.composition.instructions + snapshot.composition.prompts
+              + snapshot.composition.replies + snapshot.composition.tool_calls
+              + snapshot.composition.tool_results
+          == snapshot.estimated_context_tokens);
+    // ...and shares it out by what the request carries, not by what the
+    // conversation once held.
+    CHECK(snapshot.composition.prompts > 20);
+    CHECK(snapshot.composition.replies < 300);
+}
+
+TEST_CASE("Opaque state from before the current turn weighs what the target sends",
+          "[context][window]") {
+    using core::context::ContextWindowTracker;
+    // Some models drop opaque state from before the latest user message
+    // (LLMProvider::context_chars), so the breakdown drops it with them.
+    core::llm::Message reply{.role = "assistant", .content = std::string(400, 'a')};
+    reply.continuation_items.push_back({.provider = "openai",
+                                        .kind = "reasoning",
+                                        .payload = std::string(4000, 'x')});
+    const std::vector<core::llm::Message> history{
+        reply, {.role = "user", .content = std::string(100, 'u')}};
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->drop_before_turn = true;
+    CHECK(ContextWindowTracker::estimate_for(history, provider, "model")
+          == (400 + 100) / 4 + 1);
+
+    // 400 reply chars of 500: the dropped blob leaves the shares exact.
+    const auto parts = ContextWindowTracker::composition(
+        history, 500, provider.get(), "model");
+    CHECK(parts.replies == 400);
+    CHECK(parts.prompts == 100);
+}
+
+TEST_CASE("Text a message carries only in its parts weighs as much as content",
+          "[context][window]") {
+    using core::context::ContextWindowTracker;
+    // Serializers send a message's text parts in place of its content once
+    // it has any, so only text the content does not hold counts again.
+    core::llm::Message note{.role = "user", .content = "see below"};
+    note.content_parts.push_back(core::llm::ContentPart::make_text("see below"));
+    note.content_parts.push_back(core::llm::ContentPart::make_text("only in the parts"));
+    const std::vector<core::llm::Message> history{note};
+    CHECK(ContextWindowTracker::estimate_tokens(history) == (9 + 17) / 4 + 1);
 }
 
 TEST_CASE("The compaction threshold includes the provider's own limit",

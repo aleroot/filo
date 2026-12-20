@@ -9,13 +9,26 @@
 
 namespace core::context {
 namespace {
-std::size_t generic_estimate(
+enum Part { Instructions, Prompts, Replies, ToolCalls, ToolResults, kPartCount };
+
+/// Kinds of continuation state that carry a turn's reasoning as the model
+/// wrote it. `Message::reasoning_content` is a display copy of that same
+/// thinking (AnthropicProtocol mirrors it), so a request pays for it once:
+/// from the item when this target replays the item, else from the copy.
+[[nodiscard]] bool carries_reasoning(std::string_view kind) noexcept {
+    return kind == "thinking" || kind == "redacted_thinking" || kind == "reasoning";
+}
+
+/// What each message weighs, shared out over the kinds of text it carries.
+/// The same accounting the estimate does, so a snapshot's total and its
+/// breakdown never disagree about what the request would carry. A recording
+/// costs tokens by its length, not by any text it carries: it weighs its
+/// token count as chars.
+[[nodiscard]] std::array<std::size_t, kPartCount> message_weights(
     const std::vector<core::llm::Message>& history,
     const core::llm::LLMProvider* provider,
     std::string_view model) noexcept {
-    std::size_t total_chars = 0;
-    // A recording costs tokens by its length, not by any text it carries.
-    std::size_t audio_tokens = 0;
+    std::array<std::size_t, kPartCount> chars{};
     // Where the latest user message starts the current turn: some models
     // drop opaque state from before it (LLMProvider::context_chars).
     std::size_t turn_start = 0;
@@ -27,35 +40,55 @@ std::size_t generic_estimate(
     }
     for (std::size_t index = 0; index < history.size(); ++index) {
         const auto& msg = history[index];
-        for (const auto& part : msg.content_parts) {
-            if (part.type == core::llm::ContentPartType::Audio) {
-                audio_tokens += core::llm::estimated_audio_tokens(part);
-            }
-        }
-        total_chars += msg.content.size();
-        total_chars += msg.reasoning_content.size();
+        const Part part = msg.role == "system" ? Instructions
+            : msg.role == "tool" ? ToolResults
+            : msg.role == "user" ? (msg.synthetic ? Instructions : Prompts)
+            : Replies;
+        std::size_t text = msg.content.size();
+        bool replayed_reasoning = false;
         for (const auto& item : msg.continuation_items) {
             // Native block snapshots duplicate text, tools, and signed reasoning.
             if (item.kind == "assistant_content") continue;
-            if (!provider) {
-                total_chars += item.payload.size();
-                continue;
-            }
             // Another provider's or model's opaque state is not sent.
-            if (!provider->replays(item, model)) continue;
-            total_chars += provider->context_chars(item, model, index < turn_start);
+            if (provider && !provider->replays(item, model)) continue;
+            replayed_reasoning = replayed_reasoning || carries_reasoning(item.kind);
+            text += provider
+                ? provider->context_chars(item, model, index < turn_start)
+                : item.payload.size();
         }
+        // A replayed item already carries the reasoning it mirrors.
+        if (!replayed_reasoning) text += msg.reasoning_content.size();
+        // Serializers send a message's text parts in place of its content
+        // once it has any, so a part weighs only text its content does not
+        // already hold (as the providers' own budgets count it).
+        for (const auto& content : msg.content_parts) {
+            if (content.type == core::llm::ContentPartType::Audio) {
+                chars[part] += core::llm::estimated_audio_tokens(content) * 4;
+            } else if (content.type == core::llm::ContentPartType::Text
+                       && msg.content.find(content.text) == std::string::npos) {
+                text += content.text.size();
+            }
+        }
+        chars[part] += text;
         for (const auto& tc : msg.tool_calls) {
-            total_chars += tc.function.name.size() + tc.function.arguments.size();
+            chars[ToolCalls] += tc.function.name.size() + tc.function.arguments.size();
         }
     }
-    return total_chars / 4 + 1 + audio_tokens;
+    return chars;
+}
+
+/// The chars/4 estimate the weights add up to.
+[[nodiscard]] std::size_t weights_estimate(
+    const std::array<std::size_t, kPartCount>& chars) noexcept {
+    std::size_t total_chars = 0;
+    for (const auto count : chars) total_chars += count;
+    return total_chars / 4 + 1;
 }
 } // namespace
 
 std::size_t ContextWindowTracker::estimate_tokens(
     const std::vector<core::llm::Message>& history) noexcept {
-    return generic_estimate(history, nullptr, {});
+    return weights_estimate(message_weights(history, nullptr, {}));
 }
 
 std::size_t ContextWindowTracker::estimate_for(
@@ -65,7 +98,7 @@ std::size_t ContextWindowTracker::estimate_for(
     if (const auto* estimator = dynamic_cast<const core::llm::ContextTokenEstimator*>(provider.get())) {
         return estimator->estimate_context_tokens(history, model);
     }
-    return generic_estimate(history, provider.get(), model);
+    return weights_estimate(message_weights(history, provider.get(), model));
 }
 
 std::size_t ContextWindowTracker::context_tokens(
@@ -132,7 +165,8 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
         .max_context_tokens = max_context_tokens,
         .usable_context_tokens = usable_context_tokens,
         .remaining_pct = remaining_pct,
-        .composition = composition(history, estimated_context_tokens),
+        .composition = composition(history, estimated_context_tokens,
+                                   provider.get(), model),
     };
 }
 
@@ -173,32 +207,13 @@ int ContextWindowTracker::compaction_threshold(
 
 ContextComposition ContextWindowTracker::composition(
     const std::vector<core::llm::Message>& history,
-    std::size_t total_tokens) noexcept {
-    std::array<std::size_t, 5> chars{};
-    enum Part { Instructions, Prompts, Replies, ToolCalls, ToolResults };
-    for (const auto& msg : history) {
-        std::size_t text = msg.content.size() + msg.reasoning_content.size();
-        for (const auto& item : msg.continuation_items) {
-            if (item.kind != "assistant_content") text += item.payload.size();
-        }
-        const Part part = msg.role == "system" ? Instructions
-            : msg.role == "tool" ? ToolResults
-            : msg.role == "user" ? (msg.synthetic ? Instructions : Prompts)
-            : Replies;
-        chars[part] += text;
-        // A recording costs tokens by its length: count it as that much text.
-        for (const auto& content : msg.content_parts) {
-            if (content.type == core::llm::ContentPartType::Audio) {
-                chars[part] += core::llm::estimated_audio_tokens(content) * 4;
-            }
-        }
-        for (const auto& tc : msg.tool_calls) {
-            chars[ToolCalls] += tc.function.name.size() + tc.function.arguments.size();
-        }
-    }
+    std::size_t total_tokens,
+    const core::llm::LLMProvider* provider,
+    std::string_view model) noexcept {
+    const auto chars = message_weights(history, provider, model);
     std::size_t all_chars = 0;
     for (const auto count : chars) all_chars += count;
-    std::array<std::size_t, 5> tokens{};
+    std::array<std::size_t, kPartCount> tokens{};
     if (all_chars > 0) {
         std::size_t shared = 0;
         for (std::size_t i = 0; i < chars.size(); ++i) {

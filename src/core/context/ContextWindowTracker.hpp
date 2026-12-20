@@ -125,10 +125,16 @@ public:
         std::string_view model,
         int32_t max_context_tokens) noexcept;
 
-    /// @p total_tokens shared out over @p history by the kind of text.
+    /// @p total_tokens shared out over @p history by the kind of text,
+    /// counting what a request for @p model on @p provider would carry (as
+    /// estimate_for does) so the parts add up to the same context the gauge
+    /// reports. Without a provider, every opaque state item weighs its
+    /// payload, matching estimate_tokens.
     [[nodiscard]] static ContextComposition composition(
         const std::vector<core::llm::Message>& history,
-        std::size_t total_tokens) noexcept;
+        std::size_t total_tokens,
+        const core::llm::LLMProvider* provider = nullptr,
+        std::string_view model = {}) noexcept;
 
     /// Whether @p history is due for compaction. @p incoming_tokens is a
     /// prompt about to join it: it counts toward the threshold unless it alone
