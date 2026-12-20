@@ -949,6 +949,7 @@ TEST_CASE("ConfigManager writes Grok-first defaults for a fresh install", "[conf
 
     REQUIRE(config.default_provider == "grok");
     REQUIRE(config.default_model_selection == "manual");
+    REQUIRE(config.providers.at("claude").model == "claude-sonnet-5-5");
     REQUIRE(config.default_approval_mode == "prompt");
     REQUIRE(config.prompt_editor == "system");
     REQUIRE(config.ui_banner == "show");
@@ -1487,7 +1488,7 @@ TEST_CASE("ConfigManager persists Claude Fable as a Claude model selection",
         "default_provider": "claude",
         "default_model_selection": "manual",
         "providers": {
-            "claude": { "model": "claude-sonnet-5", "auth_type": "oauth_claude" }
+            "claude": { "model": "claude-sonnet-5-5", "auth_type": "oauth_claude" }
         }
     })");
 
@@ -1498,7 +1499,7 @@ TEST_CASE("ConfigManager persists Claude Fable as a Claude model selection",
         const auto config = manager.get_config();
         REQUIRE(config.default_provider == "claude");
         REQUIRE(config.default_model_selection == "manual");
-        REQUIRE(config.providers.at("claude").model == "claude-sonnet-5");
+        REQUIRE(config.providers.at("claude").model == "claude-sonnet-5-5");
         REQUIRE(config.providers.at("claude").auth_type == "oauth_claude");
         REQUIRE_FALSE(config.providers.contains("claude-fable"));
     }

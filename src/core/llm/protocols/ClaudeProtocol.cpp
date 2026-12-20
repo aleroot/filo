@@ -737,9 +737,10 @@ std::string ClaudeSerializer::serialize(const ChatRequest& req, int default_max_
                                         PromptCacheTtl cache_ttl,
                                         const claude::RequestLineage* lineage,
                                         std::string_view advisor_tool_json,
-                                        bool server_fallback) {
+                                        bool server_fallback,
+                                        std::string_view metadata_entrypoint) {
     auto body = serialize_unsigned(req, default_max_tokens, thinking, cache_ttl, lineage,
-                                   advisor_tool_json, server_fallback);
+                                   advisor_tool_json, server_fallback, metadata_entrypoint);
     if (body.signs) claude::sign_body(body.payload);
     return std::move(body.payload);
 }
@@ -747,7 +748,8 @@ std::string ClaudeSerializer::serialize(const ChatRequest& req, int default_max_
 ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
     const ChatRequest& req, int default_max_tokens, const ClaudeThinkingConfig& thinking,
     PromptCacheTtl cache_ttl, const claude::RequestLineage* lineage,
-    std::string_view advisor_tool_json, bool server_fallback) {
+    std::string_view advisor_tool_json, bool server_fallback,
+    std::string_view metadata_entrypoint) {
     const auto wire_policy = claude_wire_policy(
         req.model, req.catalog_reasoning ? &*req.catalog_reasoning : nullptr);
     AnthropicSerializationOptions options;
@@ -774,15 +776,17 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
         && (wire_policy.between_tools_thinking || wire_policy.disabled_thinking);
     options.extra_fields = [&](std::string& payload, const ChatRequest& req) {
         if (lineage) {
-            // Claude Code identifies the account, device and session only when
-            // the OAuth token named the account.
-            if (const auto account = req.auth_properties.find("account_id");
-                account != req.auth_properties.end() && !account->second.empty()) {
-                payload += R"(,"metadata":{"user_id":")";
-                payload += core::utils::escape_json_string(
-                    claude::metadata_user_id(account->second, lineage->session_id));
-                payload += R"("})";
-            }
+            // 2.1.353 sends device/account/session identity even when OAuth
+            // did not name an account: account_uuid is simply empty.
+            const auto property = [&](std::string_view key) -> std::string_view {
+                const auto it = req.auth_properties.find(std::string(key));
+                return it == req.auth_properties.end() ? std::string_view{} : std::string_view(it->second);
+            };
+            payload += R"(,"metadata":{"user_id":")";
+            payload += core::utils::escape_json_string(claude::metadata_user_id(
+                property("account_id"), lineage->session_id, property("device_id"),
+                metadata_entrypoint));
+            payload += R"("})";
             payload += R"(,"diagnostics":{"previous_message_id":)";
             payload += lineage->previous_message_id.empty()
                 ? std::string("null")
@@ -870,11 +874,17 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
             }
         }
 
-        // Models that hide reasoning text return thinking blocks with an empty
-        // `thinking` field, which would leave Filo's reasoning channel silent.
-        // `summarized` needs no beta header and carries no extra token cost.
-        const std::string_view thinking_display =
-            wire_policy.reasoning_text_hidden ? R"(,"display":"summarized")" : "";
+        // Adaptive 2.1.353 turns request thinking display updates. Filo keeps
+        // `summarized` on manual-budget models so their hidden reasoning still
+        // reaches the visible reasoning channel.
+        const bool adaptive_display = use_adaptive_thinking || wire_policy.reasoning_bound_to_prefix;
+        const std::string_view thinking_display = !wire_policy.reasoning_text_hidden ? ""
+            : adaptive_display ? R"(,"display":"updates")"
+                               : R"(,"display":"summarized")";
+
+        // Whether this request carries an adaptive thinking block; the
+        // thinking-clear edit below is only valid alongside one.
+        bool wrote_adaptive_thinking = false;
 
         // Extended thinking block (must come before messages).
         if (wire_policy.between_tools_thinking && effort_explicitly_disabled(req.effort)) {
@@ -888,6 +898,7 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
             payload += R"(,"thinking":{"type":"adaptive")";
             payload += thinking_display;
             payload += R"(,"block_binding":{"prefix_mismatch_behavior":"drop_block"}})";
+            wrote_adaptive_thinking = true;
         } else if (use_manual_thinking) {
             payload += R"(,"thinking":{"type":"enabled")";
             payload += thinking_display;
@@ -903,6 +914,10 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
             payload += R"(,"thinking":{"type":"adaptive")";
             payload += thinking_display;
             payload += '}';
+            wrote_adaptive_thinking = true;
+        }
+        if (wrote_adaptive_thinking && adaptive_display) {
+            payload += R"(,"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]})";
         }
     };
     return {.payload = AnthropicSerializer::serialize(req, default_max_tokens, options),
@@ -918,6 +933,7 @@ void ClaudeProtocol::prepare_request(ChatRequest& request) {
     request_uses_context_1m_ = false;
     request_structured_output_ = request.response_format.type == ResponseFormat::Type::JsonSchema;
     request_server_fallback_ = false;
+    request_first_party_ = true;
     hold_reply_until_stop(false);
     last_requested_model_.clear();
     conversation_ = request.session_id;
@@ -926,6 +942,7 @@ void ClaudeProtocol::prepare_request(ChatRequest& request) {
     header_attempts_ = 0;
     sent_version_ = claude::claude_code_version();
     thread_.reset();
+    request_tools_offered_ = !request.tools.empty() || !advisor_tool_json(request).empty();
 
     if (!request.model.empty()) {
         ModelNormalization normalized = normalize_requested_claude_model(request.model);
@@ -955,7 +972,8 @@ void ClaudeProtocol::prepare_request(ChatRequest& request) {
 void ClaudeProtocol::prepare_context(ChatRequest& request, std::string_view base_url,
                                      const core::auth::AuthInfo&, const std::function<bool()>&,
                                      const ProtocolRequester&) {
-    request_server_fallback_ = claude::is_first_party_url(base_url)
+    request_first_party_ = claude::is_first_party_url(base_url);
+    request_server_fallback_ = request_first_party_
         && claude_wire_policy(request.model, request.catalog_reasoning ? &*request.catalog_reasoning : nullptr)
                .server_side_fallback;
     // The declining model's tool calls must not run once the turn is handed over.
@@ -967,12 +985,13 @@ std::string ClaudeProtocol::serialize(const ChatRequest& req) const {
     const auto* lineage = lineage_.session_id.empty() ? nullptr : &lineage_;
     const auto cache_ttl = cache_ttl_.for_scope(req.prompt_cache_scope);
     const auto advisor_json = advisor_tool_json(req);
+    const std::string_view metadata_entrypoint = request_first_party_ ? "" : claude::kBillingEntrypoint;
     if (!thread_.threaded()) {
         return ClaudeSerializer::serialize(req, default_max_tokens_, thinking_, cache_ttl, lineage,
-                                           advisor_json, request_server_fallback_);
+                                           advisor_json, request_server_fallback_, metadata_entrypoint);
     }
     auto body = ClaudeSerializer::serialize_unsigned(req, default_max_tokens_, thinking_, cache_ttl, lineage,
-                                                      advisor_json, request_server_fallback_);
+                                                      advisor_json, request_server_fallback_, metadata_entrypoint);
     auto payload = thread_.body(body.payload).value_or(std::move(body.payload));
     claude::sign_body(payload);
     return payload;
@@ -1004,8 +1023,11 @@ void ClaudeProtocol::prepare_headers(cpr::Header& headers, const ChatRequest&, s
     headers["Accept"] = "application/json";
     if (lineage_.session_id.empty()) return;
     headers["x-claude-code-session-id"] = lineage_.session_id;
-    if (!lineage_.billing.prompt_id.empty()) headers["x-claude-code-prompt-id"] = lineage_.billing.prompt_id;
-    headers["x-client-request-id"] = client_request_id_;
+    if (request_first_party_) {
+        headers["x-claude-1p-request-class"] = "main";
+        if (!lineage_.billing.prompt_id.empty()) headers["x-claude-code-prompt-id"] = lineage_.billing.prompt_id;
+        headers["x-client-request-id"] = client_request_id_;
+    }
     headers["x-stainless-retry-count"] = std::to_string(header_attempts_++);
     if (thread_.threaded()) {
         auto& betas = headers["anthropic-beta"];
@@ -1151,13 +1173,16 @@ namespace {
 cpr::Header ClaudeProtocol::build_headers(const core::auth::AuthInfo& auth) const {
     auto headers = AnthropicProtocol::build_headers(auth);
     // Claude Code carries billing attribution in the first system block only.
-    headers.try_emplace("x-claude-code-request-class", "main");
-    // Claude Code 2.1.322 sends this on every main request; `[]` is its value
-    // without account-specific flags.
-    headers.try_emplace("x-claude-code-sandy-plover", "[]");
+    // Its request-class telemetry headers are first-party-only in 2.1.353.
+    if (request_first_party_) {
+        headers.try_emplace("x-claude-code-request-class", "main");
+        // `[]` is the value without account-specific flags.
+        headers.try_emplace("x-claude-code-sandy-plover", "[]");
+    }
 
     auto betas = claude::main_request_betas(
-        last_requested_model_, is_oauth_session(auth), request_structured_output_);
+        last_requested_model_, is_oauth_session(auth), request_structured_output_,
+        request_tools_offered_);
     for (const auto flag : advisor_feature_flags_for_request()) {
         betas.push_back(flag);
     }
@@ -1211,6 +1236,8 @@ void ClaudeProtocol::reset_state() {
     request_uses_context_1m_ = false;
     request_structured_output_ = false;
     request_server_fallback_ = false;
+    request_tools_offered_ = true;
+    request_first_party_ = true;
     hold_reply_until_stop(false);
     last_requested_model_.clear();
     conversation_.clear();

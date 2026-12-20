@@ -257,9 +257,9 @@ TEST_CASE("Anthropic advisor resolves Claude aliases to concrete models",
     CHECK(resolve_advisor_model("fable") == "claude-fable-5-2");
     CHECK(resolve_advisor_model("best") == "claude-fable-5-2");
     CHECK(resolve_advisor_model("claude-fable") == "claude-fable-5-2");
-    CHECK(resolve_advisor_model("opus") == "claude-opus-5");
+    CHECK(resolve_advisor_model("opus") == "claude-opus-5-5");
     CHECK(resolve_advisor_model("opus-5.5") == "claude-opus-5-5");
-    CHECK(resolve_advisor_model("sonnet") == "claude-sonnet-5");
+    CHECK(resolve_advisor_model("sonnet") == "claude-sonnet-5-5");
     CHECK(resolve_advisor_model("haiku") == "claude-haiku-5-5");
     CHECK(resolve_advisor_model("claude-fable-5-2") == "claude-fable-5-2");
     CHECK(resolve_advisor_model("").empty());
@@ -362,15 +362,16 @@ TEST_CASE("Anthropic advisor lists the advisors a model accepts",
     CHECK(opus_choices[1] == "opus");
 
     const auto sonnet_choices = support.advisor_choices("claude-sonnet-5-5");
-    REQUIRE(sonnet_choices.size() == 2);
+    REQUIRE(sonnet_choices.size() == 3);
     CHECK(sonnet_choices[0] == "fable");
     CHECK(sonnet_choices[1] == "opus");
+    CHECK(sonnet_choices[2] == "sonnet");
 
-    // A family whose alias resolves outside the accepted range is not
-    // offered: the provider would refuse that pairing. The sonnet alias
-    // resolves to Sonnet 5, which a Sonnet 5.5 executor does not accept.
+    // The sonnet alias now resolves to Sonnet 5.5, which a Sonnet 5.5
+    // executor accepts (the row's floor is 5.5), so the picker offers it
+    // alongside the other families instead of withholding it.
     CHECK(std::find(sonnet_choices.begin(), sonnet_choices.end(), "sonnet")
-          == sonnet_choices.end());
+          != sonnet_choices.end());
 
     // Haiku 4.5 accepts Haiku 5.5, which is what the alias resolves to.
     const auto haiku_choices = support.advisor_choices("claude-haiku-4-5");

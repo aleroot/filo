@@ -181,7 +181,7 @@ TEST_CASE("ModelRegistry::lookup - finds models by alias", "[llm][registry]") {
 
     const auto opus = registry.lookup("opus");
     REQUIRE(opus != nullptr);
-    REQUIRE(opus->canonical_id == "claude-opus-5");
+    REQUIRE(opus->canonical_id == "claude-opus-5-5");
     CHECK(opus->context_window == 1'000'000);
     CHECK(opus->max_output_tokens == 128'000);
     CHECK(opus->supports(ModelCapability::Reasoning));
@@ -189,7 +189,7 @@ TEST_CASE("ModelRegistry::lookup - finds models by alias", "[llm][registry]") {
 
     const auto sonnet = registry.lookup("sonnet");
     REQUIRE(sonnet != nullptr);
-    REQUIRE(sonnet->canonical_id == "claude-sonnet-5");
+    REQUIRE(sonnet->canonical_id == "claude-sonnet-5-5");
 
     const auto fable = registry.lookup("fable");
     REQUIRE(fable != nullptr);
@@ -278,7 +278,7 @@ TEST_CASE("ModelRegistry::lookup - Fable 5.1 aliases and cache pricing preserve 
     CHECK(pinned->pricing.cached_input_per_mtok == Catch::Approx(1.0));
 }
 
-TEST_CASE("ModelRegistry::lookup - Opus 5.5 keeps its own price and does not steal the opus alias",
+TEST_CASE("ModelRegistry::lookup - Opus 5.5 keeps its own price and owns the current opus alias",
           "[llm][registry][opus55]") {
     auto& registry = ModelRegistry::instance();
     const auto info = registry.get_info("claude-opus-5-5");
@@ -298,7 +298,7 @@ TEST_CASE("ModelRegistry::lookup - Opus 5.5 keeps its own price and does not ste
     }
     const auto opus = registry.lookup("opus");
     REQUIRE(opus);
-    CHECK(opus->canonical_id == "claude-opus-5");
+    CHECK(opus->canonical_id == "claude-opus-5-5");
 }
 
 TEST_CASE("ModelRegistry::lookup - knows Claude 5 model metadata", "[llm][registry]") {

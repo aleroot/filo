@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <string_view>
 #include <memory>
+#include <mutex>
 #include "core/llm/ResponseFormat.hpp"
 #include "core/llm/routing/PolicyConfig.hpp"
 #include "core/tools/ToolLoading.hpp"
@@ -148,6 +149,27 @@ inline constexpr std::string_view kMcpToolsAutomatic =
 [[nodiscard]] constexpr bool is_mcp_tool_loading(std::string_view value) noexcept {
     return core::tools::parse_tool_loading(value).has_value();
 }
+
+/// Account-delivered configuration, kept separate from persisted user files.
+/// A loader is installed by the composition root; ConfigManager itself never
+/// opens a socket. Remote allow rules are informational only: they may not
+/// widen local permissions.
+struct RemoteRouteLimit {
+    bool allowed = true;
+    std::string reason;
+};
+
+struct RemoteConfiguration {
+    ManagedSettings managed;
+    std::optional<std::string> provider_model;
+    bool disable_hooks = false;
+    bool force_read_only = false;
+    std::vector<std::string> permission_ask;
+    std::vector<std::string> permission_deny;
+    std::map<std::string, RemoteRouteLimit> route_limits;
+    std::vector<std::string> compliance_taints;
+    std::vector<std::string> diagnostics;
+};
 
 /// What decides the effort a provider applies when the session names none.
 enum class EffortOrigin {
@@ -538,6 +560,17 @@ public:
 
     const AppConfig& get_config() const { return config_; }
 
+    using RemoteConfigLoader = std::function<RemoteConfiguration(
+        const AppConfig&, const std::filesystem::path&)>;
+    /// Installs the account-settings source. The loader runs on the first
+    /// load() and again only when the default provider changes, never on a
+    /// reload that keeps it, so settings writes do not touch the network.
+    void set_remote_config_loader(RemoteConfigLoader loader);
+    /// A snapshot that stays valid however the configuration reloads; readers
+    /// on other threads must hold it rather than a reference into the manager.
+    [[nodiscard]] std::shared_ptr<const RemoteConfiguration> get_remote_config() const;
+    [[nodiscard]] bool remote_route_allowed(std::string_view route) const;
+
     bool persist_model_defaults(std::string_view default_provider,
                                 std::string_view default_model_selection,
                                 std::string_view specific_model = {},
@@ -638,6 +671,7 @@ private:
     ConfigManager() = default;
     void apply_config_override(const ConfigDocument& document,
                                const std::vector<std::string>& applied_profiles);
+    void apply_remote_config();
     /// Rewrites the scope's settings.json with `change` applied to what it
     /// holds, then reloads the configuration.
     bool update_settings_file(SettingsScope scope,
@@ -651,6 +685,13 @@ private:
     std::string active_profile_;
     std::filesystem::path last_working_dir_;
     std::shared_ptr<const ConfigSource> config_source_;
+    void publish_remote_config(RemoteConfiguration config);
+    RemoteConfigLoader remote_config_loader_;
+    mutable std::mutex remote_mutex_;
+    std::shared_ptr<const RemoteConfiguration> remote_config_ =
+        std::make_shared<const RemoteConfiguration>();
+    bool remote_fetched_ = false;
+    std::string remote_fetched_for_;
 };
 
 } // namespace core::config

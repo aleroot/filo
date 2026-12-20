@@ -1479,10 +1479,11 @@ TEST_CASE("A newly released Claude model is data-driven end to end",
     CHECK(payload.find(R"("output_config":{"effort":"xhigh"})")
           != std::string::npos);
     // Adaptive-only reasoning is the marker of the generations that return
-    // thinking blocks with empty text, so the request opts into the summarized
-    // display even though Filo has no curated card for this model.
+    // thinking blocks with empty text. Claude Code 2.1.353 requests the
+    // `updates` display for adaptive thinking, so Filo matches it even for a
+    // model with no curated card.
     CHECK(payload.find(
-              R"("thinking":{"type":"adaptive","display":"summarized"})")
+              R"("thinking":{"type":"adaptive","display":"updates"})")
           != std::string::npos);
     CHECK(payload.find(R"("thinking":{"type":"enabled")")
           == std::string::npos);

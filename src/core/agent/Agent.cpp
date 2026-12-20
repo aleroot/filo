@@ -49,6 +49,7 @@
 #include "../utils/StringUtils.hpp"
 #include "../utils/Uuid.hpp"
 #include "PermissionGate.hpp"
+#include "core/permissions/ManagedToolPolicy.hpp"
 #include "RepositoryContextMessage.hpp"
 #include "SemanticHistoryEditor.hpp"
 #include "ToolCallPlanner.hpp"
@@ -3085,7 +3086,8 @@ ToolApproval Agent::approve_tool_call(
     const core::llm::ToolCall& call,
     std::string_view permission_mode,
     const core::context::SessionContext& session_context,
-    const std::shared_ptr<core::changes::TurnChangeTracker>& change_tracker) {
+    const std::shared_ptr<core::changes::TurnChangeTracker>& change_tracker,
+    bool script_preapproved) {
     const auto hook = core::hooks::run_pre_tool_use(
         build_tool_hook_payload(call), session_context, {}, change_tracker);
     if (!hook.allowed) return ToolApproval{.hook_block = hook.reason};
@@ -3094,9 +3096,18 @@ ToolApproval Agent::approve_tool_call(
             call.function.arguments,
             std::string(permission_mode),
             session_context.workspace_view().ordered_roots());
+    const bool preapproved = hook.approved || read_only_task || script_preapproved;
+    const auto remote = core::config::ConfigManager::get_instance().get_remote_config();
+    const auto managed = core::permissions::evaluate_managed_permission(
+        *remote, call.function.name, call.function.arguments,
+        session_context.workspace_view().ordered_roots());
+    const bool unmanaged_preapproval = preapproved
+        && managed.decision == core::permissions::ManagedPermissionDecision::None
+        && !remote->force_read_only;
     return ToolApproval{
-        .approved = hook.approved || read_only_task
-            || check_permission(call.function.name, call.function.arguments),
+        .approved = unmanaged_preapproval
+            || check_permission(call.function.name, call.function.arguments,
+                                &session_context, &managed),
         .read_only_task = read_only_task,
     };
 }
@@ -3107,9 +3118,9 @@ ScriptToolHost Agent::script_host(const core::llm::ToolCall& call, const ToolCal
         .withheld = scope.request->withheld_tools,
         .session_context = scope.session_context,
         .resolve = [this](const std::string& name) { return resolve_tool_definition(name); },
-        .approve = [this, &scope](const core::llm::ToolCall& nested) {
+        .approve = [this, &scope](const core::llm::ToolCall& nested, bool preapproved) {
             return approve_tool_call(nested, scope.parent_mode, scope.session_context,
-                                     scope.turn_state->change_tracker);
+                                     scope.turn_state->change_tracker, preapproved);
         },
         .execute = [this, &scope](const core::llm::ToolCall& nested,
                                   const std::optional<core::tools::ToolDefinition>& definition) {
@@ -3187,7 +3198,9 @@ std::vector<core::llm::ContentPart> Agent::take_script_media(const std::string& 
 // ---------------------------------------------------------------------------
 
 
-bool Agent::check_permission(const std::string& tool_name, const std::string& args) {
+bool Agent::check_permission(const std::string& tool_name, const std::string& args,
+                             const core::context::SessionContext* session_context,
+                             const core::permissions::ManagedPermissionResult* evaluated) {
     PermissionProfile profile;
     {
         std::lock_guard lock(history_mutex_);
@@ -3195,6 +3208,18 @@ bool Agent::check_permission(const std::string& tool_name, const std::string& ar
     }
 
     bool permission_required = needs_permission(tool_name, profile, args);
+    const auto remote = core::config::ConfigManager::get_instance().get_remote_config();
+    const auto& context = session_context ? *session_context : session_context_;
+    const auto managed = evaluated ? *evaluated
+        : core::permissions::evaluate_managed_permission(
+              *remote, tool_name, args, context.workspace_view().ordered_roots());
+    if (managed.decision == core::permissions::ManagedPermissionDecision::Deny) return false;
+    if (remote->force_read_only && needs_permission(tool_name, PermissionProfile::Restricted, args)) {
+        return false;
+    }
+    if (managed.decision == core::permissions::ManagedPermissionDecision::Ask) {
+        permission_required = true;
+    }
     const bool profile_intentionally_allows_tool =
         profile == PermissionProfile::Standard
         && core::tools::names::is_file_modification_tool(tool_name);
@@ -3230,7 +3255,9 @@ bool Agent::check_permission(const std::string& tool_name, const std::string& ar
         fn = permission_fn_;
     }
     if (!fn) {
-        return true;   // no gate registered → headless mode, allow all
+        // An account ask is not an approval. With no interactive gate (a
+        // headless run), fail closed rather than silently granting it.
+        return managed.decision != core::permissions::ManagedPermissionDecision::Ask;
     }
 
     // A gate that asks the user marks the wait (core::power::Waiting),

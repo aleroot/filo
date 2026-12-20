@@ -8,6 +8,7 @@
 #include "core/auth/AppCredentialImport.hpp"
 #include "core/auth/AuthLogin.hpp"
 #include "core/auth/ChatGptAppImport.hpp"
+#include "core/auth/DeviceIdentity.hpp"
 #include "core/auth/AntigravityClientCredentials.hpp"
 #include "core/auth/FileTokenStore.hpp"
 #include "core/auth/GoogleAntigravityOAuthFlow.hpp"
@@ -117,14 +118,20 @@ struct StubFlow : IOAuthFlow {
     int         refresh_calls = 0;
     OAuthToken  login_result;
     OAuthToken  refresh_result;
+    std::optional<OAuthToken> environment;
+    std::string last_refresh_token;
 
     OAuthToken login() override {
         ++login_calls;
         return login_result;
     }
-    OAuthToken refresh(std::string_view) override {
+    OAuthToken refresh(std::string_view token) override {
         ++refresh_calls;
+        last_refresh_token = token;
         return refresh_result;
+    }
+    std::optional<OAuthToken> environment_token() const override {
+        return environment;
     }
 };
 
@@ -696,6 +703,25 @@ TEST_CASE("OAuthTokenManager — refresh preserves project_id when omitted", "[O
     REQUIRE(token.project_id == "project_abc");
 }
 
+TEST_CASE("OAuthTokenManager — force_refresh() refreshes an ambient token in memory",
+          "[OAuthTokenManager][ClaudeOAuthFlow]") {
+    auto flow = std::make_shared<StubFlow>();
+    auto store = std::make_shared<StubStore>();
+    store->stored = make_token(3600, "stored-refresh", "stored-access");
+    flow->environment = make_token(3600, "ambient-refresh", "ambient-access");
+    flow->refresh_result = make_token(3600, "rotated-refresh", "refreshed-access");
+
+    OAuthTokenManager mgr("claude", flow, store, false);
+    mgr.force_refresh();
+
+    REQUIRE(flow->refresh_calls == 1);
+    CHECK(flow->last_refresh_token == "ambient-refresh");
+    CHECK(store->save_calls == 0);
+    REQUIRE(store->stored.has_value());
+    CHECK(store->stored->access_token == "stored-access");
+    CHECK(mgr.get_valid_token().access_token == "refreshed-access");
+}
+
 TEST_CASE("OAuthTokenManager — force_refresh() throws without refresh token", "[OAuthTokenManager]") {
     auto flow  = std::make_shared<StubFlow>();
     auto store = std::make_shared<StubStore>();
@@ -1054,6 +1080,33 @@ TEST_CASE("AuthenticationManager resolves oauth_claude credential source", "[Aut
     auto auth = cred->get_auth();
     REQUIRE(auth.headers.count("Authorization") == 1);
     REQUIRE(auth.headers.at("Authorization") == "Bearer test-claude-token");
+}
+
+TEST_CASE("Claude environment token serves a run with no stored login",
+          "[AuthenticationManager][ClaudeOAuthFlow]") {
+    // The non-interactive path must answer from CLAUDE_CODE_OAUTH_TOKEN before
+    // deciding the saved session is unusable, and must not write it to disk.
+    TempDir tmp;
+    ScopedEnvVar token("CLAUDE_CODE_OAUTH_TOKEN", "oauth-access-token");
+
+    auto manager = AuthenticationManager::create_with_defaults(tmp.path);
+    core::config::ProviderConfig provider;
+    provider.auth_type = "oauth_claude";
+    auto cred = manager.create_credential_source("claude", provider);
+
+    REQUIRE(cred != nullptr);
+    REQUIRE(cred->availability() == CredentialAvailability::Ready);
+    auto auth = cred->get_auth();
+    REQUIRE(auth.headers.at("Authorization") == "Bearer oauth-access-token");
+    REQUIRE(auth.properties.at("device_id").size() == 64);
+
+    auto second_manager = AuthenticationManager::create_with_defaults(tmp.path);
+    auto second = second_manager.create_credential_source("claude", provider);
+    REQUIRE(second != nullptr);
+    CHECK(second->get_auth().properties.at("device_id") == auth.properties.at("device_id"));
+
+    FileTokenStore store(tmp.path);
+    REQUIRE_FALSE(store.load("claude").has_value());
 }
 
 TEST_CASE("AuthenticationManager login reports unknown providers", "[AuthenticationManager]") {

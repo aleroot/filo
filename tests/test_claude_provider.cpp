@@ -110,6 +110,12 @@ constexpr std::string_view kPerTurnMainBetas =
     "advanced-tool-use-2025-11-20,"
     "mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,"
     "thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
+const std::string kPerTurnToollessBetas = [] {
+    std::string betas(kPerTurnMainBetas);
+    const std::string_view tools_beta = "advanced-tool-use-2025-11-20,";
+    betas.erase(betas.find(tools_beta), tools_beta.size());
+    return betas;
+}();
 
 } // namespace
 
@@ -169,7 +175,7 @@ TEST_CASE("Fable 5.1 requests pair binding controls with current client headers"
             // Claude Code carries attribution only in the body's first system block.
             CHECK_FALSE(headers.contains("x-anthropic-billing-header"));
             CHECK(headers.at("x-claude-code-request-class") == "main");
-            CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("x-anthropic-billing-header: cc_version=2.1.322."));
+            CHECK_THAT(payload, Catch::Matchers::ContainsSubstring("x-anthropic-billing-header: cc_version=2.1.353."));
             CHECK(headers.at("Authorization") == "Bearer test-token");
             const auto& beta = headers.at("anthropic-beta");
             const auto binding = std::string(claude::kThinkingBindingBeta);
@@ -441,7 +447,12 @@ TEST_CASE("ClaudeSerializer - Opus 5.5 has the full response budget",
     REQUIRE(document["max_tokens"].get_int64().value() == 128'000);
     REQUIRE(document["output_config"]["effort"].get_string().value() == "max");
     REQUIRE(document["thinking"]["type"].get_string().value() == "adaptive");
-    REQUIRE(document["thinking"]["display"].get_string().value() == "summarized");
+    REQUIRE(document["thinking"]["display"].get_string().value() == "updates");
+    const auto context_management = document["context_management"].value();
+    const auto edits = context_management["edits"].value();
+    const auto edit = edits.at(0).value();
+    REQUIRE(edit["type"].get_string().value() == "clear_thinking_20251015");
+    REQUIRE(edit["keep"].get_string().value() == "all");
     REQUIRE(document["thinking"]["block_binding"]["prefix_mismatch_behavior"]
                 .get_string().value() == "drop_block");
     REQUIRE(document["thinking"]["budget_tokens"].error() == simdjson::NO_SUCH_FIELD);
@@ -463,7 +474,7 @@ TEST_CASE("Claude Opus 5.5 follows the always-on adaptive contract",
         simdjson::dom::parser parser;
         const auto doc = parser.parse(payload);
         REQUIRE(doc["thinking"]["type"].get_string().value() == "adaptive");
-        REQUIRE(doc["thinking"]["display"].get_string().value() == "summarized");
+        REQUIRE(doc["thinking"]["display"].get_string().value() == "updates");
         REQUIRE(doc["thinking"]["block_binding"]["prefix_mismatch_behavior"]
                     .get_string().value() == "drop_block");
         REQUIRE(doc["thinking"]["budget_tokens"].error() == simdjson::NO_SUCH_FIELD);
@@ -486,7 +497,7 @@ TEST_CASE("Claude Opus 5.5 follows the always-on adaptive contract",
     const auto opus5_payload = ClaudeSerializer::serialize(opus5);
     CHECK_THAT(opus5_payload, !Catch::Matchers::ContainsSubstring("block_binding"));
     CHECK_THAT(opus5_payload, Catch::Matchers::ContainsSubstring(
-        R"("thinking":{"type":"adaptive","display":"summarized"})"));
+        R"("thinking":{"type":"adaptive","display":"updates"})"));
     CHECK_THAT(opus5_payload, !Catch::Matchers::ContainsSubstring("\"temperature\""));
 
     // Sonnet 4.6 is a manual-budget generation: no display opt-in, and a
@@ -648,7 +659,7 @@ TEST_CASE("Claude requests honor a live catalog for a model Filo has no card for
     const auto doc = parser.parse(payload);
     REQUIRE(doc["output_config"]["effort"].get_string().value() == "xhigh");
     REQUIRE(doc["thinking"]["type"].get_string().value() == "adaptive");
-    REQUIRE(doc["thinking"]["display"].get_string().value() == "summarized");
+    REQUIRE(doc["thinking"]["display"].get_string().value() == "updates");
     REQUIRE(doc["temperature"].error() == simdjson::NO_SUCH_FIELD);
     // Not inferable from a catalog, so an unseen model never gets it.
     REQUIRE(doc["thinking"]["block_binding"].error() == simdjson::NO_SUCH_FIELD);
@@ -1032,14 +1043,13 @@ TEST_CASE("ClaudeSerializer - effort drives thinking even with budget disabled",
         REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
             R"("thinking":{"type":"enabled")"));
     }
-    // high effort on Opus → adaptive thinking block. Adaptive generations hide
-    // reasoning text by default, so Filo asks for the summarized display.
+    // high effort on Opus → adaptive thinking with 2.1.353 display updates.
     {
         auto req = make_simple_request("claude-opus-4-8");
         req.effort = "high";
         const auto payload = ClaudeSerializer::serialize(req, 8096, cfg);
         REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
-            R"("thinking":{"type":"adaptive","display":"summarized"})"));
+            R"("thinking":{"type":"adaptive","display":"updates"})"));
     }
     // off → no thinking block on Opus.
     {
@@ -1074,7 +1084,7 @@ TEST_CASE("ClaudeSerializer - Opus 4.8 converts thinking budget intent to adapti
     ClaudeThinkingConfig cfg{.enabled = true, .budget_tokens = 5000};
     auto payload = ClaudeSerializer::serialize(make_simple_request("claude-opus-4-8"), 8096, cfg);
     REQUIRE_THAT(payload, Catch::Matchers::ContainsSubstring(
-        R"("thinking":{"type":"adaptive","display":"summarized"})"));
+        R"("thinking":{"type":"adaptive","display":"updates"})"));
     REQUIRE_THAT(payload, !Catch::Matchers::ContainsSubstring(R"("thinking":{"type":"enabled")"));
 }
 
@@ -1443,7 +1453,7 @@ TEST_CASE("ClaudeProtocol::prepare_request resolves Claude alias + [1m]", "[clau
     ChatRequest req = make_simple_request("sonnet[1m]");
     protocol.prepare_request(req);
 
-    REQUIRE(req.model == "claude-sonnet-5");
+    REQUIRE(req.model == "claude-sonnet-5-5");
 
     core::auth::AuthInfo auth;
     auto headers = protocol.build_headers(auth);
@@ -1456,7 +1466,7 @@ TEST_CASE("ClaudeProtocol::prepare_request resolves Opus alias to current Opus",
     ChatRequest req = make_simple_request("opus");
     protocol.prepare_request(req);
 
-    REQUIRE(req.model == "claude-opus-5");
+    REQUIRE(req.model == "claude-opus-5-5");
 }
 
 TEST_CASE("ClaudeProtocol::prepare_request resolves Fable aliases to Fable 5.2", "[claude][headers]") {
@@ -1494,7 +1504,7 @@ TEST_CASE("ClaudeProtocol::build_headers sends Claude Code's default list for Fa
     core::auth::AuthInfo auth;
     auto headers = protocol.build_headers(auth);
     REQUIRE(headers.count("anthropic-beta") == 1);
-    CHECK(headers.at("anthropic-beta") == join_betas(claude::main_request_betas("claude-fable-5", false, false)));
+    CHECK(headers.at("anthropic-beta") == join_betas(claude::main_request_betas("claude-fable-5", false, false, false)));
 }
 
 TEST_CASE("ClaudeProtocol::prepare_request keeps custom model case while removing [1m]", "[claude][headers]") {
@@ -1513,7 +1523,7 @@ TEST_CASE("ClaudeProtocol::prepare_request does not add context beta without [1m
     ClaudeProtocol protocol;
     ChatRequest req = make_simple_request("sonnet");
     protocol.prepare_request(req);
-    REQUIRE(req.model == "claude-sonnet-5");
+    REQUIRE(req.model == "claude-sonnet-5-5");
 
     core::auth::AuthInfo auth;
     auto headers = protocol.build_headers(auth);
@@ -2206,7 +2216,7 @@ TEST_CASE("Claude 5.5 policies are valid without discovery and keep their distin
                 CHECK(doc["thinking"]["block_binding"].error() == simdjson::NO_SUCH_FIELD);
             } else {
                 CHECK(doc["thinking"]["type"].get_string().value() == "adaptive");
-                CHECK(doc["thinking"]["display"].get_string().value() == "summarized");
+                CHECK(doc["thinking"]["display"].get_string().value() == "updates");
                 CHECK(doc["thinking"]["block_binding"]["prefix_mismatch_behavior"].get_string().value() == "drop_block");
             }
             if (request.effort == "max" || request.effort == "xhigh") {
@@ -2440,8 +2450,9 @@ TEST_CASE("Claude structured outputs share output_config with effort and reject 
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Claude Code billing attribution. 2.1.302 values come from cortexkit/commons
-// test-vectors/claude-oauth-wire (anthropic-policy 0.1.2); 2.1.322 values were
-// read from requests the 2.1.322 npm binary sent to a local endpoint.
+// test-vectors/claude-oauth-wire (anthropic-policy 0.1.2); the 2.1.322 values
+// were read from requests that binary sent to a local endpoint and stay pinned
+// to that version. 2.1.353 adds a suffix captured from the installed client.
 // ─────────────────────────────────────────────────────────────────────────────
 
 namespace {
@@ -2474,18 +2485,19 @@ TEST_CASE("Claude billing primitives match the Claude Code vectors", "[claude][b
         CAPTURE(text);
         CHECK(claude::version_suffix(text, "2.1.302") == suffix);
     }
-    const std::pair<std::string_view, std::string_view> current_suffixes[] = {
+    const std::pair<std::string_view, std::string_view> pinned_suffixes[] = {
         {"Summarise the README in two sentences.", "ae9"},
         {"Find where the retry limit is configured.", "6a4"},
         {"Plan the database migration.", "0b8"},
         {"Rename the helper function and update its callers.", "5bf"},
     };
-    for (const auto& [text, suffix] : current_suffixes) {
+    for (const auto& [text, suffix] : pinned_suffixes) {
         CAPTURE(text);
-        CHECK(claude::version_suffix(text) == suffix);
+        CHECK(claude::version_suffix(text, "2.1.322") == suffix);
     }
+    CHECK(claude::version_suffix("Reply with exactly OK.", "2.1.353") == "1a6");
     CHECK(claude::billing_block("Summarise the README in two sentences.")
-          == "x-anthropic-billing-header: cc_version=2.1.322.ae9; cc_entrypoint=cli; cch=00000;");
+          == "x-anthropic-billing-header: cc_version=2.1.353.959; cc_entrypoint=cli; cch=00000;");
 }
 
 TEST_CASE("Claude body signing reproduces the Claude Code 2.1.302 vectors", "[claude][billing]") {
@@ -2524,7 +2536,7 @@ TEST_CASE("Claude requests carry a signed Claude Code billing block", "[claude][
                     {.role = "user", .content = "Summarise the README in two sentences."}};
     const auto payload = ClaudeSerializer::serialize(req);
     CHECK_THAT(payload, Catch::Matchers::ContainsSubstring(
-        "x-anthropic-billing-header: cc_version=2.1.322.ae9; cc_entrypoint=cli; cch="));
+        "x-anthropic-billing-header: cc_version=2.1.353.959; cc_entrypoint=cli; cch="));
     CHECK_THAT(payload, !Catch::Matchers::ContainsSubstring("cch=00000;"));
     const auto token = payload.find("cch=") + 4;
     CHECK(claude::body_signature(unsigned_billing_body(payload)) == payload.substr(token, 5));
@@ -2542,8 +2554,8 @@ TEST_CASE("Claude requests carry a signed Claude Code billing block", "[claude][
 }
 
 
-TEST_CASE("Claude Code beta lists match the 2.1.322 capture per model", "[claude][client][headers]") {
-    // Interactive 2.1.322 capture against api.anthropic.com, minus the
+TEST_CASE("Claude Code beta lists match the 2.1.353 capture per model", "[claude][client][headers]") {
+    // Interactive 2.1.353 capture against api.anthropic.com, minus the
     // account- and host-dependent betas (afk-mode, dangerous-tool-use,
     // fine-grained-tool-streaming, server-side-fallback, fast-mode).
     for (const auto* model : {"claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1",
@@ -2585,12 +2597,13 @@ TEST_CASE("Claude requests carry Claude Code's client headers and URL", "[claude
     headers["Accept"] = "text/event-stream"; // What HttpLLMProvider sets before the hook.
     protocol.prepare_headers(headers, request, "https://api.anthropic.com");
 
-    CHECK(headers.at("User-Agent") == "claude-cli/2.1.322 (external, cli)");
+    CHECK(headers.at("User-Agent") == "claude-cli/2.1.353 (external, cli)");
     CHECK(headers.at("x-app") == "cli");
     CHECK(headers.at("anthropic-dangerous-direct-browser-access") == "true");
     CHECK(headers.at("anthropic-version") == "2023-06-01");
     CHECK(headers.at("Accept") == "application/json");
     CHECK(headers.at("x-claude-code-request-class") == "main");
+    CHECK(headers.at("x-claude-1p-request-class") == "main");
     CHECK(headers.at("x-claude-code-sandy-plover") == "[]");
     CHECK(headers.at("x-stainless-lang") == "js");
     CHECK(headers.at("x-stainless-package-version") == "0.128.0");
@@ -2600,7 +2613,7 @@ TEST_CASE("Claude requests carry Claude Code's client headers and URL", "[claude
     CHECK(headers.at("x-stainless-os") == claude::stainless_os());
     CHECK(headers.at("x-stainless-arch") == claude::stainless_arch());
     CHECK(headers.at("x-stainless-retry-count") == "0");
-    CHECK(headers.at("anthropic-beta") == kPerTurnMainBetas);
+    CHECK(headers.at("anthropic-beta") == kPerTurnToollessBetas);
 
     const auto session = headers.at("x-claude-code-session-id");
     const auto prompt = headers.at("x-claude-code-prompt-id");
@@ -2634,6 +2647,40 @@ TEST_CASE("Claude requests carry Claude Code's client headers and URL", "[claude
           == "https://proxy.example/v1/messages?beta=true");
 }
 
+TEST_CASE("Claude first-party telemetry headers and metadata entrypoint follow the URL",
+          "[claude][client][headers][regression]") {
+    ClaudeProtocol first_party;
+    auto request = make_simple_request("claude-sonnet-5-5");
+    request.session_id = "first-party-identity-session";
+    request.auth_properties["device_id"] = std::string(64, 'a');
+    first_party.prepare_request(request);
+    const auto first_party_body = first_party.serialize(request);
+    CHECK_THAT(first_party_body, Catch::Matchers::ContainsSubstring(std::string(64, 'a')));
+    CHECK_THAT(first_party_body, !Catch::Matchers::ContainsSubstring("cc_entrypoint\\\""));
+
+    ClaudeProtocol custom;
+    custom.prepare_request(request);
+    custom.prepare_context(request, "https://proxy.example/v1", {}, {}, {});
+    auto headers = custom.build_headers({});
+    custom.prepare_headers(headers, request, "https://proxy.example/v1");
+    CHECK(headers.count("x-claude-code-request-class") == 0);
+    CHECK(headers.count("x-claude-1p-request-class") == 0);
+    CHECK(headers.count("x-claude-code-sandy-plover") == 0);
+    CHECK(headers.count("x-claude-code-prompt-id") == 0);
+    CHECK(headers.count("x-client-request-id") == 0);
+    CHECK(headers.count("x-claude-code-session-id") == 1);
+    CHECK_THAT(custom.serialize(request), Catch::Matchers::ContainsSubstring(
+        R"(\"cc_entrypoint\":\"cli\")"));
+}
+
+TEST_CASE("Claude advanced-tool-use beta follows the offered tools",
+          "[claude][client][headers][regression]") {
+    const auto with_tools = join_betas(claude::main_request_betas("claude-sonnet-5-5", true, false, true));
+    const auto without_tools = join_betas(claude::main_request_betas("claude-sonnet-5-5", true, false, false));
+    CHECK(with_tools == kPerTurnMainBetas);
+    CHECK(without_tools == kPerTurnToollessBetas);
+}
+
 TEST_CASE("A claude_code_version_too_old rejection is retried once at the required version",
           "[claude][client][version]") {
     struct Reset {
@@ -2656,17 +2703,17 @@ TEST_CASE("A claude_code_version_too_old rejection is retried once at the requir
     auth.properties["oauth"] = "1";
 
     // Not the version error, an older or malformed requirement: no rebuild.
-    const auto body = too_old("2.1.322", "2.1.330");
+    const auto body = too_old("2.1.353", "2.1.354");
     CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, "{}", no_headers}));
-    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, too_old("2.1.322", "2.1.300"), no_headers}));
-    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, too_old("2.1.322", "2.1"), no_headers}));
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, too_old("2.1.353", "2.1.300"), no_headers}));
+    CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, too_old("2.1.353", "2.1"), no_headers}));
     CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{500, body, no_headers}));
-    CHECK(claude::claude_code_version() == "2.1.322");
+    CHECK(claude::claude_code_version() == "2.1.353");
 
     REQUIRE(protocol.rebuilds_after_rejection(HttpResponse{400, body, no_headers}));
-    CHECK(claude::claude_code_version() == "2.1.330");
-    CHECK(protocol.build_headers(auth).at("User-Agent") == "claude-cli/2.1.330 (external, cli)");
-    CHECK_THAT(protocol.serialize(request), Catch::Matchers::ContainsSubstring("cc_version=2.1.330."));
+    CHECK(claude::claude_code_version() == "2.1.354");
+    CHECK(protocol.build_headers(auth).at("User-Agent") == "claude-cli/2.1.354 (external, cli)");
+    CHECK_THAT(protocol.serialize(request), Catch::Matchers::ContainsSubstring("cc_version=2.1.354."));
     // The same rejection at the version just adopted ends the ladder.
     CHECK_FALSE(protocol.rebuilds_after_rejection(HttpResponse{400, body, no_headers}));
 
@@ -2675,27 +2722,27 @@ TEST_CASE("A claude_code_version_too_old rejection is retried once at the requir
     claude::reset_adopted_version();
     ClaudeProtocol stale;
     stale.prepare_request(request);
-    CHECK(claude::adopt_required_version(too_old("2.1.322", "2.1.340"), "2.1.322"));
+    CHECK(claude::adopt_required_version(too_old("2.1.353", "2.1.355"), "2.1.353"));
     CHECK(stale.rebuilds_after_rejection(HttpResponse{400, body, no_headers}));
-    CHECK(claude::claude_code_version() == "2.1.340");
+    CHECK(claude::claude_code_version() == "2.1.355");
     // The code alone, in the message, is also recognised.
     claude::reset_adopted_version();
     CHECK(claude::adopt_required_version(
-        R"({"error":{"message":"claude_code_version_too_old: version 3.0.0 or newer is required"}})", "2.1.322"));
+        R"({"error":{"message":"claude_code_version_too_old: version 3.0.0 or newer is required"}})", "2.1.353"));
     CHECK(claude::claude_code_version() == "3.0.0");
 }
 
 TEST_CASE("Claude billing lineage follows the Claude Code vectors", "[claude][billing][lineage]") {
     CHECK(claude::billing_block("Summarise the README in two sentences.",
                                 {.prompt_id = "33333333-3333-4333-8333-333333333333", .prompt_index = 1})
-          == "x-anthropic-billing-header: cc_version=2.1.322.ae9; cc_entrypoint=cli; cch=00000; "
+          == "x-anthropic-billing-header: cc_version=2.1.353.959; cc_entrypoint=cli; cch=00000; "
              "cc_prompt_id=33333333-3333-4333-8333-333333333333; cc_turn_origin=human; cc_prompt_index=1; "
              "cc_turn_index=1;");
     CHECK(claude::billing_block("Find where the retry limit is configured.",
                                 {.previous_request_id = "req_PLACEHOLDER0000000000000001",
                                  .prompt_id = "33333333-3333-4333-8333-333333333333",
                                  .prompt_index = 2})
-          == "x-anthropic-billing-header: cc_version=2.1.322.6a4; cc_entrypoint=cli; cch=00000; "
+          == "x-anthropic-billing-header: cc_version=2.1.353.626; cc_entrypoint=cli; cch=00000; "
              "cc_prev_req=req_PLACEHOLDER0000000000000001; cc_prompt_id=33333333-3333-4333-8333-333333333333; "
              "cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;");
     // An invalid request id is dropped; no prompt id means no prompt fields.
@@ -2765,9 +2812,12 @@ TEST_CASE("Claude conversations carry request lineage, metadata and diagnostics"
     fourth.prepare_request(request);
     CHECK_THAT(fourth.serialize(request), Catch::Matchers::ContainsSubstring("cc_prev_req=req_011CUlineageTest01;"));
 
-    // Without an account id there is no metadata, as in Claude Code.
+    // 2.1.353 still identifies the device and session when OAuth did not name
+    // an account; account_uuid is empty rather than dropping metadata.
     request.auth_properties.clear();
-    CHECK_THAT(fourth.serialize(request), !Catch::Matchers::ContainsSubstring("\"metadata\""));
+    const auto anonymous_payload = fourth.serialize(request);
+    CHECK_THAT(anonymous_payload, Catch::Matchers::ContainsSubstring(R"(\"account_uuid\":\"\")"));
+    CHECK_THAT(anonymous_payload, Catch::Matchers::ContainsSubstring(R"(\"session_id\":\")" + session));
 }
 
 TEST_CASE("Claude bodies go out in Claude Code's field order and stay signed", "[claude][billing][serializer]") {
@@ -2783,7 +2833,7 @@ TEST_CASE("Claude bodies go out in Claude Code's field order and stay signed", "
     std::vector<std::string> keys;
     for (const auto field : root) keys.emplace_back(field.key);
     const std::vector<std::string> order{"model", "messages", "system", "metadata", "max_tokens", "thinking",
-                                         "output_config", "diagnostics", "stream"};
+                                         "context_management", "output_config", "diagnostics", "stream"};
     std::vector<std::ptrdiff_t> positions;
     for (const auto& key : keys) {
         const auto it = std::ranges::find(order, key);
@@ -2858,4 +2908,16 @@ TEST_CASE("Claude Code recognises a rejected gzip body", "[claude][client][gzip]
         R"({"type":"error","error":{"type":"invalid_request_error","message":"The request body is not valid JSON: x"}})"));
     CHECK(claude::is_gzip_rejection(400, cloudflare, "bad json: unexpected EOF\n"));
     CHECK(claude::is_gzip_rejection(400, cloudflare, R"({"error":"bad json: invalid character 'x'","reason":"bad_json"})"));
+}
+
+TEST_CASE("ClaudeSerializer - thinking clear edit is sent only with an adaptive thinking block",
+          "[claude][serializer][thinking]") {
+    for (const auto* model : {"claude-haiku-5-5", "claude-sonnet-5-5"}) {
+        CAPTURE(model);
+        auto request = make_simple_request(model);
+        request.effort = "off";
+        const auto body = ClaudeSerializer::serialize(request);
+        CHECK_THAT(body, !Catch::Matchers::ContainsSubstring("context_management"));
+        CHECK_THAT(body, !Catch::Matchers::ContainsSubstring("adaptive"));
+    }
 }

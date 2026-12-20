@@ -22,7 +22,7 @@ struct NestedToolServices {
     std::span<const core::llm::Tool> withheld;
     core::context::SessionContext session_context;
     std::function<std::optional<core::tools::ToolDefinition>(const std::string&)> resolve;
-    std::function<ToolApproval(const core::llm::ToolCall&)> approve;
+    std::function<ToolApproval(const core::llm::ToolCall&, bool preapproved)> approve;
     /// Runs an approved call and returns the result the script reads.
     std::function<core::llm::Message(const core::llm::ToolCall&,
                                      const std::optional<core::tools::ToolDefinition>&)> execute;

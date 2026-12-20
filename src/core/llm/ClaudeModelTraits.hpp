@@ -18,10 +18,13 @@ inline constexpr std::string_view kThinkingBindingBeta =
 
 // Canonical id behind each short Claude alias. The Messages API accepts only
 // these ids, so aliases have to be resolved before the request is written.
-inline constexpr std::string_view kDefaultSonnet = "claude-sonnet-5";
+// Claude Code 2.1.353 resolves the bare family names (`--model sonnet`,
+// `--model opus`, `--model haiku`) to these ids; `best` stays Filo's own pick.
+inline constexpr std::string_view kDefaultSonnet = "claude-sonnet-5-5";
 inline constexpr std::string_view kDefaultFable  = "claude-fable-5-2";
-inline constexpr std::string_view kDefaultOpus   = "claude-opus-5";
 inline constexpr std::string_view kDefaultOpus55 = "claude-opus-5-5";
+// The bare `opus` alias follows the current Opus generation.
+inline constexpr std::string_view kDefaultOpus   = kDefaultOpus55;
 inline constexpr std::string_view kDefaultHaiku  = "claude-haiku-5-5";
 
 // Id/alias shaping only. Which request fields a model accepts is metadata, not

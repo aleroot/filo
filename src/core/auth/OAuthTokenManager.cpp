@@ -35,6 +35,21 @@ OAuthTokenManager::OAuthTokenManager(std::string provider_id,
 OAuthToken OAuthTokenManager::get_valid_token() {
     std::unique_lock lock(mutex_);
 
+    // An environment credential is the one of record when it is set (the way
+    // Claude Code automation runs), so it answers before anything on disk and
+    // is never persisted. A 401 may replace it with an in-memory refresh.
+    if (auto ambient = flow_->environment_token()) {
+        if (ambient_refreshed_) {
+            if (ambient_refreshed_->is_valid()) return *ambient_refreshed_;
+            if (ambient_refreshed_->has_refresh_token()) {
+                ambient_refreshed_ = refresh(*ambient_refreshed_);
+                return *ambient_refreshed_;
+            }
+        }
+        return *ambient;
+    }
+    ambient_refreshed_.reset();
+
     // Serialize disk reload + refresh-token rotation across Filo processes.
     auto refresh_lock = store_->acquire_refresh_lock(provider_id_);
 
@@ -65,6 +80,7 @@ OAuthToken OAuthTokenManager::get_valid_token() {
 
 bool OAuthTokenManager::has_stored_token() {
     std::unique_lock lock(mutex_);
+    if (flow_->environment_token()) return true;
     try {
         const auto stored = store_->load(provider_id_);
         return stored.has_value()
@@ -98,6 +114,19 @@ OAuthToken OAuthTokenManager::adopt(OAuthToken token) {
 
 void OAuthTokenManager::force_refresh() {
     std::unique_lock lock(mutex_);
+
+    if (auto ambient = flow_->environment_token()) {
+        const auto current = ambient_refreshed_.value_or(*ambient);
+        if (current.has_refresh_token()) {
+            ambient_refreshed_ = refresh(current);
+            return;
+        }
+        throw ReauthenticationRequired(
+            provider_id_,
+            "No refresh token is available for the environment OAuth credential.");
+    }
+    ambient_refreshed_.reset();
+
     auto refresh_lock = store_->acquire_refresh_lock(provider_id_);
 
     auto stored = store_->load(provider_id_);

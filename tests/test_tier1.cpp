@@ -405,9 +405,11 @@ TEST_CASE("rates_for_model — known models return correct rates", "[tier1][budg
     REQUIRE(r_opus.input_per_m  == Catch::Approx(5.00));
     REQUIRE(r_opus.output_per_m == Catch::Approx(25.00));
 
+    // The bare `opus` alias names Opus 5.5 (checked below), so it takes the
+    // $4/$20 rate rather than the Opus 4.8 prefix rate above.
     auto r_opus_alias = rates_for_model("opus");
-    REQUIRE(r_opus_alias.input_per_m  == Catch::Approx(5.00));
-    REQUIRE(r_opus_alias.output_per_m == Catch::Approx(25.00));
+    REQUIRE(r_opus_alias.input_per_m  == Catch::Approx(4.00));
+    REQUIRE(r_opus_alias.output_per_m == Catch::Approx(20.00));
 
     // Claude Opus 5.5 is $4/$20 and must not inherit the Opus 5 prefix rate.
     auto r_opus55 = rates_for_model("claude-opus-5-5");

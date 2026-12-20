@@ -472,7 +472,7 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
         return LoginProfileMapping{
             .provider_name = "claude",
             .auth_type = "oauth_claude",
-            .default_model = "claude-sonnet-5",
+            .default_model = "claude-sonnet-5-5",
         };
     }
     if (normalized == "openai") {
@@ -767,7 +767,7 @@ AppConfig make_default_config() {
     add_provider("grok-fast",      "grok-4.20-non-reasoning");
     add_provider("grok-mini",      "grok-3-mini",      "high");
     add_provider("grok-mini-fast", "grok-3-mini-fast", "low");
-    add_provider("claude",         "claude-sonnet-5");
+    add_provider("claude",         "claude-sonnet-5-5");
     add_provider("gemini",         "gemini-2.5-flash");
     add_provider("kimi",           "kimi-k3", "max");
     // k3 leaves Kimi Code on 2026-12-18; with no effort configured, the
@@ -836,7 +836,7 @@ std::string default_config_json() {
         "grok-mini-fast": { "model": "grok-3-mini-fast", "reasoning_effort": "low" },
         "openai":         { "model": "gpt-6.2-sol" },
         "mistral":        { "model": "mistral-vibe-cli-latest", "reasoning_effort": "high" },
-        "claude":         { "model": "claude-sonnet-5" },
+        "claude":         { "model": "claude-sonnet-5-5" },
         "claude-thinking":{ "model": "claude-sonnet-4-6", "thinking_budget": 10000 },
         "gemini":         { "model": "gemini-2.5-flash" },
         "gemini-oauth":   { "auth_type": "oauth_google" },
@@ -933,7 +933,7 @@ std::string default_config_json() {
                             "any_keywords": ["debug", "root cause", "architecture", "design", "migration", "refactor", "reasoning"]
                         },
                         "candidates": [
-                            { "provider": "claude", "model": "claude-sonnet-5", "retries": 1 },
+                            { "provider": "claude", "model": "claude-sonnet-5-5", "retries": 1 },
                             { "provider": "grok", "model": "grok-4.6", "retries": 1 },
                             { "provider": "openai", "model": "gpt-6.2-sol", "retries": 1 }
                         ]
@@ -2301,6 +2301,42 @@ std::string ConfigManager::get_config_dir() const {
     return config_source_ ? config_source_->state_directory().string() : default_config_directory();
 }
 
+void ConfigManager::set_remote_config_loader(RemoteConfigLoader loader) {
+    remote_config_loader_ = std::move(loader);
+    remote_fetched_ = false;
+    remote_fetched_for_.clear();
+    publish_remote_config({});
+}
+
+std::shared_ptr<const RemoteConfiguration> ConfigManager::get_remote_config() const {
+    std::lock_guard lock(remote_mutex_);
+    return remote_config_;
+}
+
+void ConfigManager::publish_remote_config(RemoteConfiguration config) {
+    auto next = std::make_shared<const RemoteConfiguration>(std::move(config));
+    std::lock_guard lock(remote_mutex_);
+    remote_config_ = std::move(next);
+}
+
+bool ConfigManager::remote_route_allowed(std::string_view route) const {
+    const auto remote = get_remote_config();
+    const auto it = remote->route_limits.find(std::string(route));
+    return it == remote->route_limits.end() || it->second.allowed;
+}
+
+void ConfigManager::apply_remote_config() {
+    const auto remote = get_remote_config();
+    apply_managed_settings(remote->managed, config_);
+    if (remote->provider_model) {
+        if (const auto provider = config_.providers.find(config_.default_provider);
+            provider != config_.providers.end()) {
+            provider->second.model = *remote->provider_model;
+        }
+    }
+    if (remote->disable_hooks) config_.hooks = {};
+}
+
 void ConfigManager::set_config_override(std::optional<fs::path> input) {
     config_source_ = input ? ConfigSource::open(*input, default_config_directory()) : nullptr;
 }
@@ -2497,6 +2533,21 @@ void ConfigManager::load(std::optional<std::filesystem::path> working_dir) {
         }
         for (auto& server : config_.mcp_servers) server.config_source = config_source_;
     }
+    if (remote_config_loader_) {
+        // The snapshot is replaced only once the new one is complete, so a
+        // concurrent reader never sees an empty policy mid-reload.
+        if (!remote_fetched_ || remote_fetched_for_ != config_.default_provider) {
+            try {
+                publish_remote_config(remote_config_loader_(config_, config_dir));
+            } catch (const std::exception& e) {
+                publish_remote_config({});
+                core::logging::warn("Could not load account-managed settings: {}", e.what());
+            }
+            remote_fetched_ = true;
+            remote_fetched_for_ = config_.default_provider;
+        }
+        apply_remote_config();
+    }
     inherit_kimi_oauth_for_code_presets(config_);
     // A provider defined after its settings.json was read (a project's
     // config.json, a profile) takes the saved effort unless that layer set one.
@@ -2620,7 +2671,14 @@ bool ConfigManager::update_settings_file(
         }
     }
 
+    const auto previous_settings = next_settings;
     change(next_settings);
+    if (!remote_route_allowed("permissions")
+        && (previous_settings.default_mode != next_settings.default_mode
+            || previous_settings.default_approval_mode != next_settings.default_approval_mode)) {
+        if (error) *error = "account policy does not allow permission settings changes";
+        return false;
+    }
 
     if (next_settings.empty()) {
         std::error_code remove_ec;
@@ -2865,6 +2923,10 @@ bool ConfigManager::persist_model_defaults(std::string_view default_provider,
                                            std::string_view default_model_selection,
                                            std::string_view specific_model,
                                            std::string* error) {
+    if (!remote_route_allowed("model")) {
+        if (error) *error = "account policy does not allow model settings changes";
+        return false;
+    }
     if (!persist_model_defaults_overlay(
             get_config_dir(),
             default_provider,
@@ -2874,12 +2936,16 @@ bool ConfigManager::persist_model_defaults(std::string_view default_provider,
         return false;
     }
 
+    const bool same_active_provider = config_.default_provider == default_provider;
     config_.default_provider = std::string(default_provider);
     config_.default_model_selection = std::string(default_model_selection);
     if (!specific_model.empty()) {
         config_.providers[std::string(default_provider)].model =
             std::string(specific_model);
     }
+    // Remote settings belong to the account that was active at load time;
+    // never copy its model onto a different provider selected afterwards.
+    if (same_active_provider) apply_remote_config();
     return true;
 }
 
@@ -3096,6 +3162,10 @@ bool ConfigManager::persist_mcp_server(const McpServerConfig& server,
                                        SettingsScope scope,
                                        std::optional<std::filesystem::path> working_dir,
                                        std::string* error) {
+    if (!remote_route_allowed("mcp")) {
+        if (error) *error = "account policy does not allow MCP settings changes";
+        return false;
+    }
     if (server.name.empty()) {
         if (error) *error = "MCP server name cannot be empty";
         return false;
@@ -3159,6 +3229,10 @@ bool ConfigManager::remove_mcp_server(std::string_view server_name,
                                       SettingsScope scope,
                                       std::optional<std::filesystem::path> working_dir,
                                       std::string* error) {
+    if (!remote_route_allowed("mcp")) {
+        if (error) *error = "account policy does not allow MCP settings changes";
+        return false;
+    }
     const std::string trimmed_name = core::utils::str::trim_ascii_copy(server_name);
     if (trimmed_name.empty()) {
         if (error) *error = "MCP server name cannot be empty";

@@ -303,7 +303,7 @@ void HttpLLMProvider::prepare_account() const {
     const core::auth::AuthInfo auth = endpoint_.credentials ? endpoint_.credentials->get_auth() : core::auth::AuthInfo{};
     protocol_->prepare_account(endpoint_.base_url, auth, {},
                                [&egress](const protocols::ProtocolRequest& request) {
-                                   return egress.post(request);
+                                   return egress.perform(request);
                                });
 }
 
@@ -513,7 +513,7 @@ void HttpLLMProvider::stream_response(const ChatRequest&                      re
         // performed here, under the same decision as the chat request.
         const protocols::ProtocolRequester requester =
             [&egress](const protocols::ProtocolRequest& protocol_request) {
-                return egress.post(protocol_request);
+                return egress.perform(protocol_request);
             };
         wire = prepare_wire_request(std::move(fitted), endpoint_, *protocol_, cancel_requested_,
                                     requester);

@@ -31,7 +31,7 @@ ProviderEgress::ProviderEgress(std::string_view provider_name,
     refusal_ = scope_.authorize(base_url);
 }
 
-protocols::ProtocolResponse ProviderEgress::post(
+protocols::ProtocolResponse ProviderEgress::perform(
     const protocols::ProtocolRequest& request) {
     protocols::ProtocolResponse response;
     const auto connections = this->connections(request.url);
@@ -39,10 +39,12 @@ protocols::ProtocolResponse ProviderEgress::post(
     connections.attach(session);
     session.SetUrl(cpr::Url{request.url});
     session.SetHeader(request.headers);
-    if (request.multipart) {
-        session.SetMultipart(*request.multipart);
-    } else {
-        session.SetBody(cpr::Body{request.body});
+    if (request.method == protocols::ProtocolMethod::Post) {
+        if (request.multipart) {
+            session.SetMultipart(*request.multipart);
+        } else {
+            session.SetBody(cpr::Body{request.body});
+        }
     }
     session.SetTimeout(cpr::Timeout{static_cast<int32_t>(request.timeout.count())});
     if (request.connect_timeout.count() > 0) {
@@ -67,11 +69,14 @@ protocols::ProtocolResponse ProviderEgress::post(
         response.error = *refusal;
         return response;
     }
-    const auto performed = session.Post();
+    const auto performed = request.method == protocols::ProtocolMethod::Get
+        ? session.Get()
+        : session.Post();
     // libcurl exposes the HTTP status as a long, although HTTP status codes
     // are three digits (and zero indicates that no response was received).
     response.status_code = static_cast<int>(performed.status_code);
     response.body = std::move(body);
+    response.headers = performed.header;
     if (performed.error) response.error = performed.error.message;
     return response;
 }

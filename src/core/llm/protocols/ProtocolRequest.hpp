@@ -22,7 +22,10 @@ namespace core::llm::protocols {
  * A protocol cannot open a socket of its own, so it cannot send anything the
  * provider has not decided on.
  */
+enum class ProtocolMethod { Get, Post };
+
 struct ProtocolRequest {
+    ProtocolMethod method = ProtocolMethod::Post;
     std::string url;
     cpr::Header headers;
     // The body to send. Ignored when @c multipart is set.
@@ -42,6 +45,7 @@ struct ProtocolRequest {
 struct ProtocolResponse {
     int status_code{0};
     std::string body;
+    cpr::Header headers;
     // The transport error, if the request did not complete. Empty when it did.
     std::string error;
 };

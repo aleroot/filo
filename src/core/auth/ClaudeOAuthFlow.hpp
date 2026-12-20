@@ -39,6 +39,7 @@ public:
 
     OAuthToken login() override;
     OAuthToken refresh(std::string_view refresh_token) override;
+    [[nodiscard]] std::optional<OAuthToken> environment_token() const override;
 
 private:
     static std::string build_auth_url(std::string_view client_id,

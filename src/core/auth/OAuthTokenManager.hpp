@@ -5,6 +5,7 @@
 #include "IOAuthFlow.hpp"
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -64,6 +65,7 @@ private:
     std::string                  provider_id_;
     std::shared_ptr<IOAuthFlow>  flow_;
     std::shared_ptr<ITokenStore> store_;
+    std::optional<OAuthToken>      ambient_refreshed_;
     std::mutex                   mutex_;
     bool                         allow_interactive_login_ = true;
 };

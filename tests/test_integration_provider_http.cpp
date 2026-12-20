@@ -1322,7 +1322,7 @@ TEST_CASE("KimiProtocol uploads local videos as files and serializes ms referenc
     std::atomic_bool cancelled{false};
     core::llm::transport::ProviderEgress egress("kimi", base_url, "", cancelled);
     const auto requester = [&egress](const core::llm::protocols::ProtocolRequest& request) {
-        return egress.post(request);
+        return egress.perform(request);
     };
     REQUIRE_NOTHROW(protocol.prepare_media_uploads(req, base_url, auth, requester));
 
@@ -1899,7 +1899,7 @@ TEST_CASE("Fable 5.1 completes an HTTP tool round trip after a context change",
         CHECK(doc["thinking"]["block_binding"]["prefix_mismatch_behavior"].get_string().value() == "drop_block");
         CHECK_THAT(actual.get_header_value("anthropic-beta"), Catch::Matchers::ContainsSubstring("thinking-binding-controls-2026-08-01"));
         CHECK_FALSE(actual.has_header("x-anthropic-billing-header"));
-        CHECK_THAT(actual.body, Catch::Matchers::ContainsSubstring("x-anthropic-billing-header: cc_version=2.1.322."));
+        CHECK_THAT(actual.body, Catch::Matchers::ContainsSubstring("x-anthropic-billing-header: cc_version=2.1.353."));
     }
     simdjson::dom::parser parser;
     const auto doc = parser.parse(received.back().body);
@@ -2560,7 +2560,7 @@ TEST_CASE("Claude sends Claude Code's wire identity and resends a rejected gzip 
     }
     for (const auto& s : seen) {
         CHECK(s.beta_param == "true");
-        CHECK(header(s, "User-Agent") == "claude-cli/2.1.322 (external, cli)");
+        CHECK(header(s, "User-Agent") == "claude-cli/2.1.353 (external, cli)");
         CHECK(header(s, "x-app") == "cli");
         CHECK(header(s, "Accept") == "application/json");
         CHECK(header(s, "anthropic-dangerous-direct-browser-access") == "true");

@@ -384,6 +384,10 @@ OAuthToken ClaudeOAuthFlow::exchange_code(const std::string& code,
     return parse_token_response(r.text, request_time);
 }
 
+std::optional<OAuthToken> ClaudeOAuthFlow::environment_token() const {
+    return token_from_env();
+}
+
 OAuthToken ClaudeOAuthFlow::login() {
     // Headless compatibility path.
     if (auto env_token = token_from_env(); env_token.has_value()) {

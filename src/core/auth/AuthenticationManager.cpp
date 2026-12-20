@@ -4,6 +4,7 @@
 #include "ApiKeyPromptStrategy.hpp"
 #include "ChatGptAppImport.hpp"
 #include "ClaudeOAuthFlow.hpp"
+#include "DeviceIdentity.hpp"
 #include "FileTokenStore.hpp"
 #include "ConfigCredentialSource.hpp"
 #include "core/config/ConfigSource.hpp"
@@ -154,6 +155,42 @@ public:
     }
 };
 
+/// Stamps the install-stable device identity on another credential source.
+/// Claude Code repeats one device id (its persisted `userID`) in
+/// `metadata.user_id` on every request; keeping it beside the credential is
+/// what makes it survive restarts and renewed logins.
+class DeviceIdentifiedCredentialSource final : public ICredentialSource {
+public:
+    DeviceIdentifiedCredentialSource(std::shared_ptr<ICredentialSource> inner,
+                                     PersistentDeviceId identity)
+        : inner_(std::move(inner)), identity_(std::move(identity)) {}
+
+    AuthInfo get_auth() override {
+        auto auth = inner_->get_auth();
+        // An explicitly carried id (imported token metadata) is kept as-is.
+        if (auth.properties["device_id"].empty()) {
+            auth.properties["device_id"] = identity_.get();
+        }
+        return auth;
+    }
+
+    [[nodiscard]] CredentialAvailability availability() override {
+        return inner_->availability();
+    }
+
+    [[nodiscard]] BillingKind billing_kind() const noexcept override {
+        return inner_->billing_kind();
+    }
+
+    bool refresh_on_auth_failure() override {
+        return inner_->refresh_on_auth_failure();
+    }
+
+private:
+    std::shared_ptr<ICredentialSource> inner_;
+    PersistentDeviceId identity_;
+};
+
 class ClaudeOAuthStrategy final : public IAuthStrategy {
 public:
     std::string_view login_provider() const noexcept override { return "claude"; }
@@ -177,7 +214,9 @@ public:
         auto manager = std::make_shared<OAuthTokenManager>(
             "claude", std::move(flow), std::move(store),
             /*allow_interactive_login=*/false);
-        return std::make_shared<OAuthCredentialSource>(std::move(manager));
+        return std::make_shared<DeviceIdentifiedCredentialSource>(
+            std::make_shared<OAuthCredentialSource>(std::move(manager)),
+            PersistentDeviceId(std::string(config_dir), "claude_device_id"));
     }
 
     std::vector<std::string> login(std::string_view config_dir) const override {

@@ -422,6 +422,9 @@ set(FILO_CORE_SOURCES
     src/core/llm/continuation/ThreadLedger.cpp
     src/core/llm/ClaudeBilling.cpp
     src/core/llm/ClaudeCodeClient.cpp
+    src/core/llm/ClaudeControlPlane.cpp
+    src/core/llm/ClaudeControlPlaneLoader.cpp
+    src/core/llm/ControlPlaneCache.cpp
     src/core/llm/protocols/MiniMaxProtocol.cpp
     src/core/llm/protocols/MiniMaxImage.cpp
     src/core/llm/protocols/MiniMaxPromptCache.cpp
@@ -465,6 +468,7 @@ set(FILO_CORE_SOURCES
     src/core/auth/IdTokenClaims.cpp
     src/core/auth/GoogleOAuthCredentialSource.cpp
     src/core/auth/ClaudeOAuthFlow.cpp
+    src/core/auth/DeviceIdentity.cpp
     src/core/auth/OAuthPkce.cpp
     src/core/auth/OAuthLoopback.cpp
     src/core/auth/OAuthTokenEndpoint.cpp
@@ -763,6 +767,7 @@ set(FILO_CORE_SOURCES
     src/core/task/WorkStore.cpp
     src/core/history/PromptHistoryStore.cpp
     src/core/history/PromptTree.cpp
+    src/core/permissions/ManagedToolPolicy.cpp
     src/core/permissions/PermissionSystem.cpp
     src/core/permissions/ShellCommandParser.cpp
     src/core/permissions/CommandPolicy.cpp
@@ -1060,6 +1065,8 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_grok_enhanced.cpp
     tests/test_gemini_provider.cpp
     tests/test_claude_provider.cpp
+    tests/test_claude_control_plane.cpp
+    tests/test_script_tool_host.cpp
     tests/test_anthropic_advisor.cpp
     tests/test_agent_advisor.cpp
     tests/test_hosted_advisor.cpp
@@ -1437,6 +1444,7 @@ source_group(
         tests/test_grok_enhanced.cpp
         tests/test_gemini_provider.cpp
         tests/test_claude_provider.cpp
+        tests/test_claude_control_plane.cpp
         tests/test_message_threads.cpp
         tests/test_mistral_provider.cpp
         tests/test_mimo_provider.cpp

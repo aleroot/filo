@@ -16,7 +16,7 @@ namespace core::llm::claude {
 
 namespace {
 
-constexpr std::string_view kApi = "https://api.anthropic.com";
+constexpr std::string_view kApi = claude::kFirstPartyApiUrl;
 constexpr std::string_view kProgram = "cedar_ember";
 using namespace usage_reset_wire;
 

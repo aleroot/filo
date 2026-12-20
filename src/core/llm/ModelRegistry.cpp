@@ -358,7 +358,7 @@ std::vector<ModelInfo> build_anthropic_catalog() {
         // Claude Opus 5
         {
             .canonical_id = "claude-opus-5",
-            .aliases = {"opus", "claude-opus", "opus-5"},
+            .aliases = {"opus-5"},
             .display_name = "Claude Opus 5",
             .provider = "anthropic",
             .context_window = 1'000'000,
@@ -384,7 +384,7 @@ std::vector<ModelInfo> build_anthropic_catalog() {
         // Claude Opus 5.5
         {
             .canonical_id = "claude-opus-5-5",
-            .aliases = {"opus-5-5", "opus-5.5", "claude-opus-5.5"},
+            .aliases = {"opus", "claude-opus", "opus-5-5", "opus-5.5", "claude-opus-5.5"},
             .display_name = "Claude Opus 5.5",
             .provider = "anthropic",
             .context_window = 1'000'000,
@@ -410,7 +410,7 @@ std::vector<ModelInfo> build_anthropic_catalog() {
         // Claude Sonnet 5
         {
             .canonical_id = "claude-sonnet-5",
-            .aliases = {"sonnet", "claude-sonnet", "sonnet-5"},
+            .aliases = {"sonnet-5"},
             .display_name = "Claude Sonnet 5",
             .provider = "anthropic",
             .context_window = 1'000'000,
@@ -431,7 +431,7 @@ std::vector<ModelInfo> build_anthropic_catalog() {
         },
         {
             .canonical_id = "claude-sonnet-5-5",
-            .aliases = {"sonnet-5-5", "sonnet-5.5", "claude-sonnet-5.5"},
+            .aliases = {"sonnet", "claude-sonnet", "sonnet-5-5", "sonnet-5.5", "claude-sonnet-5.5"},
             .display_name = "Claude Sonnet 5.5",
             .provider = "anthropic",
             .context_window = 1'000'000,

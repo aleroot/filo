@@ -156,9 +156,11 @@ ScriptToolHost::admit(const core::tools::ToolScriptCall& requested,
         refusal = refuse(call, "skipped after an earlier denial in this script");
         return std::nullopt;
     }
-    const ToolApproval approval = alias && alias->pre_approved
-        ? ToolApproval{.approved = true}
-        : services_.approve(call);
+    // A pre-approved alias (write_stdin) skips the interactive prompt, but
+    // still passes through the gate so account-managed deny/ask/read-only
+    // policy and PreToolUse hooks cannot be bypassed.
+    const ToolApproval approval = services_.approve(
+        call, alias && alias->pre_approved);
     if (approval.hook_block) {
         denied_ = true;
         refusal = refuse(call, approval.hook_block->empty()

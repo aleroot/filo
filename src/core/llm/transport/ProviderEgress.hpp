@@ -58,8 +58,9 @@ public:
      * chat request itself. A protocol therefore cannot send anything the
      * policy has not seen.
      */
-    [[nodiscard]] protocols::ProtocolResponse post(
+    [[nodiscard]] protocols::ProtocolResponse perform(
         const protocols::ProtocolRequest& request);
+
 
 private:
     core::net::EgressScope scope_;

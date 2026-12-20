@@ -57,6 +57,7 @@ class SessionStatsRegistry;
 #include <vector>
 #include <string>
 #include <functional>
+#include "core/permissions/ManagedToolPolicy.hpp"
 #include <mutex>
 #include <atomic>
 #include <optional>
@@ -987,7 +988,8 @@ private:
         const core::llm::ToolCall& call,
         std::string_view permission_mode,
         const core::context::SessionContext& session_context,
-        const std::shared_ptr<core::changes::TurnChangeTracker>& change_tracker);
+        const std::shared_ptr<core::changes::TurnChangeTracker>& change_tracker,
+        bool script_preapproved = false);
     /// Runs an `exec` script through a ScriptToolHost wired to the members
     /// above, so its nested calls take the same path as direct ones.
     [[nodiscard]] std::string run_tool_script(const core::llm::ToolCall& call,
@@ -1221,8 +1223,11 @@ private:
     void record_prompt_cache_exchange(PromptCacheTracker::Exchange exchange);
 
     // Returns true if the tool call was approved (or doesn't need permission).
-    [[nodiscard]] bool check_permission(const std::string& tool_name,
-                                        const std::string& args);
+    [[nodiscard]] bool check_permission(
+        const std::string& tool_name,
+        const std::string& args,
+        const core::context::SessionContext* session_context = nullptr,
+        const core::permissions::ManagedPermissionResult* evaluated = nullptr);
     [[nodiscard]] core::session::SessionEfficiencyDecision current_efficiency_decision_unlocked() const;
     void reset_efficiency_tracking_unlocked();
     void run_efficiency_rotation_if_needed(double min_context_utilization_for_rotation);

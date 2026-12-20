@@ -50,12 +50,15 @@ struct ClaudeSerializer {
     /// already rendered as one JSON tool entry.
     /// @p server_fallback adds `fallbacks: "default"`: a refused turn is
     /// retried server-side on Anthropic's recommended fallback model.
+    /// @p metadata_entrypoint adds `cc_entrypoint` to `metadata.user_id`; Claude
+    /// Code writes that key only on non-first-party URLs.
     static std::string serialize(const ChatRequest& req, int default_max_tokens = kAnthropicDefaultMaxTokens,
                                  const ClaudeThinkingConfig& thinking = {},
                                  PromptCacheTtl cache_ttl = PromptCacheTtl::Standard,
                                  const claude::RequestLineage* lineage = nullptr,
                                  std::string_view advisor_tool_json = {},
-                                 bool server_fallback = false);
+                                 bool server_fallback = false,
+                                 std::string_view metadata_entrypoint = {});
 
     /// The body before Claude Code's signature, for callers that reshape it.
     struct UnsignedBody {
@@ -68,7 +71,8 @@ struct ClaudeSerializer {
                                            PromptCacheTtl cache_ttl = PromptCacheTtl::Standard,
                                            const claude::RequestLineage* lineage = nullptr,
                                            std::string_view advisor_tool_json = {},
-                                           bool server_fallback = false);
+                                           bool server_fallback = false,
+                                           std::string_view metadata_entrypoint = {});
 };
 
 class ClaudeProtocol : public AnthropicProtocol {
@@ -148,6 +152,11 @@ private:
     bool request_structured_output_ = false;
     /// The request carries `fallbacks: "default"` and its beta.
     bool request_server_fallback_ = false;
+    /// 2.1.353 sends advanced-tool-use only when tools are actually offered.
+    bool request_tools_offered_ = true;
+    /// Whether this request goes to api.anthropic.com. Claude Code sends its
+    /// first-party telemetry headers and omits `cc_entrypoint` only there.
+    bool request_first_party_ = true;
     std::string last_requested_model_;
     /// Filo conversation the request belongs to, and the lineage snapshot
     /// taken when it was prepared; both survive transport retries.

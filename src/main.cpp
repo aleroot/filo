@@ -1,6 +1,7 @@
 #include <thread>
 #include <CLI/CLI.hpp>
 #include "core/config/ConfigManager.hpp"
+#include "core/llm/ClaudeControlPlane.hpp"
 #include "core/context/SteeringLoader.hpp"
 #include "core/workspace/Workspace.hpp"
 #include "core/workspace/SessionWorkspace.hpp"
@@ -705,7 +706,10 @@ static int run_filo(int argc, char** argv) {
     }
 
     try {
-        core::config::ConfigManager::get_instance().load();
+        auto& config_manager = core::config::ConfigManager::get_instance();
+        config_manager.set_remote_config_loader(
+            core::llm::claude::make_control_plane_loader());
+        config_manager.load();
     } catch (const std::exception& e) {
         if (config_opt->count() > 0) {
             std::cerr << "--config: " << e.what() << '\n';

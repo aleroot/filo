@@ -281,8 +281,13 @@ void apply_client_headers(cpr::Header& headers) {
     headers["x-stainless-timeout"] = "600";
 }
 
-std::vector<std::string_view> main_request_betas(std::string_view model, bool oauth, bool structured_output) {
+std::vector<std::string_view> main_request_betas(std::string_view model, bool oauth, bool structured_output,
+                                                  bool tools_offered) {
     std::vector<std::string_view> betas(kMainBetas.begin(), kMainBetas.end());
+    if (!tools_offered) {
+        constexpr std::string_view kAdvancedToolUseBeta = "advanced-tool-use-2025-11-20";
+        betas.erase(std::ranges::find(betas, kAdvancedToolUseBeta));
+    }
     const auto normalized = normalized_claude_id(model);
     const auto is_model = [&](std::string_view token) { return matches_generation(normalized, token); };
     const auto position = [&](std::string_view beta) { return std::ranges::find(betas, beta); };
@@ -322,9 +327,16 @@ std::string_view device_id() {
     return id;
 }
 
-std::string metadata_user_id(std::string_view account_uuid, std::string_view session_id) {
-    return std::format(R"({{"device_id":"{}","account_uuid":"{}","session_id":"{}"}})",
-                       device_id(), account_uuid, session_id);
+std::string metadata_user_id(std::string_view account_uuid, std::string_view session_id,
+                             std::string_view device, std::string_view entrypoint) {
+    const auto id = device.empty() ? device_id() : device;
+    if (entrypoint.empty()) {
+        return std::format(R"({{"device_id":"{}","account_uuid":"{}","session_id":"{}"}})",
+                           id, account_uuid, session_id);
+    }
+    return std::format(
+        R"({{"device_id":"{}","account_uuid":"{}","session_id":"{}","cc_entrypoint":"{}"}})",
+        id, account_uuid, session_id, entrypoint);
 }
 
 bool is_first_party_url(std::string_view url) {
