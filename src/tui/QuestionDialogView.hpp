@@ -11,6 +11,7 @@ namespace tui {
 [[nodiscard]] ftxui::Element render_question_dialog_panel(
     const QuestionDialogState& state,
     ftxui::Element other_input_editor = {},
-    std::string_view origin_label = {});
+    std::string_view origin_label = {},
+    bool asynchronous = false);
 
 } // namespace tui

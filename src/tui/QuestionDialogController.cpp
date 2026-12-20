@@ -85,6 +85,7 @@ QuestionDialogPromise QuestionDialogController::open(
     countdown_deadline_.reset();
     countdown_duration_ = std::chrono::seconds{0};
     promise_ = std::move(request.promise);
+    asynchronous_ = request.asynchronous;
     origin_label_ = std::move(origin_label);
     origin_session_id_ = std::move(request.session_id);
     submit_requested_ = false;
@@ -149,7 +150,8 @@ Element QuestionDialogController::render() {
     return render_question_dialog_panel(
         state_,
         editor_component_->Render(),
-        origin_label_);
+        origin_label_,
+        asynchronous_);
 }
 
 void QuestionDialogController::focus_other_editor_if_selected() {
@@ -177,6 +179,7 @@ void QuestionDialogController::apply_answer_progress(
     case QuestionDialogAnswerProgress::Completed:
         result.restore_main_input_focus = true;
         result.answers = state_.answers;
+        result.asynchronous = asynchronous_;
         result.promise = std::move(promise_);
         result.origin_session_id = std::move(origin_session_id_);
         origin_label_.clear();
@@ -194,6 +197,7 @@ void QuestionDialogController::dismiss(
     result.origin_session_id = std::move(origin_session_id_);
     origin_label_.clear();
     result.stop_agent = is_interrupt;
+    result.asynchronous = asynchronous_;
     result.restore_main_input_focus = true;
     result.promise = std::move(promise_);
 }

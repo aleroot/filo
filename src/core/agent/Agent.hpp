@@ -20,6 +20,7 @@
 #include "../session/SessionEfficiencyController.hpp"
 #include "../session/TodoManager.hpp"
 #include "../tools/ExecTool.hpp"
+#include "../tools/AskUserQuestionTool.hpp"
 #include "ScriptToolHost.hpp"
 #include "../tools/ReadToolResultTool.hpp"
 #include "../tools/TodoTool.hpp"
@@ -98,6 +99,8 @@ public:
 
     struct TurnCallbacks {
         std::function<void()> on_step_begin = {};
+        /// Present a question without waiting for the user to answer.
+        std::function<void(core::tools::QuestionRequest)> on_async_question = {};
         // A call is announced by on_tool_start before approval and scheduling;
         // on_tool_running follows once it actually executes. A call that
         // conflicts with a running sibling waits in between, and one that is

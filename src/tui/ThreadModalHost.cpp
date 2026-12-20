@@ -6,6 +6,17 @@
 
 namespace tui {
 
+namespace {
+
+void cancel_async_questions(std::deque<core::tools::QuestionRequest>& questions) {
+    for (auto& question : questions) {
+        if (question.promise) question.promise->set_value(std::nullopt);
+    }
+    questions.clear();
+}
+
+} // namespace
+
 void PermissionEventResult::resolve() {
     if (promise && approved.has_value()) {
         promise->set_value(*approved);
@@ -78,12 +89,48 @@ ThreadModalHost::busy_question_locked(std::string_view session_id) const {
     return slot->question;
 }
 
-void ThreadModalHost::mark_question_idle(std::string_view session_id) {
-    std::lock_guard lock(mutex_);
-    if (auto* slot = find_slot_locked(session_id)) {
-        slot->question_busy = false;
+void ThreadModalHost::mark_question_idle(std::string_view session_id, bool cancel_pending) {
+    QuestionDialogPromise displaced;
+    {
+        std::lock_guard lock(mutex_);
+        if (auto* slot = find_slot_locked(session_id)) {
+            if (cancel_pending) {
+                cancel_async_questions(slot->async_questions);
+            }
+            if (!shutdown_ && !slot->async_questions.empty()) {
+                auto next = std::move(slot->async_questions.front());
+                slot->async_questions.pop_front();
+                displaced = slot->question->open(std::move(next));
+            } else {
+                slot->question_busy = false;
+            }
+        }
+        cv_.notify_all();
     }
-    cv_.notify_all();
+    if (displaced) displaced->set_value(std::nullopt);
+}
+
+void ThreadModalHost::post_async_question(core::tools::QuestionRequest request) {
+    QuestionDialogPromise cancelled;
+    QuestionDialogPromise displaced;
+    {
+        std::lock_guard lock(mutex_);
+        if (shutdown_) {
+            cancelled = std::move(request.promise);
+        } else {
+            auto& slot = slot_locked(request.session_id);
+            ++slot.asked;
+            if (slot.question_busy) {
+                slot.async_questions.push_back(std::move(request));
+                return;
+            }
+            slot.question_busy = true;
+            if (!slot.question) slot.question = std::make_shared<QuestionDialogController>();
+            displaced = slot.question->open(std::move(request));
+        }
+    }
+    if (cancelled) cancelled->set_value(std::nullopt);
+    if (displaced) displaced->set_value(std::nullopt);
 }
 
 void ThreadModalHost::post_question(core::tools::QuestionRequest request) {
@@ -158,7 +205,7 @@ QuestionDialogEventResult ThreadModalHost::handle_question_event(
     }
     auto result = controller->handle_event(event, is_interrupt);
     if (result.has_resolution()) {
-        mark_question_idle(visible_session_id);
+        mark_question_idle(visible_session_id, result.stop_agent);
     }
     return result;
 }
@@ -192,7 +239,7 @@ std::vector<QuestionDialogEventResult> ThreadModalHost::interrupt_all_questions(
     results.reserve(controllers.size());
     for (auto& [id, controller] : controllers) {
         auto dismissed = controller->force_interrupt();
-        mark_question_idle(id);
+        mark_question_idle(id, true);
         if (dismissed.has_resolution()) {
             results.push_back(std::move(dismissed));
         }
@@ -211,7 +258,7 @@ QuestionDialogEventResult ThreadModalHost::interrupt_question(
         return {};
     }
     auto result = controller->force_interrupt();
-    mark_question_idle(session_id);
+    mark_question_idle(session_id, true);
     return result;
 }
 
@@ -437,6 +484,7 @@ QuestionDialogEventResult ThreadModalHost::erase_session(
         if (it->second.permission && it->second.permission->promise) {
             permission_promise = std::move(it->second.permission->promise);
         }
+        cancel_async_questions(it->second.async_questions);
         slots_.erase(it);
         cv_.notify_all();
     }
@@ -461,6 +509,7 @@ void ThreadModalHost::request_shutdown() {
                 questions.push_back(slot.question);
             }
             slot.question_busy = false;
+            cancel_async_questions(slot.async_questions);
             if (slot.permission && slot.permission->promise) {
                 permission_promises.push_back(std::move(slot.permission->promise));
             }

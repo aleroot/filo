@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Tool.hpp"
+#include "AskUserQuestionTool.hpp"
 
 #include <expected>
 #include <string>
@@ -25,6 +26,13 @@ namespace core::tools {
 /// options), or the error the model reads when the arguments say nothing.
 [[nodiscard]] std::expected<std::string, std::string> async_user_message(
     std::string_view tool_name, std::string_view arguments);
+
+/// Parse an asynchronous question into the shared interactive dialog model.
+[[nodiscard]] std::expected<std::vector<QuestionItem>, std::string> async_user_questions(
+    std::string_view arguments);
+
+/// Render validated questions for the transcript or a text-only host.
+[[nodiscard]] std::string format_async_user_questions(const std::vector<QuestionItem>& questions);
 
 /// The result the model reads once the message was shown.
 inline constexpr std::string_view kAsyncUserMessageAccepted = R"({"accepted":true})";

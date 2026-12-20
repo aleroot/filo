@@ -577,3 +577,17 @@ TEST_CASE("Scripts find withheld tools with Codex's tool_search", "[exec][tool-s
     CHECK_THAT(found, !ContainsSubstring("slack"));
     CHECK(core::tools::script_tool_search(R"({"query":"weather"})", withheld) == R"({"tools":[]})");
 }
+
+TEST_CASE("Async questions map choices and free text into the dialog", "[exec][async_user]") {
+    auto questions = core::tools::async_user_questions(
+        R"({"questions":[{"title":"Which?","options":["One","Two"]},{"title":"Why?"}]})");
+    REQUIRE(questions.has_value());
+    REQUIRE(questions->size() == 2);
+    CHECK((*questions)[0].question == "Which?");
+    REQUIRE((*questions)[0].options.size() == 3);
+    CHECK((*questions)[0].options[0].label == "One");
+    CHECK((*questions)[0].options[2].accepts_free_text);
+    REQUIRE((*questions)[1].options.size() == 1);
+    CHECK((*questions)[1].options[0].accepts_free_text);
+    CHECK_FALSE(core::tools::async_user_questions(R"({"questions":[]})").has_value());
+}

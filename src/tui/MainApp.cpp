@@ -9833,6 +9833,12 @@ RunResult run(RunOptions opts) {
         [&](const ThreadRuntime::Ptr& runtime,
             std::shared_ptr<LiveAssistantTimeline> timeline) {
         core::agent::Agent::TurnCallbacks callbacks;
+        callbacks.on_async_question = [runtime, &thread_modals, &wake_ui](
+            core::tools::QuestionRequest request) {
+            request.session_id = runtime->session_id();
+            thread_modals.post_async_question(std::move(request));
+            wake_ui();
+        };
         // The advisor the session asks for. The agent validates the pairing
         // against the provider and keeps the advisor for the conversation.
         callbacks.advisor_override = session_advisor_value;
@@ -12313,7 +12319,8 @@ RunResult run(RunOptions opts) {
             event,
             is_ctrl_c_event(event));
         if (question_result.handled) {
-            if (question_result.restore_main_input_focus) {
+            if (question_result.restore_main_input_focus
+                && !thread_modals.question_visible(session_id)) {
                 input_component->TakeFocus();
             }
             if (question_result.stop_agent) {
@@ -12324,7 +12331,17 @@ RunResult run(RunOptions opts) {
                     agent->request_stop();
                 }
             }
-            question_result.resolve();
+            if (question_result.asynchronous && question_result.answers) {
+                std::string answer;
+                for (const auto& [question, response] : *question_result.answers) {
+                    if (!answer.empty()) answer += "\n\n";
+                    answer += question + "\n" + response;
+                }
+                question_result.resolve();
+                submit_or_queue_agent_turn(std::move(answer), {});
+            } else {
+                question_result.resolve();
+            }
             return true;
         }
 

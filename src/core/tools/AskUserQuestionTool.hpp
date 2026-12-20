@@ -40,6 +40,9 @@ struct QuestionRequest {
     /// dialog to the right conversation and cancel the correct agent.
     std::string session_id;
 
+    /// An asynchronous question answers as a new user message.
+    bool asynchronous = false;
+
     // Promise for async result
     std::shared_ptr<std::promise<std::optional<std::vector<std::pair<std::string, std::string>>>>>
         promise;

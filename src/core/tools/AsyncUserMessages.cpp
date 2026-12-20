@@ -57,54 +57,81 @@ bool is_async_user_message_tool(std::string_view tool_name) noexcept {
         || tool_name == names::kSendMessageToUserAsync;
 }
 
-std::expected<std::string, std::string> async_user_message(std::string_view tool_name,
-                                                           std::string_view arguments) {
+std::expected<std::vector<QuestionItem>, std::string> async_user_questions(
+    std::string_view arguments) {
     simdjson::dom::parser parser;
     const simdjson::padded_string padded(arguments);
     simdjson::dom::object object;
     if (parser.parse(padded).get(object) != simdjson::SUCCESS) {
         return std::unexpected("arguments must be a JSON object");
     }
-
-    if (tool_name == names::kSendMessageToUserAsync) {
-        std::string_view message;
-        std::ignore = object["message"].get(message);
-        message = core::utils::str::trim_ascii_view(message);
-        if (message.empty()) return std::unexpected("message must not be empty");
-        return std::string(message);
-    }
-
-    // codex-rs request_user_input_async.rs: each question is its title, then
-    // one "- option" line per suggested answer; questions are blank-line apart.
     simdjson::dom::array questions;
     if (object["questions"].get(questions) != simdjson::SUCCESS || questions.size() == 0) {
         return std::unexpected("questions must not be empty");
     }
-    std::string text;
-    for (simdjson::dom::element question : questions) {
+    std::vector<QuestionItem> result;
+    result.reserve(questions.size());
+    for (auto question : questions) {
         std::string_view title;
-        std::ignore = question["title"].get(title);
-        if (core::utils::str::trim_ascii_view(title).empty()) {
+        if (question["title"].get(title) != simdjson::SUCCESS
+            || core::utils::str::trim_ascii_view(title).empty()) {
             return std::unexpected("question titles must not be empty");
         }
-        if (!text.empty()) text += "\n\n";
-        text += title;
+        QuestionItem item;
+        item.question = std::string(title);
         simdjson::dom::array options;
-        if (question["options"].get(options) != simdjson::SUCCESS) continue;
-        if (options.size() == 0) {
-            return std::unexpected("options must contain at least one non-empty answer");
-        }
-        for (simdjson::dom::element option : options) {
-            std::string_view answer;
-            if (option.get(answer) != simdjson::SUCCESS
-                || core::utils::str::trim_ascii_view(answer).empty()) {
+        if (question["options"].get(options) == simdjson::SUCCESS) {
+            if (options.size() == 0) {
                 return std::unexpected("options must contain at least one non-empty answer");
             }
-            text += "\n- ";
-            text += answer;
+            for (auto option : options) {
+                std::string_view label;
+                if (option.get(label) != simdjson::SUCCESS
+                    || core::utils::str::trim_ascii_view(label).empty()) {
+                    return std::unexpected("options must contain at least one non-empty answer");
+                }
+                item.options.push_back(QuestionOption{.label = std::string(label)});
+            }
+        }
+        item.options.push_back(QuestionOption{.accepts_free_text = true});
+        result.push_back(std::move(item));
+    }
+    return result;
+}
+
+std::string format_async_user_questions(const std::vector<QuestionItem>& questions) {
+    std::string text;
+    for (const auto& question : questions) {
+        if (!text.empty()) text += "\n\n";
+        text += question.question;
+        for (const auto& option : question.options) {
+            if (!option.accepts_free_text) {
+                text += "\n- ";
+                text += option.label;
+            }
         }
     }
     return text;
+}
+
+std::expected<std::string, std::string> async_user_message(std::string_view tool_name,
+                                                           std::string_view arguments) {
+    if (tool_name != names::kSendMessageToUserAsync) {
+        auto questions = async_user_questions(arguments);
+        if (!questions) return std::unexpected(questions.error());
+        return format_async_user_questions(*questions);
+    }
+    simdjson::dom::parser parser;
+    const simdjson::padded_string padded(arguments);
+    simdjson::dom::object object;
+    if (parser.parse(padded).get(object) != simdjson::SUCCESS) {
+        return std::unexpected("arguments must be a JSON object");
+    }
+    std::string_view message;
+    std::ignore = object["message"].get(message);
+    message = core::utils::str::trim_ascii_view(message);
+    if (message.empty()) return std::unexpected("message must not be empty");
+    return std::string(message);
 }
 
 } // namespace core::tools

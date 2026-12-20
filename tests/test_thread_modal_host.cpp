@@ -442,3 +442,93 @@ TEST_CASE("startup banner marks a waiting hidden thread with a question mark",
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("? work"));
     CHECK(output.find("? main") == std::string::npos);
 }
+
+TEST_CASE("async questions queue without blocking and retain their answers",
+          "[tui][thread-modal][question][async]") {
+    ThreadModalHost host;
+    auto first = make_request("same", "First?");
+    first.asynchronous = true;
+    auto first_future = first.promise->get_future();
+    auto second = make_request("same", "Second?");
+    second.asynchronous = true;
+    auto second_future = second.promise->get_future();
+    host.post_async_question(std::move(first));
+    host.post_async_question(std::move(second));
+    CHECK(host.blocked_question_waiters("same") == 0);
+    CHECK_FALSE(host.question_visible("other"));
+    auto answer = host.handle_question_event("same", ftxui::Event::Return, false);
+    REQUIRE(answer.asynchronous);
+    REQUIRE(answer.answers);
+    CHECK(answer.answers->front().second == "Yes");
+    answer.resolve();
+    REQUIRE(first_future.wait_for(2s) == std::future_status::ready);
+    REQUIRE(first_future.get());
+    CHECK_THAT(render_text(host.render_question("same")),
+               Catch::Matchers::ContainsSubstring("Second?"));
+    auto cancel = host.handle_question_event("same", ftxui::Event::Escape, false);
+    REQUIRE(cancel.asynchronous);
+    cancel.resolve();
+    REQUIRE(second_future.wait_for(2s) == std::future_status::ready);
+    CHECK_FALSE(second_future.get());
+}
+
+TEST_CASE("shutdown cancels queued asynchronous questions", "[tui][thread-modal][async]") {
+    ThreadModalHost host;
+    auto first = make_request("same");
+    first.asynchronous = true;
+    auto first_future = first.promise->get_future();
+    auto second = make_request("same");
+    second.asynchronous = true;
+    auto second_future = second.promise->get_future();
+    host.post_async_question(std::move(first));
+    host.post_async_question(std::move(second));
+    host.request_shutdown();
+    REQUIRE(first_future.wait_for(2s) == std::future_status::ready);
+    CHECK_FALSE(first_future.get());
+    REQUIRE(second_future.wait_for(2s) == std::future_status::ready);
+    CHECK_FALSE(second_future.get());
+}
+
+TEST_CASE("async free text answers are returned to their conversation",
+          "[tui][thread-modal][question][async]") {
+    ThreadModalHost host;
+    auto request = make_request("thread-b", "What constraint?");
+    request.questions[0].options = {{.accepts_free_text = true}};
+    request.asynchronous = true;
+    auto future = request.promise->get_future();
+    host.post_async_question(std::move(request));
+    CHECK_FALSE(host.handle_question_event("thread-a", ftxui::Event::Character('x'), false).handled);
+    for (char c : std::string("low memory")) {
+        CHECK(host.handle_question_event("thread-b", ftxui::Event::Character(c), false).handled);
+    }
+    // PromptInput distinguishes a typed Enter from a pasted newline by timing.
+    std::this_thread::sleep_for(60ms);
+    auto result = host.handle_question_event("thread-b", ftxui::Event::Return, false);
+    REQUIRE(result.asynchronous);
+    REQUIRE(result.answers);
+    CHECK(result.origin_session_id == "thread-b");
+    CHECK(result.answers->front().second == "low memory");
+    result.resolve();
+    REQUIRE(future.wait_for(2s) == std::future_status::ready);
+    REQUIRE(future.get());
+}
+
+TEST_CASE("interrupt cancels queued asynchronous questions", "[tui][thread-modal][async]") {
+    ThreadModalHost host;
+    auto first = make_request("same");
+    first.asynchronous = true;
+    auto first_future = first.promise->get_future();
+    auto second = make_request("same");
+    second.asynchronous = true;
+    auto second_future = second.promise->get_future();
+    host.post_async_question(std::move(first));
+    host.post_async_question(std::move(second));
+    auto interrupted = host.handle_question_event("same", ftxui::Event::Character('c'), true);
+    REQUIRE(interrupted.stop_agent);
+    interrupted.resolve();
+    REQUIRE(first_future.wait_for(2s) == std::future_status::ready);
+    REQUIRE(second_future.wait_for(2s) == std::future_status::ready);
+    CHECK_FALSE(first_future.get());
+    CHECK_FALSE(second_future.get());
+    CHECK_FALSE(host.question_visible("same"));
+}

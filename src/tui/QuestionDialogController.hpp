@@ -25,6 +25,7 @@ using QuestionDialogPromise =
 struct QuestionDialogEventResult {
     bool handled = false;
     bool stop_agent = false;
+    bool asynchronous = false;
     bool restore_main_input_focus = false;
     QuestionDialogPromise promise;
     std::optional<QuestionDialogAnswers> answers;
@@ -93,6 +94,7 @@ private:
     mutable std::mutex mutex_;
     QuestionDialogState state_;
     QuestionDialogPromise promise_;
+    bool asynchronous_ = false;
     std::string origin_label_;
     std::string origin_session_id_;
     bool submit_requested_ = false;

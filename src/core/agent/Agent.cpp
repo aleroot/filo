@@ -2954,11 +2954,30 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
         return core::tools::sleep_result(std::chrono::steady_clock::now() - started, end);
     }
     if (core::tools::is_async_user_message_tool(name)) {
-        auto message = core::tools::async_user_message(name, arguments);
-        if (!message) {
-            return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(message.error()));
+        if (name == names::kRequestUserInputAsync) {
+            auto questions = core::tools::async_user_questions(arguments);
+            if (!questions) {
+                return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(questions.error()));
+            }
+            if (scope.show_user) {
+                scope.show_user("\n\n" + core::tools::format_async_user_questions(*questions) + "\n\n");
+            }
+            if (scope.turn_callbacks && scope.turn_callbacks->on_async_question) {
+                core::tools::QuestionRequest request;
+                request.tool_call_id = call.id;
+                request.session_id = scope.session_context.session_id;
+                request.questions = std::move(*questions);
+                request.asynchronous = true;
+                request.promise = std::make_shared<std::promise<std::optional<std::vector<std::pair<std::string, std::string>>>>>();
+                scope.turn_callbacks->on_async_question(std::move(request));
+            }
+        } else {
+            auto message = core::tools::async_user_message(name, arguments);
+            if (!message) {
+                return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(message.error()));
+            }
+            if (scope.show_user) scope.show_user("\n\n" + *message + "\n\n");
         }
-        if (scope.show_user) scope.show_user("\n\n" + *message + "\n\n");
         return std::string(core::tools::kAsyncUserMessageAccepted);
     }
     if (name == names::kReadToolResult) {

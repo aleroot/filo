@@ -4034,6 +4034,79 @@ TEST_CASE("send_message_to_user_async shows the user a message and the turn goes
     CHECK(requests[2].messages.back().content == "Postgres");
 }
 
+TEST_CASE("request_user_input_async opens a question and the turn goes on",
+          "[agent][turn][steering]") {
+    auto provider = std::make_shared<ScriptedProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    agent->set_active_model("gpt-6.2-sol");
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest& request,
+                            const auto& callback) {
+        if (index == 0) {
+            CHECK(offers(request, "send_message_to_user_async"));
+            CHECK(offers(request, "request_user_input_async"));
+            core::llm::ToolCall call;
+            call.id = "call_async";
+            call.function.name = "request_user_input_async";
+            call.function.arguments = R"({"questions":[{"title":"Which database?","options":["Postgres","SQLite"]}]})";
+            core::llm::StreamChunk chunk;
+            chunk.tools = {call};
+            chunk.is_final = true;
+            callback(chunk);
+            return;
+        }
+        if (index == 1) {
+            // The reply arrives while the model keeps working.
+            CHECK(agent->steer({.role = "user", .content = "Postgres"}));
+        }
+        callback(core::llm::StreamChunk::make_content(index == 1 ? "Working." : "Using Postgres."));
+        callback(core::llm::StreamChunk::make_final());
+    };
+
+    std::mutex shown_mutex;
+    std::string shown;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+    core::agent::Agent::TurnCallbacks callbacks;
+    std::atomic<int> questions_shown{0};
+    callbacks.on_async_question = [&](core::tools::QuestionRequest request) {
+        CHECK(request.asynchronous);
+        REQUIRE(request.questions.size() == 1);
+        CHECK(request.questions[0].options[0].label == "Postgres");
+        ++questions_shown;
+    };
+    agent->send_message(
+        "set up the database",
+        [&](const std::string& text) {
+            std::lock_guard lock(shown_mutex);
+            shown += text;
+        },
+        [](const std::string&, const std::string&) {},
+        [&] {
+            std::lock_guard lock(done_mutex);
+            done = true;
+            done_cv.notify_one();
+        }, callbacks);
+    {
+        std::unique_lock lock(done_mutex);
+        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; }));
+    }
+
+    CHECK(questions_shown == 1);
+    CHECK_THAT(shown, Catch::Matchers::ContainsSubstring("Which database?"));
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 3);
+    const auto result = std::ranges::find_if(requests[1].messages, [](const auto& message) {
+        return message.role == "tool" && message.tool_call_id == "call_async";
+    });
+    REQUIRE(result != requests[1].messages.end());
+    CHECK(result->content == R"({"accepted":true})");
+    CHECK(requests[2].messages.back().content == "Postgres");
+}
+
+
 TEST_CASE("Agent can rotate transparently between tool-loop steps", "[agent][loop][rotation]") {
     auto provider = std::make_shared<RotatingToolLoopProvider>();
     auto& tool_manager = core::tools::ToolManager::get_instance();

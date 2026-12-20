@@ -15,8 +15,8 @@
 // physical screen only paints and routes keys to the visible thread's overlay.
 //
 // Threading: workers call post_* / acquire_*. The TUI thread calls handle_*,
-// render_*, and waiting(). Controller methods are never invoked while the
-// host mutex is held (lock order: host, then controller — never nested).
+// render_*, and waiting(). Opening a queued async dialog holds the host
+// mutex before the controller mutex; controller callbacks never take the host lock.
 
 #include "DiffPreview.hpp"
 #include "QuestionDialogController.hpp"
@@ -25,6 +25,7 @@
 #include <ftxui/dom/elements.hpp>
 
 #include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <functional>
 #include <future>
@@ -118,6 +119,8 @@ public:
     /// the previous dialog resolves; other sessions are independent. On
     /// shutdown the request is cancelled without opening a dialog.
     void post_question(core::tools::QuestionRequest request);
+    /// Queue a question without blocking its caller, even if a dialog is open.
+    void post_async_question(core::tools::QuestionRequest request);
 
     [[nodiscard]] bool question_visible(std::string_view visible_session_id) const;
     [[nodiscard]] ftxui::Element render_question(std::string_view visible_session_id);
@@ -195,6 +198,7 @@ private:
     struct SessionSlot {
         std::shared_ptr<QuestionDialogController> question;
         bool question_busy = false;
+        std::deque<core::tools::QuestionRequest> async_questions;
         std::size_t question_waiters = 0;
         std::optional<PermissionPrompt> permission;
         bool permission_busy = false;
@@ -213,7 +217,7 @@ private:
     [[nodiscard]] const SessionSlot* find_slot_locked(
         std::string_view session_id) const;
     void release_permission_slot(std::string_view session_id);
-    void mark_question_idle(std::string_view session_id);
+    void mark_question_idle(std::string_view session_id, bool cancel_pending = false);
     [[nodiscard]] std::shared_ptr<QuestionDialogController> busy_question_locked(
         std::string_view session_id) const;
 

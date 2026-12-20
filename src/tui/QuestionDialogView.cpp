@@ -100,13 +100,13 @@ Element render_question_option(
         const Color option_color = is_selected
             ? static_cast<Color>(ColorQuestionCyan)
             : ColorTextSecondary;
-        option_line = text(std::format("{} {}", checkbox, option.label))
+        option_line = paragraph(std::format("{} {}", checkbox, option.label))
             | color(option_color);
     } else {
         option_line = is_selected
-            ? text(std::format("\xe2\x86\x92 [{}] {}", number, option.label))
+            ? paragraph(std::format("\xe2\x86\x92 [{}] {}", number, option.label))
                 | color(ColorQuestionCyan)
-            : text(std::format("  [{}] {}", number, option.label))
+            : paragraph(std::format("  [{}] {}", number, option.label))
                 | color(ColorTextSecondary);
     }
     lines.push_back(std::move(option_line));
@@ -124,7 +124,8 @@ Element render_question_option(
 Element render_question_dialog_panel(
     const QuestionDialogState& state,
     Element other_input_editor,
-    std::string_view origin_label) {
+    std::string_view origin_label,
+    bool asynchronous) {
     if (state.questions.empty()
         || state.current_question_index < 0
         || state.current_question_index >= static_cast<int>(state.questions.size())) {
@@ -144,9 +145,12 @@ Element render_question_dialog_panel(
     }
 
     children.push_back(
-        text(std::format("? {}", current_question.question))
+        paragraph(std::format("? {}", current_question.question))
         | color(ColorQuestionYellow));
 
+    if (asynchronous) {
+        children.push_back(text("  Your answer will be sent as a message. The agent can keep working.") | dim);
+    }
     if (current_question.multi_select) {
         children.push_back(
             text("  (SPACE to toggle, ENTER to submit)") | dim);
