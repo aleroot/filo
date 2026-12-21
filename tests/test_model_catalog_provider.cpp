@@ -2538,7 +2538,7 @@ TEST_CASE("CodeAssistModelCatalogProvider moves retired ids onto their successor
         return *found;
     };
     const auto orchestrator = model("gemini-pro-orchestrator-neon");
-    CHECK(std::ranges::find(orchestrator.aliases, "gemini-pro-orchestrator-g1-pro")
+    CHECK(std::ranges::find(orchestrator.aliases, std::string_view{"gemini-pro-orchestrator-g1-pro"})
           != orchestrator.aliases.end());
     REQUIRE(orchestrator.catalog_skus.size() == 1);
     CHECK(find_catalog_successor(orchestrator.catalog_skus, "gemini-pro-orchestrator-g1-pro")
@@ -2549,12 +2549,12 @@ TEST_CASE("CodeAssistModelCatalogProvider moves retired ids onto their successor
     const CatalogSku* successor = find_catalog_successor(neon.catalog_skus, "gemini-4-xenon-high");
     REQUIRE(successor != nullptr);
     CHECK(successor->id == "gemini-4-neon-high");
-    CHECK(std::ranges::find(neon.aliases, "gemini-4-xenon-high") != neon.aliases.end());
+    CHECK(std::ranges::find(neon.aliases, std::string_view{"gemini-4-xenon-high"}) != neon.aliases.end());
     // A retired id the catalog still serves keeps its own entry, and a
     // successor outside the picker moves nothing.
     CHECK(find_catalog_successor(neon.catalog_skus, "gemini-4-argon-high") == nullptr);
     CHECK(std::ranges::none_of(result.models, [](const ModelInfo& info) {
-        return std::ranges::find(info.aliases, "paper-volcano-eap") != info.aliases.end();
+        return std::ranges::find(info.aliases, std::string_view{"paper-volcano-eap"}) != info.aliases.end();
     }));
 }
 

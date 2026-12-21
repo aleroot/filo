@@ -834,6 +834,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
         -Wno-missing-field-initializers
     )
 
+    # GCC rejects out-of-order designated initializers; Clang only warns, so
+    # make it an error there too or the mistake surfaces in CI alone.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(filo_build_options INTERFACE -Werror=reorder-init-list)
+    endif()
+
     if(FILO_WARNINGS_AS_ERRORS)
         target_compile_options(filo_build_options INTERFACE -Werror)
     endif()
@@ -1017,6 +1023,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_memory_store.cpp
     tests/test_memory_location.cpp
     tests/test_ctest_names.cpp
+    tests/test_cxx26_portability.cpp
     tests/test_memory_relevance.cpp
     tests/test_note_open_items.cpp
     tests/test_note_store.cpp
@@ -1246,6 +1253,7 @@ set(FILO_INTEGRATION_TEST_SOURCES
 
 add_executable(filo_tests ${FILO_UNIT_TEST_SOURCES})
 target_link_libraries(filo_tests PRIVATE filo_core CLI11::CLI11 Catch2::Catch2WithMain)
+target_compile_definitions(filo_tests PRIVATE FILO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 set_target_properties(filo_tests PROPERTIES
     FOLDER "Tests"
     INTERPROCEDURAL_OPTIMIZATION_RELEASE ${FILO_IPO_SUPPORTED}

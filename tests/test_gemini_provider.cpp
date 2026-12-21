@@ -1025,9 +1025,9 @@ TEST_CASE("GeminiAntigravityProtocol sends a tool's image inside its functionRes
     req.messages.push_back(call);
     req.messages.push_back(Message{.role = "tool",
                                    .content = "[Image red.png]",
-                                   .content_parts = {ContentPart::make_image(image.string(), "image/png")},
                                    .name = "read",
-                                   .tool_call_id = "c1"});
+                                   .tool_call_id = "c1",
+                                   .content_parts = {ContentPart::make_image(image.string(), "image/png")}});
 
     // The hub sends `functionResponse.parts:[{inlineData}]` for Gemini and
     // Claude models alike, and no user message after the results.
