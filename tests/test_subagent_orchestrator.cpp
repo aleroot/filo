@@ -1337,6 +1337,20 @@ TEST_CASE("An empty shell command is an error, not a silent success",
     shell.clear_session_state(context.shell_session());
 }
 
+TEST_CASE("A command that is not installed says what to use instead",
+          "[agent][orchestration][shell]") {
+    auto context = test_support::make_workspace_session_context();
+    context.shell_session_id = core::context::worker_shell_session_id(
+        context.shell_session(), "task_0000abd0");
+    core::tools::ShellTool shell;
+    const auto missing = shell.execute(R"({"command":"filo-no-such-program-rg-test x"})", context);
+    CHECK_THAT(missing, Catch::Matchers::ContainsSubstring(
+                            "`filo-no-such-program-rg-test` is not installed on this machine"));
+    const auto ok = shell.execute(R"({"command":"echo fine"})", context);
+    CHECK_THAT(ok, !Catch::Matchers::ContainsSubstring("is not installed"));
+    shell.clear_session_state(context.shell_session());
+}
+
 TEST_CASE("A read-only worker's shell calls an unfinished command incomplete",
           "[agent][orchestration][shell]") {
     auto context = test_support::make_workspace_session_context();

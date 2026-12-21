@@ -32,6 +32,35 @@ namespace {
 // empty poll at DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS).
 constexpr int64_t kMaxYieldMs = 300'000;
 
+/// A hint for a command that failed because a program is not installed:
+/// models trained on other harnesses reach for `rg` and `fd`, and some gave
+/// up on the task after "command not found" instead of searching otherwise.
+[[nodiscard]] std::optional<std::string> missing_program_note(std::string_view output, int exit_code) {
+    if (exit_code != 127) return std::nullopt;
+    constexpr std::string_view kNotFound = ": command not found";
+    const auto at = output.find(kNotFound);
+    if (at == std::string_view::npos) return std::nullopt;
+    const auto space = output.find_last_of(" \n", at);
+    const std::size_t begin = space == std::string_view::npos ? 0 : space + 1;
+    const std::string_view program = output.substr(begin, at - begin);
+    if (program.empty()) return std::nullopt;
+    const bool search = program == "rg" || program == "fd" || program == "ag";
+    return std::format("`{}` is not installed on this machine. {}", program,
+                       search ? "Search with the grep_search and file_search tools, or with grep and "
+                                "find in the shell."
+                              : "Use another command or tool for this step.");
+}
+
+/// Appends @p output, escaped, and the note for a missing program after it:
+/// in the output itself, since an exec script often prints only that.
+void append_output(std::string& json, std::string_view output, std::optional<int> exit_code) {
+    core::utils::append_escaped_utf8_safe(json, output);
+    if (!exit_code) return;
+    if (const auto note = missing_program_note(output, *exit_code)) {
+        json += core::utils::escape_json_string("\n[Filo] " + *note);
+    }
+}
+
 /// A command-session step as the script reads it before ExecTool shapes it:
 /// the output, then the exit code once the command ended or the id that
 /// continues it.
@@ -42,7 +71,7 @@ constexpr int64_t kMaxYieldMs = 300'000;
     std::string json;
     json.reserve(step.output.size() + step.output.size() / 8 + 96);
     json += R"({"output":")";
-    core::utils::append_escaped_utf8_safe(json, step.output);
+    append_output(json, step.output, step.exit_code);
     json += '"';
     if (step.exit_code) std::format_to(std::back_inserter(json), R"(,"exit_code":{})", *step.exit_code);
     if (step.process_id) std::format_to(std::back_inserter(json), R"(,"process_id":{})", *step.process_id);
@@ -290,7 +319,7 @@ std::string ShellTool::execute_impl(
     std::string json;
     json.reserve(result.output.size() + result.output.size() / 8 + 40);
     json += R"({"output":")";
-    core::utils::append_escaped_utf8_safe(json, result.output);
+    append_output(json, result.output, result.exit_code);
     std::format_to(std::back_inserter(json), R"(","exit_code":{}}})", result.exit_code);
     return json;
 }
