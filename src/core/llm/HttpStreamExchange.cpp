@@ -694,7 +694,7 @@ std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, bool 
 
     // Declared first: the session must release the connections before the
     // lease hands them to the next request.
-    const auto connections = context_.egress.connections(url_);
+    auto connections = context_.egress.connections(url_);
     cpr::Session session;
     connections.attach(session);
     session.SetUrl(cpr::Url{url_});

@@ -18,11 +18,16 @@
 namespace core::llm::transport {
 
 struct ConnectionLease::Lane {
+    // One lock per kind of shared data: libcurl may hold one while taking another.
+    struct Locks {
+        std::array<std::mutex, CURL_LOCK_DATA_LAST> kinds;
+    };
+
     Lane() : share(curl_share_init()) {
         if (!share) return;
         const auto ok = curl_share_setopt(share, CURLSHOPT_LOCKFUNC, &Lane::lock) == CURLSHE_OK
             && curl_share_setopt(share, CURLSHOPT_UNLOCKFUNC, &Lane::unlock) == CURLSHE_OK
-            && curl_share_setopt(share, CURLSHOPT_USERDATA, this) == CURLSHE_OK
+            && curl_share_setopt(share, CURLSHOPT_USERDATA, locks.get()) == CURLSHE_OK
             && curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT) == CURLSHE_OK
             && curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS) == CURLSHE_OK
             && curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) == CURLSHE_OK;
@@ -32,20 +37,25 @@ struct ConnectionLease::Lane {
         }
     }
     ~Lane() {
-        if (share) curl_share_cleanup(share);
+        if (share && curl_share_cleanup(share) != CURLSHE_OK) {
+            // A handle still uses the share, and libcurl will lock it when
+            // that handle is cleaned up. Freeing the mutexes under it aborts
+            // the process; keeping the share and its locks leaks a little.
+            static_cast<void>(locks.release());
+        }
     }
     Lane(const Lane&) = delete;
     Lane& operator=(const Lane&) = delete;
 
-    // One lock per kind of shared data: libcurl may hold one while taking another.
-    static void lock(CURL*, curl_lock_data data, curl_lock_access, void* lane) {
-        static_cast<Lane*>(lane)->locks[static_cast<std::size_t>(data)].lock();
+    static void lock(CURL*, curl_lock_data data, curl_lock_access, void* locks) {
+        static_cast<Locks*>(locks)->kinds[static_cast<std::size_t>(data)].lock();
     }
-    static void unlock(CURL*, curl_lock_data data, void* lane) {
-        static_cast<Lane*>(lane)->locks[static_cast<std::size_t>(data)].unlock();
+    static void unlock(CURL*, curl_lock_data data, void* locks) {
+        static_cast<Locks*>(locks)->kinds[static_cast<std::size_t>(data)].unlock();
     }
 
-    std::array<std::mutex, CURL_LOCK_DATA_LAST> locks;
+    // Declared before the share, which is set up to use them.
+    std::unique_ptr<Locks> locks = std::make_unique<Locks>();
     CURLSH* share = nullptr;
     // When the lane was last returned: none of its connections has carried a
     // transfer since.
@@ -151,6 +161,14 @@ ConnectionLease::ConnectionLease(std::string_view url, std::string_view partitio
 
 ConnectionLease::~ConnectionLease() {
     if (!lane_ || !lane_->share) return;
+    // A handle still alive, kept by a cpr::Response, leaves the lane now:
+    // its cleanup would otherwise lock the mutexes of a lane that may be
+    // closed by then, which throws from ~CurlHolder and aborts.
+    for (const auto& attached : attached_) {
+        if (const auto holder = attached.lock(); holder && holder->handle) {
+            curl_easy_setopt(holder->handle, CURLOPT_SHARE, nullptr);
+        }
+    }
     // Lanes that are dropped close their connections after the lock is released.
     LaneList evicted;
     auto& idle = idle_lanes();
@@ -175,14 +193,24 @@ ConnectionLease::~ConnectionLease() {
     }
 }
 
-void ConnectionLease::attach(cpr::Session& session) const {
+void ConnectionLease::attach(cpr::Session& session) {
     const auto holder = session.GetCurlHolder();
     if (!holder || !holder->handle) return;
     curl_easy_setopt(holder->handle, CURLOPT_SOCKOPTFUNCTION, &close_on_exec);
-    if (lane_ && lane_->share) curl_easy_setopt(holder->handle, CURLOPT_SHARE, lane_->share);
+    if (lane_ && lane_->share) {
+        curl_easy_setopt(holder->handle, CURLOPT_SHARE, lane_->share);
+        attached_.push_back(holder);
+    }
 }
 
 namespace detail {
+
+void attach_untracked(const ConnectionLease& lease, cpr::Session& session) {
+    const auto holder = session.GetCurlHolder();
+    if (holder && holder->handle && lease.lane_ && lease.lane_->share) {
+        curl_easy_setopt(holder->handle, CURLOPT_SHARE, lease.lane_->share);
+    }
+}
 
 std::size_t idle_lane_count(std::string_view url, std::string_view partition) {
     auto& idle = idle_lanes();

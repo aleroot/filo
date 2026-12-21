@@ -34,7 +34,7 @@ ProviderEgress::ProviderEgress(std::string_view provider_name,
 protocols::ProtocolResponse ProviderEgress::perform(
     const protocols::ProtocolRequest& request) {
     protocols::ProtocolResponse response;
-    const auto connections = this->connections(request.url);
+    auto connections = this->connections(request.url);
     cpr::Session session;
     connections.attach(session);
     session.SetUrl(cpr::Url{request.url});

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -92,7 +93,7 @@ private:
 };
 
 /// Posts through @p lease; the session is gone, as the lease requires, on return.
-long post_through(const ConnectionLease& lease, const std::string& url) {
+long post_through(ConnectionLease& lease, const std::string& url) {
     cpr::Session session;
     lease.attach(session);
     session.SetUrl(cpr::Url{url});
@@ -191,4 +192,66 @@ TEST_CASE("A lane in use within its idle age keeps its connection for the next r
     CHECK(server.connections_seen() == 1);
     CHECK(server.open_client_sockets() == 1);
     CHECK(detail::idle_lane_count(url, kPartition) == 1);
+}
+
+TEST_CASE("A response kept past its lease lets the lane close and frees its handle safely",
+          "[connection-reuse][regression]") {
+    PortRecordingServer server;
+    REQUIRE(server.running());
+    const auto url = server.url();
+    constexpr std::string_view kPartition = "test-response-outlives-lease";
+
+    // A cpr::Response shares the curl handle of the session that made it, as
+    // HttpStreamExchange's attempt keeps one after its lease is returned.
+    std::optional<cpr::Response> kept;
+    {
+        ConnectionLease lease(url, kPartition);
+        cpr::Session session;
+        lease.attach(session);
+        session.SetUrl(cpr::Url{url});
+        session.SetBody(cpr::Body{"{}"});
+        session.SetTimeout(cpr::Timeout{5000});
+        kept.emplace(session.Post());
+        REQUIRE(kept->status_code == 200);
+    }
+    REQUIRE(detail::idle_lane_count(url, kPartition) == 1);
+
+    {
+        const IdleClockAhead later(kMaxIdleLaneAge);
+        ConnectionLease unrelated("http://other-origin.invalid/v1", kPartition);
+    }
+    // The lane is closed although the response still holds its handle.
+    CHECK(detail::idle_lane_count(url, kPartition) == 0);
+    CHECK(server.open_client_sockets() == 0);
+    // The handle's cleanup must not reach the closed lane (it used to lock
+    // its freed mutexes and abort filo from ~CurlHolder).
+    kept.reset();
+}
+
+TEST_CASE("A lane closed under a handle it never lent keeps its locks alive for that handle",
+          "[connection-reuse][regression]") {
+    PortRecordingServer server;
+    REQUIRE(server.running());
+    const auto url = server.url();
+    constexpr std::string_view kPartition = "test-untracked-handle";
+
+    std::optional<cpr::Response> kept;
+    {
+        ConnectionLease lease(url, kPartition);
+        cpr::Session session;
+        detail::attach_untracked(lease, session);
+        session.SetUrl(cpr::Url{url});
+        session.SetBody(cpr::Body{"{}"});
+        session.SetTimeout(cpr::Timeout{5000});
+        kept.emplace(session.Post());
+        REQUIRE(kept->status_code == 200);
+    }
+    {
+        const IdleClockAhead later(kMaxIdleLaneAge);
+        ConnectionLease unrelated("http://other-origin.invalid/v1", kPartition);
+    }
+    REQUIRE(detail::idle_lane_count(url, kPartition) == 0);
+    // libcurl refused to free the share the handle still uses; its cleanup
+    // locks the share's mutexes, which must still exist.
+    kept.reset();
 }
