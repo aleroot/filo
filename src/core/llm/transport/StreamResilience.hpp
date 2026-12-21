@@ -149,6 +149,32 @@ private:
     int retries_completed_ = 0;
 };
 
+/**
+ * Retries a request whose connection was never established (host not
+ * resolved, connection refused) until the network comes back. Nothing
+ * reached the provider, so waiting out a network change costs nothing, while
+ * the general retry budget lasts a few seconds: a Wi-Fi switch or a laptop
+ * waking up failed the whole turn.
+ */
+class UnreachableRetry {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    static constexpr std::chrono::milliseconds kBudget = std::chrono::minutes(2);
+    static constexpr std::chrono::milliseconds kFirstDelay = std::chrono::seconds(1);
+    static constexpr std::chrono::milliseconds kMaximumDelay = std::chrono::seconds(15);
+
+    /// The wait before the next attempt, or nullopt once the network has
+    /// been unreachable for the whole budget.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> next(TimePoint now = Clock::now());
+    [[nodiscard]] int attempts() const noexcept { return attempts_; }
+
+private:
+    std::optional<TimePoint> since_;
+    int attempts_ = 0;
+};
+
 [[nodiscard]] bool wait_for_retry(
     std::chrono::milliseconds delay,
     const std::atomic_bool& cancel_requested);

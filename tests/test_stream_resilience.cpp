@@ -4,6 +4,8 @@
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/llm/transport/StreamResilience.hpp"
 
+#include <vector>
+
 using namespace std::chrono_literals;
 using core::llm::transport::RetryController;
 using core::llm::transport::RetryPolicy;
@@ -210,4 +212,26 @@ TEST_CASE("Terminal-event requirements are protocol capabilities",
                     .requires_terminal_event());
     CHECK(core::llm::protocols::ClaudeProtocol{}
               .requires_terminal_event());
+}
+
+TEST_CASE("An unreachable provider is retried with growing waits for two minutes",
+          "[http][resilience][retry]") {
+    using core::llm::transport::UnreachableRetry;
+    UnreachableRetry retry;
+    const auto start = UnreachableRetry::Clock::now();
+    auto now = start;
+    std::vector<std::chrono::milliseconds> delays;
+    while (const auto delay = retry.next(now)) {
+        delays.push_back(*delay);
+        now += *delay;
+    }
+    REQUIRE(delays.size() >= 5);
+    CHECK(delays[0] == 1s);
+    CHECK(delays[1] == 2s);
+    CHECK(delays[2] == 4s);
+    CHECK(delays.back() <= 15s);
+    // The waits fill the budget without overrunning it.
+    CHECK(now - start <= UnreachableRetry::kBudget);
+    CHECK(now - start > UnreachableRetry::kBudget - 15s);
+    CHECK(retry.attempts() == static_cast<int>(delays.size()));
 }

@@ -139,9 +139,18 @@ struct WebSocketAttempt {
             || attempt.error_message.find("Previous response") != std::string::npos);
 }
 
+/// Whether the request failed before a connection existed: the host did not
+/// resolve or refused the connection.
+[[nodiscard]] bool connection_never_established(cpr::ErrorCode code) noexcept {
+    return code == cpr::ErrorCode::COULDNT_RESOLVE_HOST
+        || code == cpr::ErrorCode::COULDNT_RESOLVE_PROXY
+        || code == cpr::ErrorCode::COULDNT_CONNECT;
+}
+
 /// What one request has spent over HTTPS.
 struct HttpRetryState {
     transport::RetryController retries;
+    transport::UnreachableRetry unreachable;
     /// Cleared once the server rejects an encoded body, so it is resent plain.
     bool encode_body = true;
     int protocol_rebuilds = 0;
@@ -242,6 +251,8 @@ private:
     [[nodiscard]] std::optional<HttpStep> resend_rejected_request(
         const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state);
     [[nodiscard]] std::optional<HttpStep> settle_stream_failure(
+        const HttpAttempt& attempt, HttpRetryState& state);
+    [[nodiscard]] std::optional<HttpStep> wait_for_network(
         const HttpAttempt& attempt, HttpRetryState& state);
     [[nodiscard]] std::optional<HttpStep> retry_transport_failure(
         const HttpAttempt& attempt, HttpRetryState& state);
@@ -886,6 +897,7 @@ Exchange::HttpStep Exchange::settle_http_attempt(HttpAttempt& attempt, HttpRetry
 
     const auto step = resend_rejected_request(attempt, response, state)
         .or_else([&] { return settle_stream_failure(attempt, state); })
+        .or_else([&] { return wait_for_network(attempt, state); })
         .or_else([&] { return retry_transport_failure(attempt, state); })
         .or_else([&] { return recover_authentication(attempt); })
         .or_else([&] { return retry_http_status(attempt, response, state); });
@@ -982,6 +994,28 @@ std::optional<Exchange::HttpStep> Exchange::settle_stream_failure(
         && attempt.output_state == transport::StreamOutputState::Visible;
     callback_(std::move(failure));
     return HttpStep::Stop;
+}
+
+std::optional<Exchange::HttpStep> Exchange::wait_for_network(
+    const HttpAttempt& attempt, HttpRetryState& state) {
+    // No connection was made, so nothing was sent or billed: wait for the
+    // network instead of spending the few quick retries meant for a provider
+    // that answered badly. A local server that refuses the connection is not
+    // running, and waiting will not start it.
+    const auto& error = attempt.response.error;
+    if (attempt.timed_out() || !connection_never_established(error.code)
+        || core::utils::uri::is_loopback_http_url(url_)) {
+        return std::nullopt;
+    }
+    const auto delay = state.unreachable.next();
+    if (!delay) return std::nullopt;
+    core::logging::warn("[HTTP] Provider unreachable '{}'; retrying in {} ms (attempt {})",
+                        error.message, delay->count(), state.unreachable.attempts());
+    callback_(StreamChunk::make_attempt_reset(std::format(
+        "[{} cannot reach the provider ({}); retrying in {} s]", protocol_->name(), error.message,
+        std::chrono::duration_cast<std::chrono::seconds>(*delay).count())));
+    return prepare_retry(transport::RetrySchedule{
+        .attempt = state.unreachable.attempts(), .delay = *delay});
 }
 
 std::optional<Exchange::HttpStep> Exchange::retry_transport_failure(

@@ -95,6 +95,16 @@ RetryController::RetryController(RetryPolicy policy, TimePoint started_at) noexc
         std::chrono::milliseconds{}, policy_.server_delay_padding);
 }
 
+std::optional<std::chrono::milliseconds> UnreachableRetry::next(TimePoint now) {
+    if (!since_) since_ = now;
+    auto delay = kFirstDelay;
+    for (int i = 0; i < attempts_ && delay < kMaximumDelay; ++i) delay *= 2;
+    delay = std::min(delay, kMaximumDelay);
+    if (now - *since_ + delay > kBudget) return std::nullopt;
+    ++attempts_;
+    return delay;
+}
+
 std::optional<RetrySchedule> RetryController::schedule(
     bool classified_retryable,
     StreamOutputState output,
