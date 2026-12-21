@@ -14495,13 +14495,10 @@ RunResult run(RunOptions opts) {
             }
         }
 
-        // The row above the tabs: the keys of a name being edited, else the
-        // gestures of the tab under the pointer.
+        // The row above the tabs: the keys of a name being edited.
         std::string_view thread_tab_hint;
         if (thread_tab_rename) {
             thread_tab_hint = "Enter save \xc2\xb7 Esc cancel \xc2\xb7 empty = automatic name";
-        } else if (!hovered_thread_tab.empty() && !thread_tab_menu.active) {
-            thread_tab_hint = "double-click rename \xc2\xb7 right-click menu";
         }
 
         Element banner_el = emptyElement();
