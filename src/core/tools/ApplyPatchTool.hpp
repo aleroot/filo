@@ -19,7 +19,7 @@ namespace core::tools {
  * {"success": true, "output": "patching file src/foo.cpp\n"}
  *
  * // Failure
- * {"error": "Patch failed", "output": "<patch stderr>"}
+ * {"error": "Patch failed: <why, from patch's own words>", "output": "<patch stderr>"}
  * @endcode
  *
  * @note @c destructiveHint is @c true — modifies files on disk.

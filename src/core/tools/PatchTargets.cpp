@@ -4,6 +4,7 @@
 #include <cctype>
 #include <format>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -368,6 +369,109 @@ std::string repair_unified_hunk_counts(std::string_view patch_text) {
         i = end - 1;
     }
     if (!patch_text.ends_with('\n') && !out.empty()) out.pop_back();
+    return out;
+}
+
+std::optional<std::string> unified_diff_as_envelope(std::string_view patch_text) {
+    if (is_codex_patch(patch_text)) return std::nullopt;
+    const auto lines = split_lines(patch_text);
+    // Only diffs whose every hunk is bare: line numbers are what tells a
+    // numbered hunk's repeated context apart, and an envelope drops them, so
+    // a numbered or mixed diff is left to patch(1).
+    const auto is_hunk = [](const Line& line) { return line.text.starts_with("@@"); };
+    const auto numbered = [](const Line& line) { return parse_hunk_header(line.text).has_value(); };
+    if (std::ranges::none_of(lines, is_hunk)
+        || std::ranges::any_of(lines | std::views::filter(is_hunk), numbered)) {
+        return std::nullopt;
+    }
+
+    enum class Mode { BeforeFirstFile, Add, Update };
+    std::vector<std::string> seen_paths;
+    Mode mode = Mode::BeforeFirstFile;
+    bool in_hunk = false;
+    bool any_file = false;
+    // Blank lines are held back: inside a body they are empty context lines,
+    // after it they only separate it from what follows.
+    std::size_t pending_blanks = 0;
+    std::string out = "*** Begin Patch\n";
+    const auto end_hunk = [&] {
+        in_hunk = false;
+        pending_blanks = 0;
+    };
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto text = lines[i].text;
+        if (text.starts_with("--- ") && i + 1 < lines.size() && lines[i + 1].text.starts_with("+++ ")) {
+            // Without line counts a removed "-- x" beside an added "++ y"
+            // reads like a header. Inside a hunk, a header is certain only
+            // after a `diff` line, or a blank line before a git-style pair
+            // (a/ and b/ paths, or /dev/null).
+            const auto git_style = [](std::string_view header) {
+                header.remove_prefix(4);
+                return header.starts_with("a/") || header.starts_with("b/")
+                    || header.starts_with("/dev/null");
+            };
+            if (in_hunk && !(i > 0 && lines[i - 1].text.starts_with("diff "))
+                && !(pending_blanks > 0 && git_style(text) && git_style(lines[i + 1].text))) {
+                return std::nullopt;
+            }
+            end_hunk();
+            const auto old_path = extract_patch_path(text);
+            const auto new_path = extract_patch_path(lines[i + 1].text);
+            ++i;
+            if (!old_path && !new_path) return std::nullopt;
+            // A path named twice is a hunk body line read as a header.
+            const auto& path = old_path ? *old_path : *new_path;
+            if (std::ranges::find(seen_paths, path) != seen_paths.end()) return std::nullopt;
+            seen_paths.push_back(path);
+            any_file = true;
+            if (!old_path) {
+                out += std::format("*** Add File: {}\n", *new_path);
+                mode = Mode::Add;
+            } else if (!new_path) {
+                // An envelope deletes without checking the removed lines, so
+                // a stale deletion would remove a file it no longer matches.
+                return std::nullopt;
+            } else {
+                out += std::format("*** Update File: {}\n", *old_path);
+                if (*new_path != *old_path) out += std::format("*** Move to: {}\n", *new_path);
+                mode = Mode::Update;
+            }
+            continue;
+        }
+        if (mode == Mode::BeforeFirstFile) continue;
+        if (text.starts_with("@@")) {
+            end_hunk();
+            in_hunk = true;
+            // An added file's body needs no header in an envelope.
+            if (mode == Mode::Update) {
+                out += trim_trailing(text);
+                out += '\n';
+            }
+            continue;
+        }
+        if (!in_hunk) continue;
+        const auto side = hunk_side(text);
+        // "\ No newline at end of file" sets the final bytes, which an
+        // envelope cannot express.
+        if (side == HunkSide::Meta) return std::nullopt;
+        if (side == HunkSide::None) {
+            // A body cut short (a removed "-- x" line reads as a file
+            // header) must not be applied in part.
+            if (!ends_at_recognised_boundary(lines, i)) return std::nullopt;
+            end_hunk();
+            continue;
+        }
+        if (text.empty()) {
+            ++pending_blanks;
+            continue;
+        }
+        if (mode == Mode::Add && side != HunkSide::New) return std::nullopt;
+        for (; pending_blanks > 0; --pending_blanks) out += mode == Mode::Add ? "+\n" : " \n";
+        out.append(text);
+        out += '\n';
+    }
+    if (!any_file) return std::nullopt;
+    out += "*** End Patch\n";
     return out;
 }
 

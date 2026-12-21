@@ -197,8 +197,87 @@ TEST_CASE("A recounted hunk whose context does not match still fails", "[tools][
 
     ApplyPatchTool tool;
     const auto result = apply(tool, patch, dir.path);
-    REQUIRE_THAT(result, ContainsSubstring("Patch failed"));
+    REQUIRE_THAT(result, ContainsSubstring("Patch failed: "));
+    // The error says why, not only that it failed.
+    CHECK_THAT(result, ContainsSubstring("do not match the file"));
     CHECK(read_file(file) == "alpha\nbeta\ngamma\n");
+}
+
+TEST_CASE("A unified diff with bare @@ hunks applies by its context", "[tools][patch]") {
+    TempDir dir("test_artifact_bare_hunk_");
+    const auto file = dir.path / "catalogue.hpp";
+    {
+        std::ofstream out(file);
+        out << "#include <cstddef>\n#include <optional>\n\nnamespace core {\n\nstruct Row {\n"
+               "    int ordinal = 0;\n};\n\n} // namespace core\n";
+    }
+
+    // As a model wrote it: patch(1) answered only "can't seem to find a patch".
+    const char* patch =
+        "--- a/catalogue.hpp\n"
+        "+++ b/catalogue.hpp\n"
+        "@@\n"
+        " #include <cstddef>\n"
+        "+#include <filesystem>\n"
+        " #include <optional>\n"
+        "@@ struct Row\n"
+        "     int ordinal = 0;\n"
+        "+    int scope = 0;\n"
+        " };\n"
+        "\n";
+
+    ApplyPatchTool tool;
+    const auto result = apply(tool, patch, dir.path);
+    REQUIRE_THAT(result, ContainsSubstring(R"("success":true)"));
+    CHECK(read_file(file)
+          == "#include <cstddef>\n#include <filesystem>\n#include <optional>\n\nnamespace core {\n\n"
+             "struct Row {\n    int ordinal = 0;\n    int scope = 0;\n};\n\n} // namespace core\n");
+}
+
+TEST_CASE("A bare @@ hunk whose context matches twice is refused", "[tools][patch]") {
+    TempDir dir("test_artifact_bare_hunk_twice_");
+    const auto file = dir.path / "note.txt";
+    { std::ofstream out(file); out << "same\nsame\n"; }
+
+    ApplyPatchTool tool;
+    const auto result = apply(tool, "--- a/note.txt\n+++ b/note.txt\n@@\n-same\n+other\n", dir.path);
+    REQUIRE_THAT(result, ContainsSubstring("more than once"));
+    CHECK(read_file(file) == "same\nsame\n");
+}
+
+TEST_CASE("unified_diff_as_envelope converts only diffs with unnumbered hunks", "[tools][patch]") {
+    using core::tools::unified_diff_as_envelope;
+    // Numbered hunks stay with patch(1), which places them by line number.
+    CHECK_FALSE(unified_diff_as_envelope("--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"));
+    CHECK_FALSE(unified_diff_as_envelope("*** Begin Patch\n*** Update File: x\n@@\n-a\n+b\n*** End Patch\n"));
+
+    // Adds, renames and git headers; the blank line after a body is
+    // dropped, the one inside it is an empty context line.
+    const auto envelope = unified_diff_as_envelope(
+        "diff --git a/x b/y\nindex 1..2 100644\n--- a/x\n+++ b/y\n@@\n a\n\n-b\n+c\n\n"
+        "--- /dev/null\n+++ b/new.txt\n@@\n+one\n+two\n");
+    REQUIRE(envelope);
+    CHECK(*envelope
+          == "*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n a\n \n-b\n+c\n"
+             "*** Add File: new.txt\n+one\n+two\n*** End Patch\n");
+
+    // What an envelope cannot carry safely stays with patch(1), which
+    // refuses it with a reason: a deletion (its removed lines would go
+    // unchecked), a numbered hunk beside a bare one (its line number tells
+    // repeated context apart), a missing final newline, and a body line
+    // that reads as a second header for the same file.
+    CHECK_FALSE(unified_diff_as_envelope("--- a/old.txt\n+++ /dev/null\n@@\n-bye\n"));
+    CHECK_FALSE(unified_diff_as_envelope(
+        "--- a/x\n+++ b/x\n@@\n a\n-b\n+c\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-d\n+e\n"));
+    CHECK_FALSE(unified_diff_as_envelope(
+        "--- a/x\n+++ b/x\n@@\n a\n-b\n+c\n\\ No newline at end of file\n"));
+    CHECK_FALSE(unified_diff_as_envelope(
+        "--- a/x\n+++ b/x\n@@\n a\n--- a/x\n+++ b/x\n c\n"));
+    CHECK_FALSE(unified_diff_as_envelope(
+        "--- a/x\n+++ b/x\n@@\n a\n--- x\n+++ y\n c\n"));
+
+    // A body cut short by a removed "-- x" line is not converted in part.
+    CHECK_FALSE(unified_diff_as_envelope("--- a/x\n+++ b/x\n@@\n a\n--- removed\n+b\n c\n"));
 }
 
 TEST_CASE("Hunk recounting leaves correct and malformed hunks alone", "[tools][patch]") {

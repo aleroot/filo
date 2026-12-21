@@ -9,6 +9,7 @@
 #include "../landrun/LandrunPolicyCompiler.hpp"
 #include "../landrun/LandrunSettings.hpp"
 #include "../utils/JsonUtils.hpp"
+#include "../utils/StringUtils.hpp"
 #include "ToolArgumentUtils.hpp"
 #include <simdjson.h>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <optional>
+#include <ranges>
 
 namespace core::tools {
 
@@ -198,6 +200,31 @@ private:
     return std::ranges::all_of(line, [](unsigned char c) {
         return c == ' ' || c == '\t' || c == '\r';
     });
+}
+
+/// Why patch(1) refused a diff, in one sentence the model can act on: its
+/// own words when it gave any, and what to change for the failures whose
+/// words do not say.
+[[nodiscard]] std::string patch_failure_reason(std::string_view output) {
+    std::string said;
+    for (const auto part : std::views::split(output, '\n')) {
+        const auto line = core::utils::str::trim_ascii_view(std::string_view(part.begin(), part.end()));
+        if (line.empty()) continue;
+        if (!said.empty()) said += ' ';
+        said += line;
+        if (said.size() > 600) break;
+    }
+    if (said.empty()) return "Patch failed: patch(1) exited with an error and printed nothing.";
+    std::string reason = "Patch failed: " + said;
+    if (said.find("can't seem to find a patch") != std::string::npos
+        || said.find("Only garbage was found") != std::string::npos) {
+        reason += " No hunk was recognised: each file needs '--- a/path' and '+++ b/path' "
+                  "lines, and each hunk an '@@' line followed by lines starting with ' ', '-' or '+'.";
+    } else if (said.find("FAILED") != std::string::npos || said.find("failed") != std::string::npos) {
+        reason += " A failed hunk was not applied: its context or removed lines do not match "
+                  "the file. Read the current text and patch against it.";
+    }
+    return reason;
 }
 
 // Models of every provider sometimes wrap a tool string in a fence or a
@@ -473,9 +500,14 @@ std::string ApplyPatchTool::execute(const std::string& json_args, const core::co
         return *access_error;
     }
 
-    if (is_codex_patch(patch_view)) {
-        const PatchSnapshot snapshot(patch_view, patch_base_dir);
-        return with_diffs(apply_codex_envelope(patch_view, patch_base_dir, context), snapshot);
+    // An envelope, or a unified diff whose bare hunks only an envelope can
+    // place by their context.
+    const auto envelope = is_codex_patch(patch_view)
+        ? std::optional<std::string>(std::string(patch_view))
+        : unified_diff_as_envelope(patch_view);
+    if (envelope) {
+        const PatchSnapshot snapshot(*envelope, patch_base_dir);
+        return with_diffs(apply_codex_envelope(*envelope, patch_base_dir, context), snapshot);
     }
     std::string repaired_patch;
     if (const auto diagnostic = unified_diff_diagnostic(patch_view)) {
@@ -533,7 +565,9 @@ std::string ApplyPatchTool::execute(const std::string& json_args, const core::co
     std::string escaped_output = core::utils::escape_json_string(execution.output);
 
     if (execution.exit_code != 0) {
-        return std::format(R"({{"error":"Patch failed","output":"{}"}})", escaped_output);
+        return std::format(R"({{"error":"{}","output":"{}"}})",
+                           core::utils::escape_json_string(patch_failure_reason(execution.output)),
+                           escaped_output);
     }
     return with_diffs(std::format(R"({{"success":true,"output":"{}"}})", escaped_output), snapshot);
 }

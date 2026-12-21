@@ -39,4 +39,12 @@ struct PatchMove {
 /// returned unchanged.
 [[nodiscard]] std::string repair_unified_hunk_counts(std::string_view patch_text);
 
+/// A unified diff with at least one hunk header that has no line numbers
+/// (a bare `@@`, or `@@` and text) rewritten as a Codex envelope, whose hunks
+/// are found by their context alone; patch(1) finds no patch in such a diff.
+/// nullopt for an envelope, a diff with any numbered hunk, or one that an
+/// envelope cannot express safely: a file deletion (an envelope does not
+/// check the removed lines), a "\\ No newline" marker, or a path named twice.
+[[nodiscard]] std::optional<std::string> unified_diff_as_envelope(std::string_view patch_text);
+
 } // namespace core::tools
