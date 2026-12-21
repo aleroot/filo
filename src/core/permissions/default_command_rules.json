@@ -167,6 +167,46 @@
       "not_match": ["sed 's/x/y/e' f", "sed -n 1p -i f", "sed -n 1p -e 'w out' f", "sed -n '1e rm -rf ~' f", "sed -n '1p;w out' f", "sed -n '/a/w out' f", "sed -n '/a\\/p;w out' f", "sed -n '/a/,/b/p;1d' f"]
     },
     {
+      "pattern": ["sed", {"regex": "(?:s\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/[gpiImM0-9]*|s\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|[gpiImM0-9]*|s#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#[gpiImM0-9]*|s,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,[gpiImM0-9]*|s:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:[gpiImM0-9]*|s@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@[gpiImM0-9]*|s!(?:[^!\\\\\\n]|\\\\[\\s\\S])*!(?:[^!\\\\\\n]|\\\\[\\s\\S])*![gpiImM0-9]*|s%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%[gpiImM0-9]*|s~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~[gpiImM0-9]*|s\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+[gpiImM0-9]*)(?:;(?:s\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/[gpiImM0-9]*|s\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|[gpiImM0-9]*|s#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#[gpiImM0-9]*|s,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,[gpiImM0-9]*|s:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:[gpiImM0-9]*|s@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@[gpiImM0-9]*|s!(?:[^!\\\\\\n]|\\\\[\\s\\S])*!(?:[^!\\\\\\n]|\\\\[\\s\\S])*![gpiImM0-9]*|s%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%[gpiImM0-9]*|s~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~[gpiImM0-9]*|s\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+[gpiImM0-9]*))*"}],
+      "decision": "allow",
+      "unless_options": ["-i", "--in-place", "-e", "--expression", "-f", "--file"],
+      "justification": "Substitutions only, printed to stdout: `s/RE/TEXT/FLAGS` joined by `;`, with flags among g, p, i, I, m, M and a number. The w and e flags write files and run programs; no other sed command is accepted.",
+      "match": ["sed 's/^Lampo\\///'", "sed 's|/[^/]*$||' f", "sed 's/x/y/g;s/a/b/' f", "sed 's/:[[:space:]]*/: /'"],
+      "not_match": ["sed 's/x/y/e' f", "sed 's/x/y/w out' f", "sed 's/x/y/;w out' f", "sed '1d' f", "sed -i 's/x/y/' f", "sed 's/x/y/' -i f"]
+    },
+    {
+      "pattern": ["sed", ["-E", "-r", "-n"], {"regex": "(?:s\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/[gpiImM0-9]*|s\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|[gpiImM0-9]*|s#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#[gpiImM0-9]*|s,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,[gpiImM0-9]*|s:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:[gpiImM0-9]*|s@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@[gpiImM0-9]*|s!(?:[^!\\\\\\n]|\\\\[\\s\\S])*!(?:[^!\\\\\\n]|\\\\[\\s\\S])*![gpiImM0-9]*|s%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%[gpiImM0-9]*|s~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~[gpiImM0-9]*|s\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+[gpiImM0-9]*)(?:;(?:s\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/(?:[^\\/\\\\\\n]|\\\\[\\s\\S])*\\/[gpiImM0-9]*|s\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|(?:[^\\|\\\\\\n]|\\\\[\\s\\S])*\\|[gpiImM0-9]*|s#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#(?:[^#\\\\\\n]|\\\\[\\s\\S])*#[gpiImM0-9]*|s,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,(?:[^,\\\\\\n]|\\\\[\\s\\S])*,[gpiImM0-9]*|s:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:(?:[^:\\\\\\n]|\\\\[\\s\\S])*:[gpiImM0-9]*|s@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@(?:[^@\\\\\\n]|\\\\[\\s\\S])*@[gpiImM0-9]*|s!(?:[^!\\\\\\n]|\\\\[\\s\\S])*!(?:[^!\\\\\\n]|\\\\[\\s\\S])*![gpiImM0-9]*|s%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%(?:[^%\\\\\\n]|\\\\[\\s\\S])*%[gpiImM0-9]*|s~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~(?:[^~\\\\\\n]|\\\\[\\s\\S])*~[gpiImM0-9]*|s\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+(?:[^\\+\\\\\\n]|\\\\[\\s\\S])*\\+[gpiImM0-9]*))*"}],
+      "decision": "allow",
+      "unless_options": ["-i", "--in-place", "-e", "--expression", "-f", "--file"],
+      "justification": "The same substitutions with extended regexes, or printing only what p prints.",
+      "match": ["sed -E 's/(a|b)+/x/g' f", "sed -n 's/x/y/p' f"],
+      "not_match": ["sed -E 's/x/y/e' f", "sed -E 's/x/y/' -i f"]
+    },
+    {
+      "pattern": ["awk", {"regex": "(?!-)(?![\\s\\S]*(?:system|@))(?![\\s\\S]*(?:^|[^|])\\|(?!\\|))(?![\\s\\S]*printf?[\\s\\S]*>)[\\s\\S]+"}],
+      "decision": "allow",
+      "unless_options": ["-f", "--file", "-i", "--include", "-l", "--load", "-E", "--exec", "-e", "--source"],
+      "justification": "An inline awk program that can neither run a program (system, a pipe, gawk's @ indirect calls and @load) nor write a file (print or printf with >). -f reads the program from a file, and gawk's -i, -l, -E and -e load code this rule cannot see.",
+      "match": ["awk '{print $2}' f", "awk 'NR>=10 && NR<=20' f", "awk '/a/ || /b/ {print NR\": \"$0}' f", "awk '{s+=$2} END {print s}'"],
+      "not_match": ["awk 'BEGIN {print \";\" > \"out\"}'", "awk 'BEGIN{system(\"rm -rf ~\")}'", "awk '{print > \"/etc/passwd\"}' f", "awk '{print | \"sh\"}' f", "awk '{printf \"%s\", $1 >> \"o\"}' f", "awk -f prog.awk f", "awk '@load \"x\"'", "awk '{print}' f -f p"]
+    },
+    {
+      "pattern": ["awk", {"regex": "-F[\\s\\S]+|-v[A-Za-z_][A-Za-z0-9_]*=[\\s\\S]*"}, {"regex": "(?!-)(?![\\s\\S]*(?:system|@))(?![\\s\\S]*(?:^|[^|])\\|(?!\\|))(?![\\s\\S]*printf?[\\s\\S]*>)[\\s\\S]+"}],
+      "decision": "allow",
+      "unless_options": ["-f", "--file", "-i", "--include", "-l", "--load", "-E", "--exec", "-e", "--source"],
+      "justification": "The same program after a field separator (-F:) or a variable (-vX=1).",
+      "match": ["awk -F: '{print $1}' /etc/passwd", "awk -F'\\t' '{printf \"%d\\t%s\\n\", $1+1, $2}' f"],
+      "not_match": ["awk -F: 'BEGIN{system(\"id\")}'", "awk -F: '{print > \"x\"}' f"]
+    },
+    {
+      "pattern": ["awk", ["-F", "-v"], {"regex": "[\\s\\S]*"}, {"regex": "(?!-)(?![\\s\\S]*(?:system|@))(?![\\s\\S]*(?:^|[^|])\\|(?!\\|))(?![\\s\\S]*printf?[\\s\\S]*>)[\\s\\S]+"}],
+      "decision": "allow",
+      "unless_options": ["-f", "--file", "-i", "--include", "-l", "--load", "-E", "--exec", "-e", "--source"],
+      "justification": "The same with -F or -v and its value as separate words.",
+      "match": ["awk -F : '{print $1}' f", "awk -v n=3 'NR<=n' f"],
+      "not_match": ["awk -v n=3 '{print | \"sh\"}' f"]
+    },
+    {
       "pattern": ["rg"],
       "decision": "allow",
       "unless_options": ["--pre", "--hostname-bin", "-z", "--search-zip"],

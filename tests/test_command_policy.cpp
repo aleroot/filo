@@ -94,7 +94,7 @@ TEST_CASE("The shell parser keeps only the known prefix of an expanding word", "
         return commands->back().at(index);
     };
     CHECK(word("ls $HOME/x", 1) == ShellWord{.text = "", .expands = true, .splits = true});
-    CHECK(word(R"(cat "$HOME/x")", 1) == ShellWord{.text = "", .expands = true, .splits = false});
+    CHECK(word(R"(cat "$HOME/x")", 1) == ShellWord{.text = "", .expands = true, .splits = false, .quoted = true});
     CHECK(word("ls src/*.cpp", 1) == ShellWord{.text = "src/", .expands = true, .splits = true});
     CHECK(word("git show HEAD@{1}", 2) == ShellWord{.text = "HEAD@", .expands = true, .splits = true});
     CHECK(word("echo --x=${NAME}", 1) == ShellWord{.text = "--x=", .expands = true, .splits = true});
@@ -102,7 +102,7 @@ TEST_CASE("The shell parser keeps only the known prefix of an expanding word", "
     CHECK(word("echo '$HOME' \"cost: $\"", 2).text == "cost: $");
     CHECK(word("[ -f x ]", 0) == ShellWord{.text = "["});
     CHECK(word("echo ${PIPESTATUS[0]}", 1) == ShellWord{.text = "", .expands = true, .splits = true});
-    CHECK(word("echo \"${args[@]}\"", 1) == ShellWord{.text = "", .expands = true, .splits = false});
+    CHECK(word("echo \"${args[@]}\"", 1) == ShellWord{.text = "", .expands = true, .splits = false, .quoted = true});
 }
 
 TEST_CASE("Commands inside $(…) are returned because they run too", "[shell_parser]") {
@@ -324,6 +324,26 @@ TEST_CASE("State-changing commands ask", "[command_policy][defaults]") {
              "git stash pop", "git branch -D x", "git tag v1.0", "git remote add up x", "git reset --hard",
              "/bin/ls", "./ls", "r\\m -rf /", "eval ls", "if true; then rm -rf ~; fi", "for f in *; do rm $f; done",
              "{ ls; }", "FOO=bar", "CC=clang make"}) {
+        INFO(line);
+        CHECK_FALSE(allowed(line));
+    }
+}
+
+TEST_CASE("Loops and conditionals are judged by the commands they run", "[command_policy][defaults]") {
+    for (const char* line : {
+             "for f in a.cpp b.cpp; do echo \"== $f\"; head -20 \"$f\"; done",
+             "for r in 10,20 30,40; do sed -n 1,5p f; done", "if grep -q x f; then echo yes; else echo no; fi",
+             "awk -F: '{print $1}' /etc/passwd", "grep -n x f | awk '{printf \"%d\\t%s\\n\", $1+9, $2}'",
+             "git grep -c y -- Lampo | awk -F: '{s+=$2} END {print s}'", "sed 's/^ *//' f"}) {
+        INFO(line);
+        CHECK(allowed(line));
+    }
+    // The loop variable persists in the shell session, so a variable bash
+    // gives a meaning cannot be one.
+    for (const char* line : {"for PATH in /tmp/evil; do true; done", "for IFS in x; do true; done",
+                             "for histchars in x; do true; done", "for f in a; do rm $f; done",
+                             "while true; do touch x; done", "if true; then rm -rf ~; fi",
+                             "'if' ls", "\\for x", "'for' x", "\"done\""}) {
         INFO(line);
         CHECK_FALSE(allowed(line));
     }

@@ -8,6 +8,7 @@
 #include <simdjson.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -211,13 +212,48 @@ template <typename Entry, typename Program>
     return positionals && *positionals <= *rule.max_positionals;
 }
 
+/// The command a loop or conditional runs, without the reserved words around
+/// it: `do X`, `then X`, `else X`, `if X`, `elif X`, `while X` and `until X`
+/// run X; `done` and `fi` run nothing, nor does `for NAME [in WORDS]`, whose
+/// command substitutions the parser returns as commands of their own. The
+/// parser leaves reserved words to the policy (ShellCommandParser.hpp).
+/// nullopt: nothing to judge.
+[[nodiscard]] std::optional<ShellCommand> without_compound_words(ShellCommand command) {
+    constexpr std::array kPrefixes{"do", "then", "else", "if", "elif", "while", "until"};
+    // A quoted or escaped word is never a reserved word: it names a program.
+    const auto reserved = [](const ShellWord& word) { return word.is_literal() && !word.quoted; };
+    while (!command.empty() && reserved(command.front())
+           && std::ranges::contains(kPrefixes, command.front().text)) {
+        command.erase(command.begin());
+    }
+    if (command.empty() || !reserved(command.front())) return command;
+    const std::string_view program = command.front().text;
+    if ((program == "done" || program == "fi") && command.size() == 1) return std::nullopt;
+    // The loop variable outlives the command in Filo's shell session, so it
+    // must not be one bash gives a meaning: those are all upper case but
+    // histchars and auto_resume.
+    const auto plain_variable = [](const ShellWord& word) {
+        static const std::regex kLowerName("[a-z_][a-z0-9_]*");
+        return word.is_literal() && std::regex_match(word.text, kLowerName)
+            && word.text != "histchars" && word.text != "auto_resume";
+    };
+    const bool for_header = program == "for" && command.size() >= 2 && plain_variable(command[1])
+        && (command.size() == 2 || (command[2].is_literal() && command[2].text == "in"));
+    if (for_header) return std::nullopt;
+    return command;
+}
+
 [[nodiscard]] std::expected<std::vector<ShellCommand>, std::string>
 analyse(const Definition& definition, std::string_view line) {
     auto parsed = parse_shell_commands(line);
     if (!parsed) return std::unexpected(std::move(parsed.error()));
     std::vector<ShellCommand> commands;
     commands.reserve(parsed->size());
-    for (ShellCommand& command : *parsed) {
+    for (ShellCommand& parsed_command : *parsed) {
+        auto stripped = without_compound_words(std::move(parsed_command));
+        if (!stripped) continue;
+        ShellCommand command = std::move(*stripped);
+        if (command.empty()) return std::unexpected("a loop or conditional has no command");
         auto unwrapped = unwrap(definition, std::move(command));
         if (!unwrapped) return std::unexpected(std::move(unwrapped.error()));
         commands.push_back(std::move(*unwrapped));

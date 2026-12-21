@@ -86,6 +86,7 @@ public:
     void quoted() {
         started_ = true;
         quoted_ = true;
+        word_.quoted = true;
     }
 
     void expansion(bool quoted) {
@@ -289,10 +290,12 @@ private:
                 case '\\':
                     ++pos_;
                     if (at_end()) {
+                        word.quoted();
                         word.literal('\\');
                     } else if (peek() == '\n') {
-                        ++pos_;  // line continuation
+                        ++pos_;  // line continuation: removed before words are read
                     } else {
+                        word.quoted();
                         word.literal(peek());
                         ++pos_;
                     }

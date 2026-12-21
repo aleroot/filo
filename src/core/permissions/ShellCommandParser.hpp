@@ -27,6 +27,9 @@ struct ShellWord {
     /// One of those expansions is unquoted, so the shell may turn the word
     /// into zero or several words.
     bool splits = false;
+    /// Part of the word was quoted or escaped, so bash never reads it as a
+    /// reserved word: `'if' x` runs a program named `if`.
+    bool quoted = false;
 
     [[nodiscard]] bool is_literal() const noexcept { return !expands; }
 
