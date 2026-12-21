@@ -1710,8 +1710,8 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         CHECK(level == "MAX");
 
         // A single SKU unknown to the snapshot is labelled from the catalog.
-        auto single = with_effort("gemini-4-carbon-high", "");
-        single.catalog_skus = {CatalogSku{.id = "gemini-4-carbon-high",
+        auto single = with_effort("gemini-4-xenon-high", "");
+        single.catalog_skus = {CatalogSku{.id = "gemini-4-xenon-high",
                                           .wire_label = "MODEL_PLACEHOLDER_M671",
                                           .max_output_tokens = 262144, .thinking_level = 3}};
         simdjson::dom::parser single_parser;

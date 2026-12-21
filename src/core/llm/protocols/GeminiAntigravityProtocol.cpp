@@ -31,7 +31,9 @@ constexpr int kGeminiMaxOutputTokens = 65536;
 
 // Per-wire-id constants snapshotted from `v1internal:fetchAvailableModels` as
 // served to the 2.33.0 hub client (2026-11-18), rechecked against 2.40.1
-// and 2.41.1 (2026-12-15: every id still listed kept its enum and cap). Ids the catalog
+// and 2.41.1 (2026-12-15: every id still listed kept its enum and cap) and
+// 2.42.0 (2026-12-21, a paid Pro account: Helium, Carbon levels,
+// Orchestrator (Carbon)). Ids the catalog
 // no longer lists stay: an older configured id still gets its label. `model_enum` is telemetry-only
 // (the backend does not require it) but the real client never omits it for the
 // ids it lists, so neither does Filo; an id absent from this snapshot simply
@@ -44,7 +46,7 @@ struct WireProfileEntry {
 
 constexpr int kGemini4MaxOutputTokens = 262144;
 
-constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
+constexpr std::array<WireProfileEntry, 48> kWireProfiles{{
     // Gemini 4 Argon — the frontier tier since the 2.27.0 client.
     {"gemini-4-argon-low", {"MODEL_PLACEHOLDER_M419", kGeminiMaxOutputTokens}},
     {"gemini-4-argon-medium", {"MODEL_PLACEHOLDER_M418", kGeminiMaxOutputTokens}},
@@ -59,18 +61,32 @@ constexpr std::array<WireProfileEntry, 38> kWireProfiles{{
     {"gemini-4-hydrogen-medium", {"MODEL_PLACEHOLDER_M526", kGemini4MaxOutputTokens}},
     {"gemini-4-hydrogen-high", {"MODEL_PLACEHOLDER_M525", kGemini4MaxOutputTokens}},
     {"gemini-4-hydrogen-xhigh", {"MODEL_PLACEHOLDER_M528", kGemini4MaxOutputTokens}},
-    // 2.33.0 SKUs the hub runs itself (catalog `tieredModelIds`, no picker
-    // entry): the tiered Hydrogen levels and the unnamed `-sonar` build.
+    // Gemini Helium (seen 2026-12-21; the plans docs offer it on every plan).
+    {"gemini-helium-low", {"MODEL_PLACEHOLDER_M558", kGemini4MaxOutputTokens}},
+    {"gemini-helium-medium", {"MODEL_PLACEHOLDER_M557", kGemini4MaxOutputTokens}},
+    {"gemini-helium-high", {"MODEL_PLACEHOLDER_M556", kGemini4MaxOutputTokens}},
+    {"gemini-helium-xhigh", {"MODEL_PLACEHOLDER_M559", kGemini4MaxOutputTokens}},
+    // Gemini Carbon, sold per level to plans that include it (paid Pro and
+    // up); others see one `gemini-4-carbon-disabled` SKU (answered 404).
+    {"gemini-4-carbon-low", {"MODEL_PLACEHOLDER_M438", kGemini4MaxOutputTokens}},
+    {"gemini-4-carbon-medium", {"MODEL_PLACEHOLDER_M437", kGemini4MaxOutputTokens}},
+    {"gemini-4-carbon-high", {"MODEL_PLACEHOLDER_M427", kGemini4MaxOutputTokens}},
+    {"gemini-4-carbon-disabled", {"MODEL_PLACEHOLDER_M670", kGemini4MaxOutputTokens}},
+    // SKUs the hub runs itself (catalog `tieredModelIds`, no picker entry):
+    // the tiered Hydrogen and Helium levels and the unnamed `-sonar` build.
     {"gemini-4-hydrogen-tiered-high", {"MODEL_PLACEHOLDER_M530", kGemini4MaxOutputTokens}},
     {"gemini-4-hydrogen-tiered-xhigh", {"MODEL_PLACEHOLDER_M531", kGemini4MaxOutputTokens}},
+    {"gemini-helium-tiered-high", {"MODEL_PLACEHOLDER_M561", kGemini4MaxOutputTokens}},
+    {"gemini-helium-tiered-xhigh", {"MODEL_PLACEHOLDER_M562", kGemini4MaxOutputTokens}},
     {"gemini-4-hydrogen-sonar", {"MODEL_PLACEHOLDER_M578", kGeminiMaxOutputTokens, "LOW"}},
-    // Ultra-plan only; listed `disabled` (and answered 404) for other plans.
-    {"gemini-4-carbon-disabled", {"MODEL_PLACEHOLDER_M670", kGemini4MaxOutputTokens}},
-    // "Orchestrator (Argon)" and the Hydrogen worker it offloads to. The
-    // catalog lists both only to a >= 2.32 client.
+    // "Orchestrator (Argon)", retired by 2026-12-21 (`deprecatedModelIds`
+    // points it at `gemini-pro-orchestrator-neon`).
     {"gemini-pro-orchestrator-g1-pro", {"MODEL_PLACEHOLDER_M668", kGeminiMaxOutputTokens}},
-    // "Orchestrator (Neon)" (2.33.0): Neon offloading routine steps to Hydrogen.
+    // "Orchestrator (Neon)" and "Orchestrator (Carbon)": the planner SKUs
+    // whose `plan-execute-config` names the worker below as execution model,
+    // listed as "Gemini Helium (Orchestrator)" on 2026-12-21 (Hydrogen before).
     {"gemini-pro-orchestrator-neon", {"MODEL_PLACEHOLDER_M537", kGemini4MaxOutputTokens}},
+    {"gemini-pro-orchestrator", {"MODEL_PLACEHOLDER_M667", kGemini4MaxOutputTokens}},
     {"gemini-flash-worker-agy", {"MODEL_PLACEHOLDER_M669", kGemini4MaxOutputTokens}},
     // Gemini 3.8 Flash. `-tiered` is the SKU the hub's own agent runs: it
     // carries no display name. The third field of a SKU whose id names no
