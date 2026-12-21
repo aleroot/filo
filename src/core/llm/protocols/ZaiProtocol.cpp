@@ -584,6 +584,7 @@ subscription_end_cache() {
     failure.stream_error_message = error->message;
     failure.retryable_stream_error =
         zai_is_transient_business_code(error->code);
+    failure.rate_limit.is_rate_limited = zai_is_resettable_limit(error->code);
     return failure;
 }
 
@@ -604,10 +605,12 @@ subscription_end_cache() {
 /// vocabulary ("[1312][upstream][request_id]" messages, bare numeric types).
 /// Classify those so transient waves are retried and terminal codes are not.
 void classify_zai_stream_error(ParseResult& result) {
-    if (!result.stream_error || result.retryable_stream_error) return;
+    if (!result.stream_error) return;
     const int code = zai_stream_business_code(
         result.stream_error_type, result.stream_error_message);
     if (code == 0) return;
+    result.rate_limit.is_rate_limited |= zai_is_resettable_limit(code);
+    if (result.retryable_stream_error) return;
     result.retryable_stream_error = zai_is_transient_business_code(code);
     if (!result.stream_error_message.empty()) {
         const std::string code_text = std::to_string(code);

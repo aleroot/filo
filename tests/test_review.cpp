@@ -990,6 +990,61 @@ TEST_CASE("engine reports a risk pass phase for large files", "[review][engine][
     }));
 }
 
+// Answers the risk pass with a provider failure, as a reviewer out of quota
+// does, and every later turn with a clean review.
+class QuotaAtRiskPassRunner final : public TurnRunner {
+public:
+    std::vector<Request> requests;
+
+    Response run(const Request& request) override {
+        requests.push_back(request);
+        Response response;
+        if (request.prompt.find("analysing risk") != std::string::npos) {
+            response.error = "M Plan usage exhausted";
+            response.failed_at_provider = true;
+        } else {
+            response.text =
+                R"({"findings":[],"overall_correctness":"patch is correct","overall_explanation":"ok","overall_confidence_score":0.9})";
+        }
+        return response;
+    }
+};
+
+TEST_CASE("A risk pass that fails at the provider hands the unit on without a second request",
+          "[review][engine][fallback]") {
+    std::string large_patch =
+        "diff --git a/big.cpp b/big.cpp\n"
+        "--- a/big.cpp\n"
+        "+++ b/big.cpp\n"
+        "@@ -1,1 +1,60 @@\n";
+    for (int i = 0; i < 60; ++i) {
+        large_patch += std::format("+int v{} = {};\n", i, i);
+    }
+    CampaignInput input;
+    input.snapshot.patch = large_patch;
+
+    SECTION("another reviewer can take the unit") {
+        auto runner = std::make_unique<QuotaAtRiskPassRunner>();
+        auto* seen = runner.get();
+        Engine engine({.runner = std::move(runner), .summarize = false, .stop_after_provider_failure = true});
+
+        const auto result = engine.run(input);
+        REQUIRE(seen->requests.size() == 1);
+        REQUIRE(result.report.failed_groups.size() == 1);
+        CHECK(result.report.failed_groups.front().kind == UnitFailure::Provider);
+        CHECK_THAT(result.report.failed_groups.front().reason, ContainsSubstring("M Plan usage exhausted"));
+    }
+    SECTION("the last reviewer still tries the review turn") {
+        auto runner = std::make_unique<QuotaAtRiskPassRunner>();
+        auto* seen = runner.get();
+        Engine engine({.runner = std::move(runner), .summarize = false});
+
+        const auto result = engine.run(input);
+        CHECK(seen->requests.size() == 2);
+        CHECK(result.report.failed_groups.empty());
+    }
+}
+
 TEST_CASE("engine surfaces provider failures instead of reporting a clean review",
           "[review][engine]") {
     Engine engine({

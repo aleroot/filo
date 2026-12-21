@@ -25,6 +25,7 @@
 #include "core/tools/ReviewTool.hpp"
 #include "core/tools/ToolManager.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -210,12 +211,25 @@ class OutOfQuotaProvider final : public core::llm::LLMProvider {
 public:
     std::atomic<int> calls{0};
 
-    void stream_response(const core::llm::ChatRequest&,
+    void stream_response(const core::llm::ChatRequest& request,
                          std::function<void(const core::llm::StreamChunk&)> callback) override {
         calls.fetch_add(1);
+        {
+            std::lock_guard lock(mutex_);
+            models_.push_back(request.model);
+        }
         set_last_rate_limit_info({.retry_after = 3600, .is_rate_limited = true});
         callback(core::llm::StreamChunk::make_error("[M Plan usage exhausted]"));
     }
+
+    [[nodiscard]] std::vector<std::string> models() {
+        std::lock_guard lock(mutex_);
+        return models_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> models_;
 };
 
 // The conversation's own model: reports one finding on alpha.cpp and keeps
@@ -882,6 +896,63 @@ TEST_CASE("A reviewer out of quota is skipped by the next review until it resets
         "review-quota-test-exhausted is rate limited (retry after 3600s); skipped until it resumes in"));
     CHECK(second.files_reviewed == 2);
     core::llm::routing::model_chain_health().observe_success("review-quota-test-exhausted", {});
+}
+
+TEST_CASE("A reviewer that runs out of quota takes its provider's other models with it",
+          "[review][tool][fallback][model-chain]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(R"({"subagents":{"code-review":{
+        "provider":"review-plan-test-exhausted","model":"big",
+        "alternatives":[{"provider":"review-plan-test-exhausted","model":"flash"}]}}})");
+    auto exhausted = std::make_shared<OutOfQuotaProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-plan-test-exhausted", exhausted);
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const auto review = review_workspace(agent, repo.root(), "uncommitted");
+
+    CHECK(review.ok);
+    // The plan's quota is the provider's: its other model is not sent a
+    // request that can only fail the same way.
+    const auto models = exhausted->models();
+    CHECK_FALSE(models.empty());
+    CHECK(std::ranges::all_of(models, [](const std::string& model) { return model == "big"; }));
+    CHECK(review.fallback_reviewer == "conversation-test · conversation-model");
+    CHECK_THAT(review.fallback_reason,
+               ContainsSubstring("review-plan-test-exhausted is rate limited"));
+    CHECK(review.files_reviewed == 2);
+    CHECK(review.failed_groups.empty());
+    core::llm::routing::model_chain_health().observe_success("review-plan-test-exhausted", {});
+}
+
+TEST_CASE("A review a worker runs avoids the conversation that launched it, not the worker",
+          "[review][tool][model-chain]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    // The worker itself runs on the configured reviewer; the conversation
+    // that launched it (and wrote the code) is on another provider.
+    ScopedConfig config(R"({"subagents":{"code-review":{
+        "provider":"conversation-test","model":"conversation-model",
+        "alternatives":[{"provider":"review-launch-test-other","model":"other-model"}],
+        "avoid_conversation":"provider"}}})");
+    auto other = std::make_shared<BrokenProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-launch-test-other", other);
+    auto worker = conversation_agent(std::make_shared<ConversationProvider>());
+    worker->update_session_context([](core::context::SessionContext& context) {
+        context.delegation_depth = 1;
+        context.conversation_provider = "review-launch-test-root";
+        context.conversation_model = "root-model";
+    });
+
+    const auto review = review_workspace(worker, repo.root(), "uncommitted");
+
+    CHECK(review.ok);
+    // The configured reviewer goes first: it did not write the code.
+    CHECK(review.reviewer == "conversation-test · conversation-model");
+    CHECK(other->calls.load() == 0);
+    CHECK(review.fallback_reviewer.empty());
+    CHECK(review.files_reviewed == 2);
 }
 
 TEST_CASE("avoid_conversation reviews an OpenAI conversation with another provider first",

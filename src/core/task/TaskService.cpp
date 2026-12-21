@@ -298,6 +298,8 @@ void capture_apply_patch_paths(std::vector<std::string>& files,
     // either for the worker's own prompt or for the tool-side denial that
     // SteeringGuard derives from it.
     worker_context.steering_policy = parent_context.steering_policy;
+    // A nested worker keeps the conversation that launched the outer one.
+    worker_context.launched_from(parent_context.conversation_provider, parent_context.conversation_model);
     // A worker shares the conversation's Python namespace, so it can use what
     // the parent computed and hand results back through it.
     worker_context.root_session_id = std::string(parent_context.root_session());
@@ -488,6 +490,7 @@ std::string TaskService::execute(std::string_view json_args,
         return error_json(context_error);
     }
     item.working_dir = worker_context->effective_workspace().primary.string();
+    worker_context->launched_from(conversation.provider_name, conversation.model);
 
     auto& tool_manager = core::tools::ToolManager::get_instance();
     core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
@@ -574,9 +577,7 @@ std::string TaskService::execute(std::string_view json_args,
         .completion_check = true,
     });
     gate->pending_run = run_result.settled;
-    if (run_result.has_settled()) {
-        core::llm::routing::observe_model_chain_provider(plan->provider_name, *plan->provider);
-    }
+    core::llm::routing::observe_model_chain_provider(plan->provider_name, run_result.rate_limit);
     const auto evidence = collect_run_evidence(run_result.history, *worker_context);
 
     core::session::SessionData session_data;

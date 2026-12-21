@@ -2987,6 +2987,10 @@ TEST_CASE("ChatGPT plan limits named in error.type are final and worded like Cod
                Catch::Matchers::StartsWith("You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage"));
     REQUIRE_FALSE(wrapped.chunks.empty());
     CHECK_THAT(wrapped.chunks.back().content, Catch::Matchers::ContainsSubstring("usage limit"));
+    // The plan limit is a rate limit until the reset it names, so callers
+    // that pass an exhausted provider over know when it comes back.
+    CHECK(wrapped.rate_limit.is_rate_limited);
+    CHECK(wrapped.rate_limit.requests_reset == 1738888888);
     const auto limits = protocol.last_rate_limit();
     REQUIRE(limits.usage_windows.size() == 1);
     CHECK(limits.usage_windows.front().label == "15m");
@@ -3040,6 +3044,14 @@ TEST_CASE("A failed response is classified by the class the backend names",
         R"({"type":"error","status":429,"headers":{"Retry-After":"3"}})");
     CHECK(wrapped_advice.retryable_stream_error);
     CHECK(wrapped_advice.rate_limit.retry_after == 3);
+    CHECK(wrapped_advice.rate_limit.is_rate_limited);
+    CHECK_FALSE(wrapped_status.rate_limit.is_rate_limited);
+    // Payment Required, and a limit named only by the error's type, are
+    // limits too.
+    CHECK(codex.parse_event(R"({"type":"error","status":402})").rate_limit.is_rate_limited);
+    CHECK(codex.parse_event(
+              R"({"type":"response.failed","response":{"error":{"code":"billing_error","type":"insufficient_quota","message":"No credit"}}})")
+              .rate_limit.is_rate_limited);
     // Wrapped header values may be numbers, not only strings.
     const auto numeric_advice = codex.parse_event(
         R"({"type":"error","status":429,"headers":{"Retry-After":3}})");

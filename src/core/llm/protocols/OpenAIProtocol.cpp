@@ -1,4 +1,5 @@
 #include "OpenAIProtocol.hpp"
+#include "ProviderLimits.hpp"
 #include "OpenAIUsage.hpp"
 #include "SseUtils.hpp"
 #include "core/utils/AsciiUtils.hpp"
@@ -361,6 +362,9 @@ ParseResult OpenAIProtocol::parse_event(std::string_view raw_event) {
         r.done = true;
         return r;
     }
+    // Compatible servers (OpenRouter, DeepSeek, vLLM, ...) report a failure
+    // that starts after the 200 as a data:{"error":{...}} chunk.
+    if (auto failure = json_stream_error(json_sv)) return std::move(*failure);
 
     ParseResult result;
 

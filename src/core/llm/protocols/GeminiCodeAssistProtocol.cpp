@@ -1,4 +1,5 @@
 #include "GeminiCodeAssistProtocol.hpp"
+#include "ProviderLimits.hpp"
 #include "GeminiProtocol.hpp"
 #include "SseUtils.hpp"
 #include "../../utils/JsonUtils.hpp"
@@ -65,6 +66,8 @@ ParseResult GeminiCodeAssistProtocol::parse_event(std::string_view raw_event) {
         result.done = true;
         return result;
     }
+    // A failure after the 200 is a Google error object, not a wrapped response.
+    if (auto failure = json_stream_error(parsed.data)) return std::move(*failure);
 
     simdjson::dom::parser parser;
     simdjson::padded_string padded(parsed.data.data(), parsed.data.size());

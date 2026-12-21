@@ -48,6 +48,11 @@ public:
         /// still be finishing that turn, so it must not be given another.
         bool timed_out = false;
         std::string error;
+        /// The error came from the model's provider or its transport (an
+        /// exhausted quota, a sign-in, a server error) after the provider's
+        /// own retries, not from what the model answered: another turn on the
+        /// same reviewer would fail the same way.
+        bool failed_at_provider = false;
         /// Tool calls the turn completed. Zero means the answer could only
         /// have come from the prompt, so nothing in it was checked in code.
         int tools_run = 0;

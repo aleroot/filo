@@ -74,6 +74,11 @@ MiniMaxError parse_error(std::string_view body) {
     }
     return error;
 }
+/// The M Plan's own limits: its quota ran out (2056, 2067), or its request
+/// rate did (2062). Both lift at a reset, so they are rate limits.
+bool plan_limit(int code) {
+    return code == 2056 || code == 2067 || code == 2062;
+}
 bool transient(int code) {
     return code == 1000 || code == 1001 || code == 1002 || code == 1024
         || code == 1033 || code == 1041 || code == 1045 || code == 2045
@@ -401,6 +406,7 @@ ParseResult MiniMaxProtocol::parse_event(std::string_view raw_event) {
             ParseResult failed;
             failed.stream_error = true;
             failed.retryable_stream_error = transient(error.code);
+            failed.rate_limit.is_rate_limited = plan_limit(error.code);
             failed.stream_error_message = format_error_message({400, event.data, {}});
             return failed;
         }
@@ -423,7 +429,8 @@ std::unique_ptr<ApiProtocolBase> MiniMaxProtocol::clone() const {
 }
 void MiniMaxProtocol::on_response(const HttpResponse& response) {
     rate_limit_ = {};
-    rate_limit_.is_rate_limited = response.status_code == 429;
+    rate_limit_.is_rate_limited = response.status_code == 429
+        || (response.status_code != 200 && plan_limit(minimax_error_code(response.body)));
     rate_limit_.retry_after = transport::retry_after_seconds(response.headers);
 }
 void MiniMaxProtocol::enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,

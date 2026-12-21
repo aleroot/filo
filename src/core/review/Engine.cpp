@@ -506,6 +506,19 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                 time_out(plan_response);
                 return;
             }
+            // A reviewer out of quota (or signed out, or down) would fail the
+            // review turn the same way: when another reviewer can take the
+            // unit, it goes there now instead of paying a second failed
+            // request first. The last reviewer still tries the review turn.
+            if (plan_response.failed_at_provider && options_.stop_after_provider_failure) {
+                outcome.failed = true;
+                outcome.failure_kind = UnitFailure::Provider;
+                outcome.failure = plan_response.error;
+                auto failure = base_progress(ProgressPhase::GroupFailed);
+                failure.failure = outcome.failure;
+                report_progress(failure);
+                return;
+            }
             if (plan_response.error.empty()) {
                 risks = parse_risk_output(plan_response.text);
                 outcome.plan_passed = true;

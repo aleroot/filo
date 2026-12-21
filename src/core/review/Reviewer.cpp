@@ -13,6 +13,14 @@
 
 namespace core::review {
 
+ReviewedConversation reviewed_conversation(const core::agent::Agent& session_agent) {
+    auto context = session_agent.session_context_snapshot();
+    if (!context.conversation_provider.empty() && !context.conversation_model.empty()) {
+        return {std::move(context.conversation_provider), std::move(context.conversation_model)};
+    }
+    return {session_agent.get_active_provider_name(), session_agent.get_active_model_name()};
+}
+
 core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
                                         std::string_view session_provider,
                                         std::string_view session_model,
@@ -74,9 +82,9 @@ std::expected<Reviewer, std::string> acquire_reviewer(const core::agent::Agent& 
 }
 
 std::expected<Reviewer, std::string> resolve_reviewer(const core::agent::Agent& session_agent) {
+    const auto conversation = reviewed_conversation(session_agent);
     const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
-                                      session_agent.get_active_provider_name(),
-                                      session_agent.get_active_model_name(),
+                                      conversation.provider, conversation.model,
                                       core::llm::routing::model_chain_cooldowns());
     std::string reasons;
     for (const auto& candidate : chain.candidates) {

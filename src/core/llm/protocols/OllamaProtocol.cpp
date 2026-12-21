@@ -1,4 +1,5 @@
 #include "OllamaProtocol.hpp"
+#include "ProviderLimits.hpp"
 #include "../Models.hpp"
 #include "../../tools/ToolSchema.hpp"
 #include "../../utils/JsonUtils.hpp"
@@ -216,6 +217,8 @@ std::string OllamaProtocol::build_url(std::string_view base_url,
 
 ParseResult OllamaProtocol::parse_event(std::string_view raw_event) {
     if (raw_event.empty()) return {};
+    // A model that fails mid-stream ends with an {"error":"..."} line.
+    if (auto failure = json_stream_error(raw_event)) return std::move(*failure);
 
     auto ndjson = parse_ollama_ndjson_line(raw_event);
 

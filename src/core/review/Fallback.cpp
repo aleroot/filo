@@ -46,9 +46,7 @@ namespace {
 // provider out of quota is passed over by the next review or task.
 [[nodiscard]] AgentTurnRunner::TurnObserver observing(std::string provider) {
     return [provider = std::move(provider)](const core::agent::Agent& agent) {
-        if (const auto used = agent.get_provider()) {
-            core::llm::routing::observe_model_chain_provider(provider, *used);
-        }
+        core::llm::routing::observe_model_chain_provider(provider, agent.last_turn_rate_limit());
     };
 }
 
@@ -120,11 +118,14 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
     return options.cancellation_requested && options.cancellation_requested();
 }
 
-// Whether a usable candidate follows @p index: a reviewer with none after it
-// keeps going past a provider failure, since nobody could take over.
+// Whether a candidate that can take over now follows @p index: a reviewer
+// with none after it keeps going past a provider failure, since nobody
+// could take over.
 [[nodiscard]] bool has_successor(const core::config::ModelChain& chain, std::size_t index) {
     return std::ranges::any_of(chain.candidates | std::views::drop(static_cast<std::ptrdiff_t>(index) + 1),
-                               &core::config::ModelCandidate::usable);
+                               [](const core::config::ModelCandidate& candidate) {
+                                   return core::llm::routing::model_chain_skip_reason(candidate).empty();
+                               });
 }
 
 } // namespace
@@ -138,8 +139,7 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
         runs.error = "review requires an active agent";
         return runs;
     }
-    const std::string session_provider = session_agent->get_active_provider_name();
-    const std::string session_model = session_agent->get_active_model_name();
+    const auto [session_provider, session_model] = reviewed_conversation(*session_agent);
     const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
                                       session_provider, session_model,
                                       core::llm::routing::model_chain_cooldowns());
@@ -153,8 +153,11 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
     std::string reason;               // why the reviewer before gave up
     for (std::size_t index = 0; index < chain.candidates.size(); ++index) {
         const auto& candidate = chain.candidates[index];
-        if (!candidate.usable()) {
-            core::utils::str::append_separated(reason, candidate.problem, "; ");
+        // Asked again for every reviewer: the one before may just have run
+        // its provider out of quota, which the chain resolved before it ran
+        // could not know.
+        if (const auto skip = core::llm::routing::model_chain_skip_reason(candidate); !skip.empty()) {
+            core::utils::str::append_separated(reason, skip, "; ");
             continue;
         }
         if (cancelled(options)) {

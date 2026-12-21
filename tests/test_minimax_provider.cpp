@@ -11,6 +11,7 @@
 #include <thread>
 #include <charconv>
 #include <cmath>
+#include <format>
 #include "core/tools/WebBackendAdapters.hpp"
 #include "TestSessionContext.hpp"
 #include "core/llm/protocols/AnthropicProtocol.hpp"
@@ -1037,6 +1038,26 @@ TEST_CASE("MiniMax business errors distinguish exhaustion from transient rate li
     CHECK(minimax_error_code(R"({"base_resp":{"status_code":0,"status_msg":"success"}})") == 0);
     CHECK(minimax_error_code(R"({"base_resp":{"status_code":1004,"status_msg":"unauthorized"}})") == 1004);
     CHECK(minimax_error_code("not json") == 0);
+}
+
+TEST_CASE("MiniMax plan limits are rate limits however they arrive", "[minimax][errors][rate-limit]") {
+    MiniMaxProtocol protocol(true);
+    const cpr::Header headers;
+    // In the stream: the exchange records the limit the event names.
+    for (const auto code : {2056, 2067, 2062}) {
+        const auto body = std::format(R"({{"error":{{"code":{},"message":"fixture"}}}})", code);
+        INFO(code);
+        CHECK(protocol.parse_event("event: error\ndata: " + body).rate_limit.is_rate_limited);
+    }
+    // A rejected parameter is not a limit.
+    CHECK_FALSE(protocol.parse_event(R"(event: error
+data: {"error":{"code":2013,"message":"invalid params"}})").rate_limit.is_rate_limited);
+
+    // As an HTTP error body, whatever its status.
+    protocol.on_response({400, R"({"base_resp":{"status_code":2056,"status_msg":"Exhausted"}})", headers});
+    CHECK(protocol.last_rate_limit().is_rate_limited);
+    protocol.on_response({400, R"({"base_resp":{"status_code":2013,"status_msg":"invalid"}})", headers});
+    CHECK_FALSE(protocol.last_rate_limit().is_rate_limited);
 }
 
 TEST_CASE("MiniMax quota uses explicit remaining percentages and validates unknown data", "[minimax][quota]") {

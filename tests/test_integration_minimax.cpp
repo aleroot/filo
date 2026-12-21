@@ -144,6 +144,26 @@ TEST_CASE("MiniMax HTTP refuses incomplete tools and permanent business errors",
     CHECK(error); CHECK(exhausted_calls == 1);
 }
 
+TEST_CASE("A MiniMax plan limit reported mid-stream is the provider's rate-limit state",
+          "[integration][minimax][rate-limit]") {
+    MiniMaxServer fixture;
+    fixture.server.Post("/anthropic/v1/messages", [&](const auto&, auto& response) {
+        response.set_content(
+            "event: error\ndata: {\"error\":{\"code\":2056,\"message\":\"Usage limit reached\"}}\n\n",
+            "text/event-stream");
+    });
+    auto provider = fixture.provider();
+    ChatRequest req; req.messages = {{.role = "user", .content = "Hello"}};
+    const auto before = provider->rate_limit_revision();
+    bool error = false;
+    provider->stream_response(req, [&](const auto& chunk) { error |= chunk.is_error; });
+    CHECK(error);
+    // The answer to this request reported the limit, though its status was
+    // 200: model chains read it to pass the plan over until it resets.
+    CHECK(provider->rate_limit_revision() != before);
+    CHECK(provider->last_response_rate_limit().is_rate_limited);
+}
+
 TEST_CASE("Custom Messages factory does not inherit Claude policy", "[integration][anthropic-neutral][minimax]") {
     MiniMaxServer fixture;
     std::string body; bool claude_header = false;

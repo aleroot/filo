@@ -111,6 +111,11 @@ public:
         std::string streamed_text;
         std::string context_summary;
         std::vector<core::llm::Message> history;
+        /// What the provider reported about rate limits on the worker's last
+        /// turn, once the run has settled: nullopt when it reported nothing
+        /// (a transport failure), so an older report or a quota read is never
+        /// taken for this run's.
+        std::optional<core::llm::protocols::RateLimitInfo> rate_limit;
         int steps = 0;
         int tool_calls_total = 0;
         int tool_calls_success = 0;

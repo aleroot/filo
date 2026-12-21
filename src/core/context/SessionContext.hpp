@@ -61,6 +61,21 @@ struct SessionContext {
     std::string runtime_instructions;
     /// Subagent nesting level: 0 for a top-level session, +1 per delegation.
     int delegation_depth = 0;
+    /// The provider and model of the top-level conversation a delegated
+    /// context works for; empty for a top-level session. A review that a
+    /// code-review worker runs avoids, and falls back to, the model that
+    /// launched the work, not the worker's own.
+    std::string conversation_provider;
+    std::string conversation_model;
+
+    /// Records the conversation that launched this delegated context, unless
+    /// an outer delegation already did: nested workers keep the top-level
+    /// one. A conversation without both a provider and a model is ignored.
+    void launched_from(std::string_view provider, std::string_view model) {
+        if (!conversation_provider.empty() || provider.empty() || model.empty()) return;
+        conversation_provider = provider;
+        conversation_model = model;
+    }
     /// Empty means session_id.
     std::string shell_session_id;
     /// Only commands the command policy allows without asking may run.

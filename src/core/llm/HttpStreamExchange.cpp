@@ -1,5 +1,6 @@
 #include "HttpStreamExchange.hpp"
 
+#include "protocols/ProviderLimits.hpp"
 #include "transport/CurlWebSocketTransport.hpp"
 #include "transport/EventStreamFramer.hpp"
 #include "transport/HttpHeaderUtils.hpp"
@@ -113,7 +114,18 @@ struct WebSocketAttempt {
     bool received_event = false;
     int32_t retry_after = 0;
     std::string error_message;
+    /// The rate limit or exhausted quota the failed stream named, if any.
+    std::optional<protocols::RateLimitInfo> stream_limit;
 };
+
+/// The limit a failed stream named, from the protocol's own report or the
+/// error's class; nullopt when it failed for another reason.
+[[nodiscard]] std::optional<protocols::RateLimitInfo> named_limit(const protocols::ParseResult& parsed) {
+    if (!parsed.rate_limit.is_rate_limited && !protocols::names_rate_limit(parsed.stream_error_type)) {
+        return std::nullopt;
+    }
+    return parsed.rate_limit;
+}
 
 /// Whether @p attempt failed because the endpoint refused the response
 /// @p frame continued ("Invalid `previous_response_id`",
@@ -159,6 +171,8 @@ struct HttpAttempt {
     int32_t stream_retry_after = 0;
     std::string stream_error_type;
     std::string stream_error_message;
+    /// The rate limit or exhausted quota the failed stream named, if any.
+    std::optional<protocols::RateLimitInfo> stream_limit;
     bool output_emitted = false;
     /// Tracks what the attempt delivered: the agent can retract the model's
     /// thinking on an attempt reset, but not answer text.
@@ -449,6 +463,7 @@ void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& 
                 attempt.stream_error = true;
                 attempt.retryable = parsed.retryable_stream_error;
                 attempt.retry_after = parsed.rate_limit.retry_after;
+                attempt.stream_limit = named_limit(parsed);
                 attempt.error_message = std::move(parsed.stream_error_message);
                 return end_failed_generation();
             }
@@ -587,6 +602,15 @@ Exchange::WebSocketStep Exchange::fail_or_retry_websocket(
     WebSocketRetryState& state) {
     const auto& result = attempt.result;
     const auto fail = [&](std::string message) {
+        // A limit the socket reported is the provider's rate-limit state, as
+        // a refusal over HTTPS is: callers that pass a provider over until
+        // it resets read it there.
+        auto heard = attempt.stream_limit;
+        if (!heard) {
+            heard = protocols::http_error_limit(
+                {static_cast<int>(result.http_status), {}, result.response_headers});
+        }
+        if (heard) context_.report_rate_limit(protocols::with_limit(protocol_->last_rate_limit(), *heard));
         callback_(StreamChunk::make_error(std::move(message)));
         return WebSocketStep::Finished;
     };
@@ -789,6 +813,7 @@ void Exchange::forward_http_event(std::string_view event, HttpAttempt& attempt) 
     if (result.stream_error) {
         attempt.stream_error_seen = true;
         attempt.stream_error_retryable = result.retryable_stream_error;
+        attempt.stream_limit = named_limit(result);
         attempt.stream_error_type = std::move(result.stream_error_type);
         attempt.stream_error_message = std::move(result.stream_error_message);
         attempt.stream_retry_after = result.rate_limit.retry_after;
@@ -908,7 +933,9 @@ std::optional<Exchange::HttpStep> Exchange::settle_stream_failure(
     const bool answer_closed = !attempt.finish_reason.empty();
     const bool retryable = !transport::retry_vetoed(r.header)
         && (incomplete_required_stream || attempt.stream_error_retryable);
-    const auto rate_limit_info = protocol_->last_rate_limit();
+    const auto rate_limit_info = attempt.stream_limit
+        ? protocols::with_limit(protocol_->last_rate_limit(), *attempt.stream_limit)
+        : protocol_->last_rate_limit();
     if (const auto retry = state.retries.schedule(
             retryable, attempt.output_state,
             std::chrono::seconds(std::max(rate_limit_info.retry_after, attempt.stream_retry_after)))) {
@@ -1016,8 +1043,12 @@ std::optional<Exchange::HttpStep> Exchange::retry_http_status(
 void Exchange::report_http_outcome(const HttpAttempt& attempt,
                                    const protocols::HttpResponse& response) {
     enrich_rate_limit(headers_, response);
-    // Cached for the status bar.
-    context_.report_rate_limit(protocol_->last_rate_limit());
+    // Cached for the status bar, and read by the callers that pass a
+    // provider over until its limit resets: a refusal that names a limit
+    // (429, 402, an error class) is one whatever the protocol's headers say.
+    const auto state = protocol_->last_rate_limit();
+    const auto refused = attempt.transport_failed() ? std::nullopt : protocols::http_error_limit(response);
+    context_.report_rate_limit(refused ? protocols::with_limit(state, *refused) : state);
 
     const auto& r = attempt.response;
     if (attempt.transport_failed()) {

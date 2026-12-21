@@ -1,4 +1,5 @@
 #include "GeminiProtocol.hpp"
+#include "ProviderLimits.hpp"
 #include "SseUtils.hpp"
 #include "../Models.hpp"
 #include "../../utils/JsonUtils.hpp"
@@ -870,6 +871,9 @@ ParseResult GeminiProtocol::parse_event(std::string_view raw_event) {
         r.done = true;
         return r;
     }
+    // A failure after the 200 (RESOURCE_EXHAUSTED included) arrives as a
+    // data:{"error":{code,status,message}} event.
+    if (auto failure = json_stream_error(json_sv)) return std::move(*failure);
 
     auto parts = parse_gemini_sse_chunk(json_sv);
 

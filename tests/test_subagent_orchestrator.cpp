@@ -149,6 +149,9 @@ class ScriptedProvider final : public core::llm::LLMProvider {
 public:
     std::vector<core::llm::StreamChunk> responses;
     std::size_t calls = 0;
+    /// A rate-limit report from before the run, as an earlier request or a
+    /// quota read leaves one.
+    void report_earlier(const core::llm::protocols::RateLimitInfo& info) { set_last_rate_limit_info(info); }
     void stream_response(const core::llm::ChatRequest&,
                          std::function<void(const core::llm::StreamChunk&)> callback) override {
         if (calls >= responses.size()) {
@@ -167,6 +170,29 @@ public:
     void stream_response(const core::llm::ChatRequest&,
                          std::function<void(const core::llm::StreamChunk&)> callback) override {
         calls.fetch_add(1);
+        set_last_rate_limit_info({.retry_after = 3600, .is_rate_limited = true});
+        callback(core::llm::StreamChunk::make_error("M Plan usage exhausted."));
+    }
+};
+
+// Works for one step (a tool call), then runs out of quota: the plan ran dry
+// partway through the task.
+class QuotaAfterToolProvider final : public core::llm::LLMProvider {
+public:
+    std::atomic<int> calls{0};
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        if (calls.fetch_add(1) == 0) {
+            core::llm::StreamChunk chunk;
+            chunk.tools.push_back(core::llm::ToolCall{
+                .index = 0,
+                .id = "quota_call_1",
+                .function = {.name = "list_directory", .arguments = R"({"path":"."})"},
+            });
+            chunk.is_final = true;
+            callback(chunk);
+            return;
+        }
         set_last_rate_limit_info({.retry_after = 3600, .is_rate_limited = true});
         callback(core::llm::StreamChunk::make_error("M Plan usage exhausted."));
     }
@@ -1507,4 +1533,151 @@ TEST_CASE("A worker provider out of quota is passed over by later tasks until it
         "test-quota-worker-provider is rate limited (retry after 3600s); skipped until it resumes in"));
     CHECK(parent_provider->requests_snapshot().size() == 2);
     core::llm::routing::model_chain_health().observe_success("test-quota-worker-provider", {});
+}
+
+TEST_CASE("A worker that runs out of quota partway is carried on by the next model",
+          "[agent][orchestration][model-chain]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto exhausted = std::make_shared<QuotaAfterToolProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    tool_manager.register_tool(std::make_shared<core::tools::ListDirectoryTool>());
+    core::llm::ProviderManager::get_instance().register_provider("test-midrun-quota-provider", exhausted);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Worker whose plan runs dry partway.";
+    worker.provider = "test-midrun-quota-provider";
+    worker.model = "flash";
+    worker.alternatives = std::vector<core::config::ModelChoice>{
+        {.provider = "test-midrun-quota-provider", .model = "big"},
+    };
+    config.subagents["dries-up"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"midrun","prompt":"list the files","subagent_type":"dries-up","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = [](const auto&, const auto&) { return true; },
+        });
+    INFO(result);
+
+    // The plan's other model was not tried: its quota is the same.
+    CHECK(exhausted->calls.load() == 2);
+    // The conversation's model carried the task on from the work so far.
+    const auto requests = parent_provider->requests_snapshot();
+    REQUIRE(requests.size() == 1);
+    const auto& messages = requests.front().messages;
+    CHECK(std::ranges::any_of(messages, [](const core::llm::Message& message) {
+        return message.role == "tool" && message.tool_call_id == "quota_call_1";
+    }));
+    CHECK_THAT(messages.back().content, Catch::Matchers::ContainsSubstring(
+        "test-midrun-quota-provider · flash, the model working on this task, stopped partway"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(
+        "test-parent-provider · claude-opus-5-5 carried this task on"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("tool_calls":1)"));
+    core::llm::routing::model_chain_health().observe_success("test-midrun-quota-provider", {});
+}
+
+TEST_CASE("A worker that fails partway for another reason is not rerun elsewhere",
+          "[agent][orchestration][model-chain]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto failing = std::make_shared<ScriptedProvider>();
+    core::llm::StreamChunk tool_step;
+    tool_step.tools.push_back(core::llm::ToolCall{
+        .index = 0,
+        .id = "broken_call_1",
+        .function = {.name = "list_directory", .arguments = R"({"path":"."})"},
+    });
+    tool_step.is_final = true;
+    failing->responses = {tool_step, core::llm::StreamChunk::make_error("Invalid request.")};
+    // An older 429 still sits in the provider's state: it must not be taken
+    // for the reason this run failed.
+    failing->report_earlier({.retry_after = 3600, .is_rate_limited = true});
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    tool_manager.register_tool(std::make_shared<core::tools::ListDirectoryTool>());
+    core::llm::ProviderManager::get_instance().register_provider("test-midrun-broken-provider", failing);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Worker whose request is rejected partway.";
+    worker.provider = "test-midrun-broken-provider";
+    worker.model = "flash";
+    config.subagents["rejected"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"rejected","prompt":"list the files","subagent_type":"rejected","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = [](const auto&, const auto&) { return true; },
+        });
+    INFO(result);
+
+    // Not a quota the provider reported: the work it did stays with it, to
+    // resume or redo, rather than being replayed on another model.
+    CHECK(parent_provider->requests_snapshot().empty());
+    CHECK(core::llm::routing::model_chain_cooldown("test-midrun-broken-provider").empty());
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"failed")"));
+    CHECK_THAT(result, !Catch::Matchers::ContainsSubstring("instead"));
+}
+
+TEST_CASE("Work carried on past quota survives a later model that fails before starting",
+          "[agent][orchestration][model-chain]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto exhausted = std::make_shared<QuotaAfterToolProvider>();
+    auto rejecting = std::make_shared<ScriptedProvider>();
+    rejecting->responses = {core::llm::StreamChunk::make_error("Authentication required.")};
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    tool_manager.register_tool(std::make_shared<core::tools::ListDirectoryTool>());
+    core::llm::ProviderManager::get_instance().register_provider("test-carry-quota-provider", exhausted);
+    core::llm::ProviderManager::get_instance().register_provider("test-carry-signed-out-provider", rejecting);
+
+    core::config::AppConfig config;
+    core::config::SubagentConfig worker;
+    worker.description = "Worker whose plan runs dry, then whose alternative is signed out.";
+    worker.provider = "test-carry-quota-provider";
+    worker.model = "flash";
+    worker.alternatives = std::vector<core::config::ModelChoice>{
+        {.provider = "test-carry-signed-out-provider", .model = "other"},
+    };
+    config.subagents["carried"] = std::move(worker);
+
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"carry","prompt":"list the files","subagent_type":"carried","fork_turns":"none"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = [](const auto&, const auto&) { return true; },
+        });
+    INFO(result);
+
+    CHECK(rejecting->calls == 1);
+    // The last model still starts from the first one's work, not from scratch.
+    const auto requests = parent_provider->requests_snapshot();
+    REQUIRE(requests.size() == 1);
+    CHECK(std::ranges::any_of(requests.front().messages, [](const core::llm::Message& message) {
+        return message.role == "tool" && message.tool_call_id == "quota_call_1";
+    }));
+    CHECK_THAT(requests.front().messages.back().content, Catch::Matchers::ContainsSubstring(
+        "test-carry-quota-provider · flash, the model working on this task, stopped partway"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("tool_calls":1)"));
+    core::llm::routing::model_chain_health().observe_success("test-carry-quota-provider", {});
 }

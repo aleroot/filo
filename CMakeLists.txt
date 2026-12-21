@@ -396,6 +396,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/transport/ConnectionReuse.cpp
     src/core/llm/protocols/OpenAIProtocol.cpp
     src/core/llm/protocols/ApiProtocol.cpp
+    src/core/llm/protocols/ProviderLimits.cpp
     src/core/llm/protocols/ZaiProtocol.cpp
     src/core/llm/protocols/OpenAIUsage.cpp
     src/core/llm/protocols/ReasoningEffortRejection.cpp
@@ -1117,6 +1118,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_fault_barrier.cpp
     tests/test_http_response_lifecycle.cpp
     tests/test_stream_resilience.cpp
+    tests/test_provider_limits.cpp
     tests/test_http_stream_parts.cpp
     tests/test_execution_journal.cpp
     tests/test_journal_members.cpp

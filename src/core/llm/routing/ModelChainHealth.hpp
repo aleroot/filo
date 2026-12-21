@@ -4,12 +4,9 @@
 
 #include "../../config/ModelChain.hpp"
 
+#include <optional>
 #include <string>
 #include <string_view>
-
-namespace core::llm {
-class LLMProvider;
-}
 
 namespace core::llm::routing {
 
@@ -20,10 +17,13 @@ namespace core::llm::routing {
 /// request to find out again.
 [[nodiscard]] ProviderHealthRegistry& model_chain_health();
 
-/// Records what @p provider, serving the configured provider @p name,
-/// reported on its last response: a rate limit starts a cooldown until the
-/// reset it named, a normal answer ends one.
-void observe_model_chain_provider(std::string_view name, const core::llm::LLMProvider& provider);
+/// Records what the configured provider @p name reported on a run's own
+/// requests (Agent::last_turn_rate_limit): a rate limit or an exhausted
+/// quota starts a cooldown until the reset it named, a normal answer ends
+/// one. A run that heard nothing (nullopt) changes nothing, so neither an
+/// older report nor a quota read is taken for its outcome.
+void observe_model_chain_provider(std::string_view name,
+                                  const std::optional<core::llm::protocols::RateLimitInfo>& heard);
 
 /// Why @p provider is passed over now (a rate limit it reported, and when it
 /// resumes), or empty when it is not.
@@ -32,5 +32,19 @@ void observe_model_chain_provider(std::string_view name, const core::llm::LLMPro
 /// The check resolve_model_chain takes: a candidate whose provider is cooling
 /// down is passed over, saying why and when it resumes.
 [[nodiscard]] core::config::CandidateCheck model_chain_cooldowns();
+
+/// Why a run on the configured provider @p provider stopped at a limit,
+/// from what the run itself heard (@p heard, as observed): its cooldown, or
+/// empty when its own report names no limit. Another run's report on the
+/// same provider does not decide it.
+[[nodiscard]] std::string model_chain_run_limit(
+    std::string_view provider, const std::optional<core::llm::protocols::RateLimitInfo>& heard);
+
+/// Why @p candidate cannot take over now, asked again each time a chain
+/// moves on: its own problem, or a cooldown its provider entered after the
+/// chain was resolved. A model that just ran out of quota takes the other
+/// models on its provider with it, since a plan's quota is the provider's.
+/// The conversation's own model is never passed over. Empty when it can.
+[[nodiscard]] std::string model_chain_skip_reason(const core::config::ModelCandidate& candidate);
 
 } // namespace core::llm::routing

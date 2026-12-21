@@ -21,6 +21,8 @@
 #include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/llm/protocols/ClaudeProtocol.hpp"
 #include "core/llm/protocols/GeminiCodeAssistProtocol.hpp"
+#include "core/llm/protocols/GeminiProtocol.hpp"
+#include "core/llm/protocols/OllamaProtocol.hpp"
 #include "core/llm/protocols/GrokProtocol.hpp"
 #include "core/llm/protocols/KimiProtocol.hpp"
 #include "core/llm/protocols/MiniMaxProtocol.hpp"
@@ -3525,4 +3527,83 @@ TEST_CASE("MiniMax forwards a policy refusal error followed by a final marker",
     CHECK(resets == 0);
     REQUIRE_FALSE(turn.chunks.empty());
     CHECK(turn.chunks.back().is_final);
+}
+
+TEST_CASE("Every protocol reports the limit a provider refused a request or failed a stream with",
+          "[integration][http][rate-limit]") {
+    struct Wire {
+        std::string_view name;
+        std::function<std::unique_ptr<ApiProtocolBase>()> protocol;
+        std::string_view content_type;
+        /// A stream that fails on a rate limit after its 200; empty when the
+        /// wire has no class for one.
+        std::string_view limited_stream;
+    };
+    const std::vector<Wire> wires{
+        {"OpenAI-compatible", [] { return std::make_unique<OpenAIProtocol>(); }, "text/event-stream",
+         "data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"},"
+         "\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n"},
+        {"Gemini", [] { return std::make_unique<GeminiProtocol>(); }, "text/event-stream",
+         "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\","
+         "\"message\":\"Quota exceeded\"}}\n\n"},
+        {"Anthropic", [] { return std::make_unique<AnthropicProtocol>(); }, "text/event-stream",
+         "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\","
+         "\"message\":\"Slow down\"}}\n\n"},
+        {"Ollama", [] { return std::make_unique<OllamaProtocol>(); }, "application/x-ndjson", ""},
+    };
+
+    struct Answer {
+        int status;
+        std::string body;
+        bool limited;
+        std::string retry_after = {};
+    };
+    std::vector<std::pair<std::string_view, Answer>> answers{
+        // A wait too long to sleep through ends the request at once.
+        {"HTTP 429 with no body", {429, "", true, "3600"}},
+        {"HTTP 402 Payment Required", {402, R"({"error":{"message":"Insufficient Balance"}})", true}},
+        {"HTTP 400 naming an exhausted quota",
+         {400, R"({"error":{"type":"insufficient_quota","message":"Out of credit"}})", true}},
+        {"HTTP 400 for the request itself",
+         {400, R"({"error":{"type":"invalid_request_error","message":"Bad tool"}})", false}},
+    };
+
+    for (const auto& wire : wires) {
+        auto cases = answers;
+        if (!wire.limited_stream.empty()) cases.push_back({"a limit inside a 200 stream", {200, std::string(wire.limited_stream), true}});
+        for (const auto& [label, outcome] : cases) {
+            INFO(wire.name << ": " << label);
+            const Answer& answer = outcome;
+            httplib::Server server;
+            std::atomic<int> attempts{0};
+            server.Post(R"(.*)", [&](const httplib::Request&, httplib::Response& response) {
+                ++attempts;
+                response.status = answer.status;
+                // Neither a retry nor the protocol's own header parsing may
+                // decide the outcome: only what the answer itself says.
+                response.set_header("x-should-retry", "false");
+                if (!answer.retry_after.empty()) response.set_header("Retry-After", answer.retry_after);
+                response.set_content(answer.body, answer.status == 200 ? std::string(wire.content_type)
+                                                                       : std::string("application/json"));
+            });
+            const int port = server.bind_to_any_port("127.0.0.1");
+            if (port <= 0) SKIP("Local socket bind/listen is unavailable in this environment.");
+            std::jthread server_thread([&server]() { server.listen_after_bind(); });
+            ScopedServerStop stop_server(server);
+            wait_until_running(server);
+
+            auto provider = std::make_shared<HttpLLMProvider>(
+                std::format("http://127.0.0.1:{}/v1", port),
+                core::auth::ApiKeyCredentialSource::as_bearer("test-key"), "test-model", wire.protocol());
+            ChatRequest request;
+            request.messages.push_back(Message{.role = "user", .content = "Hello"});
+            const auto before = provider->rate_limit_revision();
+            bool failed = false;
+            provider->stream_response(request, [&](const StreamChunk& chunk) { failed |= chunk.is_error; });
+            CHECK(failed);
+            CHECK(attempts.load() == 1);
+            CHECK(provider->rate_limit_revision() != before);
+            CHECK(provider->last_response_rate_limit().is_rate_limited == answer.limited);
+        }
+    }
 }

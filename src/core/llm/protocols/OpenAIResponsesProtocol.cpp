@@ -7,6 +7,7 @@
 #include "../ReasoningEffortResolution.hpp"
 #include "SseUtils.hpp"
 #include "OpenAIProtocol.hpp"
+#include "ProviderLimits.hpp"
 #include "../CodexUsageClient.hpp"
 #include "../ModelCatalogProvider.hpp"
 #include "../../auth/CodexClientIdentity.hpp"
@@ -1734,15 +1735,6 @@ constexpr std::string_view kContentFilterGuidance =
 
 /// Plan or billing exhaustion: a retry cannot succeed until the user acts.
 /// codex-rs maps these to UsageLimitReached, UsageNotIncluded or QuotaExceeded.
-[[nodiscard]] bool is_quota_error(std::string_view value) noexcept {
-    return value == "usage_limit_reached" || value == "usage_not_included"
-        || value == "insufficient_quota" || value == "credit_balance_exhausted"
-        || value == "organization_spend_limit_exceeded"
-        || value == "project_spend_limit_exceeded"
-        || value == "organization_usage_limit_exceeded"
-        || value == "billing_hard_limit_reached";
-}
-
 [[nodiscard]] std::string_view trim_ascii(std::string_view value) noexcept {
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.remove_prefix(1);
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.remove_suffix(1);
@@ -3275,9 +3267,12 @@ ParseResult CodexResponsesProtocol::parse_event(std::string_view raw_event) {
 
     if (rate_limit_update.has_value()) {
         rate_limit_state_->apply_event(*rate_limit_update);
-        const int32_t retry_after = result.rate_limit.retry_after;
-        result.rate_limit = last_rate_limit();
-        result.rate_limit.retry_after = retry_after;
+        // The plan's windows, keeping the limit and the wait the event named.
+        const RateLimitInfo reported = result.rate_limit;
+        result.rate_limit = reported.is_rate_limited
+            ? with_limit(last_rate_limit(), reported)
+            : last_rate_limit();
+        result.rate_limit.retry_after = reported.retry_after;
     }
 
     if (usage_error.has_value() && result.stream_error) {
@@ -3794,6 +3789,24 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
             && verdict.retryable
             && !transport::retry_vetoed(advice);
         result.rate_limit.retry_after = verdict.retry_after_seconds.value_or(0);
+        // A limit the error names (by code or type) or the status the socket
+        // wraps holds until the reset the error names (codex-rs
+        // UsageErrorBody.resets_at).
+        const bool names_limit = names_rate_limit(code)
+            || classify_status(parse_wrapped_status(doc)) != LimitKind::None
+            || std::ranges::any_of(std::array{"/error/type", "/response/error/type"}, [&](const char* path) {
+                   std::string_view type;
+                   return doc.at_pointer(path).get(type) == simdjson::SUCCESS && names_rate_limit(type);
+               });
+        if (names_limit) {
+            result.rate_limit.is_rate_limited = true;
+            for (const auto path : {"/error/resets_at", "/response/error/resets_at"}) {
+                int64_t resets_at = 0;
+                if (doc.at_pointer(path).get(resets_at) == simdjson::SUCCESS && resets_at > 0) {
+                    result.rate_limit.requests_reset = resets_at;
+                }
+            }
+        }
         result.chunks.push_back(StreamChunk::make_error("\n[Responses API error: " + message + "]"));
         result.done = true;
         saw_text_delta_ = false;
@@ -3925,9 +3938,9 @@ bool OpenAIResponsesProtocol::is_retryable(
             std::string_view code;
             std::string_view type;
             if (parser.parse(body).get(doc) == simdjson::SUCCESS
-                && ((doc["error"]["code"].get(code) == simdjson::SUCCESS && is_quota_error(code))
+                && ((doc["error"]["code"].get(code) == simdjson::SUCCESS && classify_limit(code) == LimitKind::Quota)
                     || (doc["error"]["type"].get(type) == simdjson::SUCCESS
-                        && is_quota_error(type)))) return false;
+                        && classify_limit(type) == LimitKind::Quota))) return false;
         } catch (...) {}
     }
     return is_openai_retryable_status(response.status_code);

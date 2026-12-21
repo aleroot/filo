@@ -32,6 +32,17 @@ struct ReviewerSelection {
     std::string effort = std::string(kReviewEffort);
 };
 
+/// The conversation a review works for, which its reviewer chain avoids and
+/// falls back to: the top-level conversation that launched the delegation
+/// the review runs in, else @p session_agent's own. A review a code-review
+/// worker runs is then reviewing the code that conversation wrote, and the
+/// worker's own model is not mistaken for its author.
+struct ReviewedConversation {
+    std::string provider;
+    std::string model;
+};
+[[nodiscard]] ReviewedConversation reviewed_conversation(const core::agent::Agent& session_agent);
+
 /// The reviewers to try, in order: `subagents.code-review` (its provider and
 /// model, then its `alternatives`, with `avoid_conversation` applied) closed
 /// by the conversation's own model. A provider @p unavailable names is passed

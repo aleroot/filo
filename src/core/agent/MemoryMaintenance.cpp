@@ -640,7 +640,6 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
                 failure = cooling;
                 break;
             }
-            const auto observed = attempt_provider;
             const auto result = DelegatedAgentRunner::run({
                 .provider = std::move(attempt_provider),
                 .provider_name = selection.provider,
@@ -663,9 +662,7 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
                 .effort = selection.effort,
                 .isolated_context = true,
             });
-            if (result.has_settled()) {
-                core::llm::routing::observe_model_chain_provider(selection.provider, *observed);
-            }
+            core::llm::routing::observe_model_chain_provider(selection.provider, result.rate_limit);
             tool_calls += static_cast<std::size_t>(result.tool_calls_total);
             // A worker cut short still answers in its final step; a cancelled
             // or failed one may not have.

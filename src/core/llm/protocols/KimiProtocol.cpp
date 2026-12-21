@@ -1,4 +1,5 @@
 #include "KimiProtocol.hpp"
+#include "ProviderLimits.hpp"
 #include "OpenAIUsage.hpp"
 #include "SseUtils.hpp"
 #include "../KimiModelTraits.hpp"
@@ -1505,6 +1506,7 @@ ParseResult KimiProtocol::parse_event(std::string_view raw_event) {
         r.done = true;
         return r;
     }
+    if (auto failure = json_stream_error(json_sv)) return std::move(*failure);
 
     ParseResult result;
     auto kimi_result = parse_kimi_sse_chunk(json_sv);

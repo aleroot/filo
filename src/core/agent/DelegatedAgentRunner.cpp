@@ -473,6 +473,7 @@ DelegatedAgentRunner::Result DelegatedAgentRunner::run(Request request) {
     }
     result.context_summary = agent->get_context_summary();
     result.history = agent->get_history();
+    if (result.has_settled()) result.rate_limit = agent->last_turn_rate_limit();
     result.steps = run_state->steps.load(std::memory_order_acquire);
     result.tool_calls_total = run_state->tool_calls_total.load(std::memory_order_acquire);
     result.tool_calls_success = run_state->tool_calls_success.load(std::memory_order_acquire);

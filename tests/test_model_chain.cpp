@@ -167,20 +167,6 @@ TEST_CASE("A preference describes what it adds to its own choice", "[model-chain
     CHECK_FALSE(parse_avoid_conversation("Model").has_value());
 }
 
-namespace {
-
-// Answers with whatever rate-limit state it is told to report.
-class ReportingProvider final : public core::llm::LLMProvider {
-public:
-    void report(const core::llm::protocols::RateLimitInfo& info) { set_last_rate_limit_info(info); }
-    void stream_response(const core::llm::ChatRequest&,
-                         std::function<void(const core::llm::StreamChunk&)> callback) override {
-        callback(core::llm::StreamChunk::make_error("unused"));
-    }
-};
-
-} // namespace
-
 TEST_CASE("A provider that reported a rate limit is skipped until it resets", "[model-chain]") {
     using namespace core::llm::routing;
     constexpr std::string_view kProvider = "model-chain-health-test";
@@ -188,15 +174,31 @@ TEST_CASE("A provider that reported a rate limit is skipped until it resets", "[
     const auto cooldowns = model_chain_cooldowns();
     CHECK(cooldowns(candidate).empty());
 
-    ReportingProvider provider;
-    provider.report({.retry_after = 3600, .is_rate_limited = true});
-    observe_model_chain_provider(kProvider, provider);
+    observe_model_chain_provider(kProvider, core::llm::protocols::RateLimitInfo{
+                                                .retry_after = 3600, .is_rate_limited = true});
     const auto reason = cooldowns(candidate);
     CHECK_THAT(reason, ContainsSubstring("model-chain-health-test is rate limited"));
     CHECK_THAT(reason, ContainsSubstring("resumes in 59m") || ContainsSubstring("resumes in 1h 00m"));
+    CHECK_THAT(model_chain_skip_reason(candidate),
+               ContainsSubstring("model-chain-health-test is rate limited"));
+
+    // A run that heard nothing (a transport failure) neither starts nor ends one.
+    observe_model_chain_provider(kProvider, std::nullopt);
+    CHECK_FALSE(cooldowns(candidate).empty());
+
+    // Whether a run stopped at a limit is its own report's to say, not the
+    // cooldown another run left.
+    CHECK(model_chain_run_limit(kProvider, std::nullopt).empty());
+    CHECK(model_chain_run_limit(kProvider, core::llm::protocols::RateLimitInfo{}).empty());
+    CHECK_THAT(model_chain_run_limit(kProvider, core::llm::protocols::RateLimitInfo{.is_rate_limited = true}),
+               ContainsSubstring("model-chain-health-test is rate limited"));
+
+    // The conversation's own model is never passed over.
+    ModelCandidate conversation = candidate;
+    conversation.conversation = true;
+    CHECK(model_chain_skip_reason(conversation).empty());
 
     // A normal answer ends the cooldown.
-    provider.report({});
-    observe_model_chain_provider(kProvider, provider);
+    observe_model_chain_provider(kProvider, core::llm::protocols::RateLimitInfo{});
     CHECK(cooldowns(candidate).empty());
 }

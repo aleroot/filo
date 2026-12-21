@@ -173,6 +173,7 @@ namespace {
     }
     if (!exception.empty()) {
         response.error = std::move(exception);
+        response.failed_at_provider = true;
         return response;
     }
 
@@ -191,6 +192,7 @@ namespace {
         response.error = response.text.empty()
             ? first_line(trim_ascii_copy(status), "the model turn failed")
             : response.text;
+        response.failed_at_provider = true;
         response.text.clear();
         return response;
     }
@@ -673,6 +675,7 @@ TurnRunner::Response ProviderTurnRunner::run(const Request& request) {
             return response;
         }
         response.error = error.what();
+        response.failed_at_provider = true;
         return response;
     } catch (...) {
         stop_watcher();
@@ -681,6 +684,7 @@ TurnRunner::Response ProviderTurnRunner::run(const Request& request) {
             return response;
         }
         response.error = "unknown provider error";
+        response.failed_at_provider = true;
         return response;
     }
     stop_watcher();
@@ -691,10 +695,12 @@ TurnRunner::Response ProviderTurnRunner::run(const Request& request) {
     }
     if (failed.load(std::memory_order_acquire)) {
         response.error = "provider returned an error";
+        response.failed_at_provider = true;
         return response;
     }
     if (!completed.load(std::memory_order_acquire)) {
         response.error = "stream ended without a final response";
+        response.failed_at_provider = true;
         return response;
     }
 
