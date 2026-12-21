@@ -424,6 +424,22 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         if (model.boolean("supportsThinking")) {
             capabilities |= static_cast<uint32_t>(ModelCapability::Reasoning);
         }
+        // The types the hub lets a user attach: audio and PDFs have no flag
+        // of their own (Gemini models take both, Claude only PDFs).
+        if (simdjson::dom::object mime_types;
+            model_object["supportedMimeTypes"].get(mime_types) == simdjson::SUCCESS) {
+            for (auto mime : mime_types) {
+                if (bool accepted = false;
+                    mime.value.get(accepted) != simdjson::SUCCESS || !accepted) {
+                    continue;
+                }
+                if (mime.key.starts_with("audio/")) {
+                    capabilities |= static_cast<uint32_t>(ModelCapability::AudioInput);
+                } else if (mime.key == "application/pdf") {
+                    capabilities |= static_cast<uint32_t>(ModelCapability::PdfInput);
+                }
+            }
+        }
         info.capabilities = capabilities;
         read_checkpoint_limits(model_object, info);
 

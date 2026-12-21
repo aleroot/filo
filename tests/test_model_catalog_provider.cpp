@@ -2435,6 +2435,36 @@ TEST_CASE("CodeAssistModelCatalogProvider serves the hub fetchAvailableModels di
     CHECK_FALSE(missing.ok());
 }
 
+TEST_CASE("CodeAssistModelCatalogProvider reads audio and PDF input off supportedMimeTypes",
+          "[llm][model-catalog][antigravity][audio]") {
+    CodeAssistModelCatalogProvider catalog;
+    // Trimmed from the 2.42.0 hub's GetAvailableModels.
+    const auto result = catalog.parse_models_response(R"JSON({
+      "models": {
+        "gemini-helium-high": {"supportsImages": true, "supportsVideo": true,
+          "supportedMimeTypes": {"application/pdf": true, "audio/flac": true,
+                                 "audio/wav": true, "image/png": true, "video/mp4": true}},
+        "claude-opus-5-5-high": {"supportsImages": true,
+          "supportedMimeTypes": {"application/pdf": true, "image/png": true}},
+        "gemini-4-neon-high": {"supportsImages": true}
+      },
+      "agentModelSorts": [{"groups": [{"modelIds":
+        ["gemini-helium-high", "claude-opus-5-5-high", "gemini-4-neon-high"]}]}]
+    })JSON");
+
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 3);
+    const auto& helium = result.models[0];
+    CHECK(helium.supports(ModelCapability::AudioInput));
+    CHECK(helium.supports(ModelCapability::PdfInput));
+    CHECK(helium.supports(ModelCapability::VideoInput));
+    const auto& claude = result.models[1];
+    CHECK_FALSE(claude.supports(ModelCapability::AudioInput));
+    CHECK(claude.supports(ModelCapability::PdfInput));
+    // Without the map nothing is assumed.
+    CHECK_FALSE(result.models[2].supports(ModelCapability::AudioInput));
+}
+
 TEST_CASE("CodeAssistModelCatalogProvider keeps each SKU's wire values",
           "[llm][model-catalog][antigravity][effort]") {
     CodeAssistModelCatalogProvider catalog;
