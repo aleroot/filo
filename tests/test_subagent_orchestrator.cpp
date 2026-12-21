@@ -1324,6 +1324,19 @@ TEST_CASE("A read-only worker's shell runs only commands that change nothing",
     shell.clear_session_state(context.shell_session());
 }
 
+TEST_CASE("An empty shell command is an error, not a silent success",
+          "[agent][orchestration][shell]") {
+    auto context = test_support::make_workspace_session_context();
+    context.shell_session_id = core::context::worker_shell_session_id(
+        context.shell_session(), "task_0000abcf");
+    core::tools::ShellTool shell;
+    for (const auto* args : {R"({"command":""})", R"({"command":"  \n"})"}) {
+        CHECK_THAT(shell.execute(args, context),
+                   Catch::Matchers::ContainsSubstring("The command is empty, so nothing ran"));
+    }
+    shell.clear_session_state(context.shell_session());
+}
+
 TEST_CASE("A read-only worker's shell calls an unfinished command incomplete",
           "[agent][orchestration][shell]") {
     auto context = test_support::make_workspace_session_context();

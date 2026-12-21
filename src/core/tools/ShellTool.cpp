@@ -9,6 +9,7 @@
 #include "../permissions/CommandPolicy.hpp"
 #include "../permissions/ShellCommandParser.hpp"
 #include "../utils/JsonUtils.hpp"
+#include "../utils/StringUtils.hpp"
 #include "../changes/TurnChangeTracker.hpp"
 #include <simdjson.h>
 #include <algorithm>
@@ -199,6 +200,11 @@ std::string ShellTool::execute_impl(
     std::string_view command_view;
     if (doc["command"].get(command_view) != simdjson::SUCCESS) {
         return R"({"error":"Missing 'command' argument."})";
+    }
+    // An empty command used to "succeed" with no output, and a model read
+    // that as its work being done and ended the turn.
+    if (core::utils::str::trim_ascii_view(command_view).empty()) {
+        return R"({"error":"The command is empty, so nothing ran. Write the command to run in it."})";
     }
 
     std::string working_dir;
