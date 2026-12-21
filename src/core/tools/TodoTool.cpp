@@ -49,7 +49,8 @@ ToolDefinition TodoTool::get_definition() const {
         .title = std::string(names::kWriteTodosTitle),
         .description =
             "Replaces the current session task plan. Use for complex multi-step work, keep "
-            "exactly one item in_progress while working, and mark items completed immediately. "
+            "in_progress only what is being worked on (usually one item; several only for work "
+            "that runs in parallel), and mark items completed immediately. "
             "Do not create a plan for a simple one-step request. Preserve existing ids when updating.",
         .input_schema =
             R"({"type":"object","properties":{"todos":{"type":"array","maxItems":100,"items":{"type":"object","properties":{"id":{"type":"string","description":"Existing stable id; omit for a new todo."},"content":{"type":"string","minLength":1,"description":"Concise actionable step."},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false})",

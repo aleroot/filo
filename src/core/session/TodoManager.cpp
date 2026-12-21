@@ -32,7 +32,6 @@ void TodoManager::restore(std::vector<SessionTodoItem> todos) {
     const auto timestamp = now();
     std::vector<SessionTodoItem> normalized;
     normalized.reserve(std::min(todos.size(), kMaxItems));
-    bool has_in_progress = false;
 
     for (auto& todo : todos) {
         if (normalized.size() == kMaxItems) break;
@@ -46,10 +45,6 @@ void TodoManager::restore(std::vector<SessionTodoItem> todos) {
             todo.id.clear();
         }
         if (todo.id.empty()) todo.id = todo::next_id(normalized);
-        if (todo.status == TodoStatus::InProgress) {
-            if (has_in_progress) todo.status = TodoStatus::Pending;
-            has_in_progress = true;
-        }
         normalize_timestamps(todo, timestamp);
         normalized.push_back(std::move(todo));
     }
@@ -69,7 +64,8 @@ TodoManager::replace(std::vector<TodoDraft> drafts) {
         return std::unexpected(std::format("At most {} todos are allowed.", kMaxItems));
     }
 
-    std::size_t in_progress_count = 0;
+    // Several items may be in progress: work that runs in parallel (a
+    // background test run beside a review) is in progress all at once.
     for (std::size_t i = 0; i < drafts.size(); ++i) {
         auto& draft = drafts[i];
         draft.text = normalize_text(draft.text);
@@ -84,9 +80,6 @@ TodoManager::replace(std::vector<TodoDraft> drafts) {
                 std::span{drafts}.first(i),
                 [&](const TodoDraft& previous) { return previous.id == draft.id; })) {
             return std::unexpected(std::format("Duplicate todo id '{}'.", draft.id));
-        }
-        if (draft.status == TodoStatus::InProgress && ++in_progress_count > 1) {
-            return std::unexpected("At most one todo may be in_progress.");
         }
     }
 
@@ -155,13 +148,6 @@ TodoManager::set_status(std::string_view selector, TodoStatus status) {
     std::lock_guard lock(mutex_);
     const auto index = todo::resolve_index(todos_, selector);
     if (!index.has_value()) return std::unexpected("Todo not found.");
-    if (status == TodoStatus::InProgress) {
-        for (std::size_t i = 0; i < todos_.size(); ++i) {
-            if (i != *index && todos_[i].status == TodoStatus::InProgress) {
-                return std::unexpected("Another todo is already in_progress.");
-            }
-        }
-    }
     auto& item = todos_[*index];
     if (item.status != status) {
         const auto timestamp = now();

@@ -638,11 +638,32 @@ TEST_CASE("TodoManager replaces plans transactionally and preserves stable metad
 
     const auto before_invalid = manager.current();
     auto invalid = manager.replace({
-        {.id = "t1", .text = "One", .status = core::session::TodoStatus::InProgress},
-        {.id = "t2", .text = "Two", .status = core::session::TodoStatus::InProgress},
+        {.id = "t1", .text = "One", .status = core::session::TodoStatus::Pending},
+        {.id = "t1", .text = "Two", .status = core::session::TodoStatus::Pending},
     });
     CHECK_FALSE(invalid.has_value());
     CHECK(manager.current()[0].text == before_invalid[0].text);
+}
+
+TEST_CASE("TodoManager keeps several items in progress for parallel work", "[session][todos]") {
+    core::session::TodoManager manager{&fixed_todo_time};
+    // A background test run and a review run at the same time.
+    auto parallel = manager.replace({
+        {.text = "Run the suite in the background", .status = core::session::TodoStatus::InProgress},
+        {.text = "Review the diff", .status = core::session::TodoStatus::InProgress},
+        {.text = "Fix findings", .status = core::session::TodoStatus::Pending},
+    });
+    REQUIRE(parallel.has_value());
+    CHECK((*parallel)[0].status == core::session::TodoStatus::InProgress);
+    CHECK((*parallel)[1].status == core::session::TodoStatus::InProgress);
+
+    REQUIRE(manager.set_status("t3", core::session::TodoStatus::InProgress).has_value());
+    CHECK(manager.current()[2].status == core::session::TodoStatus::InProgress);
+
+    // A restored plan keeps them as they were saved.
+    manager.restore(manager.current());
+    CHECK(std::ranges::count(manager.current(), core::session::TodoStatus::InProgress,
+                             &core::session::SessionTodoItem::status) == 3);
 }
 
 TEST_CASE("TodoManager reserves explicit ids before assigning new ids", "[session][todos]") {
@@ -687,8 +708,13 @@ TEST_CASE("TodoTool validates and writes the agent plan", "[session][todos][tool
     CHECK(result.contains("\"id\":\"t1\""));
     REQUIRE(manager.current().size() == 2);
 
-    const auto invalid = tool.execute(
+    const auto parallel = tool.execute(
         R"({"todos":[{"content":"A","status":"in_progress"},{"content":"B","status":"in_progress"}]})",
+        context);
+    CHECK(parallel.contains("\"ok\":true"));
+
+    const auto invalid = tool.execute(
+        R"({"todos":[{"content":"A","status":"done"}]})",
         context);
     CHECK(invalid.contains("\"error\""));
     CHECK(manager.current().size() == 2);
