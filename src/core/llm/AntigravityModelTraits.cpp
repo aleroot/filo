@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <mutex>
+#include <string>
 
 namespace core::llm::antigravity {
 
@@ -107,6 +109,24 @@ std::string family_display_name(std::string_view sku_display_name) {
     if (open == std::string_view::npos || !trimmed.ends_with(')')) return std::string(trimmed);
     const std::string_view level = trimmed.substr(open + 2, trimmed.size() - open - 3);
     return level_rank(level) ? std::string(trimmed.substr(0, open)) : std::string(trimmed);
+}
+
+namespace {
+
+std::mutex g_web_search_model_mutex;
+std::string g_web_search_model;
+
+} // namespace
+
+void note_web_search_model(std::string_view id) {
+    if (id.empty()) return;
+    const std::lock_guard lock(g_web_search_model_mutex);
+    g_web_search_model = std::string(id);
+}
+
+std::string noted_web_search_model() {
+    const std::lock_guard lock(g_web_search_model_mutex);
+    return g_web_search_model;
 }
 
 } // namespace core::llm::antigravity

@@ -2290,15 +2290,26 @@ TEST_CASE("Antigravity web search grounds one turn on the catalog's search model
         antigravity_web_search_request_json(request, "gemini-3.5-flash-lite", "proj-1");
     simdjson::dom::element doc;
     REQUIRE(parser.parse(payload).get(doc) == simdjson::SUCCESS);
+    // The hub's search_web call, field for field (2.42.0).
     CHECK(std::string_view(doc["project"]) == "proj-1");
     CHECK(std::string_view(doc["model"]) == "gemini-3.5-flash-lite");
-    CHECK(std::string_view(doc["requestType"]) == "agent");
-    CHECK(std::string_view(doc["requestId"]).starts_with("agent/"));
-    simdjson::dom::object search;
-    CHECK(doc["request"]["tools"].at(0)["googleSearch"].get(search) == simdjson::SUCCESS);
+    CHECK(std::string_view(doc["userAgent"]) == "antigravity");
+    CHECK(std::string_view(doc["requestType"]) == "web_search");
+    CHECK(doc["requestId"].error() == simdjson::NO_SUCH_FIELD);
+    std::vector<std::string_view> keys;
+    for (const auto field : doc.get_object()) keys.push_back(field.key);
+    CHECK(keys == std::vector<std::string_view>{"project", "request", "model", "userAgent",
+                                                "requestType"});
+    CHECK(simdjson::minify(doc["request"]["tools"])
+          == R"([{"googleSearch":{"enhancedContent":{"imageSearch":{"maxResultCount":5}}}}])");
+    CHECK(simdjson::minify(doc["request"]["generationConfig"]) == R"({"candidateCount":1})");
+    CHECK(std::string_view(doc["request"]["systemInstruction"]["role"]) == "user");
+    CHECK_THAT(std::string(std::string_view(
+                   doc["request"]["systemInstruction"]["parts"].at(0)["text"])),
+               Catch::Matchers::StartsWith("You are a search engine bot."));
+    // The bare query, with the domain filters as search operators.
     const std::string_view prompt = doc["request"]["contents"].at(0)["parts"].at(0)["text"];
-    CHECK_THAT(std::string(prompt), Catch::Matchers::ContainsSubstring(
-        "rust release (site:rust-lang.org) -site:spam.example"));
+    CHECK(prompt == "rust release (site:rust-lang.org) -site:spam.example");
 
     const std::string body = R"({"response":{"candidates":[{
         "content":{"role":"model","parts":[{"thought":true,"text":"hmm"},{"text":"Rust 1.100 is out."}]},

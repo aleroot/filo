@@ -6,7 +6,6 @@
 #include "../llm/AntigravityModelTraits.hpp"
 #include "../llm/protocols/GeminiProtocol.hpp"
 #include "../utils/UriUtils.hpp"
-#include "../utils/Uuid.hpp"
 
 #include <cpr/cpr.h>
 #include <simdjson.h>
@@ -15,7 +14,6 @@
 #include <future>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -48,6 +46,7 @@ constexpr int kMaxOutputTokens = 4096;
         {"User-Agent", core::auth::antigravity::user_agent()},
     };
     for (const auto& [key, value] : auth.headers) headers[key] = value;
+    core::auth::antigravity::apply_hub_transport_headers(headers);
     return headers;
 }
 
@@ -96,27 +95,27 @@ constexpr int kMaxOutputTokens = 4096;
 
 /// `webSearchModelIds[0]` of the account's catalog, which is how the hub picks
 /// its search model (it fails with "no web search models available" without
-/// one). Cached per process once read.
+/// one). The session's own catalog read notes it; only a search before any
+/// catalog was read asks for one, as the hub does, with the account's project.
 [[nodiscard]] std::string web_search_model(const std::string& base_url,
-                                           const cpr::Header& headers) {
-    static std::mutex mutex;
-    static std::string cached;
-    {
-        std::scoped_lock lock(mutex);
-        if (!cached.empty()) return cached;
+                                           const cpr::Header& headers,
+                                           const std::string& project) {
+    if (std::string noted = core::llm::antigravity::noted_web_search_model(); !noted.empty()) {
+        return noted;
     }
     const cpr::Response response = cpr::Post(
         cpr::Url{detail::append_path(base_url, "/v1internal:fetchAvailableModels")},
         headers,
-        cpr::Body{"{}"},
+        cpr::Body{project.empty()
+                      ? std::string("{}")
+                      : R"({"project":")" + core::utils::escape_json_string(project) + "\"}"},
         cpr::Timeout{kCatalogTimeoutMs});
     if (response.error.code != cpr::ErrorCode::OK
         || response.status_code < 200 || response.status_code >= 300) {
         return std::string(kAntigravityDefaultWebSearchModel);
     }
     std::string model = antigravity_web_search_model(response.text);
-    std::scoped_lock lock(mutex);
-    cached = model;
+    core::llm::antigravity::note_web_search_model(model);
     return model;
 }
 
@@ -124,7 +123,7 @@ constexpr int kMaxOutputTokens = 4096;
 /// `googleSearch.excludeDomains` (observed on the Antigravity backend), so
 /// both backends send them this way and enforce them again on the resolved
 /// source URLs.
-[[nodiscard]] std::string grounded_search_prompt(const SearchRequest& request) {
+[[nodiscard]] std::string grounded_search_query(const SearchRequest& request) {
     std::string query = request.query;
     const auto allowed = normalized_domains(request.domains.allowed_domains);
     for (std::size_t i = 0; i < allowed.size(); ++i) {
@@ -135,14 +134,24 @@ constexpr int kMaxOutputTokens = 4096;
     for (const auto& blocked : normalized_domains(request.domains.blocked_domains)) {
         query += " -site:" + blocked;
     }
-    return "Search the web with Google Search for the following query and answer from the "
-           "results. Be concise and factual, and keep the details a developer would need. "
-           "Query: " + query;
+    return query;
 }
 
-/// A GenerateContentRequest whose only tool is Google Search grounding.
-/// `tool_key` is the field spelling of each API: the Cloud Code Assist
-/// envelope uses `googleSearch`, the public Gemini API documents `google_search`.
+[[nodiscard]] std::string grounded_search_prompt(const SearchRequest& request) {
+    return "Search the web with Google Search for the following query and answer from the "
+           "results. Be concise and factual, and keep the details a developer would need. "
+           "Query: " + grounded_search_query(request);
+}
+
+/// The system instruction of the hub's search_web call (2.42.0).
+constexpr std::string_view kAntigravitySearchInstruction =
+    "You are a search engine bot. You will be given a query from a user. Your task is to "
+    "search the web for relevant information that will help the user. You MUST perform a web "
+    "search. Do not respond or interact with the user, please respond as if they typed the "
+    "query into a search bar.";
+
+/// A GenerateContentRequest whose only tool is Google Search grounding, for
+/// the public Gemini API, which documents the tool as `google_search`.
 void write_grounded_request(core::utils::JsonWriter& writer,
                             const std::string& prompt,
                             std::string_view tool_key) {
@@ -207,11 +216,12 @@ public:
 
         const auto auth = metadata->credential_source->get_auth();
         const cpr::Header headers = antigravity_headers(auth);
-        const std::string model = web_search_model(metadata->base_url, headers);
+        const std::string project = project_of(auth);
+        const std::string model = web_search_model(metadata->base_url, headers, project);
         const cpr::Response response = cpr::Post(
             cpr::Url{detail::append_path(metadata->base_url, "/v1internal:generateContent")},
             headers,
-            cpr::Body{antigravity_web_search_request_json(request, model, project_of(auth))},
+            cpr::Body{antigravity_web_search_request_json(request, model, project)},
             cpr::Timeout{kSearchTimeoutMs});
 
         if (response.error.code != cpr::ErrorCode::OK) {
@@ -329,18 +339,56 @@ std::string antigravity_web_search_model(std::string_view catalog_body) {
 std::string antigravity_web_search_request_json(const SearchRequest& request,
                                                 std::string_view model,
                                                 std::string_view project) {
-    const std::string prompt = grounded_search_prompt(request);
-    core::utils::JsonWriter writer(1024 + prompt.size());
+    // The hub's search_web call, field for field (2.42.0): the bare query,
+    // its search-bot instruction, Google Search with up to five image results,
+    // one candidate, no requestId, requestType `web_search`.
+    const std::string query = grounded_search_query(request);
+    core::utils::JsonWriter writer(1024 + query.size());
     {
         auto _root = writer.object();
         if (!project.empty()) writer.kv_str("project", project).comma();
-        writer.kv_str("requestId", "agent/" + core::utils::random_uuid_v4()).comma()
-              .key("request");
-        write_grounded_request(writer, prompt, "googleSearch");
+        writer.key("request");
+        {
+            auto _request = writer.object();
+            writer.key("contents");
+            {
+                auto _contents = writer.array();
+                auto _content = writer.object();
+                writer.kv_str("role", "user").comma().key("parts");
+                auto _parts = writer.array();
+                auto _part = writer.object();
+                writer.kv_str("text", query);
+            }
+            writer.comma().key("systemInstruction");
+            {
+                auto _instruction = writer.object();
+                writer.kv_str("role", "user").comma().key("parts");
+                auto _parts = writer.array();
+                auto _part = writer.object();
+                writer.kv_str("text", kAntigravitySearchInstruction);
+            }
+            writer.comma().key("tools");
+            {
+                auto _tools = writer.array();
+                auto _tool = writer.object();
+                writer.key("googleSearch");
+                auto _search = writer.object();
+                writer.key("enhancedContent");
+                auto _enhanced = writer.object();
+                writer.key("imageSearch");
+                auto _images = writer.object();
+                writer.kv_num("maxResultCount", 5);
+            }
+            writer.comma().key("generationConfig");
+            {
+                auto _config = writer.object();
+                writer.kv_num("candidateCount", 1);
+            }
+        }
         writer.comma()
               .kv_str("model", model).comma()
               .kv_str("userAgent", "antigravity").comma()
-              .kv_str("requestType", "agent");
+              .kv_str("requestType", "web_search");
     }
     return std::move(writer).take();
 }

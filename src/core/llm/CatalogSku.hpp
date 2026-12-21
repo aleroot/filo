@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace core::llm {
 
@@ -23,6 +24,10 @@ struct CatalogSku {
     std::int32_t max_output_tokens = 0;
     /// The catalog's `thinkingLevel` number for this id, when it gave one.
     std::optional<std::int64_t> thinking_level = {};
+    /// Retired ids the catalog moves to this one (Antigravity
+    /// `deprecatedModelIds[old].newModelId`): the endpoint's client never
+    /// sends them, it sends this id instead.
+    std::vector<std::string> replaces = {};
 };
 
 /// The SKU named `id` in `skus`, or nullptr.
@@ -30,6 +35,17 @@ struct CatalogSku {
                                                         std::string_view id) noexcept {
     for (const auto& sku : skus) {
         if (sku.id == id) return &sku;
+    }
+    return nullptr;
+}
+
+/// The SKU that replaces the retired id `id` in `skus`, or nullptr.
+[[nodiscard]] inline const CatalogSku* find_catalog_successor(std::span<const CatalogSku> skus,
+                                                              std::string_view id) noexcept {
+    for (const auto& sku : skus) {
+        for (const auto& retired : sku.replaces) {
+            if (retired == id) return &sku;
+        }
     }
     return nullptr;
 }

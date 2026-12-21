@@ -69,4 +69,11 @@ struct ThinkingVariant {
 /// parenthetical the backend appends ("Claude Opus 5.5 (High)").
 [[nodiscard]] std::string family_display_name(std::string_view sku_display_name);
 
+/// Records the account catalog's search model (`webSearchModelIds[0]`) when the
+/// catalog is read, so a web search needs no catalog call of its own.
+void note_web_search_model(std::string_view id);
+
+/// The search model last noted from a catalog; empty before any.
+[[nodiscard]] std::string noted_web_search_model();
+
 } // namespace core::llm::antigravity

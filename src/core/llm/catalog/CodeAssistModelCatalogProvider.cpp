@@ -283,6 +283,36 @@ void apply_default_agent_model(std::vector<ModelInfo>& models, std::string_view 
     std::rotate(models.begin(), model, std::next(model));
 }
 
+/// Moves each retired id of `deprecatedModelIds` (`{old: {newModelId}}`) onto
+/// its successor, as the hub moves a selection: the old id becomes an alias of
+/// the successor's model and is recorded on its SKU, so a configured retired id
+/// is sent as its successor with the successor's enum and limits.
+void apply_deprecated_model_ids(std::vector<ModelInfo>& models,
+                                simdjson::dom::object deprecated) {
+    for (const auto field : deprecated) {
+        const std::string_view retired = field.key;
+        std::string_view successor;
+        if (retired.empty() || field.value["newModelId"].get(successor) != simdjson::SUCCESS
+            || successor.empty() || successor == retired) {
+            continue;
+        }
+        // A retired id the catalog still serves keeps its own entry.
+        const bool served = std::ranges::any_of(models, [&](const ModelInfo& info) {
+            return info.canonical_id == retired
+                || std::ranges::find(info.aliases, retired) != info.aliases.end()
+                || find_catalog_sku(info.catalog_skus, retired) != nullptr;
+        });
+        if (served) continue;
+        for (auto& info : models) {
+            const auto sku = std::ranges::find(info.catalog_skus, successor, &CatalogSku::id);
+            if (sku == info.catalog_skus.end()) continue;
+            info.aliases.emplace_back(retired);
+            sku->replaces.emplace_back(retired);
+            break;
+        }
+    }
+}
+
 } // namespace
 
 CodeAssistModelCatalogProvider::CodeAssistModelCatalogProvider(
@@ -339,6 +369,16 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         for (const auto id : ids) {
             std::string_view value;
             if (id.get(value) == simdjson::SUCCESS) media_models.push_back(value);
+        }
+    }
+
+    // The hub runs its web searches on the first of these (search_web).
+    if (simdjson::dom::array ids; document["webSearchModelIds"].get(ids) == simdjson::SUCCESS) {
+        for (const auto id : ids) {
+            if (std::string_view value; id.get(value) == simdjson::SUCCESS && !value.empty()) {
+                antigravity::note_web_search_model(value);
+                break;
+            }
         }
     }
 
@@ -415,6 +455,11 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         ? grouped_thinking_families(grouped, result.models)
         : inferred_thinking_families(result.models);
     result.models = fold_thinking_variants(std::move(result.models), families);
+
+    if (simdjson::dom::object deprecated;
+        document["deprecatedModelIds"].get(deprecated) == simdjson::SUCCESS) {
+        apply_deprecated_model_ids(result.models, deprecated);
+    }
 
     std::string_view default_model;
     if (document["defaultAgentModelId"].get(default_model) == simdjson::SUCCESS) {

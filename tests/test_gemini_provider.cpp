@@ -842,7 +842,7 @@ TEST_CASE("GeminiAntigravityProtocol envelope mirrors the hub client",
     REQUIRE(doc["requestType"].get(request_type) == simdjson::SUCCESS);
     REQUIRE(user_agent == "antigravity");
     REQUIRE(request_type == "agent");
-    // A signed 64-bit integer, one value per installation.
+    // A signed 64-bit integer, one value per conversation.
     REQUIRE(doc["request"]["sessionId"].get(session_id) == simdjson::SUCCESS);
     REQUIRE(!session_id.empty());
     std::int64_t session_value = 0;
@@ -899,7 +899,7 @@ TEST_CASE("GeminiAntigravityProtocol sends the resolved project in the envelope"
     REQUIRE(model == "gemini-4-argon-high");
 }
 
-TEST_CASE("GeminiAntigravityProtocol keeps one session id and numbers turns like the hub",
+TEST_CASE("GeminiAntigravityProtocol keeps one session id per conversation and numbers turns like the hub",
           "[gemini][antigravity]") {
     GeminiAntigravityProtocol protocol;
     auto first = antigravity_request("gemini-3.1-pro-preview", "Same conversation");
@@ -913,13 +913,26 @@ TEST_CASE("GeminiAntigravityProtocol keeps one session id and numbers turns like
     const auto d2 = parse_json(p2, protocol.serialize(second));
     const auto d3 = parse_json(p3, protocol.serialize(other));
 
-    // sessionId is per installation, not per conversation.
-    std::string_view s1, s2, s3, l2, t1, t2, t3;
+    // sessionId is per conversation: the signed FNV-1a 64 hash of its cascade
+    // id, as the 2.42.0 hub sends it.
+    std::string_view s1, s2, s3, l2, t1, t2, t3, c1;
     REQUIRE(d1["request"]["sessionId"].get(s1) == simdjson::SUCCESS);
     REQUIRE(d2["request"]["sessionId"].get(s2) == simdjson::SUCCESS);
     REQUIRE(d3["request"]["sessionId"].get(s3) == simdjson::SUCCESS);
     REQUIRE(s1 == s2);
-    REQUIRE(s1 == s3);
+    REQUIRE(s1 != s3);
+    REQUIRE(d1["request"]["labels"]["cascade_id"].get(c1) == simdjson::SUCCESS);
+    const auto signed_fnv1a64 = [](std::string_view text) {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char c : text) {
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+        return std::to_string(static_cast<std::int64_t>(hash));
+    };
+    // A captured pair: cascade bc7970c9-… was sent as 3643879483978056593.
+    REQUIRE(signed_fnv1a64("bc7970c9-ae4f-4a76-8ff2-5a03cd46f996") == "3643879483978056593");
+    REQUIRE(s1 == signed_fnv1a64(c1));
 
     // The three turns are: one content, then three after a tool round.
     REQUIRE(d2["request"]["labels"]["last_step_index"].get(l2) == simdjson::SUCCESS);
@@ -1726,6 +1739,29 @@ TEST_CASE("Antigravity thinking families are one model whose effort picks the SK
         REQUIRE(carbon["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].get(level)
                 == simdjson::SUCCESS);
         CHECK(level == "HIGH");
+    }
+
+    SECTION("a retired id goes out as the SKU the catalog moved it to") {
+        // The hub never sends a `deprecatedModelIds` key; the backend still
+        // answers one, but as its successor, so the request must carry the
+        // successor's id, enum and output cap.
+        auto req = with_effort("gemini-pro-orchestrator-g1-pro", "");
+        req.catalog_skus = {CatalogSku{.id = "gemini-pro-orchestrator-neon",
+                                       .wire_label = "MODEL_PLACEHOLDER_M537",
+                                       .max_output_tokens = 262144,
+                                       .thinking_level = 100,
+                                       .replaces = {"gemini-pro-orchestrator-g1-pro"}}};
+        simdjson::dom::parser parser;
+        const auto doc = parse_json(parser, protocol.serialize(req));
+        std::string_view model, model_enum;
+        REQUIRE(doc["model"].get(model) == simdjson::SUCCESS);
+        CHECK(model == "gemini-pro-orchestrator-neon");
+        REQUIRE(doc["request"]["labels"]["model_enum"].get(model_enum) == simdjson::SUCCESS);
+        CHECK(model_enum == "MODEL_PLACEHOLDER_M537");
+        int64_t max_tokens = 0;
+        REQUIRE(doc["request"]["generationConfig"]["maxOutputTokens"].get(max_tokens)
+                == simdjson::SUCCESS);
+        CHECK(max_tokens == 262144);
     }
 
     SECTION("an id the live catalog lists as one SKU is not split into levels") {

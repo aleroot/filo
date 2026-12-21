@@ -159,22 +159,18 @@ constexpr std::array<WireProfileEntry, 48> kWireProfiles{{
     return uuid_from_seed(std::string(anchor) + "#trajectory");
 }
 
-/// The hub derives one signed 64-bit `sessionId` per installation and reuses it
-/// for every conversation *and* every restart (a single value appears across
-/// all captured cascades and language-server runs), so Filo derives one per
-/// user/machine rather than per conversation.
-[[nodiscard]] std::string installation_session_id() {
-    static const std::string value = [] {
-        std::string seed = "filo-antigravity";
-        for (const char* key : {"USER", "HOME"}) {
-            if (const char* raw = std::getenv(key); raw && raw[0] != '\0') {
-                seed += '|';
-                seed += raw;
-            }
-        }
-        return std::to_string(static_cast<std::int64_t>(fnv1a64(seed)));
-    }();
-    return value;
+/// The hub's cascade: one per conversation, named in `labels.cascade_id`,
+/// `labels.root_cascade_id` and `requestId`.
+[[nodiscard]] std::string cascade_id_for(std::string_view anchor) {
+    return uuid_from_seed(std::string(anchor) + "#agent");
+}
+
+/// The hub's `sessionId` is the FNV-1a 64 hash of the cascade id, as a signed
+/// integer: every request of a conversation, its title included, carries the
+/// same value, and each conversation its own (2.42.0: two cascades of one
+/// language-server run matched this exactly).
+[[nodiscard]] std::string session_id_for(std::string_view cascade_id) {
+    return std::to_string(static_cast<std::int64_t>(fnv1a64(cascade_id)));
 }
 
 [[nodiscard]] std::string next_request_timestamp_ms() {
@@ -295,7 +291,14 @@ struct WireModel {
 /// come from the request's reasoning profile, else from the wire-profile
 /// snapshot. Any other id is a single SKU and is sent as is.
 [[nodiscard]] WireModel resolve_wire_model(const ChatRequest& req) {
-    const std::string model = normalize_requested_gemini_model(req.model);
+    std::string model = normalize_requested_gemini_model(req.model);
+    // A retired id goes out as the SKU the catalog moved it to, as the hub
+    // moves a selection (`deprecatedModelIds`).
+    if (find_catalog_sku(req.catalog_skus, model) == nullptr) {
+        if (const CatalogSku* successor = find_catalog_successor(req.catalog_skus, model)) {
+            model = successor->id;
+        }
+    }
     const auto variant = antigravity::split_thinking_variant(model);
     const std::string_view family = variant ? variant->family : std::string_view(model);
 
@@ -591,7 +594,7 @@ void GeminiAntigravityProtocol::prepare_context(ChatRequest& request, std::strin
     title += kTitlePrompt;
     title += R"("}]},"generationConfig":{"thinkingConfig":{"includeThoughts":true,)"
              R"("thinkingLevel":"LOW"}},"sessionId":")";
-    title += installation_session_id();
+    title += session_id_for(cascade_id_for(conversation_anchor(request)));
     title += R"("},"model":")";
     title += kTitleModel;
     title += envelope_tail("checkpoint");
@@ -655,7 +658,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     const int step = std::max(contents, 1);
 
     const std::string trajectory_id = trajectory_id_for(anchor);
-    const std::string cascade_id = uuid_from_seed(anchor + "#agent");
+    const std::string cascade_id = cascade_id_for(anchor);
     const std::string used_claude = claude ? "true" : "false";
     // The live catalog's values for the SKU win over the snapshot's: a SKU
     // the snapshot does not know (a plan's own models, a new level) still
@@ -684,7 +687,8 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     append_label("request_id", trajectory_id + "-" + std::to_string(prior_requests));
     append_label("root_cascade_id", cascade_id);
     append_label("trajectory_id", trajectory_id);
-    // The hub's own UI starts every cascade from this source.
+    // The hub's own UI starts every cascade from this source: every
+    // conversation in the app's store records source 1 (CASCADE_CLIENT).
     append_label("trajectory_source", "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT");
     append_label("used_claude", used_claude);
     append_label("used_claude_conservative", used_claude);
@@ -705,7 +709,7 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
         extras.tool_result_role = "user";
     }
     extras.skip_thought_signature_on_all_calls = is_gemini3_or_newer(model);
-    extras.session_id = installation_session_id();
+    extras.session_id = session_id_for(cascade_id);
     extras.labels_json = std::move(labels);
     if (catalog_sku && catalog_sku->max_output_tokens > 0) {
         extras.max_output_tokens_cap = catalog_sku->max_output_tokens;

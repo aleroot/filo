@@ -2477,6 +2477,57 @@ TEST_CASE("CodeAssistModelCatalogProvider keeps each SKU's wire values",
     CHECK_FALSE(image.catalog_skus[0].thinking_level.has_value());
 }
 
+TEST_CASE("CodeAssistModelCatalogProvider moves retired ids onto their successors",
+          "[llm][model-catalog][antigravity]") {
+    // Shape served on 2026-12-21 (2.42.0): `deprecatedModelIds` maps a retired
+    // id to the one the hub moves a selection to.
+    CodeAssistModelCatalogProvider catalog;
+    const auto result = catalog.parse_models_response(R"JSON({
+      "models": {
+        "gemini-pro-orchestrator-neon": {"displayName": "Orchestrator (Neon)",
+                                         "model": "MODEL_PLACEHOLDER_M537",
+                                         "maxOutputTokens": 262144, "thinkingLevel": 100},
+        "gemini-4-neon-low": {"displayName": "Gemini Neon (Low)", "supportsThinking": true},
+        "gemini-4-neon-high": {"displayName": "Gemini Neon (High)", "supportsThinking": true},
+        "gemini-4-argon-high": {"displayName": "Gemini Argon (High)", "supportsThinking": true}
+      },
+      "deprecatedModelIds": {
+        "gemini-pro-orchestrator-g1-pro": {"newModelId": "gemini-pro-orchestrator-neon",
+                                           "oldModelEnum": "MODEL_PLACEHOLDER_M668",
+                                           "newModelEnum": "MODEL_PLACEHOLDER_M537"},
+        "gemini-4-xenon-high": {"newModelId": "gemini-4-neon-high"},
+        "gemini-4-argon-high": {"newModelId": "gemini-4-neon-high"},
+        "paper-volcano-eap": {"newModelId": "gemini-3.1-flash-image"}
+      }
+    })JSON");
+
+    REQUIRE(result.ok());
+    const auto model = [&](std::string_view id) {
+        const auto found = std::ranges::find(result.models, id, &ModelInfo::canonical_id);
+        REQUIRE(found != result.models.end());
+        return *found;
+    };
+    const auto orchestrator = model("gemini-pro-orchestrator-neon");
+    CHECK(std::ranges::find(orchestrator.aliases, "gemini-pro-orchestrator-g1-pro")
+          != orchestrator.aliases.end());
+    REQUIRE(orchestrator.catalog_skus.size() == 1);
+    CHECK(find_catalog_successor(orchestrator.catalog_skus, "gemini-pro-orchestrator-g1-pro")
+          == &orchestrator.catalog_skus[0]);
+
+    // A retired level lands on the SKU of the folded family that replaces it.
+    const auto neon = model("gemini-4-neon");
+    const CatalogSku* successor = find_catalog_successor(neon.catalog_skus, "gemini-4-xenon-high");
+    REQUIRE(successor != nullptr);
+    CHECK(successor->id == "gemini-4-neon-high");
+    CHECK(std::ranges::find(neon.aliases, "gemini-4-xenon-high") != neon.aliases.end());
+    // A retired id the catalog still serves keeps its own entry, and a
+    // successor outside the picker moves nothing.
+    CHECK(find_catalog_successor(neon.catalog_skus, "gemini-4-argon-high") == nullptr);
+    CHECK(std::ranges::none_of(result.models, [](const ModelInfo& info) {
+        return std::ranges::find(info.aliases, "paper-volcano-eap") != info.aliases.end();
+    }));
+}
+
 TEST_CASE("CodeAssistModelCatalogProvider folds thinking-level SKUs into one model",
           "[llm][model-catalog][antigravity][effort]") {
     CodeAssistModelCatalogProvider catalog;
