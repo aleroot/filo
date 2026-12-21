@@ -107,9 +107,20 @@ struct ForkPlan {
 [[nodiscard]] core::session::SessionData fork_session(
     const core::session::SessionData& parent, const ForkPlan& plan);
 
-/// Files a conversation's own turns changed, first change first, each once.
-/// A reverted turn's files are left out: the workspace no longer holds them.
-[[nodiscard]] std::vector<std::string> changed_files(
-    std::span<const core::llm::Message> history);
+/// What a conversation's turns recorded as changed.
+struct RecordedChanges {
+    /// First change first, each once.
+    std::vector<std::string> paths;
+    /// A turn found changes it cannot tell from another writer's, as in a
+    /// checkout other threads change too: some paths may not be its work.
+    bool may_include_others = false;
+    /// The conversation's turn was still running, so its changes so far are
+    /// not recorded yet.
+    bool turn_running = false;
+};
+
+/// Files a conversation's own turns changed. A reverted turn's files are
+/// left out: the workspace no longer holds them.
+[[nodiscard]] RecordedChanges changed_files(std::span<const core::llm::Message> history);
 
 } // namespace core::fork

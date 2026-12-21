@@ -40,18 +40,25 @@ constexpr std::string_view kReadAgain =
                            : std::string("working");
 }
 
-void append_files(std::string& out, const std::vector<std::string>& files) {
+void append_files(std::string& out, const RecordedChanges& changes) {
+    const auto& files = changes.paths;
     if (files.empty()) {
-        out += "   Files changed: none recorded by its turns.\n";
+        out += changes.turn_running
+            ? "   Files changed: its turn is still finishing, so none is recorded yet.\n"
+            : "   Files changed: none recorded by its turns.\n";
         return;
     }
-    out += "   Files changed: ";
+    out += changes.may_include_others
+        ? "   Files changed in the checkout during its turns (shared with other threads, so "
+          "some may be their work): "
+        : "   Files changed: ";
     const auto listed = std::min(files.size(), kListedFiles);
     for (std::size_t i = 0; i < listed; ++i) {
         if (i > 0) out += ", ";
         out += files[i];
     }
     if (files.size() > listed) out += std::format(" and {} more", files.size() - listed);
+    if (changes.turn_running) out += "; its turn is still finishing";
     out += '\n';
 }
 
@@ -85,7 +92,7 @@ void append_member(std::string& out, std::size_t index, const Member& member,
     append_field("   ", delivery.summary);
     append_field("   Artifacts: ", delivery.artifacts);
     append_field("   Verification: ", delivery.verification);
-    append_files(out, changed_files ? changed_files(child.session_id) : std::vector<std::string>{});
+    append_files(out, changed_files ? changed_files(child.session_id) : RecordedChanges{});
 }
 
 } // namespace

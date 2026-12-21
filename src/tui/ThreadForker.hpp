@@ -9,6 +9,7 @@
 // tests drive the class with a fake one.
 
 #include "ThreadRuntime.hpp"
+#include "core/fork/ConversationFork.hpp"
 #include "core/fork/ForkHost.hpp"
 #include "core/fork/ForkLedger.hpp"
 #include "core/session/SessionData.hpp"
@@ -129,13 +130,13 @@ private:
     /// What a fork is known to have done.
     struct Facts {
         std::optional<core::fork::Delivery> delivery;
-        std::vector<std::string> changed_files;
+        core::fork::RecordedChanges changed_files;
         /// The thread that started it.
         std::string parent_id;
     };
 
     [[nodiscard]] std::optional<core::fork::Delivery> delivery_of(std::string_view session_id);
-    [[nodiscard]] std::vector<std::string> changed_files_of(std::string_view session_id);
+    [[nodiscard]] core::fork::RecordedChanges changed_files_of(std::string_view session_id);
     [[nodiscard]] const Facts& saved_facts(std::string_view session_id);
     [[nodiscard]] core::fork::DeliveryLookup lookup();
     /// One member as a view, naming why it halted when it is not running.

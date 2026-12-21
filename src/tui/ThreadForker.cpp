@@ -771,10 +771,15 @@ std::optional<fork::Delivery> ThreadForker::delivery_of(std::string_view session
     return saved_facts(session_id).delivery;
 }
 
-std::vector<std::string> ThreadForker::changed_files_of(std::string_view session_id) {
+fork::RecordedChanges ThreadForker::changed_files_of(std::string_view session_id) {
     if (const auto runtime = threads_.find(session_id)) {
+        // Read before the snapshot: a turn that ends in between then still
+        // counts as running, rather than its unrecorded changes as none.
+        const bool running = runtime->turn_active();
         const auto data = port_.snapshot(runtime);
-        return data ? fork::changed_files(data->messages) : std::vector<std::string>{};
+        auto changes = data ? fork::changed_files(data->messages) : fork::RecordedChanges{};
+        changes.turn_running = running;
+        return changes;
     }
     return saved_facts(session_id).changed_files;
 }

@@ -203,18 +203,18 @@ core::session::SessionData fork_session(const core::session::SessionData& parent
     return child;
 }
 
-std::vector<std::string> changed_files(std::span<const core::llm::Message> history) {
-    std::vector<std::string> files;
+RecordedChanges changed_files(std::span<const core::llm::Message> history) {
+    RecordedChanges changes;
     std::unordered_set<std::string> seen;
     for (const auto& message : history) {
         if (message.turn_changes.reverted) continue;
         for (const auto& change : message.turn_changes.files) {
-            if (!change.path.empty() && seen.insert(change.path).second) {
-                files.push_back(change.path);
-            }
+            if (change.path.empty()) continue;
+            changes.may_include_others |= message.turn_changes.ambiguous_ownership;
+            if (seen.insert(change.path).second) changes.paths.push_back(change.path);
         }
     }
-    return files;
+    return changes;
 }
 
 } // namespace core::fork

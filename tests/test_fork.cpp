@@ -394,7 +394,7 @@ TEST_CASE("A full fork keeps the parent's work but not its change summaries", "[
     CHECK(full[1].tool_calls.size() == 1);
     CHECK(full[2].role == "tool");
     CHECK(full[3].turn_changes.files.empty());
-    CHECK(forks::changed_files(full).empty());
+    CHECK(forks::changed_files(full).paths.empty());
 
     const auto answers = forks::inherit(history, forks::Inheritance::answers);
     // The repository snapshot stays recognisable when only answers are kept.
@@ -597,8 +597,32 @@ TEST_CASE("Changed files list a fork's own turns, without reverted ones", "[fork
     reverted.turn_changes.reverted = true;
     core::llm::Message again{.role = "assistant"};
     again.turn_changes.files = {{.path = "b"}, {.path = "d"}};
-    CHECK(forks::changed_files(std::vector{first, reverted, again})
-          == std::vector<std::string>{"a", "b", "d"});
+    const auto changes = forks::changed_files(std::vector{first, reverted, again});
+    CHECK(changes.paths == std::vector<std::string>{"a", "b", "d"});
+    CHECK_FALSE(changes.may_include_others);
+    // A turn that could not tell its writes from another writer's says so.
+    again.turn_changes.ambiguous_ownership = true;
+    CHECK(forks::changed_files(std::vector{first, again}).may_include_others);
+}
+
+TEST_CASE("A fork report says when its files may be other threads' work or not recorded yet",
+          "[fork][report]") {
+    const forks::Announcement join{
+        .kind = forks::Announcement::Kind::join,
+        .group = "g",
+        .members = {
+            forks::Member{.child = {.session_id = "s1", .title = "shared", .group = "g"},
+                         .delivery = forks::Delivery{.summary = "done"}},
+            forks::Member{.child = {.session_id = "s2", .title = "busy", .group = "g"},
+                         .delivery = forks::Delivery{.summary = "done"}},
+        },
+    };
+    const auto report = forks::report_text(join, [](std::string_view id) {
+        return id == "s1" ? forks::RecordedChanges{.paths = {"a.cpp"}, .may_include_others = true}
+                          : forks::RecordedChanges{.turn_running = true};
+    });
+    CHECK_THAT(report, ContainsSubstring("some may be their work): a.cpp"));
+    CHECK_THAT(report, ContainsSubstring("its turn is still finishing, so none is recorded yet"));
 }
 
 // ── ForkWorkspace ─────────────────────────────────────────────────────────────
@@ -792,7 +816,8 @@ TEST_CASE("A join report names each fork, its work and what may have changed",
         },
     };
     const auto files = [](std::string_view id) {
-        return id == "b1" ? std::vector<std::string>{"api/invites.ts"} : std::vector<std::string>{};
+        return id == "b1" ? forks::RecordedChanges{.paths = {"api/invites.ts"}}
+                          : forks::RecordedChanges{};
     };
     const auto report = forks::report_text(join, files);
     CHECK_THAT(report, ContainsSubstring("Every fork of group \"invites\" has delivered."));

@@ -3,6 +3,7 @@
 // ForkMessages — the words a fork and its parent read: the assignment that
 // opens a fork, and the report a parent receives when its forks deliver.
 
+#include "ConversationFork.hpp"
 #include "ForkHost.hpp"
 #include "ForkLedger.hpp"
 #include "ForkTypes.hpp"
@@ -42,7 +43,7 @@ struct Assignment {
 [[nodiscard]] std::string assignment_text(const Assignment& assignment);
 
 /// The files a fork's turns changed, by its session id.
-using ChangedFiles = std::function<std::vector<std::string>(std::string_view session_id)>;
+using ChangedFiles = std::function<RecordedChanges(std::string_view session_id)>;
 
 /// What the parent's conversation receives for @p announcement. A join of a
 /// group with a follow-up ends with it, when every fork finished; otherwise
