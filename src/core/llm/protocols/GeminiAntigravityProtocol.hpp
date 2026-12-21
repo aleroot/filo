@@ -140,7 +140,7 @@ public:
     /// Until the start-up reads have been made in this process.
     [[nodiscard]] bool account_pending() const noexcept override;
     /// Once per process, as the hub at start-up before its catalog:
-    /// `fetchUserInfo` (twice) and `listExperiments`, whose
+    /// `loadCodeAssist`, `fetchUserInfo` (twice) and `listExperiments`, whose
     /// `checkpoint-variant` flag it keeps (compaction_limit_variant()).
     void prepare_account(std::string_view base_url, const core::auth::AuthInfo& auth,
                          const std::function<bool()>& cancelled,

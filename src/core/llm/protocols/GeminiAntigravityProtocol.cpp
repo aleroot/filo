@@ -2,6 +2,7 @@
 #include "GeminiProtocol.hpp"
 #include "SseUtils.hpp"
 #include "../AntigravityModelTraits.hpp"
+#include "../../auth/GoogleCodeAssist.hpp"
 #include "../../logging/Logger.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/StringUtils.hpp"
@@ -517,14 +518,23 @@ void GeminiAntigravityProtocol::prepare_account(std::string_view base_url,
                                                 const core::auth::AuthInfo& auth,
                                                 const std::function<bool()>& cancelled,
                                                 const ProtocolRequester& requester) {
-    // At start-up the hub reads the account (twice) and its experiment flags,
-    // before its model catalog; Filo does once per process.
+    // At start-up the hub loads its Code Assist setup, then reads the account
+    // (twice) and its experiment flags, before its model catalog (2.42.0);
+    // Filo does once per process.
     if (!requester || g_startup_calls_made.load()) return;
     const std::lock_guard startup(g_startup_calls_mutex);
     if (g_startup_calls_made.load()) return;
     const HubCalls hub(base_url, build_headers(auth), cancelled, requester);
     const std::string project = project_of(auth.properties);
     constexpr auto kTimeout = std::chrono::seconds(5);
+    if (const auto setup = hub.post("loadCodeAssist",
+                                    core::auth::google_code_assist::load_code_assist_payload(
+                                        project, "ANTIGRAVITY"),
+                                    kTimeout, 64 * 1024);
+        setup && usage_) {
+        // The quota view's plan label comes from this reply too.
+        usage_->note_plan(base_url, build_headers(auth), project, *setup);
+    }
     static_cast<void>(hub.post("fetchUserInfo", project_body(project), kTimeout, 16 * 1024));
     static_cast<void>(hub.post("fetchUserInfo", project_body(project), kTimeout, 16 * 1024));
     // The hub picks each model's checkpointer variant by the account's

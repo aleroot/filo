@@ -88,9 +88,11 @@ std::string EndpointModelCards::default_model() const {
 
 void EndpointModelCards::discover(const ModelCatalogDiscoveryOptions& options) const {
     if (!protocol_ || endpoint_.provider_name.empty()) return;
+    ModelCatalogDiscoveryOptions refresh = options;
+    refresh.account_provider = endpoint_.provider_name;
     discover_and_register_models_in_background(
         std::string(endpoint_.catalog_key()), endpoint_.api_type, endpoint_.base_url,
-        endpoint_.credentials, protocol_->clone(), options);
+        endpoint_.credentials, protocol_->clone(), std::move(refresh));
 }
 
 void EndpointModelCards::ensure(std::string_view model) const {

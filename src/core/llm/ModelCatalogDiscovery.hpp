@@ -27,6 +27,10 @@ struct ModelCatalogDiscoveryOptions {
     int max_pages = 8;
     int timeout_ms = 2500;
     bool force_refresh = false;
+    /// The provider name the network policy knows the endpoint by. When set,
+    /// the background refresh makes the protocol's pending start-up reads
+    /// (ApiProtocolBase::prepare_account) before the catalog, under that policy.
+    std::string account_provider;
 };
 
 /**

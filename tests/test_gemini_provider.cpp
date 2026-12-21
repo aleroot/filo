@@ -1171,7 +1171,8 @@ TEST_CASE("Antigravity keeps the account's checkpoint-variant flag from listExpe
     CHECK(protocol.account_pending());
     // What a provider does before it loads the model's card.
     protocol.prepare_account("https://daily-cloudcode-pa.googleapis.com", auth, {}, requester);
-    CHECK(methods == std::vector<std::string>{"fetchUserInfo", "fetchUserInfo", "listExperiments"});
+    CHECK(methods == std::vector<std::string>{"loadCodeAssist", "fetchUserInfo", "fetchUserInfo",
+                                              "listExperiments"});
     CHECK_FALSE(protocol.account_pending());
     CHECK(protocol.compaction_limit_variant() == "claude-1m_840k");
     // The request path then makes none of them again.
@@ -1179,7 +1180,7 @@ TEST_CASE("Antigravity keeps the account's checkpoint-variant flag from listExpe
     protocol.prepare_request(request);
     protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", auth, {},
                              requester);
-    CHECK(methods.size() == 3);
+    CHECK(methods.size() == 4);
     // An account-wide fact: every protocol instance of the process sees it.
     CHECK(GeminiAntigravityProtocol().compaction_limit_variant() == "claude-1m_840k");
     core::llm::protocols::antigravity_reset_startup_calls_for_testing();
@@ -1212,12 +1213,16 @@ TEST_CASE("Antigravity makes the hub's calls around a conversation's first reque
     protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com/", auth, {},
                              requester);
     // Start-up reads first, then the new trajectory and its title.
-    REQUIRE(methods() == std::vector<std::string>{"fetchUserInfo", "fetchUserInfo",
-                                                  "listExperiments", "writeTrajectoryAcls",
+    REQUIRE(methods() == std::vector<std::string>{"loadCodeAssist", "fetchUserInfo",
+                                                  "fetchUserInfo", "listExperiments",
+                                                  "writeTrajectoryAcls",
                                                   "streamGenerateContent?alt=sse"});
-    CHECK(sent[0].url == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo");
-    CHECK(sent[0].body == R"({"project":"aicode-consumers"})");
-    CHECK(sent[2].body == R"({"project":"aicode-consumers","metadata":{"updateChannel":"stable"}})");
+    // Byte for byte as the 2.42.0 hub sends them: no project on loadCodeAssist.
+    CHECK(sent[0].url == "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
+    CHECK(sent[0].body == R"({"metadata":{"ideType":"ANTIGRAVITY"}})");
+    CHECK(sent[1].url == "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo");
+    CHECK(sent[1].body == R"({"project":"aicode-consumers"})");
+    CHECK(sent[3].body == R"({"project":"aicode-consumers","metadata":{"updateChannel":"stable"}})");
     for (const auto& call : sent) {
         CHECK(call.headers.at("Authorization") == "Bearer test-token");
         CHECK(call.headers.at("User-Agent") == core::auth::antigravity::user_agent());
@@ -1229,7 +1234,7 @@ TEST_CASE("Antigravity makes the hub's calls around a conversation's first reque
     // The registration names the trajectory the request's labels carry, and
     // nothing else.
     simdjson::dom::parser body_parser;
-    const auto body = parse_json(body_parser, sent[3].body);
+    const auto body = parse_json(body_parser, sent[4].body);
     CHECK(body.get_object().size() == 1);
     std::string_view registered;
     REQUIRE(body["trajectoryId"].get(registered) == simdjson::SUCCESS);
@@ -1241,7 +1246,7 @@ TEST_CASE("Antigravity makes the hub's calls around a conversation's first reque
 
     // The title request, field for field as the hub sends it.
     simdjson::dom::parser title_parser;
-    const auto title = parse_json(title_parser, sent[4].body);
+    const auto title = parse_json(title_parser, sent[5].body);
     std::vector<std::string_view> keys;
     for (const auto field : title.get_object()) keys.push_back(field.key);
     CHECK(keys == std::vector<std::string_view>{"project", "requestId", "request", "model",
@@ -1271,7 +1276,7 @@ TEST_CASE("Antigravity makes the hub's calls around a conversation's first reque
     request.messages.push_back(Message{.role = "user", .content = "Again"});
     protocol.prepare_context(request, "https://daily-cloudcode-pa.googleapis.com", auth, {},
                              requester);
-    CHECK(sent.size() == 5);
+    CHECK(sent.size() == 6);
 
     // A second conversation of the process gets no second start-up.
     sent.clear();
@@ -2161,6 +2166,42 @@ TEST_CASE("GeminiAntigravityProtocol reports the quota group of the request's SK
     offline.enrich_rate_limit(host, headers, no_response);
     CHECK(unreachable.calls.empty());
     CHECK(offline.last_rate_limit().usage_windows.empty());
+}
+
+TEST_CASE("Antigravity names the plan from its start-up loadCodeAssist, as the hub calls it once",
+          "[gemini][antigravity][usage]") {
+    core::llm::protocols::antigravity_reset_startup_calls_for_testing();
+    FakeCodeAssist server;
+    GeminiAntigravityProtocol protocol(CreditSpending::PlanOnly,
+                                       antigravity::make_usage_source(server.transport()));
+    const std::string host = "https://daily-cloudcode-pa.googleapis.com";
+    core::auth::AuthInfo auth;
+    auth.headers["Authorization"] = "Bearer token-a";
+    auth.properties["project_id"] = "project-123";
+    std::vector<std::string> startup;
+    protocol.prepare_account(host, auth, {}, [&](const ProtocolRequest& request) {
+        startup.push_back(request.url.substr(request.url.find("/v1internal:") + 12));
+        const bool setup = request.url.ends_with(":loadCodeAssist");
+        return ProtocolResponse{.status_code = 200,
+                                .body = setup ? std::string(kLivePlan) : "{}"};
+    });
+    REQUIRE_FALSE(startup.empty());
+    CHECK(startup.front() == "loadCodeAssist");
+
+    ChatRequest req;
+    req.model = "gemini-3.8-flash-high";
+    req.auth_properties = auth.properties;
+    req.messages.push_back(Message{.role = "user", .content = "Hello"});
+    protocol.prepare_request(req);
+    const cpr::Header no_headers;
+    const HttpResponse ok{200, "", no_headers};
+    protocol.on_response(ok);
+    protocol.enrich_rate_limit(host, protocol.build_headers(auth), ok);
+
+    CHECK(protocol.last_rate_limit().subscription.tier_label == "Google AI Pro");
+    CHECK(server.calls_to("loadCodeAssist").empty());
+    CHECK(server.calls.size() == 2);
+    core::llm::protocols::antigravity_reset_startup_calls_for_testing();
 }
 
 TEST_CASE("Antigravity keeps a stream's AI credits balance past the response and quota reads",

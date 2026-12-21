@@ -3,6 +3,7 @@
 #include "LLMProvider.hpp"
 #include "ModelRegistry.hpp"
 #include "OpenAIEndpointUtils.hpp"
+#include "transport/ProviderEgress.hpp"
 #include "core/logging/Logger.hpp"
 #include "core/utils/StringUtils.hpp"
 #include "core/utils/UriUtils.hpp"
@@ -10,6 +11,7 @@
 #include <cpr/cpr.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <format>
@@ -38,6 +40,31 @@ constexpr auto kCatalogRetryMaxDelay = std::chrono::minutes{30};
     return !core::utils::uri::is_loopback_http_url(base_url)
         && auth.headers.empty()
         && auth.query_params.empty();
+}
+
+/// A client that reads its account before its catalog (the Antigravity hub)
+/// does so here too when discovery is the first call it makes.
+void prepare_account_before_catalog(
+    const ModelCatalogDiscoveryOptions& options,
+    std::string_view base_url,
+    const std::shared_ptr<core::auth::ICredentialSource>& cred_source,
+    protocols::ApiProtocolBase& protocol,
+    std::stop_token stop_token) {
+    if (options.account_provider.empty() || !cred_source || !protocol.account_pending()) return;
+    try {
+        const core::auth::AuthInfo auth = cred_source->get_auth();
+        // Without credentials the reads would fail and still count as made.
+        if (is_remote_without_auth(base_url, auth)) return;
+        const std::atomic_bool never_cancelled{false};
+        transport::ProviderEgress egress(options.account_provider, base_url, std::string{},
+                                         never_cancelled);
+        if (egress.refusal()) return;
+        protocol.prepare_account(base_url, auth,
+                                 [&stop_token] { return stop_token.stop_requested(); },
+                                 [&egress](const protocols::ProtocolRequest& request) {
+                                     return egress.perform(request);
+                                 });
+    } catch (...) { /* Best-effort: the request path prepares the account again. */ }
 }
 
 [[nodiscard]] std::string build_url(std::string_view base_url,
@@ -470,6 +497,8 @@ void ModelCatalogDiscoveryService::run(std::stop_token stop_token) {
                 continue;
             }
 
+            prepare_account_before_catalog(task.options, task.base_url, task.cred_source,
+                                           *task.protocol, stop_token);
             const auto result = discover_and_register_models(
                 task.provider_name,
                 task.api_type,

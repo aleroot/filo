@@ -149,8 +149,7 @@ public:
         const auto authorization = transport::find_header(headers, "Authorization");
         if (!authorization || authorization->empty()) return std::nullopt;
         const Account account{base_url, *authorization, project};
-        const std::string identity = core::utils::crypto::sha256_hex(
-            *authorization + '\n' + std::string(base_url) + '\n' + std::string(project));
+        const std::string identity = identity_of(account);
         // The plan changes only on an upgrade, the quota with every request.
         const auto plan = [&] {
             return plans_.get(identity, [&] { return read_plan(account); });
@@ -177,6 +176,17 @@ public:
         return info;
     }
 
+    void note_plan(std::string_view base_url, const cpr::Header& headers,
+                   std::string_view project, std::string_view load_code_assist_body) override {
+        const auto authorization = transport::find_header(headers, "Authorization");
+        if (!authorization || authorization->empty()) return;
+        const auto plan = parse_plan_name(load_code_assist_body);
+        if (!plan) return;
+        // Kept only where no plan is cached yet: a newer read stands.
+        static_cast<void>(plans_.get(identity_of({base_url, *authorization, project}),
+                                     [&] { return plan; }));
+    }
+
 private:
     /// Whose quota is read, and from which host.
     struct Account {
@@ -184,6 +194,13 @@ private:
         std::string_view authorization;
         std::string_view project;
     };
+
+    static std::string identity_of(const Account& account) {
+        return core::utils::crypto::sha256_hex(std::string(account.authorization) + '\n'
+                                               + std::string(account.base_url) + '\n'
+                                               + std::string(account.project));
+    }
+
     struct Reading {
         std::vector<QuotaBucket> buckets;
         std::vector<QuotaGroup> groups; ///< Empty when the summary could not be read.

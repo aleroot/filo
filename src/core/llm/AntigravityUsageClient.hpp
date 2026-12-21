@@ -69,6 +69,13 @@ public:
     [[nodiscard]] virtual std::optional<protocols::RateLimitInfo> read(
         std::string_view base_url, const cpr::Header& request_headers,
         std::string_view project, std::string_view wire_model) = 0;
+    /// Keeps the plan named by a `loadCodeAssist` reply the caller already
+    /// has for this account, so the quota read does not ask again; the hub
+    /// makes that call once, at start-up.
+    virtual void note_plan([[maybe_unused]] std::string_view base_url,
+                           [[maybe_unused]] const cpr::Header& request_headers,
+                           [[maybe_unused]] std::string_view project,
+                           [[maybe_unused]] std::string_view load_code_assist_body) {}
 };
 
 /// One Code Assist call: POST `body` to `url` with the `Authorization` value,
