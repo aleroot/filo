@@ -23,6 +23,7 @@
 #include "core/tools/GetWorkspaceConfigTool.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "core/tools/WebBackendAdapters.hpp"
+#include "core/tools/WebBackendSupport.hpp"
 #include "core/tools/WebFetchTool.hpp"
 #include "core/tools/WebSearchTool.hpp"
 #include "core/policy/PolicySnapshot.hpp"
@@ -2007,29 +2008,6 @@ TEST_CASE("DashScope web search backend supports Qwen/Token Plan endpoints",
     }));
 }
 
-TEST_CASE("DashScope web search rejects domain filters",
-          "[tools][web][qwen]") {
-    const auto backend = core::tools::web::make_dashscope_web_search_backend();
-    const core::tools::ToolInvocationContext context{
-        .session_context = make_tool_test_context("dashscope-web-search-domains"),
-        .model_name = "qwen3.8-max",
-        .provider = make_metadata_provider(
-            core::config::ApiType::DashScope,
-            "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
-    };
-
-    core::tools::web::SearchRequest request{
-        .query = "C++ dependency injection",
-        .domains = {
-            .allowed_domains = {"cppreference.com"},
-        },
-    };
-
-    const auto result = backend->search(request, context);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("does not support"));
-}
-
 TEST_CASE("OpenAI web search backend only supports native Responses endpoints",
           "[tools][web]") {
     const auto backend = core::tools::web::make_openai_web_search_backend();
@@ -2402,27 +2380,81 @@ TEST_CASE("Z.ai web backends support GLM API endpoints only",
     REQUIRE_FALSE(fetch_backend->supports(no_credentials_context));
 }
 
-TEST_CASE("Z.ai web search rejects unsupported multi-domain filters",
-          "[tools][web][zai]") {
-    const auto search_backend = core::tools::web::make_zai_web_search_backend();
+TEST_CASE("Search backends without domain filters steer the query and enforce them on hits",
+          "[tools][web][domains]") {
+    namespace detail = core::tools::web::detail;
+    const core::tools::web::SearchRequest request{
+        .query = "filo ci",
+        .limit = 3,
+        .domains = {.allowed_domains = {"github.com", "https://Docs.Example.org/x"},
+                    .blocked_domains = {"gist.github.com"}},
+    };
+    const auto sent = detail::with_site_operators(request);
+    CHECK(sent.query == "filo ci (site:github.com OR site:docs.example.org) -site:gist.github.com");
+    CHECK(sent.domains.allowed_domains.empty());
+    CHECK(sent.domains.blocked_domains.empty());
+    CHECK(sent.limit == 3);
+
+    core::tools::web::SearchResponse response{.backend = "test", .answer = "summary"};
+    for (const auto url : {"https://github.com/aleroot/filo", "https://api.github.com/x",
+                           "https://gist.github.com/a", "https://notgithub.com/b",
+                           "https://docs.example.org/guide", "https://example.org/",
+                           "https://evil.example/u/@github.com"}) {
+        response.results.push_back({.url = url});
+    }
+    detail::filter_hits_by_domain(response, request.domains);
+    std::vector<std::string> kept;
+    for (const auto& hit : response.results) kept.push_back(hit.url);
+    CHECK(kept == std::vector<std::string>{"https://github.com/aleroot/filo", "https://api.github.com/x",
+                                           "https://docs.example.org/guide"});
+    // The answer may draw on a page that was dropped.
+    CHECK(response.answer.empty());
+
+    // A hit every filter keeps leaves the answer alone.
+    core::tools::web::SearchResponse kept_all{.backend = "test", .answer = "summary",
+                                              .results = {{.url = "https://github.com/x"}}};
+    detail::filter_hits_by_domain(kept_all, request.domains);
+    CHECK(kept_all.answer == "summary");
+
+    // Without filters, nothing changes.
+    const core::tools::web::SearchRequest plain{.query = "q"};
+    CHECK(detail::with_site_operators(plain).query == "q");
+}
+
+TEST_CASE("A backend without domain filters gets them from the client-side wrapper",
+          "[tools][web][domains]") {
+    struct Recording final : core::tools::web::IWebSearchBackend {
+        mutable std::string query;
+        mutable int limit = 0;
+        std::string_view name() const noexcept override { return "recording"; }
+        bool supports(const core::tools::ToolInvocationContext&) const override { return true; }
+        std::expected<core::tools::web::SearchResponse, std::string>
+        search(const core::tools::web::SearchRequest& request,
+               const core::tools::ToolInvocationContext&) const override {
+            query = request.query;
+            limit = request.limit;
+            CHECK(request.domains.allowed_domains.empty());
+            return core::tools::web::SearchResponse{
+                .backend = "recording", .answer = "summary",
+                .results = {{.url = "https://github.com/a"}, {.url = "https://example.org/b"},
+                            {.url = ""}, {.url = "https://github.com/c"}}};
+        }
+    };
+    auto inner = std::make_shared<Recording>();
+    const core::tools::web::detail::ClientSideDomainFilters backend(inner);
     const core::tools::ToolInvocationContext context{
-        .session_context = make_tool_test_context("zai-web-backend-domains"),
-        .model_name = "glm-5.2",
-        .provider = make_metadata_provider(
-            core::config::ApiType::OpenAI,
-            "https://api.z.ai/api/coding/paas/v4"),
-    };
-
-    core::tools::web::SearchRequest request{
-        .query = "z.ai",
-        .domains = {
-            .allowed_domains = {"docs.z.ai", "z.ai"},
-        },
-    };
-
-    const auto result = search_backend->search(request, context);
-    REQUIRE_FALSE(result.has_value());
-    REQUIRE_THAT(result.error(), Catch::Matchers::ContainsSubstring("at most one"));
+        .session_context = make_tool_test_context("client-side-domain-filters")};
+    const auto response = backend.search(
+        {.query = "q", .limit = 1, .domains = {.allowed_domains = {"github.com"}}}, context);
+    REQUIRE(response);
+    CHECK(inner->query == "q (site:github.com)");
+    // More than the limit is asked for, so the filter sees what the answer
+    // drew on; a hit without a host cannot pass.
+    CHECK(inner->limit == 10);
+    REQUIRE(response->results.size() == 1);
+    CHECK(response->results.front().url == "https://github.com/a");
+    CHECK(response->answer.empty());
+    CHECK(backend.name() == "recording");
 }
 
 // ---------------------------------------------------------------------------

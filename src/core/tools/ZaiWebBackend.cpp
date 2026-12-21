@@ -340,21 +340,16 @@ public:
         if (!metadata.has_value() || !metadata->credential_source) {
             return std::unexpected("Z.ai web search requires an active Z.ai provider with credentials.");
         }
-        if (request.domains.allowed_domains.size() > 1) {
-            return std::unexpected(
-                "Z.ai web search supports at most one allowed_domains entry. "
-                "Use a single domain or switch to an Anthropic/Claude provider for multi-domain search.");
-        }
-        if (!request.domains.blocked_domains.empty()) {
-            return std::unexpected(
-                "Z.ai web search does not support blocked_domains filters. "
-                "Remove the filter or use an Anthropic/Claude provider for domain-filtered search.");
-        }
+        // The API filters by one allowed domain. Other filters steer the
+        // query instead; every filter is enforced on the hits.
+        const bool native_filter = request.domains.allowed_domains.size() <= 1
+            && request.domains.blocked_domains.empty();
+        const SearchRequest sent = native_filter ? request : detail::with_site_operators(request);
 
         const auto mcp_text = call_zai_mcp_tool(
             context, *metadata->credential_source,
             mcp_api_url(metadata->base_url, "web_search_prime"), "web_search_prime",
-            mcp_search_arguments(request), "Z.ai web search");
+            mcp_search_arguments(sent), "Z.ai web search");
         if (!mcp_text.has_value()) return std::unexpected(mcp_text.error());
 
         simdjson::dom::parser parser;
@@ -370,6 +365,7 @@ public:
             return std::unexpected(
                 "Z.ai web search response did not contain text, citations, or results.");
         }
+        detail::filter_hits_by_domain(out, request.domains);
         return out;
     }
 };

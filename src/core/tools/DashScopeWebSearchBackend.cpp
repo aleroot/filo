@@ -523,9 +523,6 @@ public:
         if (!metadata || !supports(context)) {
             return std::unexpected("DashScope search needs an eligible endpoint and credentials. Configure QWEN_WEB_SEARCH_MODEL to opt a Coding Plan endpoint in explicitly.");
         }
-        if (!request.domains.allowed_domains.empty() || !request.domains.blocked_domains.empty()) {
-            return std::unexpected("DashScope web search does not support allowed_domains or blocked_domains filters.");
-        }
         const std::string model = options_.model.empty() ? "qwen3.8-flash" : options_.model;
         const auto cancelled = [&] { return context.cancellation_requested && context.cancellation_requested(); };
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.timeout_ms);
@@ -615,7 +612,9 @@ private:
 } // namespace
 
 std::shared_ptr<IWebSearchBackend> make_dashscope_web_search_backend(DashScopeWebSearchOptions options) {
-    return std::make_shared<DashScopeWebSearchBackend>(std::move(options));
+    // The search tool has no domain filters.
+    return std::make_shared<detail::ClientSideDomainFilters>(
+        std::make_shared<DashScopeWebSearchBackend>(std::move(options)));
 }
 
 } // namespace core::tools::web

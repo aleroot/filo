@@ -133,7 +133,7 @@ ToolDefinition ReadTool::get_definition() const {
             : "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), videos (MP4/MOV/WebM, attached as video input), audio (WAV/MP3/M4A/OGG/FLAC, attached as audio input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views. Recover evidence with exact, line ranges and select.",
         .input_schema = std::string(R"({"type":"object","properties":{"path":{"description":"A non-empty local path, HTTP(S) URL, or result:// reference.","oneOf":[{"type":"string","minLength":1,"maxLength":1024},{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":8}]},"view":{"type":"string","enum":["exact","auto","outline"]},)")
             + (reader ? R"("question":{"type":"string","maxLength":8192},)" : "")
-            + R"("offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":10000},"select":{"type":"object","minProperties":1,"maxProperties":1,"properties":{"cell":{"type":"string"}},"additionalProperties":false},"expected_digest":{"type":"string"}},"required":["path"],"additionalProperties":false})",
+            + R"("offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":10000},"select":{"type":"object","maxProperties":1,"properties":{"cell":{"type":"string"}},"additionalProperties":false},"expected_digest":{"type":"string"}},"required":["path"],"additionalProperties":false})",
         .annotations = {
             .read_only_hint = true,
             .idempotent_hint = true,

@@ -116,13 +116,6 @@ public:
         if (!metadata.has_value() || !metadata->credential_source) {
             return std::unexpected("Kimi search requires an active HTTP provider with credentials.");
         }
-        if (!request.domains.allowed_domains.empty()
-            || !request.domains.blocked_domains.empty()) {
-            return std::unexpected(
-                "Kimi search does not support allowed_domains or blocked_domains filters. "
-                "Remove the filters or use an Anthropic/Claude provider for domain-filtered search.");
-        }
-
         const auto auth = metadata->credential_source->get_auth();
         const cpr::Response response = cpr::Post(
             cpr::Url{detail::append_path(metadata->base_url, "/search")},
@@ -156,7 +149,8 @@ public:
 } // namespace
 
 std::shared_ptr<IWebSearchBackend> make_kimi_web_search_backend() {
-    return std::make_shared<KimiWebSearchBackend>();
+    // The endpoint has no domain filters.
+    return std::make_shared<detail::ClientSideDomainFilters>(std::make_shared<KimiWebSearchBackend>());
 }
 
 } // namespace core::tools::web

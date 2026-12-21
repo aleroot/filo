@@ -146,12 +146,14 @@ std::expected<Options, std::string> parse_options(std::string_view json) {
         if (auto error = detail::validate_object_arguments(selection, "read.select", {"cell"}))
             return std::unexpected(*error);
         simdjson::dom::object object;
-        if (selection.get(object) || object.size() != 1)
+        if (selection.get(object))
             return std::unexpected("select requires a notebook cell id or 1-based index.");
+        // Some models fill every optional field: an empty select, or an empty
+        // cell, selects nothing, as an empty question asks nothing.
         for (auto field : object) {
-            if (field.value.get(text) || text.empty() || text.size() > 1024)
-                return std::unexpected("Cell selectors must be nonempty strings of at most 1024 bytes.");
-            options.cell = text;
+            if (field.value.get(text) || text.size() > 1024)
+                return std::unexpected("Cell selectors must be strings of at most 1024 bytes.");
+            if (!text.empty()) options.cell = text;
         }
     }
     if (options.paths.size() > 1) {

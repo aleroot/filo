@@ -65,11 +65,18 @@ namespace core::utils::uri {
     return out;
 }
 
+/// Appends @p ch to @p out as `%XX`.
+inline void append_percent_encoded(std::string& out, unsigned char ch) {
+    constexpr char kHex[] = "0123456789ABCDEF";
+    out.push_back('%');
+    out.push_back(kHex[(ch >> 4) & 0x0F]);
+    out.push_back(kHex[ch & 0x0F]);
+}
+
 [[nodiscard]] inline std::string percent_encode_uri_path(std::string_view raw) {
     std::string out;
     out.reserve(raw.size() + 16);
 
-    constexpr char kHex[] = "0123456789ABCDEF";
     for (const unsigned char ch : raw) {
         const bool safe = ascii::is_alnum(ch)
             || ch == '-'
@@ -84,9 +91,7 @@ namespace core::utils::uri {
             continue;
         }
 
-        out.push_back('%');
-        out.push_back(kHex[(ch >> 4) & 0x0F]);
-        out.push_back(kHex[ch & 0x0F]);
+        append_percent_encoded(out, ch);
     }
     return out;
 }
@@ -95,7 +100,6 @@ namespace core::utils::uri {
     std::string out;
     out.reserve(raw.size() + 16);
 
-    constexpr char kHex[] = "0123456789ABCDEF";
     for (const unsigned char ch : raw) {
         const bool safe = ascii::is_alnum(ch)
             || ch == '-'
@@ -108,9 +112,7 @@ namespace core::utils::uri {
             continue;
         }
 
-        out.push_back('%');
-        out.push_back(kHex[(ch >> 4) & 0x0F]);
-        out.push_back(kHex[ch & 0x0F]);
+        append_percent_encoded(out, ch);
     }
     return out;
 }
@@ -129,6 +131,38 @@ namespace core::utils::uri {
         first = false;
     }
     return url;
+}
+
+/// @p url with the bytes a URL cannot carry literally percent-encoded after
+/// its authority: spaces and other controls, non-ASCII bytes, the characters
+/// RFC 3986 never allows (`"<>\^`{|}`), and a `%` not followed by two hex
+/// digits. Reserved characters and existing `%XX` escapes stay as they are,
+/// so an already valid URL comes back unchanged. A URL as a model writes it
+/// (`?q=two words`) then reaches the server instead of being refused.
+[[nodiscard]] inline std::string encode_unsafe_url_bytes(std::string_view url) {
+    const std::size_t scheme_end = url.find("://");
+    const std::size_t authority_start = scheme_end == std::string_view::npos ? 0 : scheme_end + 3;
+    const std::size_t authority_end = url.find_first_of("/?#", authority_start);
+    if (authority_end == std::string_view::npos) return std::string(url);
+
+    constexpr std::string_view kNeverLiteral = "\"<>\\^`{|}";
+    std::string out(url.substr(0, authority_end));
+    out.reserve(url.size() + 16);
+    for (std::size_t i = authority_end; i < url.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(url[i]);
+        const bool escape_start = ch == '%' && i + 2 < url.size()
+            && hex_digit_value(static_cast<unsigned char>(url[i + 1])) >= 0
+            && hex_digit_value(static_cast<unsigned char>(url[i + 2])) >= 0;
+        const bool unsafe = ch <= 0x20 || ch >= 0x7F
+            || kNeverLiteral.find(static_cast<char>(ch)) != std::string_view::npos
+            || (ch == '%' && !escape_start);
+        if (!unsafe) {
+            out.push_back(static_cast<char>(ch));
+            continue;
+        }
+        append_percent_encoded(out, ch);
+    }
+    return out;
 }
 
 [[nodiscard]] inline std::optional<std::string_view> extract_http_host(std::string_view url) noexcept {

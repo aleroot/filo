@@ -94,10 +94,6 @@ public:
         if (!metadata || !supports(context)) {
             return std::unexpected("Qwen Subscription web search requires an active Qwen Subscription session.");
         }
-        if (!request.domains.allowed_domains.empty() || !request.domains.blocked_domains.empty()) {
-            return std::unexpected(
-                "Qwen Subscription web search does not support allowed_domains or blocked_domains filters.");
-        }
         if (code_points(request.query) > kMaxQueryCodePoints) {
             return std::unexpected("Qwen Subscription search queries must not exceed 500 characters.");
         }
@@ -136,7 +132,9 @@ private:
 
 std::shared_ptr<IWebSearchBackend> make_qwen_subscription_web_search_backend(
     QwenSubscriptionWebSearchOptions options) {
-    return std::make_shared<QwenSubscriptionWebSearchBackend>(std::move(options));
+    // The search tool has no domain filters.
+    return std::make_shared<detail::ClientSideDomainFilters>(
+        std::make_shared<QwenSubscriptionWebSearchBackend>(std::move(options)));
 }
 
 } // namespace core::tools::web

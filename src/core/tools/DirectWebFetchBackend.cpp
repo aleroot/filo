@@ -327,7 +327,7 @@ public:
             if (auto valid = validate_fetch_target(*next_url, request.policy_tool); !valid) {
                 return std::unexpected(valid.error());
             }
-            current_url = std::move(*next_url);
+            current_url = core::utils::uri::encode_unsafe_url_bytes(*next_url);
         }
 
         if (response.status_code < 200 || response.status_code >= 300) {

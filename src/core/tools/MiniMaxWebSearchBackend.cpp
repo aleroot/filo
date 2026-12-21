@@ -23,23 +23,6 @@ namespace {
 
 constexpr std::size_t kMaxSearchBytes = 4 * 1024 * 1024;
 
-[[nodiscard]] bool host_in(std::string_view host, const std::vector<std::string>& domains) {
-    return std::ranges::any_of(domains, [&](const std::string& entry) {
-        const auto domain = detail::normalize_search_domain(entry);
-        return !domain.empty()
-            && (host == domain
-                || (host.size() > domain.size() && host.ends_with(domain)
-                    && host[host.size() - domain.size() - 1] == '.'));
-    });
-}
-
-/// The plan search API has no domain filters, so they are applied to its hits.
-[[nodiscard]] bool passes_filters(std::string_view url, const DomainFilters& filters) {
-    const auto host = detail::normalize_search_domain(url);
-    if (!filters.allowed_domains.empty() && !host_in(host, filters.allowed_domains)) return false;
-    return !host_in(host, filters.blocked_domains);
-}
-
 [[nodiscard]] std::optional<std::string> subscription_key(const core::llm::ProviderMetadata& metadata) {
     const auto auth = metadata.credential_source->get_auth();
     for (const auto& [name, value] : auth.headers) {
@@ -143,7 +126,8 @@ parse_minimax_web_search_response(std::string_view body, const SearchRequest& re
             .url = core::utils::json::first_string_field_or_empty(object, {"link", "url"}),
             .snippet = core::utils::json::first_string_field_or_empty(object, {"snippet"}),
         };
-        if (!passes_filters(hit.url, request.domains)) continue;
+        // The plan search API has no domain filters, so they apply to its hits.
+        if (!detail::passes_domain_filters(hit.url, request.domains)) continue;
         // The publication date is the only freshness signal the API returns.
         if (const auto date = core::utils::json::first_string_field_or_empty(object, {"date"}); !date.empty()) {
             hit.snippet = hit.snippet.empty() ? date : date + " — " + hit.snippet;

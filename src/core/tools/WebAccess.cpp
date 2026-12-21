@@ -1,6 +1,8 @@
 #include "WebAccess.hpp"
 
 #include "../utils/JsonWriter.hpp"
+#include "../utils/StringUtils.hpp"
+#include "../utils/UriUtils.hpp"
 
 #include <format>
 #include <utility>
@@ -75,11 +77,15 @@ WebAccess::search(const SearchRequest& request,
 std::expected<FetchResponse, std::string>
 WebAccess::fetch(const FetchRequest& request,
                  const ToolInvocationContext& context) const {
+    // Models write URLs as text (`?q=two words`); a transport refuses those.
+    FetchRequest sendable = request;
+    sendable.url = core::utils::uri::encode_unsafe_url_bytes(
+        core::utils::str::trim_ascii_view(request.url));
     for (const auto& backend : fetch_backends_) {
         if (!backend || !backend->supports(context)) continue;
         if (request.preserve_bytes && !backend->preserves_bytes()) continue;
         if (context.policy && !backend->enforces_network_policy()) continue;
-        return backend->fetch(request, context);
+        return backend->fetch(sendable, context);
     }
     return std::unexpected("No URL fetch backend is available.");
 }

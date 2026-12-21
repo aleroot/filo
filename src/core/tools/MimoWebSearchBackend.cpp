@@ -161,9 +161,6 @@ public:
         if (!metadata || !supports(context)) {
             return std::unexpected("MiMo web search requires an active MiMo provider with credentials.");
         }
-        if (!request.domains.allowed_domains.empty() || !request.domains.blocked_domains.empty()) {
-            return std::unexpected("MiMo web search does not support allowed_domains or blocked_domains filters.");
-        }
         const auto model = context.model_name.empty() ? metadata->default_model : context.model_name;
         if (model.empty()) return std::unexpected("MiMo web search requires an active model.");
         const auto cancelled = [&] { return context.cancellation_requested && context.cancellation_requested(); };
@@ -242,7 +239,9 @@ private:
 } // namespace
 
 std::shared_ptr<IWebSearchBackend> make_mimo_web_search_backend(MimoWebSearchOptions options) {
-    return std::make_shared<MimoWebSearchBackend>(options);
+    // The search plugin has no domain filters.
+    return std::make_shared<detail::ClientSideDomainFilters>(
+        std::make_shared<MimoWebSearchBackend>(options));
 }
 
 } // namespace core::tools::web

@@ -55,24 +55,6 @@ constexpr int kMaxOutputTokens = 4096;
     return it != auth.properties.end() ? it->second : std::string{};
 }
 
-[[nodiscard]] bool host_matches(std::string_view host, std::string_view domain) {
-    if (domain.empty()) return false;
-    if (host == domain) return true;
-    return host.size() > domain.size()
-        && host.ends_with(domain)
-        && host[host.size() - domain.size() - 1] == '.';
-}
-
-[[nodiscard]] std::vector<std::string> normalized_domains(const std::vector<std::string>& values) {
-    std::vector<std::string> out;
-    for (const auto& value : values) {
-        if (auto domain = detail::normalize_search_domain(value); !domain.empty()) {
-            out.push_back(std::move(domain));
-        }
-    }
-    return out;
-}
-
 /// The grounding API returns every source as a `vertexaisearch` redirect; the
 /// hub follows it to show the real page (its "web search redirect" fetch).
 /// A failed lookup keeps the redirect, which still resolves when opened.
@@ -124,17 +106,7 @@ constexpr int kMaxOutputTokens = 4096;
 /// both backends send them this way and enforce them again on the resolved
 /// source URLs.
 [[nodiscard]] std::string grounded_search_query(const SearchRequest& request) {
-    std::string query = request.query;
-    const auto allowed = normalized_domains(request.domains.allowed_domains);
-    for (std::size_t i = 0; i < allowed.size(); ++i) {
-        query += i == 0 ? " (" : " OR ";
-        query += "site:" + allowed[i];
-        if (i + 1 == allowed.size()) query += ')';
-    }
-    for (const auto& blocked : normalized_domains(request.domains.blocked_domains)) {
-        query += " -site:" + blocked;
-    }
-    return query;
+    return detail::with_site_operators(request).query;
 }
 
 [[nodiscard]] std::string grounded_search_prompt(const SearchRequest& request) {
@@ -488,16 +460,10 @@ parse_antigravity_web_search_response(std::string_view body,
         }
     }
 
-    const auto allowed = normalized_domains(request.domains.allowed_domains);
-    const auto blocked = normalized_domains(request.domains.blocked_domains);
     const int limit = request.limit > 0 ? request.limit : 5;
     for (auto& hit : hits) {
         if (static_cast<int>(out.results.size()) >= limit) break;
-        const std::string host = core::utils::str::to_lower_ascii_copy(
-            core::utils::uri::extract_http_host(hit.url).value_or(std::string_view{}));
-        const auto matches = [&](const std::string& domain) { return host_matches(host, domain); };
-        if (!allowed.empty() && std::ranges::none_of(allowed, matches)) continue;
-        if (std::ranges::any_of(blocked, matches)) continue;
+        if (!detail::passes_domain_filters(hit.url, request.domains)) continue;
         detail::add_hit_if_present(out, std::move(hit));
     }
     if (out.answer.empty() && out.results.empty()) out.answer = "No search results found.";

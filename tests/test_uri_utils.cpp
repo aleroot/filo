@@ -75,3 +75,21 @@ TEST_CASE("append_query_params picks the separator and percent-encodes",
     CHECK(append_query_params("https://h/p?alt=sse", {{"key", "k"}})
           == "https://h/p?alt=sse&key=k");
 }
+
+TEST_CASE("encode_unsafe_url_bytes encodes what a URL cannot carry and nothing else",
+          "[utils][uri]") {
+    using core::utils::uri::encode_unsafe_url_bytes;
+    // The URL a model sent to fetch_url (2026-12-19), refused by curl.
+    CHECK(encode_unsafe_url_bytes(
+              "https://docs.liquid.ai/.well-known/search?q=writing effective questions")
+          == "https://docs.liquid.ai/.well-known/search?q=writing%20effective%20questions");
+    // Valid URLs, reserved characters and existing escapes come back unchanged.
+    for (const auto url : {"https://h/p?a=b&c=d#frag", "https://h/a%20b?x=%2F&y=1+2",
+                           "https://h:8080/p;x=1/@:!$'()*,=", "https://h", "https://h/"}) {
+        INFO(url);
+        CHECK(encode_unsafe_url_bytes(url) == url);
+    }
+    CHECK(encode_unsafe_url_bytes("https://h/p?q=a|b{c}\"<x>") == "https://h/p?q=a%7Cb%7Bc%7D%22%3Cx%3E");
+    CHECK(encode_unsafe_url_bytes("https://h/100%?q=%zz%4") == "https://h/100%25?q=%25zz%254");
+    CHECK(encode_unsafe_url_bytes("https://h/caf\xc3\xa9\t") == "https://h/caf%C3%A9%09");
+}

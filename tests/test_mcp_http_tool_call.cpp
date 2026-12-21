@@ -230,3 +230,43 @@ TEST_CASE("Z.ai web search calls web_search_prime over the shared MCP session",
     CHECK_THAT(mcp.received[2].body, ContainsSubstring(R"("search_query":"glm")"));
     CHECK_THAT(mcp.received[2].body, ContainsSubstring(R"("search_domain_filter":"z.ai")"));
 }
+
+TEST_CASE("Z.ai web search turns filters it cannot send into site operators and enforces them",
+          "[tools][web][zai][mcp]") {
+    McpServer mcp("/api/mcp/web_search_prime/mcp");
+    mcp.protocol_version = "2024-11-05";
+    mcp.tool_result = R"({"content":[{"type":"text","text":"[)"
+        R"({\"title\":\"Docs\",\"link\":\"https://docs.z.ai/guide\",\"content\":\"a\"},)"
+        R"({\"title\":\"Blog\",\"link\":\"https://blog.z.ai/post\",\"content\":\"b\"},)"
+        R"({\"title\":\"Other\",\"link\":\"https://example.com/z\",\"content\":\"c\"}]"}]})";
+    if (mcp.http.start() <= 0) SKIP("Local socket bind/listen is unavailable in this environment.");
+
+    auto provider = std::make_shared<core::llm::HttpLLMProvider>(
+        mcp.http.origin() + "/api/coding/paas/v4",
+        core::auth::ApiKeyCredentialSource::as_bearer("zai-key"),
+        "glm-5.3",
+        std::make_unique<core::llm::protocols::OpenAIProtocol>(),
+        core::config::ApiType::OpenAI,
+        "zai-coding");
+    const core::tools::ToolInvocationContext invocation{
+        .session_context = test_support::make_workspace_session_context(),
+        .model_name = "glm-5.3",
+        .provider = std::move(provider),
+    };
+
+    const auto result = core::tools::web::make_zai_web_search_backend()->search(
+        {.query = "glm",
+         .limit = 5,
+         .domains = {.allowed_domains = {"docs.z.ai", "https://Blog.Z.ai/x"},
+                     .blocked_domains = {"blog.z.ai"}}},
+        invocation);
+    REQUIRE(result);
+    REQUIRE(result->results.size() == 1);
+    CHECK(result->results[0].url == "https://docs.z.ai/guide");
+
+    std::lock_guard lock(mcp.mutex);
+    REQUIRE(mcp.received.size() == 3);
+    CHECK_THAT(mcp.received[2].body, ContainsSubstring(
+        R"("search_query":"glm (site:docs.z.ai OR site:blog.z.ai) -site:blog.z.ai")"));
+    CHECK_THAT(mcp.received[2].body, !ContainsSubstring("search_domain_filter"));
+}

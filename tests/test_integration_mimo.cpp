@@ -199,13 +199,11 @@ TEST_CASE("MiMo web search reports API errors and missing sources without invent
     CHECK_THAT(result.error(), Catch::Matchers::ContainsSubstring(expected));
 }
 
-TEST_CASE("MiMo web search validates filters and cancellation before sending a request",
+TEST_CASE("MiMo web search validates cancellation and provider before sending a request",
           "[integration][mimo][web]") {
     auto invocation = invocation_for("http://127.0.0.1:1/v1");
     web::SearchRequest request{.query = "source"};
     std::string expected;
-    SECTION("Allowed domains") { request.domains.allowed_domains = {"example.com"}; expected = "does not support"; }
-    SECTION("Blocked domains") { request.domains.blocked_domains = {"example.com"}; expected = "does not support"; }
     SECTION("Cancellation") { invocation.cancellation_requested = [] { return true; }; expected = "cancelled"; }
     SECTION("No provider") { invocation.provider.reset(); expected = "active MiMo provider"; }
     const auto result = web::make_mimo_web_search_backend()->search(request, invocation);

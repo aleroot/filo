@@ -223,6 +223,22 @@ TEST_CASE("Unified read recovers session-scoped stored tool results", "[read][re
     CHECK(field(tool.execute(args, fixture.context("owner")), "content") == "beta\n");
     CHECK_THAT(tool.execute(args, fixture.context("other")), ContainsSubstring("error"));
 }
+TEST_CASE("Unified read treats an empty select as no selection", "[read][resources]") {
+    // Some models fill every optional field; an empty cell selects nothing,
+    // as an empty question asks nothing.
+    Fixture fixture;
+    fixture.write("source.txt", "alpha\nbeta\n");
+    ReadTool tool;
+    for (const auto args : {R"({"path":"source.txt","select":{"cell":""}})",
+                            R"({"path":"source.txt","select":{}})",
+                            R"({"path":"source.txt","question":"","expected_digest":"","select":{"cell":""},"view":"exact","offset_line":1,"limit_lines":5})"}) {
+        INFO(args);
+        CHECK(field(tool.execute(args, fixture.context()), "content") == "alpha\nbeta\n");
+    }
+    CHECK_THAT(tool.execute(R"({"path":"source.txt","select":{"cell":7}})", fixture.context()),
+               ContainsSubstring("error"));
+}
+
 TEST_CASE("Unified read rejects unsupported selectors and respects workspace boundaries", "[read][resources]") {
     Fixture fixture;
     fixture.write("source.txt", "data");
@@ -543,6 +559,12 @@ TEST_CASE("Unified read preserves URL text and propagates its policy to source-c
     REQUIRE(backend->requests.size() == 1);
     CHECK(backend->requests[0].policy_tool == "read");
     CHECK(backend->requests[0].preserve_bytes);
+
+    // A URL written as text reaches the transport encoded, not refused.
+    const auto spaced = tool.execute(R"({"path":"https://example.com/search?q=two words"})", fixture.context());
+    CHECK_THAT(field(spaced, "content"), ContainsSubstring("beta"));
+    REQUIRE(backend->requests.size() == 2);
+    CHECK(backend->requests[1].url == "https://example.com/search?q=two%20words");
 }
 
 TEST_CASE("Unified read bounds remote slices at the fetch presentation cap",
