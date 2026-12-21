@@ -13,10 +13,17 @@ namespace {
 /// Raised anywhere inside the parser; parse_shell_commands reports it.
 struct Unsupported {
     std::string reason;
+    /// The line is unfinished, which bash refuses too, rather than outside
+    /// the grammar this parser analyses.
+    bool incomplete = false;
 };
 
 [[noreturn]] void reject(std::string reason) {
     throw Unsupported{std::move(reason)};
+}
+
+[[noreturn]] void reject_incomplete(std::string reason) {
+    throw Unsupported{std::move(reason), /*incomplete=*/true};
 }
 
 /// `$( $( $( …` nests the parser; bound it so input cannot exhaust the stack.
@@ -132,7 +139,7 @@ private:
 
         const auto end_command = [&](std::string_view op, bool needs_command_after) {
             if (current.empty()) {
-                reject(std::format("`{}` has no command before it", op));
+                reject_incomplete(std::format("`{}` has no command before it", op));
             }
             commands_.push_back(std::move(current));
             current.clear();
@@ -142,7 +149,7 @@ private:
         while (true) {
             skip_blanks();
             if (at_end()) {
-                if (depth > 0) reject("unterminated `$(`");
+                if (depth > 0) reject_incomplete("unterminated `$(`");
                 break;
             }
             const char c = peek();
@@ -203,7 +210,7 @@ private:
         }
 
         if (!dangling_operator.empty()) {
-            reject(std::format("`{}` has no command after it", dangling_operator));
+            reject_incomplete(std::format("`{}` has no command after it", dangling_operator));
         }
         if (!current.empty()) commands_.push_back(std::move(current));
     }
@@ -239,7 +246,7 @@ private:
 
     [[nodiscard]] ShellWord parse_target(int depth) {
         skip_blanks();
-        if (at_end() || is_word_break(peek())) reject("a redirection has no target");
+        if (at_end() || is_word_break(peek())) reject_incomplete("a redirection has no target");
         WordBuilder word;
         parse_word(word, depth);
         return std::move(word).take();
@@ -269,7 +276,7 @@ private:
             switch (c) {
                 case '\'': {
                     const auto close = source_.find('\'', pos_ + 1);
-                    if (close == std::string_view::npos) reject("unterminated `'`");
+                    if (close == std::string_view::npos) reject_incomplete("unterminated `'`");
                     word.quoted();
                     word.literal(source_.substr(pos_ + 1, close - pos_ - 1));
                     pos_ = close + 1;
@@ -323,13 +330,13 @@ private:
     void parse_double_quoted(WordBuilder& word, int depth) {
         word.quoted();
         while (true) {
-            if (at_end()) reject("unterminated `\"`");
+            if (at_end()) reject_incomplete("unterminated `\"`");
             const char c = source_[pos_++];
             switch (c) {
                 case '"':
                     return;
                 case '\\':
-                    if (at_end()) reject("unterminated `\"`");
+                    if (at_end()) reject_incomplete("unterminated `\"`");
                     if (std::string_view{"$`\"\\"}.contains(peek())) {
                         word.literal(peek());
                         ++pos_;
@@ -364,7 +371,7 @@ private:
         }
         if (c == '{') {
             const auto close = source_.find('}', pos_);
-            if (close == std::string_view::npos) reject("unterminated `${`");
+            if (close == std::string_view::npos) reject_incomplete("unterminated `${`");
             const auto name = source_.substr(pos_ + 1, close - pos_ - 1);
             if (!is_plain_parameter(name)) {
                 reject(std::format("`${{{}}}` is not a plain parameter expansion", name));
@@ -403,6 +410,15 @@ parse_shell_commands(std::string_view line) {
     } catch (Unsupported& unsupported) {
         return std::unexpected(std::move(unsupported.reason));
     }
+}
+
+std::optional<std::string> incomplete_command_reason(std::string_view line) {
+    try {
+        static_cast<void>(Parser{line}.run());
+    } catch (Unsupported& unsupported) {
+        if (unsupported.incomplete) return std::move(unsupported.reason);
+    }
+    return std::nullopt;
 }
 
 } // namespace core::permissions

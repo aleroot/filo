@@ -1324,6 +1324,32 @@ TEST_CASE("A read-only worker's shell runs only commands that change nothing",
     shell.clear_session_state(context.shell_session());
 }
 
+TEST_CASE("A read-only worker's shell calls an unfinished command incomplete",
+          "[agent][orchestration][shell]") {
+    auto context = test_support::make_workspace_session_context();
+    context.read_only_shell = true;
+    context.shell_session_id = core::context::worker_shell_session_id(
+        context.shell_session(), "task_0000abce");
+
+    core::tools::ShellTool shell;
+    // A model's command, cut off after its last `&&`: read-only mode is not
+    // what stopped it.
+    const auto dangling = shell.execute(
+        R"({"command":"ls && echo \"==\" && find . -name \"P*\" && "})", context);
+    CHECK_THAT(dangling, Catch::Matchers::ContainsSubstring("The command is incomplete: `&&` has no command after it"));
+    CHECK_THAT(dangling, !Catch::Matchers::ContainsSubstring("This worker is read-only"));
+
+    const auto unquoted = shell.execute(R"({"command":"grep 'never closed"})", context);
+    CHECK_THAT(unquoted, Catch::Matchers::ContainsSubstring("The command is incomplete: unterminated"));
+
+    // A complete command the reader cannot vouch for is still refused as
+    // read-only, with the reason it was not checked.
+    const auto subshell = shell.execute(R"json({"command":"(touch x)"})json", context);
+    CHECK_THAT(subshell, Catch::Matchers::ContainsSubstring("This worker is read-only"));
+    CHECK_THAT(subshell, Catch::Matchers::ContainsSubstring("not checked because subshells"));
+    shell.clear_session_state(context.shell_session());
+}
+
 TEST_CASE("Worker shells are nested under the session that spawned them",
           "[agent][orchestration][shell]") {
     using core::context::shell_belongs_to_session;

@@ -7,6 +7,7 @@
 #include "../landrun/LandrunPolicyCompiler.hpp"
 #include "../landrun/LandrunSettings.hpp"
 #include "../permissions/CommandPolicy.hpp"
+#include "../permissions/ShellCommandParser.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../changes/TurnChangeTracker.hpp"
 #include <simdjson.h>
@@ -61,6 +62,26 @@ constexpr int64_t kMaxYieldMs = 300'000;
                            core::utils::escape_json_string(*blocked));
     }
     return std::nullopt;
+}
+
+/// Why a read-only worker's shell refused @p command. A command that is not
+/// complete (a dangling `&&`, an unterminated quote) is reported as such:
+/// blaming read-only mode would send the model looking for another command
+/// when the one it wrote only needs finishing.
+[[nodiscard]] std::string read_only_refusal(std::string_view command) {
+    constexpr std::string_view kReadOnly =
+        "This worker is read-only: its shell runs only commands that change nothing "
+        "(for example git diff/log/show, ls, cat, grep). Use one of those, or report what "
+        "needs a writing worker.";
+    if (const auto unfinished = core::permissions::incomplete_command_reason(command)) {
+        return std::format(
+            R"({{"error":"The command is incomplete: {}. Nothing ran; complete it and run it again."}})",
+            core::utils::escape_json_string(*unfinished));
+    }
+    const auto parsed = core::permissions::parse_shell_commands(command);
+    if (parsed) return std::format(R"({{"error":"{}"}})", kReadOnly);
+    return std::format(R"({{"error":"{} This command was not checked because {}."}})", kReadOnly,
+                       core::utils::escape_json_string(parsed.error()));
 }
 
 } // namespace
@@ -215,7 +236,7 @@ std::string ShellTool::execute_impl(
 
     // Enforced here: an autonomous permission profile never prompts.
     if (context.read_only_shell && !core::permissions::shell_call_is_allowed(json_args)) {
-        return R"({"error":"This worker is read-only: its shell runs only commands that change nothing (for example git diff/log/show, ls, cat, grep). Use one of those, or report what needs a writing worker."})";
+        return read_only_refusal(command_view);
     }
 
     // The shell is the escape hatch every path gate has: `cat AGENTS.md` reads

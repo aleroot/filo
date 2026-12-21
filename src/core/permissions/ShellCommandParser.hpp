@@ -1,6 +1,7 @@
 #pragma once
 
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -59,5 +60,10 @@ using ShellCommand = std::vector<ShellWord>;
 // ---------------------------------------------------------------------------
 [[nodiscard]] std::expected<std::vector<ShellCommand>, std::string>
 parse_shell_commands(std::string_view line);
+
+/// Why @p line is unfinished (a dangling `&&`, an unterminated quote, a
+/// redirection without a target), which bash refuses too; nullopt when it
+/// is complete, whether or not parse_shell_commands accepts it.
+[[nodiscard]] std::optional<std::string> incomplete_command_reason(std::string_view line);
 
 } // namespace core::permissions
