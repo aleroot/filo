@@ -1954,7 +1954,20 @@ void Agent::refresh_context_window_snapshot_unlocked() noexcept {
         active_model_,
         context_calibration_unlocked());
     context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
+}
+
+void Agent::history_changed_unlocked() noexcept {
     ++history_revision_;
+    refresh_context_window_snapshot_unlocked();
+}
+
+void Agent::append_steering_unlocked(std::vector<core::llm::Message> messages) {
+    if (messages.empty()) return;
+    for (auto& message : messages) {
+        journal_message_unlocked(message);
+        history_.push_back(std::move(message));
+    }
+    history_changed_unlocked();
 }
 
 int32_t Agent::auto_compact_tokens_unlocked() const noexcept {
@@ -2028,7 +2041,7 @@ void Agent::clear_history() {
         // released with it.
         advisor_.reset();
         ensure_system_prompt();
-        refresh_context_window_snapshot_unlocked();
+        history_changed_unlocked();
     }
     if (provider) {
         provider->reset_conversation_state();
@@ -2134,7 +2147,7 @@ void Agent::apply_compaction_unlocked(
                                 "keeping the summary only");
         }
     }
-    refresh_context_window_snapshot_unlocked();
+    history_changed_unlocked();
 }
 
 void Agent::microcompact_history_unlocked(
@@ -2169,7 +2182,7 @@ void Agent::microcompact_history_unlocked(
     // and the efficiency samples describe the old prompt shape.
     prompt_cache_.reset();
     reset_efficiency_tracking_unlocked();
-    refresh_context_window_snapshot_unlocked();
+    history_changed_unlocked();
     if (status_log) {
         status_log(std::format(
             "Microcompaction ({}): cleared {} old tool result(s){} (~{} tokens).",
@@ -2394,13 +2407,16 @@ void Agent::launch_compaction_transaction(
             .on_finished = [self,
                             applied_flag,
                             finished_callback = std::move(finished_callback)]() {
+                std::vector<std::function<void()>> waiting_turns;
                 {
                     std::lock_guard lock(self->history_mutex_);
                     self->compaction_in_progress_ = false;
+                    waiting_turns.swap(self->after_compaction_);
                 }
                 if (finished_callback) {
                     finished_callback(applied_flag->load(std::memory_order_acquire));
                 }
+                for (auto& turn : waiting_turns) turn();
             },
         });
 }
@@ -2791,7 +2807,7 @@ void Agent::undo_last() {
     // prompt describes the settings instead.
     announced_settings_.reset();
     ++conversation_generation_;
-    refresh_context_window_snapshot_unlocked();
+    history_changed_unlocked();
 }
 
 std::string Agent::last_user_message() {
@@ -3373,7 +3389,46 @@ void Agent::send_message(core::llm::Message user_message,
         done_callback();
         return;
     }
+    // A summary being written covers the conversation as it stands; a prompt
+    // joining it now would make the summary stale and its cost wasted. The
+    // turn is claimed already, so it waits for the compaction and then runs.
+    {
+        std::unique_lock lock(history_mutex_);
+        if (compaction_in_progress_) {
+            // A stop from here on is meant for this waiting turn.
+            clear_stop_request();
+            auto status_log = turn_callbacks.on_status_log;
+            after_compaction_.push_back(
+                [self = shared_from_this(),
+                 user_message = std::move(user_message),
+                 text_callback = std::move(text_callback),
+                 tool_callback = std::move(tool_callback),
+                 done_callback = std::move(done_callback),
+                 turn_callbacks = std::move(turn_callbacks)]() mutable {
+                    self->run_claimed_turn(
+                        std::move(user_message), std::move(text_callback),
+                        std::move(tool_callback), std::move(done_callback),
+                        std::move(turn_callbacks), /*waited_for_compaction=*/true);
+                });
+            lock.unlock();
+            if (status_log) {
+                status_log("\n\xe2\x84\xb9  Waiting for the history compaction to finish before sending.\n");
+            }
+            return;
+        }
+    }
+    run_claimed_turn(std::move(user_message), std::move(text_callback),
+                     std::move(tool_callback), std::move(done_callback),
+                     std::move(turn_callbacks), /*waited_for_compaction=*/false);
+}
 
+void Agent::run_claimed_turn(core::llm::Message user_message,
+                             std::function<void(const std::string&)> text_callback,
+                             std::function<void(const std::string&, const std::string&)> tool_callback,
+                             std::function<void()> done_callback,
+                             TurnCallbacks turn_callbacks,
+                             bool waited_for_compaction) {
+    const core::logging::LogSessionScope log_session(session_id());
     // Awake while the turn works; set aside while it waits for the user.
     auto wake = std::make_shared<core::power::WakeHold>(
         sleep_inhibitor_, "Filo is working on an agent turn");
@@ -3402,10 +3457,7 @@ void Agent::send_message(core::llm::Message user_message,
         auto unread_steering = take_steering();
         {
             std::lock_guard lock(history_mutex_);
-            for (auto& message : unread_steering) {
-                journal_message_unlocked(message);
-                history_.push_back(std::move(message));
-            }
+            append_steering_unlocked(std::move(unread_steering));
             core::utils::JsonWriter event;
             {
                 auto object = event.object();
@@ -3427,13 +3479,17 @@ void Agent::send_message(core::llm::Message user_message,
         done_callback();
     };
 
-    clear_stop_request();  // Reset cancellation flag for new turn
+    // Reset cancellation flag for new turn. A turn that waited for a
+    // compaction cleared it when it started waiting: a stop since then is
+    // meant for it.
+    if (!waited_for_compaction) clear_stop_request();
     turn_failed_.store(false, std::memory_order_release);  // Reset outcome for new turn
     turn_rate_limit_.begin(get_provider());
     if (turn_callbacks.allowed_tools.empty()) {
         turn_callbacks.withheld_tools = tool_selection().withheld();
     }
-    if (turn_callbacks.cancellation_requested && turn_callbacks.cancellation_requested()) {
+    if ((waited_for_compaction && is_stop_requested())
+        || (turn_callbacks.cancellation_requested && turn_callbacks.cancellation_requested())) {
         request_stop();
         finish_turn();
         return;
@@ -3560,7 +3616,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
             mark_stable_prompt_prefix_dirty();
         }
         ensure_system_prompt();
-        refresh_context_window_snapshot_unlocked();
+        history_changed_unlocked();
         consecutive_failure_rounds_ = 0;  // reset loop breaker on new user input
         prompt.turn_state->max_steps = sanitize_max_steps_per_turn(
             prompt.turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
@@ -3776,10 +3832,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     // after the previous step's tool results.
     if (auto steering = take_steering(); !steering.empty()) {
         std::lock_guard lock(history_mutex_);
-        for (auto& message : steering) {
-            journal_message_unlocked(message);
-            history_.push_back(std::move(message));
-        }
+        append_steering_unlocked(std::move(steering));
     }
 
     if (turn_state->transport_turn_id.empty()) {
@@ -3821,7 +3874,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             std::lock_guard lock(history_mutex_);
             history_.push_back({"assistant", message, "", "", {}});
             journal_message_unlocked(history_.back());
-            refresh_context_window_snapshot_unlocked();
+            history_changed_unlocked();
         }
         text_callback(message);
         check_auto_compact(turn_callbacks.on_status_log
@@ -5833,7 +5886,7 @@ bool Agent::append_history_message(core::llm::Message message) {
     journal_message_unlocked(message);
     history_.push_back(std::move(message));
     mark_stable_prompt_prefix_dirty();
-    refresh_context_window_snapshot_unlocked();
+    history_changed_unlocked();
     return true;
 }
 
@@ -5956,6 +6009,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
     }
     history_ = std::move(messages);
     calibration_restore_pending_ = true;
+    ++history_revision_;
     refresh_stable_prompt_state_unlocked();
   }
   if (provider_to_reset) {

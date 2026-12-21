@@ -9,6 +9,7 @@
 #include "core/tools/ToolManager.hpp"
 #include "core/tools/Tool.hpp"
 #include "TestSessionContext.hpp"
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <future>
@@ -684,6 +685,116 @@ TEST_CASE("Agent rejects stale asynchronous compaction without losing newer hist
     const auto history = agent->get_history();
     REQUIRE(history.size() == 3);
     CHECK(history.back().content == "New request that must survive");
+}
+
+TEST_CASE("A goal or model change during compaction keeps its summary",
+          "[agent][session][compaction][transaction]") {
+    auto provider = std::make_shared<MockProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+
+    agent->append_history_message({.role = "user", .content = "Original request"});
+    agent->append_history_message({.role = "assistant", .content = "Original response"});
+
+    std::promise<void> summary_started;
+    std::promise<void> release_summary;
+    auto release_future = release_summary.get_future().share();
+    provider->on_stream = [&](const core::llm::ChatRequest& request, auto callback) {
+        REQUIRE(is_compaction_request(request));
+        summary_started.set_value();
+        release_future.wait();
+        callback(core::llm::StreamChunk::make_content("Kept summary"));
+        callback(core::llm::StreamChunk::make_final());
+    };
+
+    std::promise<bool> finished;
+    agent->compact_history_then({}, [&](bool compacted) { finished.set_value(compacted); });
+    REQUIRE(summary_started.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready);
+    // None of these touches the messages the summary covers.
+    agent->set_session_goal(core::session::SessionGoal{.objective = "ship it"});
+    agent->set_active_model("another-model");
+    agent->set_provider(provider);
+    release_summary.set_value();
+
+    auto result = finished.get_future();
+    REQUIRE(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(result.get());
+    CHECK_THAT(agent->get_context_summary(), Catch::Matchers::ContainsSubstring("Kept summary"));
+}
+
+TEST_CASE("A prompt sent during a compaction waits for it instead of discarding it",
+          "[agent][session][compaction][transaction]") {
+    auto provider = std::make_shared<MockProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        tool_manager,
+        test_support::make_workspace_session_context());
+
+    agent->append_history_message({.role = "user", .content = "Original request"});
+    agent->append_history_message({.role = "assistant", .content = "Original response"});
+
+    std::promise<void> summary_started;
+    std::promise<void> release_summary;
+    auto release_future = release_summary.get_future().share();
+    std::atomic<bool> summary_done{false};
+    std::atomic<bool> turn_saw_summary{false};
+    provider->on_stream = [&](const core::llm::ChatRequest& request, auto callback) {
+        if (is_compaction_request(request)) {
+            summary_started.set_value();
+            release_future.wait();
+            callback(core::llm::StreamChunk::make_content("Summary before the prompt"));
+            callback(core::llm::StreamChunk::make_final());
+            summary_done = true;
+            return;
+        }
+        // The turn's request is built from the compacted conversation.
+        turn_saw_summary = summary_done.load();
+        callback(core::llm::StreamChunk::make_content("Answer"));
+        callback(core::llm::StreamChunk::make_final());
+    };
+
+    std::promise<bool> compaction_finished;
+    agent->compact_history_then({}, [&](bool compacted) { compaction_finished.set_value(compacted); });
+    REQUIRE(summary_started.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready);
+
+    std::promise<void> turn_done;
+    std::string status_log;
+    std::mutex status_mutex;
+    core::agent::Agent::TurnCallbacks callbacks;
+    callbacks.on_status_log = [&](const std::string& status) {
+        std::lock_guard lock(status_mutex);
+        status_log += status;
+    };
+    agent->send_message(std::string{"Prompt sent while compacting"},
+                        [](const std::string&) {},
+                        [](const std::string&, const std::string&) {},
+                        [&]() { turn_done.set_value(); },
+                        std::move(callbacks));
+    {
+        std::lock_guard lock(status_mutex);
+        CHECK_THAT(status_log, Catch::Matchers::ContainsSubstring("Waiting for the history compaction"));
+    }
+    release_summary.set_value();
+
+    auto compacted = compaction_finished.get_future();
+    REQUIRE(compacted.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(compacted.get());
+    REQUIRE(turn_done.get_future().wait_for(std::chrono::seconds(5))
+            == std::future_status::ready);
+    CHECK(turn_saw_summary);
+    CHECK_THAT(agent->get_context_summary(),
+               Catch::Matchers::ContainsSubstring("Summary before the prompt"));
+    const auto history = agent->get_history();
+    const auto prompt = std::ranges::find_if(history, [](const core::llm::Message& message) {
+        return message.content == "Prompt sent while compacting";
+    });
+    CHECK(prompt != history.end());
 }
 
 TEST_CASE("Agent compaction preserves todos and deterministic tool execution state",

@@ -1071,7 +1071,7 @@ private:
         std::forward<Mutator>(mutator)(history_);
         for (auto i = previous_size; i < history_.size(); ++i)
             journal_message_unlocked(history_[i]);
-        refresh_context_window_snapshot_unlocked();
+        history_changed_unlocked();
         return true;
     }
 
@@ -1163,6 +1163,20 @@ private:
     void refresh_stable_prompt_prefix_unlocked();
     void mark_stable_prompt_prefix_dirty() noexcept { stable_prompt_prefix_dirty_ = true; }
     void refresh_context_window_snapshot_unlocked() noexcept;
+    /// The body of send_message once the turn is claimed. A turn that waited
+    /// for a compaction and was stopped meanwhile finishes without running.
+    void run_claimed_turn(core::llm::Message user_message,
+                          std::function<void(const std::string&)> text_callback,
+                          std::function<void(const std::string&, const std::string&)> tool_callback,
+                          std::function<void()> done_callback,
+                          TurnCallbacks turn_callbacks,
+                          bool waited_for_compaction);
+    /// Records that the conversation's messages changed: a summary written
+    /// from the earlier messages is stale. Prompt, goal, model and provider
+    /// changes leave the messages alone and must not call it.
+    void history_changed_unlocked() noexcept;
+    /// Steering messages that reached the conversation, journaled and kept.
+    void append_steering_unlocked(std::vector<core::llm::Message> messages);
     /// Where auto-compaction starts for the snapshot's window; 0 when off.
     [[nodiscard]] int32_t auto_compact_tokens_unlocked() const noexcept;
     /// Records what a provider measured for the request @p measurement
@@ -1270,6 +1284,8 @@ private:
     std::uint64_t history_revision_ = 0;
     std::uint64_t conversation_generation_ = 0;
     bool compaction_in_progress_ = false;
+    /// Turns claimed while a compaction ran; they start once it finishes.
+    std::vector<std::function<void()>> after_compaction_;
     // Guarded by history_mutex_.
     IdleSummary idle_summary_;
     // Guarded by history_mutex_.
