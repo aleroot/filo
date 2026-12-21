@@ -205,17 +205,54 @@ bool relative_to(const fs::path& target, const fs::path& base, fs::path& relativ
     return first != relative.end() && *first != "..";
 }
 
+bool path_glob_relative(std::string_view pattern, const fs::path& relative,
+                        bool match_nested_directory, bool anchored = false);
+
+/// Whether @p target, absolute and as the tool call wrote it, is under
+/// @p pattern at @p anchor, both resolved. A deny or ask rule names paths as
+/// written while files resolve through symlinks (/etc is /private/etc on
+/// macOS), so with @p match_aliases two more forms count: the target as
+/// written, and the target under the rule's own directories resolved. An
+/// exception (`!`) gets neither, or a symlink would exempt the file it points
+/// to. A written path with `..` does not count: after a symlink it names
+/// another file.
 bool path_glob_at(std::string_view pattern, const fs::path& target,
-                  const fs::path& anchor, bool match_nested_directory) {
-    const auto normalized_target = core::workspace::SessionWorkspace::normalize_path(target);
-    const auto normalized_anchor = core::workspace::SessionWorkspace::normalize_path(anchor);
-    fs::path relative;
-    if (!relative_to(normalized_target, normalized_anchor, relative)) return false;
+                  const fs::path& anchor, bool match_nested_directory,
+                  bool match_aliases) {
+    using core::workspace::SessionWorkspace;
+    const auto under = [](const fs::path& t, const fs::path& a, std::string_view p,
+                          bool nested, bool anchored) {
+        fs::path relative;
+        return relative_to(t, a, relative) && path_glob_relative(p, relative, nested, anchored);
+    };
+    const auto resolved_target = SessionWorkspace::normalize_path(target);
+    if (under(resolved_target, SessionWorkspace::normalize_path(anchor), pattern,
+              match_nested_directory, false)) {
+        return true;
+    }
+    if (!match_aliases || !target.is_absolute() || !anchor.is_absolute()) return false;
+    // The rule's leading directories may run through a symlink too: resolved,
+    // they say where its files really are.
+    const auto last_slash = pattern.substr(0, pattern.find_first_of("*?[")).rfind('/');
+    if (last_slash != std::string_view::npos
+        && under(resolved_target,
+                 SessionWorkspace::normalize_path(anchor / std::string(pattern.substr(0, last_slash))),
+                 pattern.substr(last_slash + 1), false, /*anchored=*/true)) {
+        return true;
+    }
+    if (std::ranges::any_of(target, [](const fs::path& part) { return part == ".."; })) return false;
+    return under(target.lexically_normal(), anchor.lexically_normal(), pattern,
+                 match_nested_directory, false);
+}
+
+bool path_glob_relative(std::string_view pattern, const fs::path& relative,
+                        bool match_nested_directory, bool anchored) {
     const auto value = relative.generic_string();
 
     // Gitignore patterns without a slash match a name at any depth. Matching
     // a directory also covers everything beneath it, as Claude documents.
-    if (!pattern.contains('/')) {
+    // The tail of a pattern whose directories were resolved stays anchored.
+    if (!anchored && !pattern.contains('/')) {
         for (const auto component : split_path(value)) {
             if (glob(pattern, component, FNM_PATHNAME)) return true;
         }
@@ -246,7 +283,7 @@ bool path_glob_at(std::string_view pattern, const fs::path& target,
 }
 
 bool path_glob(std::string_view pattern, const fs::path& target,
-               const std::vector<fs::path>& workspace_roots) {
+               const std::vector<fs::path>& workspace_roots, bool match_aliases) {
     if (pattern.empty()) return false;
     if (pattern.size() > 4096 || target.native().size() > 4096) return true;
 
@@ -282,18 +319,19 @@ bool path_glob(std::string_view pattern, const fs::path& target,
     if (pattern.empty()) return false;
 
     return std::ranges::any_of(anchors, [&](const fs::path& anchor) {
-        return path_glob_at(pattern, target, anchor, nested_directory_rule);
+        return path_glob_at(pattern, target, anchor, nested_directory_rule, match_aliases);
     });
 }
 
+/// The absolute path as written, left for path_glob_at to resolve.
 fs::path resolve_from(const fs::path& base, std::string_view value) {
     const fs::path path(value);
-    return core::workspace::SessionWorkspace::normalize_path(
-        path.is_absolute() ? path : base / path);
+    return path.is_absolute() ? path : base / path;
 }
 
 bool file_matches(std::string_view pattern, std::string_view tool,
-                  std::string_view args, const std::vector<fs::path>& workspace_roots) {
+                  std::string_view args, const std::vector<fs::path>& workspace_roots,
+                  bool match_aliases) {
     const auto canonical = canonical_alias(tool);
     const fs::path base = workspace_roots.empty()
         ? fs::current_path()
@@ -322,7 +360,7 @@ bool file_matches(std::string_view pattern, std::string_view tool,
     }
 
     return std::ranges::any_of(targets, [&](const fs::path& target) {
-        return path_glob(pattern, target, workspace_roots);
+        return path_glob(pattern, target, workspace_roots, match_aliases);
     });
 }
 
@@ -412,10 +450,13 @@ bool is_path_rule(const Rule& rule) {
 }
 
 bool specifier_matches(Rule rule, std::string_view tool, std::string_view args,
-                       const std::vector<fs::path>& workspace_roots) {
+                       const std::vector<fs::path>& workspace_roots, bool negated) {
     if (!rule.specifier) return true;
     if (rule.tool == "Bash") return shell_matches(*rule.specifier, args);
-    if (is_path_rule(rule)) return file_matches(*rule.specifier, tool, args, workspace_roots);
+    if (is_path_rule(rule)) {
+        return file_matches(*rule.specifier, tool, args, workspace_roots,
+                            /*match_aliases=*/!negated);
+    }
     // Claude intentionally gives Write(path), Glob(path), and Grep(path) no
     // matches; Edit(path) and Read(path) are the respective rules to use.
     if (rule.tool == "Write") return false;
@@ -434,7 +475,7 @@ bool rule_matches(Rule rule, std::string_view tool, std::string_view args,
         negated = true;
     }
     if (rule.tool.empty() || !tool_matches(rule, tool, args)) return false;
-    return specifier_matches(std::move(rule), tool, args, workspace_roots);
+    return specifier_matches(std::move(rule), tool, args, workspace_roots, negated);
 }
 
 std::optional<std::string> matching_rule(

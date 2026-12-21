@@ -660,3 +660,43 @@ TEST_CASE("Claude control-plane source applies only to first-party OAuth Claude"
     CHECK(source.fetch(config, ".").route_limits.empty());   // no login: unmanaged
     CHECK(credential_requests == 1);
 }
+
+TEST_CASE("Managed Claude path rules see through symlinks without widening exceptions",
+          "[claude][control-plane][permissions]") {
+    using Decision = core::permissions::ManagedPermissionDecision;
+    namespace fs = std::filesystem;
+    // temp_directory_path is under a symlink on macOS (/var -> /private/var),
+    // so the rules below name paths as written and the files resolve elsewhere.
+    const fs::path root = fs::temp_directory_path()
+        / ("filo-managed-rules-" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "secret");
+    fs::create_directories(root / "safe");
+    { std::ofstream(root / "secret" / "key") << "k"; }
+    fs::create_symlink(root / "secret" / "key", root / "safe" / "link");
+    fs::create_directories(root / "secret" / "inner");
+    fs::create_directory_symlink(root / "secret" / "inner", root / "dirlink");
+
+    const std::vector<fs::path> roots{root};
+    RulePolicy policy;
+    policy.permission_deny = {"Read(/" + (root / "secret").string() + "/**)",
+                              "Read(!/" + (root / "safe").string() + "/**)"};
+    const auto read = [&](const fs::path& path) {
+        return evaluate_managed_permission(
+            policy, "read", std::string(R"({"path":")") + path.string() + "\"}", roots).decision;
+    };
+    CHECK(read(root / "secret" / "key") == Decision::Deny);
+    // The exception names the link, but the file it reads is denied.
+    CHECK(read(root / "safe" / "link") == Decision::Deny);
+    // `..` after a symlink is judged by the file it reaches: dirlink/..
+    // is secret, not root.
+    CHECK(read(root / "dirlink" / ".." / "key") == Decision::Deny);
+    // A resolved rule prefix keeps the rest of the rule anchored.
+    RulePolicy exact;
+    exact.permission_deny = {"Read(/" + (root / "secret").string() + "/key)"};
+    CHECK(evaluate_managed_permission(
+              exact, "read",
+              std::string(R"({"path":")") + (root / "secret" / "inner" / "key").string() + "\"}",
+              roots).decision == Decision::None);
+    fs::remove_all(root);
+}
