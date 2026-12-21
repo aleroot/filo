@@ -284,7 +284,9 @@ set(FILO_CORE_SOURCES
     src/tui/KeyInput.cpp
     src/tui/MouseWheel.cpp
     src/tui/BookmarksPanel.cpp
+    src/tui/InlineLineEdit.cpp
     src/tui/SessionPicker.cpp
+    src/tui/ThreadTabGestures.cpp
     src/tui/NotesPanel.cpp
     src/tui/PromptsPicker.cpp
     src/tui/WorkActivity.cpp
@@ -1123,6 +1125,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_bookmark_store.cpp
     tests/test_thread_catalog.cpp
     tests/test_session_picker.cpp
+    tests/test_thread_tab_editing.cpp
     tests/test_bookmarks_panel.cpp
     tests/test_notes_panel.cpp
     tests/test_prompts_picker.cpp
@@ -1481,6 +1484,7 @@ source_group(
         tests/test_bookmark_store.cpp
         tests/test_thread_catalog.cpp
         tests/test_session_picker.cpp
+        tests/test_thread_tab_editing.cpp
         tests/test_bookmarks_panel.cpp
         tests/test_notes_panel.cpp
         tests/test_prompts_picker.cpp

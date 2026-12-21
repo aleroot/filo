@@ -27,6 +27,7 @@
 #include "SessionReplay.hpp"
 #include "core/changes/WorkspaceMutationGate.hpp"
 #include "SessionPicker.hpp"
+#include "ThreadTabGestures.hpp"
 #include "CtrlCPolicy.hpp"
 #include "ThreadForker.hpp"
 #include "core/fork/ForkMessages.hpp"
@@ -1131,6 +1132,24 @@ RunResult run(RunOptions opts) {
     std::atomic<bool> document_pane_open{false};
     std::vector<Box> thread_tab_hitboxes;
     std::vector<std::string> thread_tab_session_ids;
+    // A thread renamed in place on its tab (double-click, Option-click, the
+    // tab menu or /rename): keys go to the field until Enter, Esc or a click
+    // elsewhere. These, like the hitboxes above, are touched only on the UI
+    // thread, by the event handler and the renderer.
+    struct ThreadTabRename {
+        std::string session_id;
+        InlineLineEdit edit;
+    };
+    std::optional<ThreadTabRename> thread_tab_rename;
+    ThreadTabClickTracker thread_tab_clicks;
+    ThreadTabMenuState thread_tab_menu;
+    Box thread_tab_menu_box = kEmptyBox;
+    std::vector<Box> thread_tab_menu_row_boxes;
+    std::string hovered_thread_tab;
+    // The tab just renamed lights up until this moment (the banner clock
+    // repaints at least once a second, which puts it out).
+    std::string renamed_thread_tab;
+    std::chrono::steady_clock::time_point renamed_thread_tab_until{};
     SelectionClipboardCopier selection_clipboard_copier;
     SelectionDragTracker selection_drag;
     auto screen = App::Fullscreen();
@@ -2287,8 +2306,11 @@ RunResult run(RunOptions opts) {
     auto current_runtime = std::make_shared<ThreadRuntime>(
         ThreadRuntimeMetadata{
             .session_id = session_id,
-            .thread_name = project_base_name_for(agent->workspace_snapshot().primary()),
-            .auto_thread_name = true,
+            // A named conversation shows its name; any other its project's.
+            .thread_name = session_name.empty()
+                ? project_base_name_for(agent->workspace_snapshot().primary())
+                : session_name,
+            .auto_thread_name = session_name.empty(),
             .session_name = session_name,
             .created_at = session_created_at,
             .file_path = session_file_path,
@@ -2350,10 +2372,13 @@ RunResult run(RunOptions opts) {
         }
     });
 
-    // @p base_name, or the first "base_name N" no live thread uses.
-    auto allocate_thread_name = [&](const std::string& base_name) {
+    // @p base_name, or the first "base_name N" no live thread uses (the
+    // thread @p renamed_id, when given, does not count: it is being renamed).
+    auto allocate_thread_name = [&](const std::string& base_name,
+                                    std::string_view renamed_id = {}) {
         std::unordered_set<std::string> used_names;
         for (const auto& runtime : thread_runtimes.snapshot()) {
+            if (runtime->session_id() == renamed_id) continue;
             if (const auto name = runtime->metadata().thread_name; !name.empty()) {
                 used_names.insert(name);
             }
@@ -2370,6 +2395,18 @@ RunResult run(RunOptions opts) {
     };
     auto allocate_project_thread_name = [&]() {
         return allocate_thread_name(project_base_name_for(agent->workspace_snapshot().primary()));
+    };
+    // The banner shows a tab per thread once there are two.
+    auto thread_tabs_visible = [&]() {
+        return ui_show_banner && thread_runtimes.size() > 1;
+    };
+    // Where the tab of @p id was last drawn, if it was.
+    auto thread_tab_hitbox = [&](std::string_view id) -> const Box* {
+        const auto count = std::min(thread_tab_hitboxes.size(), thread_tab_session_ids.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (thread_tab_session_ids[i] == id) return &thread_tab_hitboxes[i];
+        }
+        return nullptr;
     };
 
     auto sync_runtime_metadata = [&]() {
@@ -2644,8 +2681,7 @@ RunResult run(RunOptions opts) {
             || quota_reads_in_flight.load(std::memory_order_relaxed) > 0
             || remote_activity_active;
         // Banner thread tabs spin for every running thread, hidden ones too.
-        const bool thread_tabs_animating = ui_show_banner
-            && thread_runtimes.size() > 1
+        const bool thread_tabs_animating = thread_tabs_visible()
             && thread_runtimes.any_turn_active();
         // The model picker's freshness chip spins while a catalog fetch is
         // in flight, so the page redraws until the list settles.
@@ -3169,7 +3205,8 @@ RunResult run(RunOptions opts) {
     // Opens a saved conversation as a live thread without showing it; a
     // thread already open is returned as it is. @p workspace, when given, is
     // where the thread works (a fork's directory). A fork is named after its
-    // assignment; any other thread after its project.
+    // assignment; any other named conversation after its name, and the rest
+    // after their project.
     auto open_thread = [&](const core::session::SessionData& data,
                            const std::optional<core::workspace::WorkspaceSnapshot>& workspace,
                            const std::shared_ptr<core::agent::Agent>& parent)
@@ -3205,14 +3242,14 @@ RunResult run(RunOptions opts) {
             notice.has_value()) {
             append_ui_message(*next_messages, make_warning_message(std::move(*notice)));
         }
-        const bool named_fork = data.forks.origin.has_value() && !data.name.empty();
+        const bool named = !data.name.empty();
         lease->commit();
         auto opened = std::make_shared<ThreadRuntime>(
             ThreadRuntimeMetadata{
                 .session_id = data.session_id,
-                .thread_name = named_fork ? allocate_thread_name(data.name)
-                                          : allocate_project_thread_name(),
-                .auto_thread_name = !named_fork,
+                .thread_name = named ? allocate_thread_name(data.name)
+                                     : allocate_project_thread_name(),
+                .auto_thread_name = !named,
                 .session_name = data.name,
                 .created_at = data.created_at,
                 .file_path = session_store->compute_path(data).string(),
@@ -8058,6 +8095,81 @@ RunResult run(RunOptions opts) {
         save_runtime_snapshot(current_runtime);
     };
 
+    // One name per thread: the tab, /threads and /resume all read it. A name
+    // another tab has gets " 2", " 3"... Empty restores the automatic name
+    // (the project's) and clears the saved one.
+    auto rename_thread = [&](const std::string& target_id, std::string_view requested)
+        -> core::commands::CommandOperationResult {
+        const auto runtime = thread_runtimes.find(target_id);
+        if (!runtime) {
+            return {.ok = false,
+                    .message = std::format("Thread {} is no longer open.", target_id)};
+        }
+        const std::string wanted{trim_ascii(requested)};
+        if (wanted.empty()) {
+            runtime->mutate_metadata([](ThreadRuntimeMetadata& metadata) {
+                metadata.auto_thread_name = true;
+                metadata.session_name.clear();
+            });
+            thread_runtimes.retitle_auto_named_thread(
+                target_id,
+                project_base_name_for(runtime->agent()->workspace_snapshot().primary()));
+        } else {
+            const std::string name = allocate_thread_name(wanted, target_id);
+            runtime->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
+                metadata.thread_name = name;
+                metadata.auto_thread_name = false;
+                metadata.session_name = name;
+            });
+        }
+        const auto metadata = runtime->metadata();
+        if (runtime == current_runtime) {
+            std::lock_guard lock(ui_mutex);
+            session_name = metadata.session_name;
+        }
+        save_runtime_snapshot(runtime);
+        if (wanted.empty()) {
+            return {.ok = true, .message = std::format(
+                "Name cleared: the thread is called '{}' again.", metadata.thread_name)};
+        }
+        const auto taken_note = metadata.thread_name == wanted
+            ? std::string{}
+            : std::format(" ('{}' is another tab's name)", wanted);
+        return {.ok = true, .message = std::format(
+            "Thread renamed to '{}'{}. Resume it later with /resume {} or filo -r {}.",
+            metadata.thread_name, taken_note, metadata.thread_name, metadata.thread_name)};
+    };
+
+    // The in-place editor on a tab, opened by a double-click, an Option-click,
+    // the tab menu or /rename.
+    auto begin_thread_tab_rename = [&](const std::string& target_id) {
+        const auto runtime = thread_runtimes.find(target_id);
+        if (!runtime) return;
+        thread_tab_menu.active = false;
+        thread_tab_rename = ThreadTabRename{
+            .session_id = target_id,
+            .edit = begin_inline_edit(runtime->metadata().thread_name),
+        };
+        wake_ui();
+    };
+    // Enter, or a click elsewhere. An untouched name stays as it was, so an
+    // automatic name keeps following its project.
+    auto commit_thread_tab_rename = [&]() {
+        if (!thread_tab_rename) return;
+        const auto pending = std::move(*thread_tab_rename);
+        thread_tab_rename.reset();
+        wake_ui();
+        const auto runtime = thread_runtimes.find(pending.session_id);
+        if (runtime && runtime->metadata().thread_name == trim_ascii(pending.edit.text)) return;
+        const auto result = rename_thread(pending.session_id, pending.edit.text);
+        if (!result.ok) {
+            append_history(std::format("\n\xe2\x9c\x97  {}\n", result.message));
+            return;
+        }
+        renamed_thread_tab = pending.session_id;
+        renamed_thread_tab_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+    };
+
     // Attach the interface's approval channel to the policies. Until this
     // happens every request that needs a decision is denied, so a headless
     // session and a session whose interface never came up behave the same.
@@ -11142,23 +11254,22 @@ RunResult run(RunOptions opts) {
                     append_history(std::format("\n✗  {}\n", *resume_error));
                 }
             },
-            .rename_session_fn = [&](std::string_view new_name)
-                -> core::commands::CommandOperationResult {
-                std::string previous;
-                {
-                    std::lock_guard lock(ui_mutex);
-                    previous = session_name;
-                    session_name = std::string(new_name);
+            .rename_session_fn = [&](std::string_view new_name) {
+                return rename_thread(current_runtime->session_id(), new_name);
+            },
+            // With tabs on screen the name is edited on its tab; otherwise
+            // the composer offers `/rename <name>` to edit and send.
+            .begin_rename_fn = [&]() {
+                if (thread_tabs_visible()) {
+                    begin_thread_tab_rename(current_runtime->session_id());
+                    return true;
                 }
-                save_session_snapshot();
-                if (new_name.empty()) {
-                    return {.ok = true, .message = previous.empty()
-                        ? std::string("Session name cleared.")
-                        : std::format("Session name '{}' cleared.", previous)};
-                }
-                return {.ok = true, .message = std::format(
-                    "Session renamed to '{}'. Resume it later with /resume {} or filo -r {}.",
-                    new_name, new_name, new_name)};
+                const auto metadata = current_runtime->metadata();
+                input_text = "/rename "
+                    + (metadata.auto_thread_name ? std::string{} : metadata.thread_name);
+                input_cursor_position = static_cast<int>(input_text.size());
+                wake_ui();
+                return true;
             },
             .session_name_fn = [&]() {
                 std::lock_guard lock(ui_mutex);
@@ -11528,10 +11639,11 @@ RunResult run(RunOptions opts) {
     // Boxes are reset every frame, so a closed popover covers nothing.
     history_component->SetPointerCover(
         [&mcp_servers_popover_box, &agents_visualizer_popover_box, &status_quick_pick_box,
-         &document_pane, &prompt_input_box](int x, int y) {
+         &thread_tab_menu_box, &document_pane, &prompt_input_box](int x, int y) {
             return mcp_servers_popover_box.Contain(x, y)
                 || agents_visualizer_popover_box.Contain(x, y)
                 || status_quick_pick_box.Contain(x, y)
+                || thread_tab_menu_box.Contain(x, y)
                 || (document_pane.open && document_pane.pane_box.Contain(x, y))
                 || prompt_input_box.Contain(x, y);
         });
@@ -11628,6 +11740,88 @@ RunResult run(RunOptions opts) {
         // Keep asynchronous editor/comparer outcomes above this guard.
         if (is_refresh_notification(event)) {
             return false;
+        }
+
+        // ── Thread tabs: renaming in place, and the tab menu ─────────────────
+        // Both come before every other handler: while one is open it is what
+        // the user is talking to.
+        // The tab went away meanwhile: its thread closed, or the tabs did.
+        const bool thread_tabs_shown = thread_tabs_visible();
+        if (thread_tab_rename
+            && (!thread_tabs_shown || !thread_runtimes.find(thread_tab_rename->session_id))) {
+            thread_tab_rename.reset();
+        }
+        if (thread_tab_menu.active
+            && (!thread_tabs_shown || !thread_runtimes.find(thread_tab_menu.session_id))) {
+            thread_tab_menu.active = false;
+        }
+        if (thread_tab_rename && !event.is_mouse()) {
+            // A pasted line break must not save a half-pasted name.
+            const Event key = bracketed_paste_open && event == Event::Return
+                ? Event::Character(' ')
+                : event;
+            const auto outcome = handle_inline_edit_event(thread_tab_rename->edit, key);
+            if (outcome == InlineEditResult::Commit) {
+                commit_thread_tab_rename();
+            } else if (outcome == InlineEditResult::Cancel) {
+                thread_tab_rename.reset();
+            }
+            wake_ui();
+            return true;
+        }
+        if (thread_tab_rename && event.mouse().motion == Mouse::Pressed
+            && (event.mouse().button == Mouse::Left || event.mouse().button == Mouse::Right
+                || event.mouse().button == Mouse::Middle)) {
+            const auto& mouse = event.mouse();
+            const Box* field = thread_tab_hitbox(thread_tab_rename->session_id);
+            if (field && field->Contain(mouse.x, mouse.y)) {
+                if (mouse.button == Mouse::Left) {
+                    // The field starts after the tab's leading space.
+                    place_inline_edit_cursor(thread_tab_rename->edit,
+                                             mouse.x - field->x_min - 1,
+                                             kThreadTabEditWidth);
+                    wake_ui();
+                }
+                return true;
+            }
+            // A click anywhere else saves the name, then does what it does.
+            commit_thread_tab_rename();
+        }
+
+        std::string dismissed_thread_tab_menu;
+        if (thread_tab_menu.active) {
+            const std::string menu_session_id = thread_tab_menu.session_id;
+            const auto outcome = handle_thread_tab_menu_event(
+                thread_tab_menu, event, thread_tab_menu_box, thread_tab_menu_row_boxes);
+            if (!thread_tab_menu.active) wake_ui();
+            if (outcome.chosen) {
+                switch (*outcome.chosen) {
+                    case ThreadTabMenuAction::Rename:
+                        begin_thread_tab_rename(menu_session_id);
+                        break;
+                    case ThreadTabMenuAction::Bookmark: {
+                        const auto catalogue = active_thread_catalogue();
+                        const auto info = std::ranges::find(
+                            catalogue, menu_session_id, &core::session::SessionInfo::session_id);
+                        if (info != catalogue.end()) {
+                            append_history(std::format(
+                                "\n{}\n", toggle_conversation_bookmark(*info).status));
+                        }
+                        break;
+                    }
+                    case ThreadTabMenuAction::Close:
+                        if (const auto error = close_thread(menu_session_id)) {
+                            append_history(std::format("\n\xe2\x9c\x97  {}\n", *error));
+                        }
+                        break;
+                }
+                return true;
+            }
+            if (outcome.consumed) {
+                wake_ui();
+                return true;
+            }
+            if (!thread_tab_menu.active) dismissed_thread_tab_menu = menu_session_id;
         }
 
         // The topmost popover gets the event before the document pane and
@@ -11749,18 +11943,53 @@ RunResult run(RunOptions opts) {
             return true;
         }
 
-        if (event.is_mouse()
-            && event.mouse().button == Mouse::Left
-            && event.mouse().motion == Mouse::Pressed) {
+        if (event.is_mouse()) {
+            // Which tab the pointer is over: the banner names its gestures.
+            const auto& mouse = event.mouse();
             const std::size_t target_count = std::min(
                 thread_tab_hitboxes.size(),
                 thread_tab_session_ids.size());
+            std::optional<std::size_t> target;
             for (std::size_t i = 0; i < target_count; ++i) {
-                if (!thread_tab_hitboxes[i].Contain(event.mouse().x, event.mouse().y)) {
-                    continue;
+                if (thread_tab_hitboxes[i].Contain(mouse.x, mouse.y)) {
+                    target = i;
+                    break;
                 }
-                switch_thread_tab(thread_runtimes.find(thread_tab_session_ids[i]));
-                return true;
+            }
+            const std::string hovered = target ? thread_tab_session_ids[*target] : std::string{};
+            if (hovered != hovered_thread_tab) {
+                hovered_thread_tab = hovered;
+                wake_ui();
+            }
+            if (!target && mouse.motion == Mouse::Pressed) {
+                thread_tab_clicks.forget();
+            }
+            if (target) {
+                const std::string target_id = thread_tab_session_ids[*target];
+                switch (thread_tab_clicks.press(target_id, mouse, std::chrono::steady_clock::now())) {
+                    case ThreadTabGesture::None:
+                        break;
+                    case ThreadTabGesture::Select:
+                        switch_thread_tab(thread_runtimes.find(target_id));
+                        return true;
+                    case ThreadTabGesture::Rename:
+                        begin_thread_tab_rename(target_id);
+                        return true;
+                    case ThreadTabGesture::Menu:
+                        // A second right-click on the tab closes its menu.
+                        if (dismissed_thread_tab_menu != target_id) {
+                            if (const auto runtime = thread_runtimes.find(target_id)) {
+                                open_thread_tab_menu(
+                                    thread_tab_menu, target_id,
+                                    bookmarked_session_ids().contains(target_id),
+                                    thread_has_active_work(runtime)
+                                        ? std::optional<std::string>("busy")
+                                        : std::nullopt);
+                                wake_ui();
+                            }
+                        }
+                        return true;
+                }
             }
         }
 
@@ -12910,16 +13139,12 @@ RunResult run(RunOptions opts) {
                     }
                 }
                 if (!sid.empty()) {
-                    if (auto runtime = thread_runtimes.find(sid)) {
-                        runtime->mutate_metadata([&](ThreadRuntimeMetadata& metadata) {
-                            metadata.thread_name = session_picker_result.rename_name;
-                            metadata.auto_thread_name = false;
-                        });
-                        static_cast<void>(open_threads_picker());
+                    const auto result = rename_thread(sid, session_picker_result.rename_name);
+                    if (!result.ok) {
+                        append_history(std::format("\n✗  {}\n", result.message));
                         return true;
                     }
-                    append_history(std::format(
-                        "\n✗  Active thread {} is no longer available.\n", sid));
+                    static_cast<void>(open_threads_picker());
                 }
                 return true;
             }
@@ -14042,7 +14267,7 @@ RunResult run(RunOptions opts) {
         std::string                     session_picker_query;
         bool                            session_picker_filter_active = false;
         bool                            session_picker_rename_active = false;
-        std::string                     session_picker_rename_buffer;
+        InlineLineEdit                  session_picker_rename_editor;
         std::string                     session_picker_status;
         std::unordered_set<std::string> session_picker_running_ids;
         std::unordered_set<std::string> session_picker_bookmarked;
@@ -14162,7 +14387,7 @@ RunResult run(RunOptions opts) {
                 session_picker_state.mode == SessionPickerMode::Filter;
             session_picker_rename_active =
                 session_picker_state.mode == SessionPickerMode::Rename;
-            session_picker_rename_buffer = session_picker_state.rename_buffer;
+            session_picker_rename_editor = session_picker_state.rename_editor;
             session_picker_status = session_picker_state.status_message;
             if (session_picker_active) session_picker_bookmarked = session_picker_state.bookmarked;
             prompts_picker_snapshot = prompts_picker_state;
@@ -14226,19 +14451,25 @@ RunResult run(RunOptions opts) {
 
         std::vector<ThreadTab> thread_tabs;
         thread_tab_session_ids.clear();
-        if (ui_show_banner && thread_runtimes.size() > 1) {
+        if (thread_tabs_visible()) {
             const auto runtimes = thread_runtimes.ordered_snapshot();
             const auto selected_runtime = thread_runtimes.current();
             thread_tabs.reserve(runtimes.size());
             thread_tab_session_ids.reserve(runtimes.size());
             for (const auto& runtime : runtimes) {
                 auto tab = runtime->tab_identity();
+                const bool renaming = thread_tab_rename
+                    && thread_tab_rename->session_id == tab.session_id;
                 thread_tabs.push_back(ThreadTab{
                     .label = std::move(tab.label),
                     .active = runtime == selected_runtime,
                     .activity = turn_activity_state(*runtime, runtime->unseen_completion()),
                     .waiting = thread_modals.waiting(tab.session_id),
                     .closing = fork_tab_sweeper.closing(runtime),
+                    .rename = renaming ? std::optional(thread_tab_rename->edit) : std::nullopt,
+                    .hovered = hovered_thread_tab == tab.session_id,
+                    .just_renamed = renamed_thread_tab == tab.session_id
+                        && std::chrono::steady_clock::now() < renamed_thread_tab_until,
                 });
                 thread_tab_session_ids.push_back(std::move(tab.session_id));
             }
@@ -14264,6 +14495,15 @@ RunResult run(RunOptions opts) {
             }
         }
 
+        // The row above the tabs: the keys of a name being edited, else the
+        // gestures of the tab under the pointer.
+        std::string_view thread_tab_hint;
+        if (thread_tab_rename) {
+            thread_tab_hint = "Enter save \xc2\xb7 Esc cancel \xc2\xb7 empty = automatic name";
+        } else if (!hovered_thread_tab.empty() && !thread_tab_menu.active) {
+            thread_tab_hint = "double-click rename \xc2\xb7 right-click menu";
+        }
+
         Element banner_el = emptyElement();
         if (ui_show_banner) {
             banner_el = render_startup_banner_panel(
@@ -14280,7 +14520,8 @@ RunResult run(RunOptions opts) {
                 ui_show_spinner.load(std::memory_order_relaxed),
                 animation_tick.load(std::memory_order_relaxed),
                 PopoverTrigger{.hitbox = &mcp_servers_status_box,
-                               .open = mcp_servers_panel_snapshot.active});
+                               .open = mcp_servers_panel_snapshot.active},
+                thread_tab_hint);
         } else {
             agents_status_box = {0, -1, 0, -1};
             mcp_servers_status_box = kEmptyBox;
@@ -14565,7 +14806,7 @@ RunResult run(RunOptions opts) {
                 session_picker_query,
                 session_picker_filter_active,
                 session_picker_rename_active,
-                session_picker_rename_buffer,
+                &session_picker_rename_editor,
                 session_picker_status,
                 session_picker_running_ids,
                 session_picker_bookmarked);
@@ -15054,6 +15295,19 @@ RunResult run(RunOptions opts) {
         const auto rows_below = [&](const Box& anchor) {
             return Terminal::Size().dimy - std::max(0, anchor.y_max) - 2;
         };
+        thread_tab_menu_box = kEmptyBox;
+        if (thread_tab_menu.active) {
+            if (const Box* tab = thread_tab_hitbox(thread_tab_menu.session_id)) {
+                // Tabs sit at the right of the banner: the menu grows left.
+                app_window = overlay_popover_below(
+                    std::move(app_window),
+                    render_thread_tab_menu(thread_tab_menu, &thread_tab_menu_row_boxes),
+                    tab,
+                    PopoverPlacement{.preferred_width = 26, .min_width = 24,
+                                     .align = PopoverAlign::end},
+                    &thread_tab_menu_box);
+            }
+        }
         if (mcp_servers_panel_snapshot.active) {
             // ~6 rows go to the popover's frame, hint and the bottom margin.
             const int popover_body_lines =

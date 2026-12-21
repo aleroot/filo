@@ -1359,7 +1359,7 @@ class RenameCommand : public Command {
 public:
     std::string get_name() const override { return "/rename"; }
     std::string get_description() const override {
-        return "Name the current session (no arg shows it, 'clear' removes it)";
+        return "Name the current thread (no arg edits its name, 'clear' restores the automatic one)";
     }
     bool accepts_arguments() const override { return true; }
 
@@ -1372,6 +1372,9 @@ public:
 
         const std::string arg = trailing_arguments(ctx.text);
         if (arg.empty()) {
+            if (ctx.begin_rename_fn && ctx.begin_rename_fn()) {
+                return;
+            }
             const std::string current = ctx.session_name_fn ? ctx.session_name_fn() : "";
             if (current.empty()) {
                 ctx.append_history_fn(
@@ -1529,7 +1532,7 @@ public:
             "  /prompts            Browse and reuse previous prompts\n"
             "  /resume [id|name]   Restore a saved session by ID, index, or name\n"
             "  /continue           Resume last session when empty, else push the current one on\n"
-            "  /rename [name]      Name the current session for /resume <name>\n"
+            "  /rename [name]      Name the current thread (its tab, /resume <name>); no arg edits it\n"
             "  /bookmark [label]   Bookmark this conversation; reply: one of its replies; off: remove\n"
             "  /bookmarks          Browse bookmarks and open one where it was left\n"
             "  /ps                 Show active terminal commands\n"

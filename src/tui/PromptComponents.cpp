@@ -624,8 +624,17 @@ Element single_cell(std::string_view glyph) {
 // waits for work it handed off), then a finished turn nobody has looked at
 // yet. The selected tab never asks for attention: its outcome is on screen.
 Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) {
-    Color label_color = tab.active ? Color::Black
-                                   : static_cast<Color>(ColorYellowBright);
+    if (tab.rename) {
+        return hbox({
+                   text(" "),
+                   render_inline_edit(*tab.rename, kThreadTabEditWidth),
+                   text(" "),
+               })
+            | color(Color::Black) | bgcolor(FillYellowBright) | ftxui::bold;
+    }
+    Color label_color = tab.active || tab.just_renamed
+        ? Color::Black
+        : static_cast<Color>(ColorYellowBright);
     Elements parts{text(" ")};
     const auto add_marker = [&parts](Element glyph) {
         parts.push_back(std::move(glyph));
@@ -650,10 +659,16 @@ Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) 
             : label_color;
         add_marker(single_cell("●") | color(dot_color) | ftxui::bold);
     }
-    parts.push_back(
-        text(std::format("{} ", fit_column(tab.label, 16))) | color(label_color));
+    auto label = text(fit_column(tab.label, 16));
+    if (tab.hovered && !tab.active && !tab.just_renamed) {
+        label = std::move(label) | ftxui::underlined;
+    }
+    parts.push_back(std::move(label) | color(label_color));
+    parts.push_back(text(" "));
     auto rendered = hbox(std::move(parts));
-    if (tab.active) {
+    if (tab.just_renamed) {
+        rendered = std::move(rendered) | ftxui::bold | bgcolor(FillYellowBright);
+    } else if (tab.active) {
         rendered = std::move(rendered) | ftxui::bold | bgcolor(FillYellowDark);
     }
     return rendered;
@@ -1174,7 +1189,8 @@ Element render_startup_banner_panel(std::string_view provider_name,
                                     const PopoverTrigger& context_sources_trigger,
                                     bool animate,
                                     std::size_t tick,
-                                    const PopoverTrigger& mcp_servers_trigger) {
+                                    const PopoverTrigger& mcp_servers_trigger,
+                                    std::string_view thread_tab_hint) {
     if (context_sources_trigger.hitbox) {
         *context_sources_trigger.hitbox = kEmptyBox;
     }
@@ -1241,7 +1257,16 @@ Element render_startup_banner_panel(std::string_view provider_name,
         vbox(std::move(banner_right_column)),
     }));
 
-    rows.push_back(text(""));
+    // The row above the tabs explains the gesture under the pointer, or the
+    // keys of the name being edited.
+    if (show_thread_tabs && !thread_tab_hint.empty()) {
+        rows.push_back(hbox({
+            filler(),
+            text(std::format("{} ", thread_tab_hint)) | color(ColorTextMuted),
+        }));
+    } else {
+        rows.push_back(text(""));
+    }
     if (!context_sources_label.empty() || show_thread_tabs) {
         Elements summary_row{
             render_runtime_status_summary(provider_name, model_name, mcp_server_count,
@@ -2171,7 +2196,7 @@ Element render_session_picker_panel(
     std::string_view query,
     bool filter_active,
     bool rename_active,
-    std::string_view rename_buffer,
+    const InlineLineEdit* rename_editor,
     std::string_view status_message,
     const std::unordered_set<std::string>& running_session_ids,
     const std::unordered_set<std::string>& bookmarked_session_ids) {
@@ -2211,7 +2236,7 @@ Element render_session_picker_panel(
                 | color(ColorTextSecondary),
             filler(),
             text(rename_active
-                     ? "Enter save  ·  Esc cancel"
+                     ? "Enter save  ·  Esc cancel  ·  empty = automatic name"
                      : filter_active
                          ? "type to filter  ·  Enter/Esc done"
                          : std::string{browse_help})
@@ -2228,11 +2253,10 @@ Element render_session_picker_panel(
             filler(),
         }));
     }
-    if (rename_active) {
+    if (rename_active && rename_editor != nullptr) {
         chrome.push_back(hbox({
             text(" Rename: ") | color(ColorYellowBright),
-            text(std::string{rename_buffer}) | color(ColorText),
-            text("█") | color(ColorYellowBright),
+            render_inline_edit(*rename_editor, 40) | color(ColorText),
             filler(),
         }));
     }

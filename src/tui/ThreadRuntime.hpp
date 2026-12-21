@@ -70,9 +70,10 @@ struct ReviewActivity {
 
 struct ThreadRuntimeMetadata {
     std::string session_id;
-    /// User-facing label for this live runtime. This is intentionally not
-    /// persisted as the session name: threads and sessions have independent
-    /// identities and lifecycles.
+    /// User-facing label for this live runtime, shown on its tab. A rename
+    /// (tab, /rename, /threads) sets it and `session_name` together, and a
+    /// named conversation reopens under its name; the automatic name (the
+    /// project's) is never saved.
     std::string thread_name = {};
     /// True when `thread_name` was auto-derived from the workspace directory
     /// name rather than chosen by the user. Auto-derived names follow the

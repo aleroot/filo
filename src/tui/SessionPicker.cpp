@@ -127,13 +127,14 @@ SessionPickerEventResult handle_session_picker_event(
 
     // ── Rename mode ──────────────────────────────────────────────────────────
     if (state.mode == SessionPickerMode::Rename) {
-        if (event == ftxui::Event::Escape) {
+        const auto outcome = handle_inline_edit_event(state.rename_editor, event);
+        if (outcome == InlineEditResult::Cancel) {
             state.mode = SessionPickerMode::Browse;
-            state.rename_buffer.clear();
+            state.rename_editor = {};
             state.status_message.clear();
             return result;
         }
-        if (event == ftxui::Event::Return) {
+        if (outcome == InlineEditResult::Commit) {
             const auto focused = selected_session(state);
             if (!focused) {
                 state.mode = SessionPickerMode::Browse;
@@ -141,19 +142,9 @@ SessionPickerEventResult handle_session_picker_event(
             }
             result.action = SessionPickerAction::RenameCommit;
             result.filtered_index = state.selected;
-            result.rename_name = state.rename_buffer;
+            result.rename_name = std::move(state.rename_editor.text);
             state.mode = SessionPickerMode::Browse;
-            state.rename_buffer.clear();
-            return result;
-        }
-        if (event == ftxui::Event::Backspace) {
-            if (!state.rename_buffer.empty()) {
-                state.rename_buffer.pop_back();
-            }
-            return result;
-        }
-        if (is_printable_char(event)) {
-            state.rename_buffer += event.character();
+            state.rename_editor = {};
             return result;
         }
         return result;
@@ -261,8 +252,8 @@ SessionPickerEventResult handle_session_picker_event(
         if (state.resource == SessionPickerResource::ActiveThreads && count > 0) {
             const auto focused = selected_session(state);
             state.mode = SessionPickerMode::Rename;
-            state.rename_buffer = focused ? focused->name : std::string{};
-            state.status_message = "Rename thread — Enter to save, Esc to cancel";
+            state.rename_editor = begin_inline_edit(focused ? focused->name : std::string{});
+            state.status_message = "Rename thread — Enter to save, Esc to cancel, empty = automatic name";
         }
         return result;
     }

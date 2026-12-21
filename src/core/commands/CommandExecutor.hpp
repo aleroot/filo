@@ -112,8 +112,12 @@ struct CommandContext {
     std::function<void()> start_new_thread_fn = {};
     std::function<bool()> open_prompts_picker_fn = {};
     std::function<void(std::string_view)> resume_session_fn = {};
-    // Renames the current session (empty = clear). Returns outcome message.
+    // Renames the current thread and its session (empty = automatic name).
+    // Returns outcome message.
     std::function<CommandOperationResult(std::string_view)> rename_session_fn = {};
+    /// `/rename` without a name: opens the interactive name editor. False
+    /// when there is none, and the current name is printed instead.
+    std::function<bool()> begin_rename_fn = {};
     // Current session name (for /rename display).
     std::function<std::string()> session_name_fn = {};
     /// Bookmarks the current conversation with a label (empty keeps the one

@@ -6,6 +6,7 @@
 // Owns picker state + pure event handling so MainApp stays a thin wiring layer.
 // Rendering lives in PromptComponents; catalogue logic lives in ThreadCatalog.
 
+#include "InlineLineEdit.hpp"
 #include "core/session/SessionStore.hpp"
 #include "core/session/ThreadCatalog.hpp"
 
@@ -38,7 +39,7 @@ struct SessionPickerState {
     std::vector<core::session::SessionInfo> sessions = {};   ///< full catalogue
     std::vector<core::session::SessionInfo> filtered = {};   ///< after query
     std::string query = {};
-    std::string rename_buffer = {};
+    InlineLineEdit rename_editor = {};
     std::string status_message = {};
     std::string current_session_id = {};
     /// Sessions with a bookmark: listed first, under "Bookmarked".

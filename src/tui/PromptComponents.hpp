@@ -3,6 +3,7 @@
 #include "AnchoredPopover.hpp"
 #include "Autocomplete.hpp"
 #include "DiffPreview.hpp"
+#include "InlineLineEdit.hpp"
 #include "CodeBlockRunner.hpp"
 #include "ModelCatalogStatus.hpp"
 #include "RewindPicker.hpp"
@@ -105,6 +106,10 @@ enum class TurnActivityState {
     Failed,     ///< The last turn was cancelled or errored.
 };
 
+/// Columns of the name field a tab widens into while it is renamed in place
+/// (the tab adds a space on either side).
+inline constexpr int kThreadTabEditWidth = 28;
+
 struct ThreadTab {
     std::string label;
     bool active = false;
@@ -119,6 +124,13 @@ struct ThreadTab {
     /// by itself: the share of its wait still ahead, 1 down to 0. The tab
     /// fades and its dot empties as the time runs out.
     std::optional<double> closing = std::nullopt;
+    /// Set while the user renames this tab in place: the field drawn instead
+    /// of the label.
+    std::optional<InlineLineEdit> rename = std::nullopt;
+    /// The pointer is over the tab.
+    bool hovered = false;
+    /// The tab was renamed a moment ago and lights up to confirm it.
+    bool just_renamed = false;
 };
 
 using ReviewBaseRef = core::scm::BranchRef;
@@ -340,7 +352,8 @@ ftxui::Element render_startup_banner_panel(std::string_view provider_name,
                                            const PopoverTrigger& context_sources_trigger = {},
                                            bool animate = false,
                                            std::size_t tick = 0,
-                                           const PopoverTrigger& mcp_servers_trigger = {});
+                                           const PopoverTrigger& mcp_servers_trigger = {},
+                                           std::string_view thread_tab_hint = {});
 
 ftxui::Element render_model_selection_panel(int selected_index,
                                             std::string_view manual_description,
@@ -436,7 +449,7 @@ ftxui::Element render_session_picker_panel(
     std::string_view query = {},
     bool filter_active = false,
     bool rename_active = false,
-    std::string_view rename_buffer = {},
+    const InlineLineEdit* rename_editor = nullptr,
     std::string_view status_message = {},
     const std::unordered_set<std::string>& running_session_ids = {},
     const std::unordered_set<std::string>& bookmarked_session_ids = {});

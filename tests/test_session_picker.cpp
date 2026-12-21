@@ -115,8 +115,10 @@ TEST_CASE("Thread picker offers new, rename, and close but never session deletio
         state, ftxui::Event::Character('r'));
     CHECK(rename_start.handled);
     CHECK(state.mode == SessionPickerMode::Rename);
+    CHECK(state.rename_editor.text == "one");
+    CHECK(state.rename_editor.selected_all);
 
-    state.rename_buffer.clear();
+    // The name opens selected: the first character replaces it.
     static_cast<void>(tui::handle_session_picker_event(
         state, ftxui::Event::Character('x')));
     auto rename_commit = tui::handle_session_picker_event(state, ftxui::Event::Return);
