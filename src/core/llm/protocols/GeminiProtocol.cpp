@@ -466,10 +466,19 @@ std::string serialize_gemini_request(const ChatRequest& req,
         // Cloud Code Assist clients send `functionResponse` parts as `model`
         // (the Antigravity hub: as `user` for Anthropic models).
         if (tool_result) role = extras ? extras->tool_result_role : "model";
+        // The results of one turn's calls share a single content, as the
+        // Antigravity hub and Gemini's function-calling docs send them.
+        const bool joins_results = tool_result && i > 0 && filtered_messages[i - 1].role == "tool";
+        const bool results_follow = tool_result && i + 1 < filtered_messages.size()
+            && filtered_messages[i + 1].role == "tool";
 
-        payload += R"({"role":")";
-        payload += core::utils::escape_json_string(role);
-        payload += R"(","parts":[)";
+        if (joins_results) {
+            payload += ',';
+        } else {
+            payload += R"({"role":")";
+            payload += core::utils::escape_json_string(role);
+            payload += R"(","parts":[)";
+        }
 
         const auto signatures = recorded_thought_signatures(msg);
         // The model's signed thinking leads its turn (see
@@ -509,7 +518,41 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 payload += core::utils::escape_json_string(msg.content);
                 payload += '"';
             }
-            payload += "}}}";
+            // Media the tool returned (an image `read` opened) rides in the
+            // response's own `parts`, as the Antigravity hub sends it; only a
+            // protocol that keeps media on tool messages leaves any here.
+            std::string media;
+            std::string unavailable;
+            for (const auto& part : msg.content_parts) {
+                if (part.type == ContentPartType::Text) continue;
+                const auto encoded = audio_refusals.contains(&part) ? std::nullopt : encode_media_part(part);
+                if (!encoded.has_value() || encoded->is_url_reference()) {
+                    if (!unavailable.empty()) unavailable += ' ';
+                    unavailable += audio_refusals.contains(&part)
+                        ? audio_refusals.at(&part)
+                        : unavailable_media_attachment_text(part.type, media_reference(part));
+                    continue;
+                }
+                if (!media.empty()) media += ',';
+                media += R"({"inlineData":{"mimeType":")";
+                media += core::utils::escape_json_string(
+                    part.type == ContentPartType::Audio ? gemini_audio_mime(part) : encoded->mime_type);
+                media += R"(","data":")";
+                media += core::utils::escape_json_string(encoded->base64_data);
+                media += R"("}})";
+            }
+            if (!unavailable.empty()) {
+                payload += R"(,"note":")";
+                payload += core::utils::escape_json_string(unavailable);
+                payload += '"';
+            }
+            payload += '}';
+            if (!media.empty()) {
+                payload += R"(,"parts":[)";
+                payload += media;
+                payload += ']';
+            }
+            payload += "}}";
         } else if (!msg.tool_calls.empty()) {
             // Text the model wrote before its calls belongs to the same turn.
             if (!msg.content.empty()) {
@@ -591,6 +634,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
             append_text_part(payload, msg.content, signatures, replay_thinking);
         }
 
+        if (results_follow) continue;
         payload += "]}";
         if (i < filtered_messages.size() - 1) payload += ',';
     }

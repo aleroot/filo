@@ -107,26 +107,41 @@ void EndpointModelCards::ensure(std::string_view model) const {
     const bool provider_knows_model =
         static_cast<bool>(resolve_model_metadata(model, snapshot.models, nullptr));
     const bool registry_knows_model = ModelRegistry::instance().has_model(model);
-    const bool targeted_refresh =
-        snapshot.state == ModelCatalogDiscoveryState::Succeeded
-        && !provider_knows_model
-        && !registry_knows_model;
+    // An id the catalog does not list forces one refresh, in case it was
+    // published since; asking again on every request would fetch the catalog
+    // twice a turn for a model it will never serve.
+    const bool unknown = !provider_knows_model && !registry_knows_model;
+    const bool unlisted = unknown && snapshot.state == ModelCatalogDiscoveryState::Succeeded;
+    bool targeted_refresh = false;
+    if (unlisted) {
+        // Starting the refresh under the lock marks it in flight before a
+        // concurrent caller for the same id reads the snapshot again below,
+        // so that caller waits for it rather than using the stale catalog.
+        const std::lock_guard lock(unlisted_mutex_);
+        if (unlisted_.emplace(model).second) {
+            targeted_refresh = true;
+            discover({.timeout_ms = 2500, .force_refresh = true});
+        }
+        snapshot = ModelCatalogAvailability::instance().snapshot(endpoint_.catalog_key());
+    }
 
     // A retained provider catalog remains the primary tier while a refresh is
     // due or has failed transiently. Only block when no API data has ever been
     // obtained; this keeps requests reliable without adding recurring latency.
-    if (snapshot.state != ModelCatalogDiscoveryState::PermanentSkip
-        && (targeted_refresh || snapshot.refresh_due())) {
+    if (!targeted_refresh
+        && snapshot.state != ModelCatalogDiscoveryState::PermanentSkip
+        && snapshot.refresh_due()) {
         discover({
             .timeout_ms = 2500,
-            .force_refresh =
-                targeted_refresh
-                || snapshot.state == ModelCatalogDiscoveryState::Succeeded,
+            .force_refresh = snapshot.state == ModelCatalogDiscoveryState::Succeeded,
         });
         snapshot = ModelCatalogAvailability::instance().snapshot(endpoint_.catalog_key());
     }
     if (snapshot.state != ModelCatalogDiscoveryState::PermanentSkip
         && (targeted_refresh
+            // A refresh in flight, another request's for this id included,
+            // may still bring the card.
+            || (unknown && snapshot.refresh_in_progress)
             || (snapshot.models.empty()
                 && (snapshot.refresh_in_progress || !snapshot.checked)))) {
         (void)ModelCatalogAvailability::instance().wait_for_snapshot(

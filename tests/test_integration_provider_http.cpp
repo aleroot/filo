@@ -1815,6 +1815,40 @@ TEST_CASE("Codex ultra reaches the wire as the catalog's level plus proactive de
     CHECK_THAT(bodies[0], !Catch::Matchers::ContainsSubstring(R"("effort":"ultra")"));
 }
 
+TEST_CASE("A model the catalog does not list forces one catalog refresh, not one per request",
+          "[integration][model-catalog][discovery]") {
+    httplib::Server server;
+    std::atomic<int> catalog_fetches{0};
+    server.Get("/backend-api/codex/models", [&](const httplib::Request&, httplib::Response& res) {
+        ++catalog_fetches;
+        res.set_content(R"({"models":[{"slug":"gpt-listed-wire","visibility":"list"}]})", "application/json");
+    });
+
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        SKIP("Local socket bind/listen is unavailable in this environment.");
+    }
+    std::jthread server_thread([&server]() { server.listen_after_bind(); });
+    ScopedServerStop stop_server(server);
+    wait_until_running(server);
+
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}/backend-api/codex", port),
+        core::auth::ApiKeyCredentialSource::as_bearer("test-key"),
+        "gpt-listed-wire",
+        std::make_unique<CodexResponsesProtocol>(),
+        core::config::ApiType::OpenAI,
+        "openai-unlisted-refresh");
+
+    provider->prepare_model_metadata("gpt-listed-wire");
+    const int initial = catalog_fetches.load();
+    REQUIRE(initial >= 1);
+    // A hand-typed id the catalog never served: one refresh checks whether it
+    // was published since; later turns reuse that answer.
+    for (int turn = 0; turn < 4; ++turn) provider->prepare_model_metadata("gpt-unlisted-wire");
+    CHECK(catalog_fetches.load() == initial + 1);
+}
+
 TEST_CASE("Fable 5.1 completes an HTTP tool round trip after a context change",
           "[integration][http][claude][fable51]") {
     httplib::Server server;

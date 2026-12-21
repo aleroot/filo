@@ -189,6 +189,37 @@ TEST_CASE("Gemini tool results ride on a model turn", "[GeminiProvider][tool-cal
         R"("functionCall":{"id":"call_gemini_7","name":"run_command")"));
 }
 
+TEST_CASE("Gemini sends the results of parallel calls in one content", "[GeminiProvider][tool-call]") {
+    ChatRequest req;
+    req.model = "gemini-2.5-flash";
+    req.messages.push_back(Message{.role = "user", .content = "Read all three"});
+    Message call{.role = "assistant"};
+    for (const char* id : {"c1", "c2", "c3"}) {
+        call.tool_calls.push_back(ToolCall{.id = id, .function = {.name = "read", .arguments = "{}"}});
+    }
+    req.messages.push_back(call);
+    for (const char* id : {"c1", "c2", "c3"}) {
+        req.messages.push_back(Message{.role = "tool", .content = id, .name = "read", .tool_call_id = id});
+    }
+    req.messages.push_back(Message{.role = "user", .content = "Thanks"});
+
+    // The Antigravity hub sends one `model` content holding every
+    // functionResponse of the turn, not one content per result.
+    const std::string payload = serialize_gemini_request(req, req.model);
+    simdjson::dom::parser parser;
+    const auto document = parser.parse(payload);
+    simdjson::dom::array contents;
+    REQUIRE(document["contents"].get_array().get(contents) == simdjson::SUCCESS);
+    REQUIRE(contents.size() == 4);
+    CHECK(contents.at(2)["role"].get_string().value() == "model");
+    simdjson::dom::array results;
+    REQUIRE(contents.at(2)["parts"].get_array().get(results) == simdjson::SUCCESS);
+    REQUIRE(results.size() == 3);
+    CHECK(results.at(0)["functionResponse"]["id"].get_string().value() == "c1");
+    CHECK(results.at(2)["functionResponse"]["id"].get_string().value() == "c3");
+    CHECK(contents.at(3)["role"].get_string().value() == "user");
+}
+
 TEST_CASE("Gemini serializer keeps malformed tool data inside valid JSON",
           "[GeminiProvider][tool-call][regression]") {
     ChatRequest req;
@@ -952,6 +983,68 @@ TEST_CASE("GeminiAntigravityProtocol keeps one session id per conversation and n
     REQUIRE(d2["request"]["labels"]["request_id"].get(r2) == simdjson::SUCCESS);
     REQUIRE(r1 == std::string(t1) + "-0");
     REQUIRE(r2 == std::string(t2) + "-1");
+}
+
+TEST_CASE("GeminiAntigravityProtocol counts each tool result and one user request as hub steps",
+          "[gemini][antigravity]") {
+    GeminiAntigravityProtocol protocol;
+    // Filo's context preamble and the prompt are one request to the hub.
+    auto first = antigravity_request("gemini-helium-high", "[Project Context]");
+    first.messages.push_back(Message{.role = "user", .content = "Read three files"});
+    auto second = first;
+    Message call{.role = "assistant"};
+    for (const char* id : {"c1", "c2", "c3"}) {
+        call.tool_calls.push_back(ToolCall{.id = id, .function = {.name = "read", .arguments = "{}"}});
+    }
+    second.messages.push_back(call);
+    for (const char* id : {"c1", "c2", "c3"}) {
+        second.messages.push_back(Message{.role = "tool", .content = id, .name = "read", .tool_call_id = id});
+    }
+
+    simdjson::dom::parser p1, p2;
+    const auto d1 = parse_json(p1, protocol.serialize(first));
+    const auto d2 = parse_json(p2, protocol.serialize(second));
+    std::string_view l1, l2;
+    REQUIRE(d1["request"]["labels"]["last_step_index"].get(l1) == simdjson::SUCCESS);
+    REQUIRE(d2["request"]["labels"]["last_step_index"].get(l2) == simdjson::SUCCESS);
+    // A hub capture of the same exchange: /1 with index 0, then /5 with index
+    // 4 although the second request has three contents.
+    CHECK(l1 == "0");
+    CHECK(l2 == "4");
+    CHECK_THAT(std::string(request_id_of(d1)), Catch::Matchers::EndsWith("/1"));
+    CHECK_THAT(std::string(request_id_of(d2)), Catch::Matchers::EndsWith("/5"));
+}
+
+TEST_CASE("GeminiAntigravityProtocol sends a tool's image inside its functionResponse",
+          "[gemini][antigravity][vision]") {
+    const auto image = make_temp_image_file();
+    GeminiAntigravityProtocol protocol;
+    auto req = antigravity_request("gemini-helium-high", "What colour is it?");
+    Message call{.role = "assistant"};
+    call.tool_calls.push_back(ToolCall{.id = "c1", .function = {.name = "read", .arguments = "{}"}});
+    req.messages.push_back(call);
+    req.messages.push_back(Message{.role = "tool",
+                                   .content = "[Image red.png]",
+                                   .content_parts = {ContentPart::make_image(image.string(), "image/png")},
+                                   .name = "read",
+                                   .tool_call_id = "c1"});
+
+    // The hub sends `functionResponse.parts:[{inlineData}]` for Gemini and
+    // Claude models alike, and no user message after the results.
+    fit_tool_result_media(req, protocol.tool_result_media());
+    simdjson::dom::parser parser;
+    const auto doc = parse_json(parser, protocol.serialize(req));
+    simdjson::dom::array contents;
+    REQUIRE(doc["request"]["contents"].get_array().get(contents) == simdjson::SUCCESS);
+    REQUIRE(contents.size() == 3);
+    const auto response = contents.at(2)["parts"].at(0)["functionResponse"];
+    CHECK(response["response"]["output"].get_string().value() == "[Image red.png]");
+    CHECK(response["parts"].at(0)["inlineData"]["mimeType"].get_string().value() == "image/png");
+    std::string_view data;
+    REQUIRE(response["parts"].at(0)["inlineData"]["data"].get(data) == simdjson::SUCCESS);
+    CHECK(!data.empty());
+    // Its step count matches: user, model, one tool result.
+    CHECK_THAT(std::string(request_id_of(doc)), Catch::Matchers::EndsWith("/3"));
 }
 
 TEST_CASE("GeminiAntigravityProtocol anchors its ids on the explicit session id",

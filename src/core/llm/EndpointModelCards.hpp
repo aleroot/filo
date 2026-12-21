@@ -6,7 +6,9 @@
 #include "ModelRegistry.hpp"
 
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -48,7 +50,7 @@ public:
 
     void discover(const ModelCatalogDiscoveryOptions& options) const;
     /// Waits briefly for a catalog that has never answered, or that does not
-    /// know @p model yet.
+    /// know @p model yet; a model it does not list forces one refresh only.
     void ensure(std::string_view model) const;
 
     /// Catalog card over registry card, with the configured window.
@@ -78,6 +80,9 @@ private:
 
     const HttpEndpoint& endpoint_;
     const protocols::ApiProtocolBase* protocol_;
+    /// Models a refreshed catalog was already asked about and did not list.
+    mutable std::mutex unlisted_mutex_;
+    mutable std::set<std::string, std::less<>> unlisted_;
 };
 
 } // namespace core::llm

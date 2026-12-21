@@ -629,15 +629,21 @@ std::string GeminiAntigravityProtocol::serialize(const ChatRequest& req) const {
     const bool claude = is_claude_model(model);
     const bool gemini = lowered.starts_with("gemini-");
 
-    // The hub numbers a trajectory by the `contents` it sends: one content per
-    // turn, so the first request of a cascade carries 1, the request after one
-    // tool round carries 3, and so on. `requestId` ends with that count and
-    // `labels.last_step_index` with count-1, while `labels.request_id` ends
-    // with the 0-based index of this request inside the trajectory — one prior
-    // assistant message == one prior request.
-    const auto contents = static_cast<int>(std::count_if(
-        req.messages.begin(), req.messages.end(),
-        [](const Message& m) { return m.role != "system"; }));
+    // The hub numbers a trajectory by its steps: the user's request, each
+    // model turn and each tool result, so the first request of a cascade
+    // carries 1 and the one after a round of three parallel calls carries 5.
+    // `requestId` ends with that count and `labels.last_step_index` with
+    // count-1, while `labels.request_id` ends with the 0-based index of this
+    // request inside the trajectory — one prior assistant message == one prior
+    // request. Consecutive user messages (Filo's context preamble and the
+    // prompt) are the one request the hub sends as a single step.
+    int contents = 0;
+    const Message* previous_step = nullptr;
+    for (const auto& message : req.messages) {
+        if (message.role == "system") continue;
+        if (!(message.role == "user" && previous_step && previous_step->role == "user")) ++contents;
+        previous_step = &message;
+    }
     const auto prior_requests = static_cast<int>(std::count_if(
         req.messages.begin(), req.messages.end(),
         [](const Message& m) { return m.role == "assistant"; }));

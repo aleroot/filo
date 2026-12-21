@@ -146,6 +146,11 @@ public:
                          const std::function<bool()>& cancelled,
                          const ProtocolRequester& requester) override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
+    /// The hub sends a tool's image inside its `functionResponse.parts`, for
+    /// Gemini and Claude models alike, not as a following user message.
+    [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {
+        return ToolResultMediaPlacement::native;
+    }
     /// Also keeps the AI credits balance a response reports.
     [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
     [[nodiscard]] cpr::Header build_headers(const core::auth::AuthInfo& auth) const override;
