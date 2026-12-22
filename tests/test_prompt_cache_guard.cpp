@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "PromptCacheTestSupport.hpp"
@@ -488,6 +489,16 @@ TEST_CASE("PromptCacheTracker follows the cache the conversation last used",
         CHECK(tracker.state(openai, "cache-model", 0).last_exchange_at == kT0 + 1min);
     }
 
+    SECTION("a provider whose cache a continuation reads keeps the request") {
+        auto profile = PromptCacheProfile::estimated(core::llm::kEstimatedPromptCacheTtl);
+        profile.continuation_reads = true;
+        CHECK_FALSE(PromptCacheGuard::can_keep_warm(profile));
+        auto gemini = std::make_shared<test_support::CachingProvider>(profile);
+        tracker.record(exchange(gemini, kT0 + 1min, request));
+        REQUIRE(tracker.replay().has_value());
+        CHECK(tracker.replay()->request == request);
+    }
+
     SECTION("a provider without a billed cache clears the tracking") {
         auto local = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::none());
         tracker.record(exchange(local, kT0 + 1min, request));
@@ -968,7 +979,10 @@ TEST_CASE("Keeping the cache warm replays the last request beside the conversati
 }
 
 TEST_CASE("A cache that a replay does not renew is never replayed", "[prompt-cache][agent]") {
-    auto agent = test_support::make_prompt_cache_agent(std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, false)));
+    auto profile = PromptCacheProfile::documented(5min, false);
+    // A request kept to be continued is not one to send again.
+    profile.continuation_reads = GENERATE(false, true);
+    auto agent = test_support::make_prompt_cache_agent(std::make_shared<test_support::CachingProvider>(profile));
     test_support::send_prompt_and_wait(agent, "hello");
 
     std::promise<core::agent::Agent::PromptCacheRefresh> done;

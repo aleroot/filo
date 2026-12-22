@@ -247,6 +247,7 @@ private:
     /// Sends one attempt; the error is the network policy's refusal.
     [[nodiscard]] std::expected<void, std::string> send_http(HttpAttempt& attempt, bool encode_body);
     void forward_http_event(std::string_view event, HttpAttempt& attempt);
+    void forward_http_result(protocols::ParseResult result, HttpAttempt& attempt);
     [[nodiscard]] HttpStep settle_http_attempt(HttpAttempt& attempt, HttpRetryState& state);
     [[nodiscard]] std::optional<HttpStep> resend_rejected_request(
         const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state);
@@ -809,7 +810,10 @@ std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, bool 
 
 void Exchange::forward_http_event(std::string_view event, HttpAttempt& attempt) {
     if (event.empty() || attempt.streamed_status >= 400) return;
-    protocols::ParseResult result = protocol_->parse_event(event);
+    forward_http_result(protocol_->parse_event(event), attempt);
+}
+
+void Exchange::forward_http_result(protocols::ParseResult result, HttpAttempt& attempt) {
     observe_turn(result);
     // The endpoint's handle for the response it is serving: a cancel can
     // name it.
@@ -879,6 +883,11 @@ Exchange::HttpStep Exchange::settle_http_attempt(HttpAttempt& attempt, HttpRetry
         }
     }
     const auto& r = attempt.response;
+    // Only a body that ended by itself: a broken one may have lost the rest.
+    if (!attempt.done_signalled && r.status_code == 200 && !attempt.transport_failed()
+        && !cancelled()) {
+        forward_http_result(protocol_->close_stream(), attempt);
+    }
     if (r.status_code != 200) {
         core::logging::debug("[HTTP] Response status={}, body={}", r.status_code,
                              attempt.body().substr(0, 500));

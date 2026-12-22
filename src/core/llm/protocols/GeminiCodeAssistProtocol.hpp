@@ -21,6 +21,9 @@ public:
 
     [[nodiscard]] std::string_view event_delimiter() const noexcept override { return "\n\n"; }
     [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
+    [[nodiscard]] ParseResult close_stream() override { return reply_end_.close(); }
+    [[nodiscard]] bool requires_terminal_event() const noexcept override { return true; }
+    void reset_attempt_state() override { reply_end_.reset(); }
     [[nodiscard]] std::string_view name() const noexcept override { return "gemini_code_assist"; }
     [[nodiscard]] std::string model_id(std::string_view model) const override;
     [[nodiscard]] bool supports_model_catalog() const noexcept override { return false; }
@@ -29,10 +32,20 @@ public:
     [[nodiscard]] AudioInputPolicy audio_input() const noexcept override {
         return gemini_audio_input();
     }
+    /// The Gemini API's (gemini_prompt_cache_profile), measured the same on
+    /// Antigravity: Hydrogen and Helium re-read nothing at another effort,
+    /// while its Claude models kept their cache across efforts.
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(
+        std::string_view model) const noexcept override {
+        return gemini_prompt_cache_profile(model);
+    }
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<GeminiCodeAssistProtocol>(*this);
     }
+
+private:
+    GeminiReplyEnd reply_end_;
 };
 
 } // namespace core::llm::protocols

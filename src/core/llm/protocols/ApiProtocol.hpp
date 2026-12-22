@@ -480,6 +480,15 @@ public:
         return false;
     }
 
+    /**
+     * @brief The response body ended and no event was the terminal one.
+     *
+     * A wire without a terminal event (Gemini) settles the reply here: a
+     * `done` result ends it like a terminal event would. The default says
+     * nothing, leaving the end to requires_terminal_event().
+     */
+    [[nodiscard]] virtual ParseResult close_stream() { return {}; }
+
     /// Stream over HTTP/1.1 instead of letting libcurl negotiate HTTP/2.
     /// Node's fetch, which MiniMax Code uses, does not offer HTTP/2. Some SSE
     /// gateways reset an HTTP/2 stream without `message_stop`.

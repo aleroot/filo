@@ -62,7 +62,7 @@ ParseResult GeminiCodeAssistProtocol::parse_event(std::string_view raw_event) {
     if (!sse::parse_event_payload(raw_event, parsed)) return {};
 
     if (parsed.is_done) {
-        ParseResult result;
+        ParseResult result = reply_end_.close();
         result.done = true;
         return result;
     }
@@ -87,26 +87,7 @@ ParseResult GeminiCodeAssistProtocol::parse_event(std::string_view raw_event) {
 
     // The wrapped object is the same Gemini response shape, so it shares the
     // plain-Gemini parser (thought summaries, complete tool calls, usage).
-    const std::string response_json = simdjson::minify(response_el);
-    auto parts = parse_gemini_sse_chunk(response_json);
-    const GeminiUsageMetadata usage = extract_gemini_usage_metadata(response_json);
-    result.prompt_tokens = usage.prompt_tokens;
-    result.completion_tokens = usage.completion_tokens;
-    result.reasoning_tokens = usage.reasoning_tokens;
-    result.cached_prompt_tokens = usage.cached_prompt_tokens;
-
-    if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()
-        || !parts.signatures.empty()) {
-        StreamChunk chunk;
-        chunk.content = std::move(parts.content);
-        if (!parts.reasoning.empty()) {
-            chunk.reasoning_content = std::move(parts.reasoning);
-            chunk.reasoning_protocol = "gemini";
-        }
-        chunk.tools = std::move(parts.tools);
-        chunk.continuation_items = std::move(parts.signatures);
-        result.chunks.push_back(std::move(chunk));
-    }
+    read_gemini_response(simdjson::minify(response_el), reply_end_, result);
     return result;
 }
 

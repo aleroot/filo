@@ -710,8 +710,9 @@ PromptCacheProfile RouterProvider::prompt_cache_profile(std::string_view) const 
     std::lock_guard lock(state_mutex_);
     auto profile = last_prompt_cache_profile_;
     // A replay is routed afresh and may land on another provider's cache, so
-    // it cannot be relied on to renew this one.
+    // it cannot be relied on to read or renew this one.
     profile.replay_renews = false;
+    profile.continuation_reads = false;
     return profile;
 }
 

@@ -120,6 +120,17 @@ serialize_gemini_request(const ChatRequest& req, const std::string& default_mode
 /// under the 20 MB inline limit.
 [[nodiscard]] AudioInputPolicy gemini_audio_input() noexcept;
 
+/// GeminiChunkParts::finish_reason of a prompt the API blocked: such a
+/// response has a `promptFeedback.blockReason` and no candidate.
+inline constexpr std::string_view kGeminiPromptBlocked = "PROMPT_BLOCKED";
+
+/// The implicit prompt cache of a Gemini @p model (ai.google.dev
+/// gemini-api/docs/caching, 2026-12-22): `thinkingLevel` leads the cached
+/// prefix, so another effort reads none of it. Retention is best effort, and
+/// keep-alive requests promise nothing, so the lifetime stays the default
+/// estimate; Gemini 4 guarantees that much from 2027-01-12.
+[[nodiscard]] PromptCacheProfile gemini_prompt_cache_profile(std::string_view model) noexcept;
+
 /// Content, thought-summary and tool-call parts of one Gemini response object.
 struct GeminiChunkParts {
     /// `parts[].text` of ordinary (non-thought) parts.
@@ -130,6 +141,11 @@ struct GeminiChunkParts {
     std::vector<ToolCall> tools;
     /// One kThoughtSignatureContinuationKind item per signed `functionCall`.
     std::vector<ContinuationItem> signatures;
+    /// `finishReason` as sent (`STOP`, `MAX_TOKENS`, …), or
+    /// kGeminiPromptBlocked when `promptFeedback` refused the prompt.
+    std::string finish_reason;
+    /// `finishMessage`, or the prompt's `blockReason`.
+    std::string finish_message;
 };
 
 /**
@@ -158,6 +174,35 @@ struct GeminiChunkParts {
 extract_gemini_usage_metadata(std::string_view json_sv);
 
 /**
+ * @brief How a streamed Gemini reply ended, held until the body closes.
+ *
+ * Gemini has no terminal event: `finishReason` comes on a late chunk, can be
+ * followed by others (Antigravity's safety metadata) and was sent on every
+ * chunk by older models. So the last one counts, and only once the stream is
+ * over. A reply that never named one was cut off.
+ */
+class GeminiReplyEnd {
+public:
+    void observe(GeminiChunkParts& parts);
+    /// The end of the reply as the agent reads it: the output limit as
+    /// `max_tokens`, and an open turn for the endings the Antigravity hub
+    /// answers with a new attempt (2.42.0): a malformed call and a content
+    /// filter, with what it tells the model, and an unspecified stop. Not
+    /// `done` when no finish reason arrived.
+    [[nodiscard]] ParseResult close();
+    void reset();
+
+private:
+    std::string reason_;
+    std::string message_;
+};
+
+/// Adds one Gemini response object's text, thinking, calls, signatures and
+/// usage to @p result, and notes its finish reason in @p end.
+void read_gemini_response(std::string_view response_json, GeminiReplyEnd& end,
+                          ParseResult& result);
+
+/**
  * @brief Google Gemini streaming API protocol.
  *
  * **Request**: `POST {base_url}/v1beta/models/{model}:streamGenerateContent?alt=sse`
@@ -167,7 +212,7 @@ extract_gemini_usage_metadata(std::string_view json_sv);
  * `candidates[0].content.parts` array with text or `functionCall` parts.
  * Unlike OpenAI, function call arguments are delivered complete in a single event.
  *
- * **Stateless**: Gemini SSE events are self-contained; no cross-event state needed.
+ * The only cross-event state is the finish reason (see GeminiReplyEnd).
  */
 class GeminiProtocol : public ApiProtocolBase {
 public:
@@ -181,14 +226,24 @@ public:
 
     [[nodiscard]] std::string_view event_delimiter() const noexcept override { return "\n\n"; }
     [[nodiscard]] ParseResult      parse_event(std::string_view raw_event) override;
+    [[nodiscard]] ParseResult      close_stream() override { return reply_end_.close(); }
+    [[nodiscard]] bool requires_terminal_event() const noexcept override { return true; }
+    void reset_attempt_state() override { reply_end_.reset(); }
     [[nodiscard]] std::string_view name()  const noexcept override { return "gemini"; }
     [[nodiscard]] std::string model_id(std::string_view model) const override;
     /// gemini_audio_input().
     [[nodiscard]] AudioInputPolicy audio_input() const noexcept override;
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(
+        std::string_view model) const noexcept override {
+        return gemini_prompt_cache_profile(model);
+    }
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
         return std::make_unique<GeminiProtocol>(*this);
     }
+
+private:
+    GeminiReplyEnd reply_end_;
 };
 
 } // namespace core::llm::protocols

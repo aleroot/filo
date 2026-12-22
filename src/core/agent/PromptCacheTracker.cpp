@@ -35,9 +35,7 @@ void PromptCacheTracker::record(Exchange exchange) {
     provider_name_ = std::move(exchange.provider_name);
     model_ = std::move(exchange.model);
     prompt_tokens_ = exchange.usage.prompt_tokens;
-    replay_request_ = PromptCacheGuard::can_keep_warm(profile)
-        ? std::move(exchange.request)
-        : nullptr;
+    replay_request_ = profile.keeps_last_request() ? std::move(exchange.request) : nullptr;
     replay_history_size_ = replay_request_ ? exchange.history_size : 0;
     visits_[calibration_key()] = PromptCacheVisit{
         .last_used = exchange.started_at,

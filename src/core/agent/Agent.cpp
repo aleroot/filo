@@ -2540,7 +2540,8 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
         replay = prompt_cache_.replay();
         session_id = session_context_.session_id;
     }
-    if (!replay.has_value()) {
+    if (!replay.has_value()
+        || !PromptCacheGuard::can_keep_warm(replay->provider->prompt_cache_profile(replay->model))) {
         done({.error = "this conversation has no cached request to renew"});
         return;
     }

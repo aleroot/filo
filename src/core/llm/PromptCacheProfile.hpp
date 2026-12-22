@@ -71,6 +71,11 @@ struct PromptCacheProfile {
     /// would chain onto the replay, and models that reason before their
     /// first visible token would bill that reasoning.
     bool replay_renews = false;
+    /// A request that continues the last one, word for word, reads its prefix
+    /// from the cache, so a summary of the conversation is best asked that
+    /// way. Set it where that holds but re-sending is no promise to renew the
+    /// lifetime; `replay_renews` implies it.
+    bool continuation_reads = false;
     PromptCacheBasis basis = PromptCacheBasis::Estimated;
     /// What reading and writing the cached prefix costs, in percent of the
     /// uncached input price; zero when the provider publishes no price.
@@ -88,6 +93,12 @@ struct PromptCacheProfile {
 
     [[nodiscard]] constexpr bool remote() const noexcept {
         return ttl.count() > 0;
+    }
+
+    /// The last request is worth keeping: something can be read back by
+    /// sending it again or continuing it.
+    [[nodiscard]] constexpr bool keeps_last_request() const noexcept {
+        return remote() && (replay_renews || continuation_reads);
     }
 
     [[nodiscard]] static constexpr PromptCacheProfile none() noexcept {

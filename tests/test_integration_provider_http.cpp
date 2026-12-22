@@ -2893,7 +2893,7 @@ TEST_CASE("HttpLLMProvider re-resolves the protocol URL on retry",
         ++second_hits;
         res.set_content(
             "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":"
-            "[{\"text\":\"from-second\"}]}}]}}\n\n",
+            "[{\"text\":\"from-second\"}]},\"finishReason\":\"STOP\"}]}}\n\n",
             "text/event-stream");
     });
     const int first_port = first.bind_to_any_port("127.0.0.1");
@@ -2962,7 +2962,7 @@ TEST_CASE("Shared HTTP authentication recovery replaces URL and payload credenti
         CHECK(request.body.find("\"project\":\"" + value + "\"") != std::string::npos);
         response.status = attempt == 1 ? 401 : attempt == 2 ? 503 : 200;
         response.set_content(attempt < 3 ? "{}"
-            : "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"recovered\"}]}}]}}\n\n",
+            : "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"recovered\"}]},\"finishReason\":\"STOP\"}]}}\n\n",
             "text/event-stream");
     });
     const int port = server.bind_to_any_port("127.0.0.1");
@@ -2991,6 +2991,64 @@ TEST_CASE("Shared HTTP authentication recovery replaces URL and payload credenti
     CHECK(credentials->refreshes == 1);
     CHECK(text == "recovered");
     CHECK(terminals == 1);
+}
+
+TEST_CASE("A Gemini stream without a finish reason was cut, not finished",
+          "[integration][http][gemini][regression]") {
+    httplib::Server server;
+    std::atomic<int> requests{0};
+    std::string first_reply;
+    server.Post("/v1beta/models/gemini-4-hydrogen:streamGenerateContent",
+                [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(++requests == 1 ? first_reply
+            : R"(data: {"candidates":[{"content":{"parts":[{"text":"whole"}]},"finishReason":"STOP"}]})" "\n\n",
+            "text/event-stream");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) SKIP("Local sockets unavailable");
+    std::jthread thread([&] { server.listen_after_bind(); });
+    ScopedServerStop stop(server);
+    wait_until_running(server);
+    HttpStreamTransportOptions options;
+    options.retries.initial_backoff = std::chrono::milliseconds(1);
+    options.retries.minimum_delay = std::chrono::milliseconds(0);
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}", port),
+        core::auth::ApiKeyCredentialSource::as_bearer("test-token"), "gemini-4-hydrogen",
+        std::make_unique<GeminiProtocol>(), core::config::ApiType::Unknown,
+        "", nullptr, nullptr, "", options);
+    ChatRequest request;
+    request.messages = {{.role = "user", .content = "hello"}};
+    std::string text;
+    StreamChunk last;
+    const auto run = [&] {
+        provider->stream_response(request, [&](const StreamChunk& chunk) {
+            if (chunk.reset_attempt) text.clear();
+            else text += chunk.content;
+            if (chunk.is_final) last = chunk;
+        });
+    };
+
+    SECTION("a cut while thinking is sent again") {
+        first_reply = R"(data: {"candidates":[{"content":{"parts":[{"text":"hm","thought":true}]}}]})" "\n\n";
+        run();
+        CHECK(requests == 2);
+        CHECK_FALSE(last.is_error);
+        CHECK(text == "whole");
+    }
+    SECTION("a cut answer is reported as one to continue") {
+        first_reply = R"(data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]})" "\n\n";
+        run();
+        CHECK(requests == 1);
+        CHECK(last.transport_cut);
+    }
+    SECTION("the output limit reaches the agent") {
+        first_reply = R"(data: {"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"MAX_TOKENS"}]})" "\n\n";
+        run();
+        CHECK(requests == 1);
+        CHECK(text == "partial");
+        CHECK(last.stop_reason == "max_tokens");
+    }
 }
 
 TEST_CASE("Codex HTTP streams require completion and recover transient failures",

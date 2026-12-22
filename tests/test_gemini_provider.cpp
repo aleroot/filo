@@ -565,6 +565,106 @@ TEST_CASE("parse_gemini_sse_chunk - missing candidates key returns empty result"
     REQUIRE(parts.tools.empty());
 }
 
+namespace {
+
+/// The end of a Gemini API reply whose last chunk is @p last_chunk.
+ParseResult gemini_reply_end(std::string_view last_chunk) {
+    GeminiProtocol protocol;
+    CHECK_FALSE(protocol.parse_event("data: " + std::string(last_chunk)).done);
+    return protocol.close_stream();
+}
+
+} // namespace
+
+TEST_CASE("A Gemini reply ends by its last finish reason once the stream closes", "[gemini][finish]") {
+    // Older models name STOP on every chunk, and Antigravity sends one more
+    // event after the reason: neither may end the reply early.
+    GeminiProtocol protocol;
+    CHECK(protocol.requires_terminal_event());
+    CHECK_FALSE(protocol.close_stream().done);
+
+    const auto first = protocol.parse_event(
+        R"(data: {"candidates":[{"content":{"parts":[{"text":"One "}]},"finishReason":"STOP"}]})");
+    CHECK_FALSE(first.done);
+    const auto second = protocol.parse_event(
+        R"(data: {"candidates":[{"content":{"parts":[{"text":"two"}]},"finishReason":"MAX_TOKENS"}]})");
+    REQUIRE(second.chunks.size() == 1);
+    CHECK(second.chunks[0].content == "two");
+
+    const auto end = protocol.close_stream();
+    CHECK(end.done);
+    CHECK(end.stop_reason == "max_tokens");
+    CHECK(end.open_turn == core::llm::OpenTurn::None);
+    // Read once: the next reply on this protocol starts clean.
+    CHECK_FALSE(protocol.close_stream().done);
+
+    // A gateway that adds `[DONE]` ends the reply with the same reason.
+    static_cast<void>(protocol.parse_event(R"(data: {"candidates":[{"finishReason":"MAX_TOKENS"}]})"));
+    const auto done = protocol.parse_event("data: [DONE]");
+    CHECK(done.done);
+    CHECK(done.stop_reason == "max_tokens");
+}
+
+TEST_CASE("Gemini endings the Antigravity hub retries leave the turn open", "[gemini][finish]") {
+    using core::llm::OpenTurn;
+    CHECK(gemini_reply_end(R"({"candidates":[{"finishReason":"STOP"}]})").open_turn == OpenTurn::None);
+
+    const auto malformed = gemini_reply_end(
+        R"({"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"Malformed function call: call:read{"}]})");
+    CHECK(malformed.open_turn == OpenTurn::Unfinished);
+    CHECK(malformed.open_turn_guidance ==
+          "Error: A response attempt was discarded because it contained an improperly formatted "
+          "function call: Malformed function call: call:read{\nPlease use a properly formatted function call");
+    CHECK(malformed.open_turn_error.contains("MALFORMED_FUNCTION_CALL"));
+
+    for (const std::string_view reason : {"SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII"}) {
+        const auto filtered = gemini_reply_end(
+            R"({"candidates":[{"finishReason":")" + std::string(reason) + R"("}]})");
+        CHECK(filtered.open_turn == OpenTurn::ContentFiltered);
+        CHECK(filtered.open_turn_guidance.contains("content safety filters\n"));
+    }
+    const auto blocked = gemini_reply_end(R"({"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}})");
+    CHECK(blocked.done);
+    CHECK(blocked.open_turn == OpenTurn::ContentFiltered);
+    CHECK(blocked.open_turn_guidance.contains("content safety filters: PROHIBITED_CONTENT\n"));
+
+    for (const std::string_view reason : {"OTHER", "MALFORMED_RESPONSE", "TOO_MANY_TOOL_CALLS"}) {
+        const auto resent = gemini_reply_end(
+            R"({"candidates":[{"finishReason":")" + std::string(reason) + R"("}]})");
+        CHECK(resent.open_turn == OpenTurn::Interrupted);
+        // A request may not end with the model's partial turn.
+        CHECK(resent.open_turn_guidance.contains("continue from where it stopped"));
+    }
+}
+
+TEST_CASE("Gemini's prompt cache is keyed by effort and read by a continuation", "[gemini][cache]") {
+    const auto hydrogen = GeminiAntigravityProtocol{}.prompt_cache_profile("gemini-4-hydrogen");
+    CHECK(hydrogen.keyed_by_effort);
+    CHECK(hydrogen.keeps_last_request());
+    // Google promises nothing for keep-alive requests.
+    CHECK_FALSE(hydrogen.replay_renews);
+    CHECK(GeminiProtocol{}.prompt_cache_profile("gemini-4-hydrogen") == hydrogen);
+
+    const auto claude = GeminiAntigravityProtocol{}.prompt_cache_profile("claude-sonnet-5-5");
+    CHECK_FALSE(claude.keyed_by_effort);
+    CHECK(claude.keeps_last_request());
+}
+
+TEST_CASE("Antigravity keeps the finish reason across its trailing safety event", "[gemini][finish][antigravity]") {
+    GeminiAntigravityProtocol protocol;
+    static_cast<void>(protocol.parse_event(
+        R"(data: {"response":{"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"MAX_TOKENS"}]}})"));
+    static_cast<void>(protocol.parse_event(
+        R"(data: {"response":{},"metadata":{"safetySignals":{}}})"));
+    auto abandoned = protocol.clone();
+    const auto end = protocol.close_stream();
+    CHECK(end.done);
+    CHECK(end.stop_reason == "max_tokens");
+
+    abandoned->reset_attempt_state();
+    CHECK_FALSE(abandoned->close_stream().done);
+}
+
 TEST_CASE("extract_gemini_usage_metadata - prompt and completion tokens", "[gemini][usage]") {
     const auto usage = extract_gemini_usage_metadata(
         R"({"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":34}})");

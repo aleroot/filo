@@ -2,6 +2,7 @@
 #include "ProviderLimits.hpp"
 #include "SseUtils.hpp"
 #include "../Models.hpp"
+#include "../../utils/AsciiUtils.hpp"
 #include "../../utils/JsonUtils.hpp"
 #include "../../utils/StringUtils.hpp"
 #include "../../tools/ToolSchema.hpp"
@@ -10,6 +11,7 @@
 #include <cctype>
 #include <charconv>
 #include <simdjson.h>
+#include <utility>
 
 namespace core::llm::protocols {
 
@@ -694,10 +696,24 @@ GeminiChunkParts parse_gemini_sse_chunk(std::string_view json_sv) {
     simdjson::dom::element doc;
     if (parser.parse(padded).get(doc) != simdjson::SUCCESS) return parsed;
 
+    std::string_view reason;
+    if (doc["promptFeedback"]["blockReason"].get(reason) == simdjson::SUCCESS && !reason.empty()) {
+        parsed.finish_reason = kGeminiPromptBlocked;
+        parsed.finish_message = reason;
+    }
+
     simdjson::dom::array candidates;
     if (doc["candidates"].get(candidates) != simdjson::SUCCESS) return parsed;
 
     for (auto candidate : candidates) {
+        if (candidate["finishReason"].get(reason) == simdjson::SUCCESS && !reason.empty()) {
+            parsed.finish_reason = reason;
+            std::string_view message;
+            if (candidate["finishMessage"].get(message) == simdjson::SUCCESS) {
+                parsed.finish_message = message;
+            }
+        }
+
         simdjson::dom::array parts;
         if (candidate["content"]["parts"].get(parts) != simdjson::SUCCESS) continue;
 
@@ -821,6 +837,89 @@ std::string GeminiProtocol::model_id(std::string_view model) const {
     return normalize_requested_gemini_model(model);
 }
 
+namespace {
+
+/// Whether the reply, or the prompt, was stopped by a content filter.
+[[nodiscard]] bool is_content_filter_reason(std::string_view reason) noexcept {
+    return reason == "SAFETY" || reason == "PROHIBITED_CONTENT" || reason == "RECITATION"
+        || reason == "BLOCKLIST" || reason == "SPII" || reason == kGeminiPromptBlocked;
+}
+
+} // namespace
+
+void GeminiReplyEnd::observe(GeminiChunkParts& parts) {
+    if (parts.finish_reason.empty()) return;
+    reason_ = std::move(parts.finish_reason);
+    message_ = std::move(parts.finish_message);
+}
+
+void GeminiReplyEnd::reset() {
+    reason_.clear();
+    message_.clear();
+}
+
+ParseResult GeminiReplyEnd::close() {
+    ParseResult result;
+    if (reason_.empty()) return result;
+    const std::string reason = std::exchange(reason_, {});
+    const std::string message = std::exchange(message_, {});
+    const std::string detail = message.empty() ? std::string() : ": " + message;
+
+    result.done = true;
+    result.stop_reason = reason == "MAX_TOKENS" ? std::string("max_tokens")
+                                                : core::utils::str::to_lower_ascii_copy(reason);
+    if (reason == "MALFORMED_FUNCTION_CALL" || reason == "UNEXPECTED_TOOL_CALL") {
+        result.open_turn = OpenTurn::Unfinished;
+        result.open_turn_guidance =
+            "Error: A response attempt was discarded because it contained an improperly formatted "
+            "function call" + detail + "\nPlease use a properly formatted function call";
+    } else if (is_content_filter_reason(reason)) {
+        result.open_turn = OpenTurn::ContentFiltered;
+        result.open_turn_guidance =
+            "Error: A response attempt was blocked by content safety filters" + detail
+            + "\nPlease provide a response that complies with content policies, or briefly explain "
+              "to the user why you cannot help with this request";
+    } else if (reason == "OTHER" || reason == "MALFORMED_RESPONSE"
+               || reason == "TOO_MANY_TOOL_CALLS") {
+        // The hub drops what arrived and sends the same request again. Filo
+        // keeps it, and the API refuses a request ending with a model turn.
+        result.open_turn = OpenTurn::Interrupted;
+        result.open_turn_guidance =
+            "Error: The provider stopped the response early" + detail
+            + "\nPlease continue from where it stopped, without repeating what you already said";
+    }
+    if (result.open_turn != OpenTurn::None) {
+        result.open_turn_error = "\n[Gemini ended the response early: " + reason + detail + "]";
+    }
+    return result;
+}
+
+void read_gemini_response(std::string_view response_json, GeminiReplyEnd& end,
+                          ParseResult& result) {
+    auto parts = parse_gemini_sse_chunk(response_json);
+    end.observe(parts);
+
+    const GeminiUsageMetadata usage = extract_gemini_usage_metadata(response_json);
+    result.prompt_tokens = usage.prompt_tokens;
+    result.completion_tokens = usage.completion_tokens;
+    result.reasoning_tokens = usage.reasoning_tokens;
+    result.cached_prompt_tokens = usage.cached_prompt_tokens;
+
+    if (parts.content.empty() && parts.reasoning.empty() && parts.tools.empty()
+        && parts.signatures.empty()) {
+        return;
+    }
+    StreamChunk chunk;
+    chunk.content = std::move(parts.content);
+    if (!parts.reasoning.empty()) {
+        chunk.reasoning_content = std::move(parts.reasoning);
+        chunk.reasoning_protocol = "gemini";
+    }
+    chunk.tools = std::move(parts.tools);
+    chunk.continuation_items = std::move(parts.signatures);
+    result.chunks.push_back(std::move(chunk));
+}
+
 AudioInputPolicy gemini_audio_input() noexcept {
     // ai.google.dev audio understanding: inline data counts toward a 20 MB
     // request. Recordings get 16 MB of it as base64, leaving the rest for the
@@ -833,6 +932,13 @@ AudioInputPolicy gemini_audio_input() noexcept {
         .max_part_bytes = kDecodedAudioBytes,
         .max_request_bytes = kDecodedAudioBytes,
     };
+}
+
+PromptCacheProfile gemini_prompt_cache_profile(std::string_view model) noexcept {
+    auto profile = PromptCacheProfile::estimated(kEstimatedPromptCacheTtl);
+    profile.continuation_reads = true;
+    profile.keyed_by_effort = core::utils::ascii::istarts_with(model, "gemini-");
+    return profile;
 }
 
 AudioInputPolicy GeminiProtocol::audio_input() const noexcept {
@@ -867,7 +973,7 @@ ParseResult GeminiProtocol::parse_event(std::string_view raw_event) {
     const std::string_view json_sv = parsed.data;
 
     if (parsed.is_done) {
-        ParseResult r;
+        ParseResult r = reply_end_.close();
         r.done = true;
         return r;
     }
@@ -875,26 +981,8 @@ ParseResult GeminiProtocol::parse_event(std::string_view raw_event) {
     // data:{"error":{code,status,message}} event.
     if (auto failure = json_stream_error(json_sv)) return std::move(*failure);
 
-    auto parts = parse_gemini_sse_chunk(json_sv);
-
     ParseResult result;
-    const GeminiUsageMetadata usage = extract_gemini_usage_metadata(json_sv);
-    result.prompt_tokens = usage.prompt_tokens;
-    result.completion_tokens = usage.completion_tokens;
-    result.reasoning_tokens = usage.reasoning_tokens;
-    result.cached_prompt_tokens = usage.cached_prompt_tokens;
-    if (!parts.content.empty() || !parts.reasoning.empty() || !parts.tools.empty()
-        || !parts.signatures.empty()) {
-        StreamChunk chunk;
-        chunk.content = std::move(parts.content);
-        if (!parts.reasoning.empty()) {
-            chunk.reasoning_content = std::move(parts.reasoning);
-            chunk.reasoning_protocol = "gemini";
-        }
-        chunk.tools   = std::move(parts.tools);
-        chunk.continuation_items = std::move(parts.signatures);
-        result.chunks.push_back(std::move(chunk));
-    }
+    read_gemini_response(json_sv, reply_end_, result);
     return result;
 }
 
