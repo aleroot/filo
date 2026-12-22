@@ -121,6 +121,7 @@ public:
     [[nodiscard]] bool should_estimate_cost() const override;
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
+    [[nodiscard]] FastModeSupport fast_mode_support(std::string_view model) const override;
     [[nodiscard]] std::string configured_effort() const override;
     void set_configured_effort(std::string_view effort) override;
     [[nodiscard]] std::string catalog_default_effort(

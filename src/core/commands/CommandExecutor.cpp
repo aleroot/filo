@@ -24,6 +24,7 @@
 #include <unistd.h>
 #endif
 #include "NoteCommand.hpp"
+#include "core/utils/AsciiUtils.hpp"
 #include "core/auth/AuthBrowserLauncher.hpp"
 #include "core/auth/AuthLogin.hpp"
 #include "core/llm/QwenSubscription.hpp"
@@ -1549,6 +1550,7 @@ public:
             "  /profile [name]     Show/list/switch named configuration profiles\n"
             "  /effort [level]     Open/show/set model effort (auto|low|medium|high|max)\n"
             "  /advisor [model]    Open/show/set the advisor model ([provider/]model|off)\n"
+            "  /fast [on|off]      Toggle fast mode (same model, faster, pricier); /fast status\n"
             "  /settings           Open the settings panel for user/workspace preferences\n"
             "  /workspace [action] Show workspace roots, or add/change a working directory\n"
             "  /yolo [on|off]      Toggle or set auto-approval for sensitive tools\n"
@@ -1867,6 +1869,34 @@ public:
             "\n{}\n", success
                 ? "✓  " + body
                 : "✗  " + body));
+    }
+};
+
+/// `/fast` toggles fast mode; `/fast on|off` sets it; `/fast status` shows
+/// what the active model can do.
+class FastCommand : public Command {
+public:
+    std::string get_name() const override { return "/fast"; }
+    std::string get_description() const override {
+        return "Toggle fast mode: the same model, served faster at a higher price";
+    }
+    bool accepts_arguments() const override { return true; }
+
+    void execute(const CommandContext& ctx) override {
+        ctx.clear_input_fn();
+        const std::string arg = trailing_arguments(ctx.text);
+        if (core::utils::ascii::iequals(arg, "status")) {
+            const std::string body = ctx.fast_mode_status_fn
+                ? ctx.fast_mode_status_fn()
+                : "Fast mode is not available in this session.";
+            emit_info_lines(ctx, body, "No fast mode information is available.");
+            return;
+        }
+        const auto result = ctx.switch_fast_mode_fn
+            ? ctx.switch_fast_mode_fn(arg)
+            : CommandOperationResult{.ok = false,
+                                     .message = "Fast mode is not available in this session."};
+        ctx.append_history_fn(std::format("\n{}  {}\n", result.ok ? "✓" : "✗", result.message));
     }
 };
 
@@ -4328,6 +4358,7 @@ CommandExecutor::CommandExecutor() {
     register_command(std::make_unique<ProfileCommand>());
     register_command(std::make_unique<EffortCommand>());
     register_command(std::make_unique<AdvisorCommand>());
+    register_command(std::make_unique<FastCommand>());
     register_command(std::make_unique<SettingsCommand>());
     register_command(std::make_unique<WorkspaceCommand>());
     register_command(std::make_unique<SteeringCommand>());

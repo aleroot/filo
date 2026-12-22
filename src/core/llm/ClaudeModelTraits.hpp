@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <optional>
 
 #include <string>
@@ -299,6 +300,45 @@ struct GenerationVersion {
         if (version && version->size > 0) return kLastEarlier < *version;
     }
     return false;
+}
+
+inline constexpr std::string_view kFastModeBeta = "fast-mode-2026-02-01";
+
+/// Where a Claude model can run fast (`speed: "fast"`), from
+/// platform.claude.com/docs/en/build-with-claude/fast-mode#availability.
+/// Fast mode is per exact version: a later point release does not inherit
+/// it (Opus 5.6 has it only on Google Cloud, Opus 5.5 everywhere).
+enum class ClaudeFastMode : std::uint8_t {
+    None,
+    /// The Claude API serves it fast with no beta.
+    Api,
+    /// The Claude API serves it fast as a research preview, with
+    /// kFastModeBeta, for organizations given access.
+    ApiPreview,
+    /// Only Claude on Google Cloud serves it fast.
+    GoogleCloudOnly,
+};
+
+[[nodiscard]] inline ClaudeFastMode claude_fast_mode(std::string_view model) {
+    struct Row {
+        std::string_view family;
+        detail::GenerationVersion version;
+        ClaudeFastMode mode;
+    };
+    constexpr std::array kRows = {
+        Row{"fable", {.parts = {5, 2}, .size = 2}, ClaudeFastMode::Api},
+        Row{"mythos", {.parts = {5, 2}, .size = 2}, ClaudeFastMode::Api},
+        Row{"opus", {.parts = {5, 5}, .size = 2}, ClaudeFastMode::Api},
+        Row{"opus", {.parts = {5, 6}, .size = 2}, ClaudeFastMode::GoogleCloudOnly},
+        Row{"opus", {.parts = {5}, .size = 1}, ClaudeFastMode::ApiPreview},
+    };
+    const auto normalized = normalized_claude_id(model);
+    const auto id = detail::resolve_family_alias(normalized);
+    for (const auto& row : kRows) {
+        const auto version = detail::version_after(id, row.family);
+        if (version && !(*version < row.version) && !(row.version < *version)) return row.mode;
+    }
+    return ClaudeFastMode::None;
 }
 
 } // namespace core::llm::claude

@@ -546,6 +546,17 @@ public:
     void set_effort_level(std::string effort);
     [[nodiscard]] std::string get_effort_level() const;
 
+    /// The speed this conversation asks for (FastMode.hpp): fast, standard,
+    /// or empty to follow each provider's own default.
+    void set_speed(std::optional<core::llm::Speed> speed);
+    [[nodiscard]] std::optional<core::llm::Speed> speed() const;
+    /// What the session asks for and what its last response ran at.
+    struct SpeedStatus {
+        std::optional<core::llm::Speed> requested;
+        std::optional<core::llm::SpeedOutcome> last;
+    };
+    [[nodiscard]] SpeedStatus speed_status() const;
+
     /// The built-in tools this conversation offers from its next request
     /// on; the prompt then speaks only of those.
     void set_tool_selection(core::tools::ToolSelection selection);
@@ -636,6 +647,8 @@ public:
     // The active model name used for cost estimation.
     void set_active_model(std::string model) {
         std::lock_guard lock(conversation_mutex_);
+        // What the last model ran at says nothing about the next one.
+        if (model != active_model_) last_speed_.reset();
         active_model_ = std::move(model);
         calibration_restore_pending_ = true;
         retarget_prompt_unlocked(active_model_);
@@ -644,6 +657,7 @@ public:
 
     void set_provider(std::shared_ptr<core::llm::LLMProvider> provider) {
         std::lock_guard lock(conversation_mutex_);
+        if (provider != provider_) last_speed_.reset();
         provider_ = std::move(provider);
         calibration_restore_pending_ = true;
         refresh_context_window_snapshot_unlocked();
@@ -1232,6 +1246,9 @@ private:
     std::string active_provider_name_;
     std::string active_model_;
     std::string effort_level_;
+    /// Guarded by conversation_mutex_, like effort_level_.
+    std::optional<core::llm::Speed> speed_;
+    std::optional<core::llm::SpeedOutcome> last_speed_;
     /// How this conversation names itself on the wire. Its own lock: the
     /// identity is set once and read by every request.
     core::utils::Synchronized<ConversationIdentity> identity_;

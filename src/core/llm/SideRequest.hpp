@@ -66,6 +66,8 @@ struct SideRequestOutcome {
     bool settled = true;
     TokenUsage usage = {};
     bool estimate_cost = false;
+    /// The speed the response was served at, for its price.
+    Speed speed = Speed::Standard;
 
     /// A complete answer: neither stopped nor failed, finished, in bounds,
     /// and without tool calls.

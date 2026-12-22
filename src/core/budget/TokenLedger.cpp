@@ -100,12 +100,13 @@ std::string_view to_string(TokenLedgerSource source) noexcept {
 
 int64_t estimate_cost_micro_usd(const core::llm::TokenUsage& usage,
                                 std::string_view model,
-                                bool should_estimate_cost) noexcept {
+                                bool should_estimate_cost,
+                                core::llm::Speed speed) noexcept {
     if (!should_estimate_cost || model.empty() || !usage.has_data()) {
         return 0;
     }
 
-    return static_cast<int64_t>(estimate_usage_cost(usage, model) * 1'000'000.0);
+    return static_cast<int64_t>(estimate_usage_cost(usage, model, speed) * 1'000'000.0);
 }
 
 uint64_t TokenLedger::record(TokenLedgerRecordOptions options) {
@@ -124,7 +125,7 @@ uint64_t TokenLedger::record(TokenLedgerRecordOptions options) {
     event.usage = options.usage;
     event.billable = options.billable;
     event.cost_micro_usd = options.cost_micro_usd.value_or(
-        estimate_cost_micro_usd(event.usage, event.model, options.should_estimate_cost));
+        estimate_cost_micro_usd(event.usage, event.model, options.should_estimate_cost, options.speed));
     return record_event(std::move(event));
 }
 

@@ -845,6 +845,29 @@ Element render_model_status_badge(std::string_view provider_name,
     return hbox(std::move(parts)) | bgcolor(FillYellowDark) | color(Color::Black) | xflex_shrink;
 }
 
+FastModeBadge fast_mode_badge(std::optional<core::llm::Speed> requested,
+                              const std::optional<core::llm::SpeedOutcome>& last,
+                              bool model_can_run_fast) noexcept {
+    using core::llm::Speed;
+    // What ran wins: a provider that defaults to fast shows it too.
+    if (last && last->served == Speed::Fast) return FastModeBadge::Fast;
+    if (requested != Speed::Fast) return FastModeBadge::Hidden;
+    if (last) return FastModeBadge::Standard;
+    return model_can_run_fast ? FastModeBadge::Fast : FastModeBadge::Standard;
+}
+
+Element render_fast_mode_badge(FastModeBadge badge) {
+    switch (badge) {
+        case FastModeBadge::Fast:
+            return text(" ↯ fast ") | ftxui::bold | color(Color::Black) | bgcolor(FillPromptCommand);
+        case FastModeBadge::Standard:
+            return text(" ↯ standard ") | color(ColorTextMuted);
+        case FastModeBadge::Hidden:
+            break;
+    }
+    return text("");
+}
+
 void StatusQuickPickState::focus(std::string_view value) {
     auto choice = rows.end();
     for (auto row = rows.begin(); row != rows.end(); ++row) {

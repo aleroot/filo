@@ -37,7 +37,27 @@ struct WireRequest {
     cpr::Header headers;
     ChatRequest request;
     core::auth::AuthInfo auth;
+    /// Why a request that asked for fast mode is sent at standard speed
+    /// (settle_speed); empty when it goes as asked.
+    std::string speed_note;
+    std::string speed_cause;
 };
+
+/// Why a fast request is sent at standard speed: the note for the user, and
+/// its cause without the parts that change between requests.
+struct SpeedDowngrade {
+    std::string note;
+    std::string cause;
+    [[nodiscard]] bool empty() const noexcept { return note.empty(); }
+};
+
+/// Gives @p request a speed: its own, else the protocol's default, and
+/// standard where the model cannot run fast at @p base_url or the provider
+/// refused it lately (FastModeGate). Returns why a fast request was
+/// downgraded, empty when it was not.
+[[nodiscard]] SpeedDowngrade settle_speed(ChatRequest& request,
+                                          const protocols::ApiProtocolBase& protocol,
+                                          std::string_view base_url);
 
 /// Shapes @p request for @p endpoint's wire with a fresh session of
 /// @p protocol, signed with what its credentials hold now. Requests the

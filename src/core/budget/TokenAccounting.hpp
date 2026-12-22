@@ -224,13 +224,22 @@ inline constexpr RateRow kFallbackRates[] = {
     return { 2.00, 8.00 };
 }
 
+/// What fast mode costs over standard speed: Anthropic bills 2x on every
+/// fast model, and OpenAI's priority processing is priced at about 2x too.
+inline constexpr double kFastModePriceMultiplier = 2.0;
+
 /// Both budget guardrails and session stats use the same cache-aware estimate.
+/// A response served fast costs kFastModePriceMultiplier times as much.
 [[nodiscard]] inline double estimate_usage_cost(const core::llm::TokenUsage& usage,
-                                                std::string_view model) noexcept {
-    if (const auto info = registry_priced_model(model)) return info->estimate_cost(usage);
+                                                std::string_view model,
+                                                core::llm::Speed speed = core::llm::Speed::Standard) noexcept {
+    const double multiplier = speed == core::llm::Speed::Fast ? kFastModePriceMultiplier : 1.0;
+    if (const auto info = registry_priced_model(model)) return info->estimate_cost(usage) * multiplier;
     const auto rates = rates_for_model(model);
-    return (static_cast<double>(usage.prompt_tokens) * rates.input_per_m
-        + static_cast<double>(usage.completion_tokens) * rates.output_per_m) / 1'000'000.0;
+    return multiplier
+        * (static_cast<double>(usage.prompt_tokens) * rates.input_per_m
+           + static_cast<double>(usage.completion_tokens) * rates.output_per_m)
+        / 1'000'000.0;
 }
 
 /// Credits a plan that meters in credits rather than currency charges for one

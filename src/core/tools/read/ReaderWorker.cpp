@@ -101,7 +101,8 @@ std::expected<Answer, std::string> ReaderWorker::answer(
     const auto& error = outcome.error;
     if (invocation.session_stats) {
         invocation.session_stats->record_api_call(invocation.session_context.session_id, !failed);
-        invocation.session_stats->record_turn(invocation.session_context.session_id, profile.model, usage, estimate_cost);
+        invocation.session_stats->record_turn(invocation.session_context.session_id, profile.model, usage,
+                                              estimate_cost, outcome.speed);
     }
     core::budget::BudgetTracker::get_instance().record_event({
         .source = core::budget::TokenLedgerSource::Subagent,
@@ -116,6 +117,7 @@ std::expected<Answer, std::string> ReaderWorker::answer(
         .usage = usage,
         .should_estimate_cost = estimate_cost,
         .billable = estimate_cost,
+        .speed = outcome.speed,
     });
     if (cancelled) return std::unexpected("Reader cancelled or timed out.");
     if (failed) {

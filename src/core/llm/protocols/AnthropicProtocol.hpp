@@ -62,6 +62,9 @@ public:
         int32_t cached_input_tokens = 0;
         int32_t cache_creation_input_tokens = 0;
         bool input_usage_reported = false;
+        /// `usage.speed`: the speed the response is served at. A stream
+        /// reports it from its first event.
+        std::optional<Speed> speed;
         std::string error_type;
         std::string error_message;
         std::string stop_reason;               ///< From `message_delta.delta.stop_reason`.

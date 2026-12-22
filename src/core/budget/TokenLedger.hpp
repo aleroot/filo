@@ -80,6 +80,8 @@ struct TokenLedgerRecordOptions {
     core::llm::TokenUsage usage{};
     bool should_estimate_cost = true;
     bool billable = true;
+    /// The speed the response was served at: fast is priced at fast rates.
+    core::llm::Speed speed = core::llm::Speed::Standard;
     std::optional<int64_t> cost_micro_usd{};
 };
 
@@ -151,6 +153,7 @@ private:
 [[nodiscard]] int64_t estimate_cost_micro_usd(
     const core::llm::TokenUsage& usage,
     std::string_view model,
-    bool should_estimate_cost) noexcept;
+    bool should_estimate_cost,
+    core::llm::Speed speed = core::llm::Speed::Standard) noexcept;
 
 } // namespace core::budget

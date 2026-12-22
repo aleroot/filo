@@ -75,7 +75,7 @@ void record_usage(const AdvisorConsultationContext& context,
     if (context.session_stats) {
         context.session_stats->record_api_call(context.session_id, answered);
         context.session_stats->record_turn(context.session_id, binding.model, outcome.usage,
-                                           outcome.estimate_cost);
+                                           outcome.estimate_cost, outcome.speed);
     }
     if (context.budget_tracker) {
         context.budget_tracker->record_event({
@@ -92,6 +92,7 @@ void record_usage(const AdvisorConsultationContext& context,
             .usage = outcome.usage,
             .should_estimate_cost = outcome.estimate_cost,
             .billable = outcome.estimate_cost,
+            .speed = outcome.speed,
         });
     }
 }

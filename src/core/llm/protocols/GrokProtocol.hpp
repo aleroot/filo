@@ -267,6 +267,15 @@ public:
         return cloned;
     }
 
+    /// xAI Priority Processing: `service_tier: "priority"` on any text
+    /// model, granted when capacity allows; the response's `service_tier`
+    /// says whether it was (docs.x.ai priority-processing).
+    [[nodiscard]] FastModeSupport fast_mode_support(
+        [[maybe_unused]] const ChatRequest& request,
+        [[maybe_unused]] std::string_view base_url) const override {
+        return FastModeSupport::yes();
+    }
+
     /// Reports effort support for Grok models that expose it on the Responses
     /// API. Grok 4.6 also advertises its extra-high effort tier.
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(

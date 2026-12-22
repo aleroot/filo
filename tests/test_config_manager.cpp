@@ -119,6 +119,8 @@ const std::optional<std::string>& managed_overlay_value(
             return settings.revert_history_days;
         case core::config::ManagedSettingKey::AdvisorModel:
             return settings.advisor_model;
+        case core::config::ManagedSettingKey::FastMode:
+            return settings.fast_mode;
         case core::config::ManagedSettingKey::BuiltinTools:
             return settings.builtin_tools;
         case core::config::ManagedSettingKey::WorkParallelForks:
@@ -189,6 +191,8 @@ std::string effective_managed_value(const core::config::AppConfig& config,
             return {};  // User-only: not part of AppConfig.
         case core::config::ManagedSettingKey::AdvisorModel:
             return config.advisor_model;
+        case core::config::ManagedSettingKey::FastMode:
+            return config.fast_mode;
         case core::config::ManagedSettingKey::BuiltinTools:
             return config.builtin_tools;
         case core::config::ManagedSettingKey::WorkParallelForks:

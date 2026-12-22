@@ -30,6 +30,8 @@ struct RunOptions {
     std::optional<std::string> startup_effort;
     /// Parsed --advisor selection; unset keeps the default (no advisor).
     std::optional<std::string> startup_advisor;
+    /// --fast: fast mode for this process, over the saved /fast setting.
+    std::optional<core::llm::Speed> startup_speed;
     /// --tools selection for this process only; unset keeps the saved choice.
     std::optional<std::string> startup_tools;
     core::context::SteeringPolicy steering_policy;

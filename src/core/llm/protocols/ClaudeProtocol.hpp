@@ -145,6 +145,16 @@ public:
     RateLimitInfo last_rate_limit() const noexcept override { return last_rate_limit_; }
     std::string format_error_message(const HttpResponse& response) const override;
     bool is_retryable(const HttpResponse& response) const noexcept override;
+    /// `speed: "fast"` on the models the Claude API serves fast (Fable and
+    /// Mythos 5.2, Opus 5.5, Opus 5 in preview); elsewhere also the models
+    /// Claude on Google Cloud serves fast (Opus 5.6).
+    [[nodiscard]] FastModeSupport fast_mode_support(const ChatRequest& request,
+                                                    std::string_view base_url) const override;
+    /// A fast-mode rate limit or capacity error (429/529) cools fast mode
+    /// down; a 400/403/404 about fast mode, speed or usage credits turns it
+    /// off for the model (platform.claude.com fast-mode#retries-and-fallbacks).
+    [[nodiscard]] std::optional<FastModeRejection> fast_mode_rejection(
+        const HttpResponse& response) const override;
 private:
     ClaudeThinkingConfig thinking_;
     PromptCacheTtlPolicy cache_ttl_;

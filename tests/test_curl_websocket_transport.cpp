@@ -718,6 +718,55 @@ TEST_CASE("Codex WebSocket retries a failure that names no error class",
 #endif
 }
 
+TEST_CASE("Codex WebSocket sends a request refused its fast tier again at standard speed",
+          "[transport][websocket][codex][fast-mode]") {
+#if defined(_WIN32)
+    SKIP("loopback websocket transport test is POSIX-only");
+#else
+    if (!CurlWebSocketTransport::runtime_supports_url("ws://127.0.0.1/")) {
+        SKIP("WebSocket transport unavailable");
+    }
+    core::llm::FastModeGate::instance().reopen();
+    LoopbackWebSocketServer server({
+        {R"({"type":"response.completed","response":{"id":"warm_old"}})"},
+        {R"({"type":"error","status":400,"error":{"type":"invalid_request_error",)"
+         R"("message":"service_tier 'priority' is not available for this model"}})"},
+        {R"({"type":"response.completed","response":{"id":"warm_new"}})"},
+        {R"({"type":"response.output_text.delta","delta":"standard"})",
+         R"({"type":"response.completed","response":{"id":"resp_ok","usage":{"input_tokens":2,"output_tokens":1}}})"},
+    }, {1});
+    auto provider = std::make_shared<core::llm::HttpLLMProvider>(
+        "http://127.0.0.1:" + std::to_string(server.port()), nullptr, "gpt-5.6-sol",
+        std::make_unique<core::llm::protocols::CodexResponsesProtocol>(),
+        core::config::ApiType::Unknown, "", nullptr, nullptr, "", fast_ws_retry_options());
+    core::llm::ChatRequest request;
+    request.model = "gpt-5.6-sol";
+    request.session_id = "ws-fast";
+    request.transport_turn_id = "ws-fast-turn";
+    request.messages = {{.role = "user", .content = "inspect"}};
+    request.speed = core::llm::Speed::Fast;
+    std::string text;
+    bool error = false;
+    std::optional<core::llm::SpeedOutcome> outcome;
+    provider->stream_response(request, [&](const auto& chunk) {
+        if (chunk.reset_attempt) { text.clear(); return; }
+        text += chunk.content;
+        error |= chunk.is_error;
+        if (chunk.is_final && chunk.speed) outcome = chunk.speed;
+    });
+    CHECK_FALSE(error);
+    CHECK(text == "standard");
+    REQUIRE(outcome);
+    CHECK(outcome->served == core::llm::Speed::Standard);
+    CHECK_THAT(outcome->note, Catch::Matchers::ContainsSubstring("priority tier"));
+    const auto payloads = server.received_payloads();
+    REQUIRE(payloads.size() == 4);
+    CHECK(payloads[1].find(R"("service_tier":"priority")") != std::string::npos);
+    CHECK(payloads[3].find("priority") == std::string::npos);
+    core::llm::FastModeGate::instance().reopen();
+#endif
+}
+
 TEST_CASE("Codex WebSocket resends the full input when the continued response is refused",
           "[transport][websocket][codex][regression][retry]") {
 #if defined(_WIN32)

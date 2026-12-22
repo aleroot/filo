@@ -471,7 +471,8 @@ void register_default_tools(core::tools::ToolManager& tool_manager,
                                             bool is_error,
                                             std::int64_t duration_ms,
                                             std::string_view result,
-                                            std::string_view stats_json) {
+                                            std::string_view stats_json,
+                                            const core::agent::Agent::SpeedStatus& speed) {
     core::utils::JsonWriter writer(2048 + result.size() + stats_json.size());
     {
         auto _obj = writer.object();
@@ -482,8 +483,21 @@ void register_default_tools(core::tools::ToolManager& tool_manager,
               .kv_str("timestamp", core::session::SessionStore::now_iso8601()).comma()
               .kv_bool("is_error", is_error).comma()
               .kv_num("duration_ms", duration_ms).comma()
-              .kv_str("result", result).comma()
-              .key("stats").raw(stats_json);
+              .kv_str("result", result);
+        // What fast mode did, when it was asked for or the last response ran fast.
+        if (speed.requested == core::llm::Speed::Fast
+            || (speed.last && speed.last->served == core::llm::Speed::Fast)) {
+            writer.comma().key("speed");
+            auto _speed = writer.object();
+            writer.kv_str("requested", !speed.requested ? "default"
+                                         : *speed.requested == core::llm::Speed::Fast ? "fast" : "standard");
+            if (speed.last) {
+                writer.comma().kv_str("served",
+                                      speed.last->served == core::llm::Speed::Fast ? "fast" : "standard");
+                if (!speed.last->note.empty()) writer.comma().kv_str("note", speed.last->note);
+            }
+        }
+        writer.comma().key("stats").raw(stats_json);
     }
     return std::move(writer).take();
 }
@@ -664,6 +678,9 @@ RunDiagnostics run_for_test(const RunOptions& options,
     if (options.startup_effort.has_value()) {
         agent->set_effort_level(*options.startup_effort);
     }
+    agent->set_speed(options.startup_speed
+        ? options.startup_speed
+        : core::llm::parse_speed(core::config::ConfigManager::get_instance().get_config().fast_mode));
     agent->apply_tool_setting(core::config::ConfigManager::get_instance().get_config());
     if (options.startup_tools.has_value()) {
         agent->set_tool_selection(core::tools::ToolSelection::from_setting(*options.startup_tools));
@@ -1084,7 +1101,8 @@ RunDiagnostics run_for_test(const RunOptions& options,
             request_failed,
             duration_ms,
             diagnostics.final_text_response,
-            stats_json));
+            stats_json,
+            agent->speed_status()));
     }
 
     if (output_format == OutputFormat::Json) {

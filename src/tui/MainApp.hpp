@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/context/SteeringLoader.hpp"
+#include "core/llm/FastMode.hpp"
 #include "core/landrun/LandrunPolicyCompiler.hpp"
 #include "core/policy/PolicyFamily.hpp"
 
@@ -33,6 +34,8 @@ struct RunOptions {
     /// Parsed --advisor selection, applied as if the user ran /advisor before
     /// the first turn. Unset keeps the default (no advisor).
     std::optional<std::string> startup_advisor;
+    /// --fast: fast mode for this process, over the saved /fast setting.
+    std::optional<core::llm::Speed> startup_speed;
     /// --tools selection for this process only, over the saved /settings Tools
     /// choice until the user changes tools here. Unset keeps the saved choice.
     std::optional<std::string> startup_tools;

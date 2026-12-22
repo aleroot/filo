@@ -529,6 +529,8 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
         if (usage["output_tokens"].get(output) == simdjson::SUCCESS) {
             result.output_tokens = static_cast<int32_t>(std::clamp<int64_t>(output, 0, std::numeric_limits<int32_t>::max()));
         }
+        std::string_view speed;
+        if (usage["speed"].get(speed) == simdjson::SUCCESS) result.speed = speed_of_service_tier(speed);
     };
 
     if (event_type == "error") {
@@ -935,6 +937,7 @@ ParseResult AnthropicProtocol::parse_event(std::string_view raw_event) {
 
     ParseResult result;
     result.stream_started = r.stream_started;
+    result.served_speed = r.speed;
     result.stream_error = r.stream_error;
     result.retryable_stream_error = r.retryable_stream_error;
     result.stream_error_type = std::move(r.error_type);

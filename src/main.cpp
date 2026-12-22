@@ -110,6 +110,7 @@ static int run_filo(int argc, char** argv) {
     std::string startup_model;
     std::string startup_effort;
     std::string startup_advisor;
+    bool startup_fast = false;
     std::string startup_tools;
     std::string sandbox_mode = "off";
     std::vector<std::string> policy_options;
@@ -230,6 +231,12 @@ static int run_filo(int argc, char** argv) {
         "provider that runs advisors itself runs it inside the turn; Filo runs "
         "any other as a tool the model consults. Same as /advisor; does not "
         "change saved defaults.");
+    app.add_flag(
+        "--fast",
+        startup_fast,
+        "Fast mode for this process only: the same model served faster at a "
+        "higher price, where the provider has it (Claude, OpenAI, Codex, Grok). "
+        "Same as /fast on; does not change saved defaults.");
     auto* tools_opt = app.add_option(
         "--tools",
         startup_tools,
@@ -886,6 +893,7 @@ static int run_filo(int argc, char** argv) {
         if (advisor_opt->count() > 0) {
             opts.startup_advisor = startup_advisor;
         }
+        if (startup_fast) opts.startup_speed = core::llm::Speed::Fast;
         if (tools_opt->count() > 0) {
             opts.startup_tools = startup_tools;
         }
@@ -953,6 +961,7 @@ static int run_filo(int argc, char** argv) {
         if (advisor_opt->count() > 0) {
             run_opts.startup_advisor = startup_advisor;
         }
+        if (startup_fast) run_opts.startup_speed = core::llm::Speed::Fast;
         if (tools_opt->count() > 0) {
             run_opts.startup_tools = startup_tools;
         }

@@ -24,6 +24,10 @@ class IProviderClientIdentitySource;
 
 namespace core::llm::protocols {
 
+/// The Responses `service_tier` that means fast mode on every endpoint that
+/// has one (OpenAI, Codex, xAI).
+inline constexpr std::string_view kFastServiceTier = "priority";
+
 /**
  * @brief OpenAI Responses API wire protocol.
  *
@@ -165,11 +169,31 @@ protected:
     /// which a stored response does not carry over.
     [[nodiscard]] bool instructions_open_input(const ChatRequest& request) const;
 
-    /// `service_tier` to send, empty to omit: the request's, else the
-    /// endpoint's configured tier.
+    /// `service_tier` to send, empty to omit: the fast tier for a fast
+    /// request, else the request's, else the endpoint's configured tier.
     [[nodiscard]] virtual std::string request_service_tier(const ChatRequest& request) const {
-        return request.service_tier.empty() ? default_service_tier_ : request.service_tier;
+        return wire_service_tier(request);
     }
+
+public:
+    /// Fast mode is the `priority` tier (OpenAI calls it Fast, xAI Priority
+    /// Processing, Codex `priority` = Fast). A tier that already means fast
+    /// (a configured `priority`) is the request's default speed.
+    [[nodiscard]] Speed default_speed(const ChatRequest& request) const override;
+    /// A generic Responses endpoint has no known fast tier; the official API,
+    /// Codex and xAI override this.
+    [[nodiscard]] FastModeSupport fast_mode_support(const ChatRequest& request,
+                                                    std::string_view base_url) const override;
+    /// An HTTP 400/403/404 that names `service_tier`.
+    [[nodiscard]] std::optional<FastModeRejection> fast_mode_rejection(
+        const HttpResponse& response) const override;
+
+protected:
+    /// The `service_tier` written for @p request: its settled speed decides
+    /// between the fast tier and the configured one.
+    [[nodiscard]] std::string wire_service_tier(const ChatRequest& request) const;
+    /// Whether a response's `service_tier` names the tier that served it.
+    [[nodiscard]] virtual bool reports_served_tier() const noexcept { return true; }
 
     /// The reasoning controls a request resolves to: what the model accepts
     /// and the effort to send. The wire value is resolved once, so the
@@ -329,6 +353,11 @@ public:
     /// count toward the prompt it reports.
     [[nodiscard]] std::size_t continuation_context_chars(
         const ContinuationItem& item, bool before_turn) const noexcept override;
+    /// Priority processing (`service_tier: "priority"`) on OpenAI's own API.
+    /// Which models have it is the account's to say: a refusal closes the
+    /// gate (fast_mode_rejection).
+    [[nodiscard]] FastModeSupport fast_mode_support(const ChatRequest& request,
+                                                    std::string_view base_url) const override;
 
 protected:
     /// https://developers.openai.com/api/docs/guides/persistent-reasoning
@@ -488,6 +517,20 @@ protected:
     /// offer for this model is dropped, `default` opts out of the catalog's
     /// default tier, and `flex` is always accepted.
     [[nodiscard]] std::string request_service_tier(const ChatRequest& request) const override;
+
+public:
+    /// Fast is the catalog's `priority` tier; a model whose catalog entry does
+    /// not list it has no fast mode, and one with no catalog may.
+    [[nodiscard]] FastModeSupport fast_mode_support(const ChatRequest& request,
+                                                    std::string_view base_url) const override;
+    /// A catalog whose default tier is `priority` starts the model fast.
+    [[nodiscard]] Speed default_speed(const ChatRequest& request) const override;
+
+protected:
+    /// The ChatGPT backend echoes the tier it was asked for, not the one
+    /// that served (codex-rs reads no tier from a response), so only what was
+    /// sent is known.
+    [[nodiscard]] bool reports_served_tier() const noexcept override { return false; }
     /// codex-rs ModelInfo::resolve_reasoning_effort: `persistent` is sent as
     /// effort `disabled`, with the catalog's developer guidance.
     [[nodiscard]] PersistentReasoningWire persistent_reasoning_wire() const noexcept override {

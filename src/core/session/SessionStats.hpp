@@ -69,7 +69,8 @@ public:
 
     void record_turn(std::string_view model,
                      const core::llm::TokenUsage& usage,
-                     bool should_estimate_cost = true) noexcept {
+                     bool should_estimate_cost = true,
+                     core::llm::Speed speed = core::llm::Speed::Standard) noexcept {
         turn_count_.fetch_add(1, std::memory_order_relaxed);
         if (model.empty()) return;
 
@@ -82,7 +83,7 @@ public:
             slot.completion_tokens.fetch_add(usage.completion_tokens, std::memory_order_relaxed);
             if (should_estimate_cost) {
                 const int64_t cost_micro = static_cast<int64_t>(
-                    core::budget::estimate_usage_cost(usage, model) * 1'000'000.0);
+                    core::budget::estimate_usage_cost(usage, model, speed) * 1'000'000.0);
                 slot.cost_micro_usd.fetch_add(cost_micro, std::memory_order_relaxed);
             }
         };
@@ -111,11 +112,14 @@ public:
 
     static int64_t estimate_completion_cost_micro_usd(std::string_view model,
                                                       int32_t completion_tokens,
-                                                      bool should_estimate_cost) noexcept {
+                                                      bool should_estimate_cost,
+                                                      core::llm::Speed speed = core::llm::Speed::Standard) noexcept {
         if (!should_estimate_cost || model.empty() || completion_tokens <= 0) return 0;
         const auto rates = core::budget::rates_for_model(model);
+        const double multiplier =
+            speed == core::llm::Speed::Fast ? core::budget::kFastModePriceMultiplier : 1.0;
         return static_cast<int64_t>(
-            static_cast<double>(completion_tokens) * rates.output_per_m);
+            static_cast<double>(completion_tokens) * rates.output_per_m * multiplier);
     }
 
     template <typename Integer>
@@ -340,8 +344,9 @@ public:
     void record_turn(std::string_view session_id,
                      std::string_view model,
                      const core::llm::TokenUsage& usage,
-                     bool should_estimate_cost = true) {
-        state_for(session_id)->record_turn(model, usage, should_estimate_cost);
+                     bool should_estimate_cost = true,
+                     core::llm::Speed speed = core::llm::Speed::Standard) {
+        state_for(session_id)->record_turn(model, usage, should_estimate_cost, speed);
     }
 
     void record_tool_call(std::string_view session_id,

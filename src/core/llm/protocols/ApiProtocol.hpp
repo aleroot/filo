@@ -340,6 +340,9 @@ struct ParseResult {
     /// back, so the turn stays on the machine that serves it.
     std::string turn_state = {};
     InterruptOutcome interrupt_outcome = InterruptOutcome::None; ///< The endpoint's answer to an interrupt.
+    /// The speed the response says it was served at (Anthropic `usage.speed`,
+    /// a Responses `service_tier`). Empty when this event does not say.
+    std::optional<Speed> served_speed = {};
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -660,6 +663,37 @@ public:
      * default, so a protocol that never rebuilds is unaffected.
      */
     [[nodiscard]] virtual std::vector<StreamChunk> rejection_notice() const { return {}; }
+
+    /**
+     * @name Fast mode (FastMode.hpp)
+     *
+     * The transport settles ChatRequest::speed before the request is
+     * written: an empty one becomes default_speed(), and a fast one the
+     * model cannot be served at here (fast_mode_support(), or a refusal
+     * FastModeGate remembers) becomes standard. The serializer then writes
+     * the settled speed. A protocol that has no fast mode keeps the defaults
+     * and never sees a fast request.
+     * @{
+     */
+    /// The speed a request that asks for none runs at.
+    [[nodiscard]] virtual Speed default_speed([[maybe_unused]] const ChatRequest& request) const {
+        return Speed::Standard;
+    }
+    /// Whether `request.model` can run fast at @p base_url. The request
+    /// carries what the live catalog said about the model.
+    [[nodiscard]] virtual FastModeSupport fast_mode_support(
+        [[maybe_unused]] const ChatRequest& request,
+        [[maybe_unused]] std::string_view base_url) const {
+        return FastModeSupport::no("this provider has no fast mode");
+    }
+    /// How @p response refused a fast request, if it refused fast mode
+    /// rather than the request: the transport then sends it again at
+    /// standard speed.
+    [[nodiscard]] virtual std::optional<FastModeRejection> fast_mode_rejection(
+        [[maybe_unused]] const HttpResponse& response) const {
+        return std::nullopt;
+    }
+    /// @}
 
     /// Legacy opaque state predates provenance. Adapters must opt out where
     /// sharing a wire format does not imply compatible continuation state.

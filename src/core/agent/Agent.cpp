@@ -2942,6 +2942,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             if (turn_state->plan_handoff) turn_state->model = turn_state->plan_handoff->model();
             request.model = turn_state->model;
             request.effort = turn_effort(effort_level_, turn_callbacks);
+            request.speed = speed_;
             if (turn_state->auto_turn &&
                 auto_turn_coordinator_.decision(*turn_state->auto_turn).boost) {
               // Copy first: the returned view can reference request.effort's
@@ -3531,6 +3532,22 @@ void Agent::set_effort_level(std::string effort) {
 std::string Agent::get_effort_level() const {
     std::lock_guard lock(conversation_mutex_);
     return effort_level_;
+}
+
+void Agent::set_speed(std::optional<core::llm::Speed> speed) {
+    std::lock_guard lock(conversation_mutex_);
+    if (speed != speed_) last_speed_.reset();
+    speed_ = speed;
+}
+
+std::optional<core::llm::Speed> Agent::speed() const {
+    std::lock_guard lock(conversation_mutex_);
+    return speed_;
+}
+
+Agent::SpeedStatus Agent::speed_status() const {
+    std::lock_guard lock(conversation_mutex_);
+    return {.requested = speed_, .last = last_speed_};
 }
 
 core::session::SessionEfficiencyDecision Agent::current_efficiency_decision_unlocked() const {

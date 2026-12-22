@@ -78,7 +78,7 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
                  "prompt_editor", "diff_comparer", "ui_banner", "ui_footer", "ui_model_info",
                  "ui_context_usage", "ui_timestamps", "ui_spinner", "ui_reasoning", "ui_effort", "ui_theme",
                  "reasoning_effort",
-                 "context_compression", "advisor_model", "steering_mode", "prompt_cache_keep_warm", "active_profile",
+                 "context_compression", "advisor_model", "fast_mode", "steering_mode", "prompt_cache_keep_warm", "active_profile",
                  "default_router_policy", "session_retention_days", "revert_history_days", "builtin_tools",
                  "work_parallel_forks", "work_list_mode", "work_pick", "work_end_time",
                  "fork_tab_auto_close"},

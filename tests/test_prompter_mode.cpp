@@ -716,6 +716,63 @@ TEST_CASE("prompter json mode emits structured array", "[prompter][json]") {
     REQUIRE_THAT(out.str(), ContainsSubstring("Paris"));
 }
 
+TEST_CASE("prompter json reports what fast mode did", "[prompter][json][fast-mode]") {
+    auto provider = std::make_shared<MockProvider>();
+    auto asked = std::make_shared<std::optional<core::llm::Speed>>();
+    provider->on_stream = [asked](const core::llm::ChatRequest& request, auto callback) {
+        *asked = request.speed;
+        callback(core::llm::StreamChunk::make_content("ok"));
+        auto final_chunk = core::llm::StreamChunk::make_final();
+        final_chunk.speed = core::llm::SpeedOutcome{
+            .served = core::llm::Speed::Standard, .note = "fast mode rate limit reached"};
+        callback(final_chunk);
+    };
+
+    const auto run = [&](std::optional<core::llm::Speed> speed) {
+        exec::prompter::RunOptions opts;
+        opts.prompt = "Say ok";
+        opts.prompt_was_provided = true;
+        opts.output_format = "json";
+        opts.output_format_was_provided = true;
+        opts.startup_speed = speed;
+        exec::prompter::StreamInput input;
+        std::ostringstream out;
+        std::ostringstream err;
+        TempDir tmp{"filo_prompter_fast_test"};
+        const auto diag = exec::prompter::run_for_test(opts, make_runtime(provider), input, out, err, tmp.path);
+        REQUIRE(diag.exit_code == 0);
+        return out.str();
+    };
+
+    // Asked for: the request carries it, and the result says what ran.
+    const std::string fast = run(core::llm::Speed::Fast);
+    CHECK(*asked == core::llm::Speed::Fast);
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(fast);
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(padded).get(doc) == simdjson::SUCCESS);
+    bool found = false;
+    for (const auto event : doc.get_array()) {
+        std::string_view type;
+        if (event["type"].get(type) != simdjson::SUCCESS || type != "result") continue;
+        found = true;
+        std::string_view value;
+        REQUIRE(event["speed"]["requested"].get(value) == simdjson::SUCCESS);
+        CHECK(value == "fast");
+        REQUIRE(event["speed"]["served"].get(value) == simdjson::SUCCESS);
+        CHECK(value == "standard");
+        REQUIRE(event["speed"]["note"].get(value) == simdjson::SUCCESS);
+        CHECK(value == "fast mode rate limit reached");
+    }
+    CHECK(found);
+
+    // Not asked for: no speed in the result, and the output still parses.
+    const std::string standard = run(std::nullopt);
+    simdjson::padded_string standard_padded(standard);
+    REQUIRE(parser.parse(standard_padded).get(doc) == simdjson::SUCCESS);
+    CHECK_THAT(standard, !ContainsSubstring("\"speed\""));
+}
+
 TEST_CASE("prompter json stats include attributed per-tool cost table", "[prompter][json][toolcost]") {
     auto provider = std::make_shared<MockProvider>();
     auto calls = std::make_shared<std::atomic<int>>(0);

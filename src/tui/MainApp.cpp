@@ -832,6 +832,11 @@ RunResult run(RunOptions opts) {
     // default; --advisor overrides it for this process only.
     std::string session_advisor_value = opts.startup_advisor.value_or(
         config_manager.get_config().advisor_model);
+    // The speed this session asks for (FastMode.hpp): --fast for this process,
+    // else the saved /fast setting; empty follows each provider's default.
+    std::optional<core::llm::Speed> session_speed = opts.startup_speed
+        ? opts.startup_speed
+        : core::llm::parse_speed(config_manager.get_config().fast_mode);
 
     std::vector<ModelSelectionSnapshot> recent_model_selections;
 
@@ -958,6 +963,7 @@ RunResult run(RunOptions opts) {
     agent->set_active_provider_name(active_provider_name);
     agent->apply_auto_compact_setting(config);
     agent->set_effort_level(session_effort_value);
+    agent->set_speed(session_speed);
     agent->apply_tool_setting(config);
 
     // ── Steering ─────────────────────────────────────────────────────────────
@@ -3142,6 +3148,7 @@ RunResult run(RunOptions opts) {
                                                      created->get_active_model_name(),
                                                      parent->get_effort_level())
             : session_effort_value);
+        created->set_speed(parent ? parent->speed() : session_speed);
         created->load_history(data.messages, data.context_summary, data.mode);
         created->restore_session_memory(data.memory);
         restore_prompt_cache(*created, data);
@@ -5650,6 +5657,105 @@ RunResult run(RunOptions opts) {
         return reply;
     };
 
+    // Whether the active model can run fast where it is served now.
+    auto active_fast_mode_support = [&]() -> core::llm::FastModeSupport {
+        const auto [provider, model] = active_model_target();
+        const auto instance = session_provider(provider);
+        if (!instance) return core::llm::FastModeSupport::no("no provider is active");
+        try {
+            return instance->fast_mode_support(model);
+        } catch (const std::exception& error) {
+            return core::llm::FastModeSupport::no(error.what());
+        }
+    };
+
+    // The footer pill asks the provider whether the model can run fast only
+    // until a response says what ran; the answer is kept per model.
+    struct FastBadgeCache {
+        std::string key;
+        bool can_run_fast = false;
+    } fast_badge_cache;
+    auto fast_badge = [&]() -> FastModeBadge {
+        if (!agent) return FastModeBadge::Hidden;
+        const auto status = agent->speed_status();
+        if (status.requested == core::llm::Speed::Fast && !status.last) {
+            const auto [provider, model] = active_model_target();
+            std::string key = std::format("{}\n{}", provider, model);
+            if (key != fast_badge_cache.key) {
+                fast_badge_cache = {.key = std::move(key),
+                                    .can_run_fast = active_fast_mode_support().available};
+            }
+        }
+        return fast_mode_badge(status.requested, status.last, fast_badge_cache.can_run_fast);
+    };
+
+    auto describe_fast_mode = [&]() -> std::string {
+        const auto [provider, model] = active_model_target();
+        const auto support = active_fast_mode_support();
+        const auto status = agent ? agent->speed_status() : core::agent::Agent::SpeedStatus{};
+        std::string last = "none yet";
+        if (status.last) {
+            last = status.last->served == core::llm::Speed::Fast ? "fast" : "standard";
+            if (!status.last->note.empty()) last += " (" + status.last->note + ")";
+        }
+        return std::format(
+            "Fast mode: {}\n"
+            "        Active provider: {}\n"
+            "        Active model: {}\n"
+            "        This model: {}\n"
+            "        Last response ran at: {}\n"
+            "        Fast mode serves the same model faster at about twice the price. "
+            "/fast toggles it; /fast on|off sets it.",
+            !status.requested ? "provider default"
+                : *status.requested == core::llm::Speed::Fast ? "on" : "off",
+            provider,
+            model.empty() ? "<provider default>" : model,
+            support.available ? "can run fast" : "standard speed only — " + support.reason,
+            last);
+    };
+
+    auto switch_fast_mode = [&](std::string_view requested) -> core::commands::CommandOperationResult {
+        const std::string_view trimmed = trim_ascii(requested);
+        std::optional<core::llm::Speed> speed;
+        if (trimmed.empty()) {
+            const auto current = agent ? agent->speed() : session_speed;
+            speed = current == core::llm::Speed::Fast ? core::llm::Speed::Standard
+                                                      : core::llm::Speed::Fast;
+        } else if (!(speed = core::llm::parse_speed(trimmed))) {
+            return {.ok = false, .message = "Usage: /fast [on|off|status]"};
+        }
+        session_speed = speed;
+        // Asking again is how a refused fast mode is tried again.
+        if (speed == core::llm::Speed::Fast) core::llm::FastModeGate::instance().reopen();
+        fast_badge_cache.key.clear();
+        if (agent) agent->set_speed(speed);
+
+        std::string message;
+        if (speed == core::llm::Speed::Fast) {
+            const auto support = active_fast_mode_support();
+            const auto [provider, model] = active_model_target();
+            message = support.available
+                ? std::format("Fast mode on: {} runs faster at about twice the price. Changing "
+                              "speed starts a new prompt cache.",
+                              model.empty() ? provider : model)
+                : std::format("Fast mode on. {} runs at standard speed here ({}); models "
+                              "that have fast mode will use it.",
+                              model.empty() ? provider : model, support.reason);
+        } else {
+            message = "Fast mode off: standard speed and price.";
+        }
+        std::string error;
+        if (!config_manager.persist_managed_setting(
+                core::config::SettingsScope::User,
+                core::config::ManagedSettingKey::FastMode,
+                std::string(core::llm::speed_setting_value(*speed)),
+                std::nullopt,
+                &error)) {
+            message += std::format(" Could not save it: {}", error);
+        }
+        return {.ok = true, .message = std::move(message)};
+    };
+
     // The advisor the session asks for, the one this conversation declares,
     // and who runs it on the model the session runs on.
     auto describe_advisor = [&]() -> std::string {
@@ -6503,6 +6609,8 @@ RunResult run(RunOptions opts) {
                 return settings.context_compression;
             case core::config::ManagedSettingKey::AdvisorModel:
                 return settings.advisor_model;
+            case core::config::ManagedSettingKey::FastMode:
+                return settings.fast_mode;
             case core::config::ManagedSettingKey::SteeringMode:
                 return settings.steering_mode;
             case core::config::ManagedSettingKey::PromptCacheGuardTokens:
@@ -6609,6 +6717,8 @@ RunResult run(RunOptions opts) {
             }
             case core::config::ManagedSettingKey::AdvisorModel:
                 return effective.advisor_model;
+            case core::config::ManagedSettingKey::FastMode:
+                return effective.fast_mode;
             case core::config::ManagedSettingKey::BuiltinTools:
                 return effective.builtin_tools;
             case core::config::ManagedSettingKey::WorkParallelForks:
@@ -10771,6 +10881,7 @@ RunResult run(RunOptions opts) {
             // The effort the parent runs at now, as a new fork starts with it.
             fork_agent->set_effort_level(core::llm::spawned_conversation_effort(
                 *isolated, fork_agent->get_active_model_name(), parent_agent->get_effort_level()));
+            fork_agent->set_speed(parent_agent->speed());
         } catch (const std::exception&) {
             return;
         }
@@ -11240,6 +11351,8 @@ RunResult run(RunOptions opts) {
             .switch_effort_fn = switch_effort,
             .advisor_status_fn = describe_advisor,
             .switch_advisor_fn = switch_advisor,
+            .fast_mode_status_fn = describe_fast_mode,
+            .switch_fast_mode_fn = switch_fast_mode,
             .compression_status_fn = describe_compression,
             .switch_compression_fn = switch_compression,
             .open_model_picker_fn = open_model_picker,
@@ -15266,6 +15379,9 @@ RunResult run(RunOptions opts) {
                         quick_pick_hotspot(provider_badge_box, StatusPopoverKind::Provider),
                         quick_pick_hotspot(model_badge_box, StatusPopoverKind::Model),
                         quick_pick_hotspot(effort_badge_box, StatusPopoverKind::Effort)));
+                    if (const auto fast = fast_badge(); fast != FastModeBadge::Hidden) {
+                        left_items.push_back(render_fast_mode_badge(fast));
+                    }
                 }
                 left_items.push_back(usage_dashboard_el);
                 left_items.push_back(density.show_usage_totals ? budget_el : text(""));

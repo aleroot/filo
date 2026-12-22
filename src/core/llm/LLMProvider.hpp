@@ -152,6 +152,13 @@ public:
         return {};
     }
 
+    /// Whether @p model can be served fast here (FastMode.hpp), as the next
+    /// request would find it: refusals the provider sent lately included.
+    [[nodiscard]] virtual FastModeSupport fast_mode_support(
+        [[maybe_unused]] std::string_view model) const {
+        return FastModeSupport::no("this provider has no fast mode");
+    }
+
     /**
      * @brief The effort this provider applies to a request that names none.
      *

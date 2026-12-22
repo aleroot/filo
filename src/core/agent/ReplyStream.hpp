@@ -72,6 +72,9 @@ private:
     [[nodiscard]] bool recover_context_overflow(const core::llm::StreamChunk& chunk);
     void accumulate(const core::llm::StreamChunk& chunk);
     void finish(const core::llm::StreamChunk& chunk);
+    /// Records the speed the response ran at, and tells the user when fast
+    /// mode fell back to standard speed or came back.
+    void observe_speed(const core::llm::SpeedOutcome& outcome);
     void record_usage(const core::llm::StreamChunk& chunk);
     /// The reply as history keeps it.
     [[nodiscard]] core::llm::Message reply_message(const ReplyEnd& end) const;

@@ -9,6 +9,7 @@
 #include "CatalogSku.hpp"
 #include "CatalogToolMode.hpp"
 #include "DisplaySection.hpp"
+#include "FastMode.hpp"
 #include "PromptCacheProfile.hpp"
 #include "ReasoningCapabilities.hpp"
 #include "ResponseFormat.hpp"
@@ -568,6 +569,9 @@ struct StreamChunk {
     // True when the provider refused the request as larger than the model's
     // context window. The agent can compact the conversation and send again.
     bool context_overflow = false;
+    // On a final chunk: the speed the response was served at, and why a fast
+    // request was not. Empty when the transport did not settle one.
+    std::optional<SpeedOutcome> speed = {};
 
     // Factory methods for common cases
     [[nodiscard]] static StreamChunk make_final(
@@ -729,6 +733,11 @@ struct ChatRequest {
     std::string previous_response_id = {}; ///< Responses API incremental continuation id
     std::string prompt_cache_key = {};     ///< Responses API prompt cache key
     std::string service_tier = {};         ///< Responses API service_tier (e.g. "priority")
+    /// The speed the caller asks for (FastMode.hpp). Empty follows the
+    /// provider's own default (a configured `service_tier`, a Codex catalog's
+    /// default tier); the transport settles it before the request is written,
+    /// so a protocol's serializer always sees a value.
+    std::optional<Speed> speed = {};
     std::string effort = {};               ///< Optional effort hint ("low"/"medium"/"high"/"max")
     std::string session_id = {};            ///< Internal session scope for accounting/routing decisions
     std::string transport_turn_id = {};     ///< Short-lived provider transport scope for one agent turn

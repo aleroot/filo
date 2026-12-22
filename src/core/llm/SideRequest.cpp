@@ -92,6 +92,7 @@ SideRequestOutcome run_side_request(const std::shared_ptr<LLMProvider>& provider
                         return;
                     }
                     outcome.terminal |= chunk.is_final;
+                    if (chunk.speed) outcome.speed = chunk.speed->served;
                     outcome.called_tools |= !chunk.tools.empty();
                     if (outcome.overflowed) return;
                     const auto room = max_output - outcome.output.size();

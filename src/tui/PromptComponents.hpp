@@ -201,6 +201,24 @@ struct StatusHotspot {
     const StatusHotspot& model,
     const StatusHotspot& effort);
 
+/// The footer's fast mode pill, beside the model badge.
+enum class FastModeBadge {
+    Hidden,
+    /// `↯ fast`: the last response ran fast, or fast mode is on and the
+    /// model can run fast.
+    Fast,
+    /// `↯ standard`, muted: fast mode is on, but the model ran (or will run)
+    /// at standard speed: it has none, or the provider cooled it down.
+    Standard,
+};
+
+/// Which pill to draw. @p model_can_run_fast is only read before the first
+/// response tells what actually happened.
+[[nodiscard]] FastModeBadge fast_mode_badge(std::optional<core::llm::Speed> requested,
+                                            const std::optional<core::llm::SpeedOutcome>& last,
+                                            bool model_can_run_fast) noexcept;
+[[nodiscard]] ftxui::Element render_fast_mode_badge(FastModeBadge badge);
+
 /// One row of a status quick-pick popover.
 struct StatusQuickPickRow {
     std::string label;

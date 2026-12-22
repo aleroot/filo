@@ -72,6 +72,18 @@ std::string HttpLLMProvider::request_model(const ChatRequest& request) const {
     return cards_.card_model(request.model.empty() ? cards_.default_model() : request.model);
 }
 
+FastModeSupport HttpLLMProvider::fast_mode_support(std::string_view model) const {
+    // Settled the way the transport settles a request: the same catalog
+    // evidence and the same remembered refusals.
+    ChatRequest request;
+    request.model = std::string(model);
+    request.model = request_model(request);
+    cards_.project(request, request.model);
+    request.speed = Speed::Fast;
+    const auto downgrade = settle_speed(request, *protocol_, endpoint_.base_url);
+    return downgrade.empty() ? FastModeSupport::yes() : FastModeSupport::no(downgrade.note);
+}
+
 // ---------------------------------------------------------------------------
 // Effort
 // ---------------------------------------------------------------------------

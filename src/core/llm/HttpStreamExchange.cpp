@@ -276,6 +276,16 @@ private:
     /// Carries the turn's routing token, and settles a turn the endpoint left
     /// open that this caller does not continue.
     void observe_turn(protocols::ParseResult& parsed);
+    /// Hands @p chunk to the caller, stamping a final one with the speed the
+    /// response ran at.
+    void deliver(const StreamChunk& chunk);
+    /// Sends a fast request the provider refused fast mode for again at
+    /// standard speed, remembering the refusal (FastModeGate).
+    [[nodiscard]] std::optional<HttpStep> resend_at_standard_speed(
+        const protocols::HttpResponse& response);
+    /// Whether @p response refused fast mode for this request; if so the
+    /// request drops to standard speed and the refusal is remembered.
+    [[nodiscard]] bool refuse_fast_mode(const protocols::HttpResponse& response);
     [[nodiscard]] bool cancelled() const noexcept;
 
     const StreamExchangeContext& context_;
@@ -287,7 +297,14 @@ private:
     cpr::Header headers_;
     ChatRequest request_;
     core::auth::AuthInfo auth_;
+    /// The caller's callback, reached through deliver().
+    Callback caller_;
     Callback callback_;
+    /// What the response said about its speed, and why a fast request runs
+    /// at standard speed.
+    std::optional<Speed> served_speed_;
+    std::string speed_note_;
+    std::string speed_cause_;
     transport::StreamTimeoutPolicy timeouts_;
     transport::RetryPolicy retries_;
     bool attempted_auth_recovery_ = false;
@@ -303,7 +320,10 @@ Exchange::Exchange(const StreamExchangeContext& context, WireRequest wire, Callb
     , headers_(std::move(wire.headers))
     , request_(std::move(wire.request))
     , auth_(std::move(wire.auth))
-    , callback_(std::move(callback))
+    , caller_(std::move(callback))
+    , callback_([this](const StreamChunk& chunk) { deliver(chunk); })
+    , speed_note_(std::move(wire.speed_note))
+    , speed_cause_(std::move(wire.speed_cause))
     , timeouts_(endpoint_.transport.timeouts == transport::StreamTimeoutPolicy{}
                     ? protocol_->stream_timeouts() : endpoint_.transport.timeouts)
     , retries_(endpoint_.transport.retries == transport::RetryPolicy{}
@@ -388,7 +408,50 @@ void Exchange::observe_turn(protocols::ParseResult& parsed) {
     // the same turn carries it back. The protocol that understands the token
     // decides where it lives.
     if (!parsed.turn_state.empty()) protocol_->observe_turn_state(request_, parsed.turn_state);
+    if (parsed.served_speed) served_speed_ = parsed.served_speed;
     settle_open_turn(parsed, context_.continue_open_turns);
+}
+
+void Exchange::deliver(const StreamChunk& chunk) {
+    // A restarted attempt is served anew: what the abandoned one reported
+    // says nothing about the next.
+    if (chunk.reset_attempt) served_speed_.reset();
+    if (!chunk.is_final || chunk.is_error || chunk.speed) {
+        caller_(chunk);
+        return;
+    }
+    // The provider's report wins; one that reports nothing ran as sent.
+    auto stamped = chunk;
+    const Speed sent = request_.speed.value_or(Speed::Standard);
+    const Speed served = served_speed_.value_or(sent);
+    std::string note = speed_note_;
+    std::string cause = speed_cause_;
+    if (note.empty() && sent == Speed::Fast && served != Speed::Fast) {
+        note = "the provider served this request at standard speed";
+        cause = note;
+    }
+    stamped.speed = SpeedOutcome{.served = served, .note = std::move(note), .cause = std::move(cause)};
+    caller_(stamped);
+}
+
+std::optional<Exchange::HttpStep> Exchange::resend_at_standard_speed(
+    const protocols::HttpResponse& response) {
+    if (!refuse_fast_mode(response)) return std::nullopt;
+    return resend_rebuilt_request();
+}
+
+bool Exchange::refuse_fast_mode(const protocols::HttpResponse& response) {
+    if (request_.speed != Speed::Fast) return false;
+    const auto rejection = protocol_->fast_mode_rejection(response);
+    if (!rejection) return false;
+    FastModeGate::instance().record(FastModeGate::key(endpoint_.base_url, request_.model), *rejection);
+    request_.speed = Speed::Standard;
+    speed_note_ = rejection->reason.empty() ? std::string("the provider refused fast mode")
+                                            : rejection->reason;
+    speed_cause_ = speed_note_;
+    core::logging::warn("[HTTP] {} refused fast mode for {} (HTTP {}): {}; sending at standard speed",
+                        protocol_->name(), request_.model, response.status_code, speed_note_);
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +608,22 @@ Exchange::WebSocketStep Exchange::settle_websocket_attempt(
         return WebSocketStep::Reconnect;
     }
     if (const auto step = reconnect_websocket(attempt, state)) return *step;
+    // A frame refused for its fast tier goes again at standard speed, as it
+    // does over HTTPS, before anything of it was shown.
+    if (request_.speed == Speed::Fast && !attempt.output_emitted) {
+        // The socket's own status is the handshake's (101): an error event
+        // inside the stream is a refused request.
+        const protocols::HttpResponse refusal{
+            .status_code = result.http_status >= 400 ? static_cast<int>(result.http_status) : 400,
+            .body = attempt.error_message,
+            .headers = result.response_headers,
+        };
+        if (refuse_fast_mode(refusal)) {
+            abandon_websocket();
+            protocol_ = protocol_->clone();
+            return WebSocketStep::Reconnect;
+        }
+    }
     return fail_or_retry_websocket(attempt, frame, state);
 }
 
@@ -929,6 +1008,9 @@ std::optional<Exchange::HttpStep> Exchange::resend_rejected_request(
         state.encode_body = false;
         return HttpStep::Again;
     }
+    if (response.status_code != 200) {
+        if (auto step = resend_at_standard_speed(response)) return step;
+    }
     if (response.status_code != 200 && state.protocol_rebuilds < kMaxProtocolRebuilds
         && protocol_->rebuilds_after_rejection(response)) {
         ++state.protocol_rebuilds;
@@ -1156,6 +1238,9 @@ WireRequest prepare_wire_request(
     wire.protocol->prepare_media_uploads(request, endpoint.base_url, wire.auth, requester);
     wire.protocol->prepare_context(request, endpoint.base_url, wire.auth,
         [&] { return cancelled.load(std::memory_order_acquire); }, requester);
+    auto downgrade = settle_speed(request, *wire.protocol, endpoint.base_url);
+    wire.speed_note = std::move(downgrade.note);
+    wire.speed_cause = std::move(downgrade.cause);
     // The WebSocket path serializes its own frame. Avoid holding a second
     // complete encoded history for an HTTP fallback that may never run.
     if (!wire.protocol->supports_websocket_transport()) {
@@ -1169,6 +1254,26 @@ WireRequest prepare_wire_request(
     wire.protocol->prepare_headers(wire.headers, request, endpoint.base_url);
     wire.request = std::move(request);
     return wire;
+}
+
+SpeedDowngrade settle_speed(ChatRequest& request,
+                            const protocols::ApiProtocolBase& protocol,
+                            std::string_view base_url) {
+    if (!request.speed) request.speed = protocol.default_speed(request);
+    if (*request.speed != Speed::Fast) return {};
+    SpeedDowngrade downgrade;
+    if (const auto support = protocol.fast_mode_support(request, base_url); !support.available) {
+        downgrade = {.note = support.reason, .cause = support.reason};
+    } else if (const auto state = FastModeGate::instance().state(
+                   FastModeGate::key(base_url, request.model));
+               !state.open()) {
+        downgrade = {.note = gate_note(state), .cause = state.reason};
+    } else {
+        return {};
+    }
+    request.speed = Speed::Standard;
+    if (downgrade.note.empty()) downgrade.note = "fast mode unavailable";
+    return downgrade;
 }
 
 StreamChunk reauthentication_chunk(const core::auth::ReauthenticationRequired& error,

@@ -1549,6 +1549,13 @@ constexpr std::string_view kContentFilterGuidance =
     return {};
 }
 
+/// The speed a terminal event's `response.service_tier` names, if any.
+[[nodiscard]] std::optional<Speed> parse_served_speed(simdjson::dom::element doc) {
+    std::string_view tier;
+    if (doc["response"]["service_tier"].get(tier) != simdjson::SUCCESS) return std::nullopt;
+    return speed_of_service_tier(tier);
+}
+
 /// The response an interrupt acknowledgement names. The answer carries it at
 /// the top level, not inside a response object.
 [[nodiscard]] std::string parse_acknowledged_response_id(simdjson::dom::element doc) {
@@ -2958,9 +2965,71 @@ namespace {
 
 } // namespace
 
+std::string OpenAIResponsesProtocol::wire_service_tier(const ChatRequest& request) const {
+    if (request.speed == Speed::Fast) return std::string(kFastServiceTier);
+    const std::string& configured = request.service_tier.empty() ? default_service_tier_
+                                                                 : request.service_tier;
+    // A configured tier that means fast does not outlive fast mode turned off.
+    if (request.speed == Speed::Standard && speed_of_service_tier(configured) == Speed::Fast) {
+        return "default";
+    }
+    return configured;
+}
+
+Speed OpenAIResponsesProtocol::default_speed(const ChatRequest& request) const {
+    const std::string& configured = request.service_tier.empty() ? default_service_tier_
+                                                                 : request.service_tier;
+    return speed_of_service_tier(configured).value_or(Speed::Standard);
+}
+
+FastModeSupport OpenAIResponsesProtocol::fast_mode_support(
+    const ChatRequest& request, [[maybe_unused]] std::string_view base_url) const {
+    // The user configured the fast tier for this endpoint: they know it has one.
+    if (default_speed(request) == Speed::Fast) return FastModeSupport::yes();
+    return FastModeSupport::no("this endpoint has no known fast tier");
+}
+
+std::optional<FastModeRejection> OpenAIResponsesProtocol::fast_mode_rejection(
+    const HttpResponse& response) const {
+    const int status = response.status_code;
+    if ((status != 400 && status != 403 && status != 404)
+        || !body_mentions(response.body, {"service_tier", "service tier", "priority"})) {
+        return std::nullopt;
+    }
+    return FastModeRejection{
+        .kind = FastModeRejection::Kind::Unavailable,
+        .cooldown = {},
+        .reason = "the provider does not offer its priority tier for this model or account",
+    };
+}
+
+FastModeSupport OfficialOpenAIResponsesProtocol::fast_mode_support(
+    [[maybe_unused]] const ChatRequest& request, [[maybe_unused]] std::string_view base_url) const {
+    return FastModeSupport::yes();
+}
+
 std::string CodexResponsesProtocol::request_service_tier(const ChatRequest& request) const {
-    return choose_codex_tier(request, request.service_tier.empty()
-        ? default_service_tier_ : request.service_tier);
+    auto tier = wire_service_tier(request);
+    // A standard request opts out of a catalog that defaults to fast.
+    if (tier.empty() && request.speed == Speed::Standard) tier = "default";
+    return choose_codex_tier(request, std::move(tier));
+}
+
+FastModeSupport CodexResponsesProtocol::fast_mode_support(
+    const ChatRequest& request, [[maybe_unused]] std::string_view base_url) const {
+    if (!request.catalog_service_tiers.has_value()) return FastModeSupport::yes();
+    const auto& offered = *request.catalog_service_tiers;
+    if (std::ranges::find(offered, kFastServiceTier) != offered.end()) return FastModeSupport::yes();
+    return FastModeSupport::no(std::format("{} has no fast mode on Codex", request.model));
+}
+
+Speed CodexResponsesProtocol::default_speed(const ChatRequest& request) const {
+    if (OpenAIResponsesProtocol::default_speed(request) == Speed::Fast) return Speed::Fast;
+    // An explicit configured tier other than fast opts out of the catalog's.
+    const std::string& configured = request.service_tier.empty() ? default_service_tier_
+                                                                 : request.service_tier;
+    if (!configured.empty()) return Speed::Standard;
+    return request.catalog_default_service_tier == kFastServiceTier ? Speed::Fast : Speed::Standard;
 }
 
 std::string codex_service_tier(std::string_view model,
@@ -3730,6 +3799,7 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
 
     if (event_type == "response.completed") {
         extract_usage_from_completed(doc, result);
+        if (reports_served_tier()) result.served_speed = parse_served_speed(doc);
         std::string response_id = parse_response_id(doc);
         if (response_id.empty() && !in_progress_response_id_.empty()) {
             response_id = in_progress_response_id_;
@@ -3747,6 +3817,7 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
         // An incomplete response was still billed, whatever happens to the
         // turn (codex-rs record_incomplete_response_usage).
         extract_usage_from_completed(doc, result);
+        if (reports_served_tier()) result.served_speed = parse_served_speed(doc);
         std::string reason = parse_incomplete_reason(doc);
         if (reason.empty()) reason = "unknown";
         std::string error = "\n[Responses API incomplete response: " + reason + "]";

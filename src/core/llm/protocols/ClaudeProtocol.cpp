@@ -14,6 +14,7 @@
 #include "../../tools/StrictToolSchema.hpp"
 #include "../../tools/ToolSchema.hpp"
 #include "../StrictToolPolicy.hpp"
+#include "../transport/HttpHeaderUtils.hpp"
 #include <simdjson.h>
 #include <curl/curl.h>
 #include <cmath>
@@ -544,6 +545,8 @@ namespace {
         std::string type;
         std::string message;
         std::string request_id;
+        /// `error.details.error_code` (e.g. `credits_required`).
+        std::string code;
     };
 
     [[nodiscard]] AnthropicErrorDetails error_details(const HttpResponse& response) {
@@ -556,6 +559,7 @@ namespace {
             if (doc["error"]["type"].get(value) == simdjson::SUCCESS) details.type = value;
             if (doc["error"]["message"].get(value) == simdjson::SUCCESS) details.message = value.substr(0, 2000);
             if (doc["request_id"].get(value) == simdjson::SUCCESS) details.request_id = value.substr(0, 200);
+            if (doc["error"]["details"]["error_code"].get(value) == simdjson::SUCCESS) details.code = value.substr(0, 100);
         }
         if (const auto id = find_header_case_insensitive(response.headers, "request-id")) {
             details.request_id = id->substr(0, 200);
@@ -807,6 +811,9 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
             payload += '}';
         }
         if (server_fallback) payload += R"(,"fallbacks":"default")";
+        // The transport settled the speed: only a model served fast here
+        // gets it (FastMode.hpp).
+        if (req.speed == Speed::Fast) payload += R"(,"speed":"fast")";
         // Effort can reduce output/token spend for tool-heavy sessions.
         // Anthropic docs (Apr 2026): generally available, no beta header needed.
         ReasoningCapabilities reasoning_capabilities = wire_policy.effort;
@@ -1037,9 +1044,16 @@ std::string ClaudeProtocol::build_url(std::string_view base_url, std::string_vie
     return url;
 }
 
-void ClaudeProtocol::prepare_headers(cpr::Header& headers, const ChatRequest&, std::string_view) {
+void ClaudeProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& request, std::string_view) {
     // Claude Code asks for JSON and still receives the stream `stream:true` selects.
     headers["Accept"] = "application/json";
+    // Set per send: a request sent again at standard speed drops it.
+    if (request.speed == Speed::Fast
+        && claude::claude_fast_mode(request.model) == claude::ClaudeFastMode::ApiPreview) {
+        auto& betas = headers["anthropic-beta"];
+        if (!betas.empty()) betas += ',';
+        betas += claude::kFastModeBeta;
+    }
     if (lineage_.session_id.empty()) return;
     headers["x-claude-code-session-id"] = lineage_.session_id;
     if (request_first_party_) {
@@ -1351,6 +1365,68 @@ bool ClaudeProtocol::is_retryable(const HttpResponse& response) const noexcept {
         // Diagnostic parsing must not break transport error classification.
     }
     return true;
+}
+
+FastModeSupport ClaudeProtocol::fast_mode_support(const ChatRequest& request,
+                                                  std::string_view base_url) const {
+    switch (claude::claude_fast_mode(request.model)) {
+        case claude::ClaudeFastMode::Api:
+        case claude::ClaudeFastMode::ApiPreview:
+            return FastModeSupport::yes();
+        case claude::ClaudeFastMode::GoogleCloudOnly:
+            // The first-party API does not serve it fast; a gateway may be
+            // Claude on Google Cloud, which does.
+            if (!claude::is_first_party_url(base_url)) return FastModeSupport::yes();
+            return FastModeSupport::no(std::format(
+                "{} has fast mode only on Google Cloud; Opus 5.5 has it on the Claude API",
+                request.model));
+        case claude::ClaudeFastMode::None:
+            break;
+    }
+    return FastModeSupport::no(std::format("{} has no fast mode", request.model));
+}
+
+std::optional<FastModeRejection> ClaudeProtocol::fast_mode_rejection(const HttpResponse& response) const {
+    // Fast capacity and rate limits refill continuously, but each switch of
+    // speed misses the prompt cache, so a short Retry-After is stretched:
+    // flapping between speeds would rewrite the whole cache every time.
+    constexpr std::chrono::seconds kMinimumCooldown{std::chrono::minutes(5)};
+    const auto cooldown = [&] {
+        return std::max(std::chrono::seconds(transport::retry_after_seconds(response.headers)), kMinimumCooldown);
+    };
+    const auto error = error_details(response);
+    const auto about_fast_mode = [&] {
+        return body_mentions(error.message, {"fast mode", "fast-mode", "speed"});
+    };
+    const auto unavailable = [&] {
+        return FastModeRejection{
+            .kind = FastModeRejection::Kind::Unavailable, .cooldown = {},
+            .reason = error.message.empty() ? std::string("the provider refused fast mode")
+                                            : error.message.substr(0, 200)};
+    };
+    const int status = response.status_code;
+    // The account cannot buy fast mode at all (a subscription without usage
+    // credits answers 429 `credits_required`): waiting does not help.
+    if (about_fast_mode()
+        && (error.code == "credits_required" || body_mentions(error.message, {"usage credits", "extra usage"})
+            || error.type == "billing_error")) {
+        return unavailable();
+    }
+    // Fast capacity and rate limits answer 529 and 429 (fast-mode
+    // #rate-limits); a general overload or rate limit names no fast-mode
+    // header or message and is left to the transport's own retries.
+    if (status == 429 || status == 529) {
+        bool fast_limit = about_fast_mode();
+        for (const auto& [name, value] : response.headers) {
+            fast_limit = fast_limit || core::utils::ascii::istarts_with(name, "anthropic-fast-");
+        }
+        if (!fast_limit || permanent_rate_limit(error)) return std::nullopt;
+        return FastModeRejection{.kind = FastModeRejection::Kind::Cooldown, .cooldown = cooldown(),
+                                 .reason = status == 529 ? "fast mode is over capacity"
+                                                         : "fast mode rate limit reached"};
+    }
+    if ((status == 400 || status == 403 || status == 404) && about_fast_mode()) return unavailable();
+    return std::nullopt;
 }
 
 } // namespace core::llm::protocols

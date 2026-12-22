@@ -100,7 +100,18 @@ void Agent::ReplyStream::take(const core::llm::StreamChunk& chunk) {
     // Some cancellation and retry paths race a final marker with an error
     // marker.
     if (ended_.exchange(true, std::memory_order_acq_rel)) return;
+    if (chunk.speed) observe_speed(*chunk.speed);
     finish(chunk);
+}
+
+void Agent::ReplyStream::observe_speed(const core::llm::SpeedOutcome& outcome) {
+    std::optional<std::string> notice;
+    {
+        std::lock_guard lock(agent_->conversation_mutex_);
+        notice = core::llm::speed_change_notice(agent_->speed_, agent_->last_speed_, outcome);
+        agent_->last_speed_ = outcome;
+    }
+    if (notice) show_status(*notice);
 }
 
 void Agent::ReplyStream::stop_turn() {
@@ -350,6 +361,10 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
     std::string model = provider->get_last_model();
     const bool should_estimate_cost = provider->should_estimate_cost();
     if (model.empty()) model = turn.model;
+    // A response served fast is priced at fast rates.
+    const auto speed = chunk.speed ? chunk.speed->served : core::llm::Speed::Standard;
+    const int64_t cost_micro_usd =
+        core::budget::estimate_cost_micro_usd(usage, model, should_estimate_cost, speed);
     const auto& actor = step_.turn_callbacks.ledger_actor;
     const std::string ledger_actor = actor.empty() ? std::string("agent") : actor;
     if (usage.has_data()) {
@@ -364,6 +379,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
             .usage = usage,
             .should_estimate_cost = should_estimate_cost,
             .billable = should_estimate_cost,
+            .speed = speed,
         });
     }
     {
@@ -375,6 +391,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
                 event.kv_str("provider", step_.provider_name).comma();
                 event.kv_str("model", model).comma();
                 if (!request.effort.empty()) event.kv_str("effort", request.effort).comma();
+                if (speed == core::llm::Speed::Fast) event.kv_str("speed", "fast").comma();
                 core::session::ExecutionJournal::write_token_usage(event, usage);
                 event.comma();
                 event.kv_bool("failed", chunk.is_error).comma();
@@ -385,19 +402,18 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
                 }
                 event.kv_bool("incomplete_tool_call", chunk.incomplete_tool_call).comma();
                 event.kv_bool("cost_estimated", should_estimate_cost).comma();
-                event.kv_num("cost_micro_usd",
-                             core::budget::estimate_cost_micro_usd(usage, model, should_estimate_cost));
+                event.kv_num("cost_micro_usd", cost_micro_usd);
             }
             agent.journal_unlocked("usage", event.view());
         }
     }
-    agent.session_stats_registry_->record_turn(session_id, model, usage, should_estimate_cost);
+    agent.session_stats_registry_->record_turn(session_id, model, usage, should_estimate_cost, speed);
 
     if (!calls_.empty()) {
         const std::size_t count = calls_.size();
         const int64_t completion_cost_micro =
             core::session::SessionStats::estimate_completion_cost_micro_usd(
-                model, usage.completion_tokens, should_estimate_cost);
+                model, usage.completion_tokens, should_estimate_cost, speed);
         cost_attribution_.assign(count, {});
         for (std::size_t i = 0; i < count; ++i) {
             cost_attribution_[i] = {

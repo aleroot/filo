@@ -92,6 +92,11 @@ struct CommandContext {
     /// provider runs itself.
     std::function<std::string()> advisor_status_fn = {};
     std::function<std::string(std::string_view)> switch_advisor_fn = {};
+    /// Fast mode: what the session asks for, whether the active model can run
+    /// fast, and what the last response ran at.
+    std::function<std::string()> fast_mode_status_fn = {};
+    /// Sets fast mode: `on`, `off`, or empty to toggle it.
+    std::function<CommandOperationResult(std::string_view)> switch_fast_mode_fn = {};
     std::function<std::string()> compression_status_fn = {};
     std::function<std::string(std::string_view)> switch_compression_fn = {};
     std::function<bool()> open_model_picker_fn = {};

@@ -47,6 +47,7 @@ enum class ManagedSettingKey {
     AutoCompactThreshold,
     ContextCompression,
     AdvisorModel,
+    FastMode,
     SteeringMode,
     PromptCacheGuardTokens,
     PromptCacheNoticeSeconds,
@@ -97,6 +98,8 @@ struct ManagedSettings {
     /// The advisor the session asks for ("model" or "provider/model"),
     /// empty for none.
     std::optional<std::string> advisor_model;
+    /// `/fast`: "on" or "off"; see AppConfig::fast_mode.
+    std::optional<std::string> fast_mode;
     std::optional<std::string> steering_mode;
     std::optional<std::string> prompt_cache_guard_tokens;
     std::optional<std::string> prompt_cache_notice_seconds;
@@ -504,6 +507,10 @@ struct AppConfig {
     // The advisor the session asks for ("model" or "provider/model"),
     // empty for none.
     std::string advisor_model;
+    // Fast mode (`/fast`): "on" asks every provider that has one for its
+    // fast speed (Anthropic `speed`, OpenAI/Codex/xAI priority tier), "off"
+    // for standard speed, empty to follow each provider's default.
+    std::string fast_mode;
     // Cold prompt-cache protection; unset keeps the built-in defaults of
     // core::agent::PromptCacheGuardSettings. Zero turns each part off.
     //   prompt_cache_guard_tokens   — context size from which an expired

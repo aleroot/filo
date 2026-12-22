@@ -88,7 +88,7 @@ struct ManagedSettingDescriptor {
     std::optional<std::string> ManagedSettings::*slot;
 };
 
-static constexpr std::array<ManagedSettingDescriptor, 31> kManagedSettingDescriptors{{
+static constexpr std::array<ManagedSettingDescriptor, 32> kManagedSettingDescriptors{{
     { ManagedSettingKey::DefaultMode, "default_mode", &ManagedSettings::default_mode },
     { ManagedSettingKey::DefaultApprovalMode,
       "default_approval_mode",
@@ -124,6 +124,7 @@ static constexpr std::array<ManagedSettingDescriptor, 31> kManagedSettingDescrip
     { ManagedSettingKey::AdvisorModel,
       "advisor_model",
       &ManagedSettings::advisor_model },
+    { ManagedSettingKey::FastMode, "fast_mode", &ManagedSettings::fast_mode },
     { ManagedSettingKey::SteeringMode,
       "steering_mode",
       &ManagedSettings::steering_mode },
@@ -271,6 +272,9 @@ void apply_managed_setting_value(ManagedSettingKey key,
             break;
         case ManagedSettingKey::AdvisorModel:
             config.advisor_model = value;
+            break;
+        case ManagedSettingKey::FastMode:
+            config.fast_mode = value;
             break;
         case ManagedSettingKey::SteeringMode:
             config.steering_mode = value;
@@ -1586,6 +1590,9 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
     if (!doc["advisor_model"].get(value)) {
         parsed.advisor_model = std::string(value);
     }
+    if (!doc["fast_mode"].get(value)) {
+        parsed.fast_mode = std::string(value);
+    }
     if (!doc["steering_mode"].get(value)) {
         parsed.steering_mode = std::string(value);
     }
@@ -2006,6 +2013,9 @@ void merge_into(AppConfig& base, const AppConfig& overlay) {
     }
     if (!overlay.advisor_model.empty()) {
         base.advisor_model = overlay.advisor_model;
+    }
+    if (!overlay.fast_mode.empty()) {
+        base.fast_mode = overlay.fast_mode;
     }
     for (const auto& [name, provider] : overlay.providers) {
         auto it = base.providers.find(name);

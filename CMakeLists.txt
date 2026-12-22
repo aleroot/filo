@@ -561,6 +561,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/ToolCallIds.cpp
     src/core/llm/ConversationDigest.cpp
     src/core/llm/StrictToolPolicy.cpp
+    src/core/llm/FastMode.cpp
     src/core/scm/GitProvider.cpp
     src/core/scm/GitWorkspaceCoordinator.cpp
     src/core/scm/ScmFactory.cpp
@@ -1254,6 +1255,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_argument_coercion.cpp
     tests/test_tool_transcript.cpp
     tests/test_strict_tool_schema.cpp
+    tests/test_fast_mode.cpp
     tests/test_tool_recovery.cpp
     tests/test_semantic_history_editor.cpp
     tests/test_mcp_resources.cpp
