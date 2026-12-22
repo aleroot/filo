@@ -53,8 +53,9 @@ constexpr std::array<std::string_view, 15> kMainBetas{
 
 // Models whose list carries per-turn-control; Haiku 5.5 also moves
 // claude-code-20250219 behind the prompt-caching scope beta.
-constexpr std::array<std::string_view, 6> kPerTurnControlModels{
-    "fable-5-2", "mythos-5-2", "fable-5-1", "opus-5-5", "sonnet-5-5", "haiku-5-5"};
+constexpr std::array<std::string_view, 8> kPerTurnControlModels{
+    "fable-5-2", "mythos-5-2", "fable-5-1", "opus-5-6", "sonnet-5-6",
+    "opus-5-5", "sonnet-5-5", "haiku-5-5"};
 constexpr std::string_view kClaudeCodeBetaAfterScopeModel = "haiku-5-5";
 
 constexpr std::string_view kGzipHost = "api.anthropic.com";

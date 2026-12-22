@@ -949,7 +949,7 @@ TEST_CASE("ConfigManager writes Grok-first defaults for a fresh install", "[conf
 
     REQUIRE(config.default_provider == "grok");
     REQUIRE(config.default_model_selection == "manual");
-    REQUIRE(config.providers.at("claude").model == "claude-sonnet-5-5");
+    REQUIRE(config.providers.at("claude").model == "claude-sonnet-5-6");
     REQUIRE(config.default_approval_mode == "prompt");
     REQUIRE(config.prompt_editor == "system");
     REQUIRE(config.ui_banner == "show");

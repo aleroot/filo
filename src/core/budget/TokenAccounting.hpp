@@ -153,13 +153,19 @@ inline constexpr RateRow kFallbackRates[] = {
     {"grok-4",           RateMatch::Contains, { 3.00, 15.00}},
     {"fable-5-2",        RateMatch::Contains, { 8.00, 40.00}},
     {"fable-5",          RateMatch::Contains, {10.00, 50.00}},
+    {"opus-5-6",         RateMatch::Contains, { 4.00, 20.00}},
+    {"opus-5.6",         RateMatch::Contains, { 4.00, 20.00}},
+    {"sonnet-5-6",       RateMatch::Contains, { 2.00, 10.00}},
+    {"sonnet-5.6",       RateMatch::Contains, { 2.00, 10.00}},
     {"opus-5-5",         RateMatch::Contains, { 4.00, 20.00}},
     {"opus-5.5",         RateMatch::Contains, { 4.00, 20.00}},
     {"claude-opus-5",    RateMatch::Contains, { 5.00, 25.00}},
     {"claude-sonnet-5",  RateMatch::Contains, { 2.00, 10.00}},
-    // Bare Fable aliases name Fable 5.2.
+    // Bare Fable aliases name Fable 5.2; bare `sonnet`/`opus` name the
+    // current generation of each family.
     {"fable",            RateMatch::Contains, { 8.00, 40.00}},
     {"sonnet",           RateMatch::Exact,    { 2.00, 10.00}},
+    {"opus",             RateMatch::Exact,    { 4.00, 20.00}},
     {"claude-haiku-4-5", RateMatch::Contains, { 1.00,  5.00}},
     {"claude-opus-4-8",  RateMatch::Contains, { 5.00, 25.00}},
     {"claude-sonnet-4-6", RateMatch::Contains, { 3.00, 15.00}},

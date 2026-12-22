@@ -472,7 +472,7 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
         return LoginProfileMapping{
             .provider_name = "claude",
             .auth_type = "oauth_claude",
-            .default_model = "claude-sonnet-5-5",
+            .default_model = "claude-sonnet-5-6",
         };
     }
     if (normalized == "openai") {
@@ -767,7 +767,7 @@ AppConfig make_default_config() {
     add_provider("grok-fast",      "grok-4.20-non-reasoning");
     add_provider("grok-mini",      "grok-3-mini",      "high");
     add_provider("grok-mini-fast", "grok-3-mini-fast", "low");
-    add_provider("claude",         "claude-sonnet-5-5");
+    add_provider("claude",         "claude-sonnet-5-6");
     add_provider("gemini",         "gemini-2.5-flash");
     // No effort is pinned: a Kimi Code login uses this provider too, and with
     // none configured the request carries the catalog's own default, as
@@ -837,7 +837,7 @@ std::string default_config_json() {
         "grok-mini-fast": { "model": "grok-3-mini-fast", "reasoning_effort": "low" },
         "openai":         { "model": "gpt-6.2-sol" },
         "mistral":        { "model": "mistral-vibe-cli-latest", "reasoning_effort": "high" },
-        "claude":         { "model": "claude-sonnet-5-5" },
+        "claude":         { "model": "claude-sonnet-5-6" },
         "claude-thinking":{ "model": "claude-sonnet-4-6", "thinking_budget": 10000 },
         "gemini":         { "model": "gemini-2.5-flash" },
         "gemini-oauth":   { "auth_type": "oauth_google" },
@@ -934,7 +934,7 @@ std::string default_config_json() {
                             "any_keywords": ["debug", "root cause", "architecture", "design", "migration", "refactor", "reasoning"]
                         },
                         "candidates": [
-                            { "provider": "claude", "model": "claude-sonnet-5-5", "retries": 1 },
+                            { "provider": "claude", "model": "claude-sonnet-5-6", "retries": 1 },
                             { "provider": "grok", "model": "grok-4.6", "retries": 1 },
                             { "provider": "openai", "model": "gpt-6.2-sol", "retries": 1 }
                         ]

@@ -202,6 +202,9 @@ std::string resolve_advisor_model(std::string_view model) {
         return std::string(claude::kDefaultOpus);
     }
     if (claude::is_opus_55_alias(normalized)) return std::string(claude::kDefaultOpus55);
+    if (claude::is_opus_56_alias(normalized)) return std::string(claude::kDefaultOpus56);
+    if (claude::is_sonnet_56_alias(normalized)) return std::string(claude::kDefaultSonnet56);
+    if (claude::is_sonnet_55_alias(normalized)) return std::string(claude::kDefaultSonnet55);
     if (claude::is_fable_alias(normalized)) return std::string(claude::kDefaultFable);
     return std::string(normalized);
 }

@@ -19,12 +19,16 @@ inline constexpr std::string_view kThinkingBindingBeta =
 // Canonical id behind each short Claude alias. The Messages API accepts only
 // these ids, so aliases have to be resolved before the request is written.
 // Claude Code 2.1.353 resolves the bare family names (`--model sonnet`,
-// `--model opus`, `--model haiku`) to these ids; `best` stays Filo's own pick.
-inline constexpr std::string_view kDefaultSonnet = "claude-sonnet-5-5";
-inline constexpr std::string_view kDefaultFable  = "claude-fable-5-2";
+// `--model opus`, `--model haiku`) to the current generation of each family;
+// `best` stays Filo's own pick.
+inline constexpr std::string_view kDefaultSonnet56 = "claude-sonnet-5-6";
+inline constexpr std::string_view kDefaultSonnet55 = "claude-sonnet-5-5";
+inline constexpr std::string_view kDefaultFable   = "claude-fable-5-2";
+inline constexpr std::string_view kDefaultOpus56 = "claude-opus-5-6";
 inline constexpr std::string_view kDefaultOpus55 = "claude-opus-5-5";
-// The bare `opus` alias follows the current Opus generation.
-inline constexpr std::string_view kDefaultOpus   = kDefaultOpus55;
+// Bare family aliases follow the current generation.
+inline constexpr std::string_view kDefaultOpus   = kDefaultOpus56;
+inline constexpr std::string_view kDefaultSonnet = kDefaultSonnet56;
 inline constexpr std::string_view kDefaultHaiku  = "claude-haiku-5-5";
 
 // Id/alias shaping only. Which request fields a model accepts is metadata, not
@@ -36,6 +40,23 @@ inline constexpr std::string_view kDefaultHaiku  = "claude-haiku-5-5";
 [[nodiscard]] inline bool is_opus_55_alias(std::string_view model) {
     return model == "opus-5-5" || model == "opus-5.5"
         || model == "claude-opus-5.5";
+}
+
+// Versioned aliases name their own generation, so they stay pinned when the
+// bare family alias moves on.
+[[nodiscard]] inline bool is_opus_56_alias(std::string_view model) {
+    return model == "opus-5-6" || model == "opus-5.6"
+        || model == "claude-opus-5.6";
+}
+
+[[nodiscard]] inline bool is_sonnet_55_alias(std::string_view model) {
+    return model == "sonnet-5-5" || model == "sonnet-5.5"
+        || model == "claude-sonnet-5.5";
+}
+
+[[nodiscard]] inline bool is_sonnet_56_alias(std::string_view model) {
+    return model == "sonnet-5-6" || model == "sonnet-5.6"
+        || model == "claude-sonnet-5.6";
 }
 
 /// Lowercased id with a trailing `[1m]` context suffix removed.
@@ -111,7 +132,7 @@ inline constexpr ReasoningCapabilities kEffortMax =
 inline constexpr ReasoningCapabilities kEffortMaxXHigh =
     kEffortMax | ReasoningCapability::XHighEffort;
 
-inline constexpr std::array<ModelPolicy, 16>
+inline constexpr std::array<ModelPolicy, 18>
     kModelPolicies{{
         // Fable/Mythos 5.2 keep 5.1's wire: adaptive thinking always on, no
         // sampling parameters, forced tool_choice rejected with a 400
@@ -122,6 +143,15 @@ inline constexpr std::array<ModelPolicy, 16>
         {"mythos-5-1", kEffortMaxXHigh, false, false, kWireNoForcedTools},
         {"fable-5", kEffortMaxXHigh, false, false, kWireAdaptiveFallback},
         {"mythos-5", kEffortMaxXHigh, false, false, kWireAdaptive},
+        // Opus/Sonnet 5.6 keep thinking on at every effort; a request that
+        // turns it off is an error
+        // (anthropic.com/claude-opus-5-6-and-sonnet-5-6). Both use preserved
+        // thinking, so reasoning binds to the request prefix like Opus 5.5's.
+        // Neither keeps Sonnet 5.5's `between_tools` off-mode: the announced
+        // substitute for no thinking is effort `low`, which
+        // `thinking_always_on` already maps `/effort off` to.
+        {"opus-5-6", kEffortMaxXHigh, true, false, kWireBoundThinking},
+        {"sonnet-5-6", kEffortMaxXHigh, true, false, kWireBoundThinking},
         {"opus-5-5", kEffortMaxXHigh, true, false, kWireBoundThinking},
         {"haiku-5-5", kEffortMaxXHigh, true, false, kWireHaiku55},
         {"sonnet-5-5", kEffortMaxXHigh, true, false, kWireSonnet55},
@@ -153,8 +183,9 @@ inline constexpr std::array<ModelPolicy, 16>
 ///
 /// A model outside the set runs no prefix check, so editing the request's
 /// tools costs it nothing.
-inline constexpr std::array<std::string_view, 7> kPrefixCheckedModels{
+inline constexpr std::array<std::string_view, 9> kPrefixCheckedModels{
     "fable-5-2", "mythos-5-2", "mythos-5-1", "fable-5-1",
+    "opus-5-6", "sonnet-5-6",
     "opus-5-5", "sonnet-5-5", "haiku-5-5"};
 
 /// Whether the model runs the prefix check on its own thinking blocks.

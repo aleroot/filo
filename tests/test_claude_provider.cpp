@@ -582,8 +582,19 @@ TEST_CASE("Anthropic wire policy comes from metadata, not from the model name",
     // never an older generation that happens to be a prefix of its id.
     CHECK(claude_wire_policy("claude-fable-5-10").reasoning_bound_to_prefix);
     CHECK(claude_wire_policy("claude-fable-5-3").forced_tool_choice_rejected);
-    CHECK(claude_wire_policy("claude-opus-5-6").forced_tool_choice_rejected);
-    CHECK(claude_wire_policy("claude-sonnet-5-6[1m]").between_tools_thinking);
+    CHECK(claude_wire_policy("claude-opus-5-8").forced_tool_choice_rejected);
+    CHECK(claude_wire_policy("claude-sonnet-5-7[1m]").thinking_always_on);
+    // Opus/Sonnet 5.6 are first-class and think at every effort: `/effort off`
+    // maps to `low`, so nothing sends a thinking type that turns reasoning off.
+    const auto opus56 = claude_wire_policy("claude-opus-5-6");
+    CHECK(opus56.thinking_always_on);
+    CHECK(opus56.reasoning_bound_to_prefix);
+    CHECK_FALSE(opus56.between_tools_thinking);
+    const auto sonnet56 = claude_wire_policy("claude-sonnet-5-6[1m]");
+    CHECK(sonnet56.thinking_always_on);
+    CHECK(sonnet56.reasoning_bound_to_prefix);
+    CHECK_FALSE(sonnet56.between_tools_thinking);
+    CHECK_FALSE(sonnet56.disabled_thinking);
     // ...and only upward: an id between two listed versions takes the lower.
     CHECK_FALSE(claude_wire_policy("claude-opus-5-1").forced_tool_choice_rejected);
     CHECK_FALSE(claude_wire_policy("claude-fable-5-0").reasoning_bound_to_prefix);
@@ -1453,7 +1464,7 @@ TEST_CASE("ClaudeProtocol::prepare_request resolves Claude alias + [1m]", "[clau
     ChatRequest req = make_simple_request("sonnet[1m]");
     protocol.prepare_request(req);
 
-    REQUIRE(req.model == "claude-sonnet-5-5");
+    REQUIRE(req.model == "claude-sonnet-5-6");
 
     core::auth::AuthInfo auth;
     auto headers = protocol.build_headers(auth);
@@ -1466,7 +1477,7 @@ TEST_CASE("ClaudeProtocol::prepare_request resolves Opus alias to current Opus",
     ChatRequest req = make_simple_request("opus");
     protocol.prepare_request(req);
 
-    REQUIRE(req.model == "claude-opus-5-5");
+    REQUIRE(req.model == "claude-opus-5-6");
 }
 
 TEST_CASE("ClaudeProtocol::prepare_request resolves Fable aliases to Fable 5.2", "[claude][headers]") {
@@ -1523,7 +1534,7 @@ TEST_CASE("ClaudeProtocol::prepare_request does not add context beta without [1m
     ClaudeProtocol protocol;
     ChatRequest req = make_simple_request("sonnet");
     protocol.prepare_request(req);
-    REQUIRE(req.model == "claude-sonnet-5-5");
+    REQUIRE(req.model == "claude-sonnet-5-6");
 
     core::auth::AuthInfo auth;
     auto headers = protocol.build_headers(auth);
@@ -2559,6 +2570,7 @@ TEST_CASE("Claude Code beta lists match the 2.1.353 capture per model", "[claude
     // account- and host-dependent betas (afk-mode, dangerous-tool-use,
     // fine-grained-tool-streaming, server-side-fallback, fast-mode).
     for (const auto* model : {"claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1",
+                              "claude-opus-5-6", "claude-sonnet-5-6",
                               "claude-opus-5-5", "claude-sonnet-5-5",
                               "claude-opus-5-5[1m]", "claude-sonnet-5-5-20261001"}) {
         CAPTURE(model);

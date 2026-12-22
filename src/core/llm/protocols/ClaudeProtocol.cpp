@@ -230,6 +230,12 @@ namespace {
             out.model = std::string(claude::kDefaultOpus);
         } else if (claude::is_opus_55_alias(lowered)) {
             out.model = std::string(claude::kDefaultOpus55);
+        } else if (claude::is_opus_56_alias(lowered)) {
+            out.model = std::string(claude::kDefaultOpus56);
+        } else if (claude::is_sonnet_56_alias(lowered)) {
+            out.model = std::string(claude::kDefaultSonnet56);
+        } else if (claude::is_sonnet_55_alias(lowered)) {
+            out.model = std::string(claude::kDefaultSonnet55);
         } else if (lowered == "haiku") {
             out.model = std::string(claude::kDefaultHaiku);
         } else if (lowered == "opusplan") {

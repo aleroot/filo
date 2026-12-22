@@ -181,7 +181,7 @@ TEST_CASE("ModelRegistry::lookup - finds models by alias", "[llm][registry]") {
 
     const auto opus = registry.lookup("opus");
     REQUIRE(opus != nullptr);
-    REQUIRE(opus->canonical_id == "claude-opus-5-5");
+    REQUIRE(opus->canonical_id == "claude-opus-5-6");
     CHECK(opus->context_window == 1'000'000);
     CHECK(opus->max_output_tokens == 128'000);
     CHECK(opus->supports(ModelCapability::Reasoning));
@@ -189,7 +189,7 @@ TEST_CASE("ModelRegistry::lookup - finds models by alias", "[llm][registry]") {
 
     const auto sonnet = registry.lookup("sonnet");
     REQUIRE(sonnet != nullptr);
-    REQUIRE(sonnet->canonical_id == "claude-sonnet-5-5");
+    REQUIRE(sonnet->canonical_id == "claude-sonnet-5-6");
 
     const auto fable = registry.lookup("fable");
     REQUIRE(fable != nullptr);
@@ -278,7 +278,7 @@ TEST_CASE("ModelRegistry::lookup - Fable 5.1 aliases and cache pricing preserve 
     CHECK(pinned->pricing.cached_input_per_mtok == Catch::Approx(1.0));
 }
 
-TEST_CASE("ModelRegistry::lookup - Opus 5.5 keeps its own price and owns the current opus alias",
+TEST_CASE("ModelRegistry::lookup - Opus 5.5 keeps its own price and versioned aliases",
           "[llm][registry][opus55]") {
     auto& registry = ModelRegistry::instance();
     const auto info = registry.get_info("claude-opus-5-5");
@@ -296,13 +296,33 @@ TEST_CASE("ModelRegistry::lookup - Opus 5.5 keeps its own price and owns the cur
         REQUIRE(found);
         CHECK(found->canonical_id == "claude-opus-5-5");
     }
+    // The bare family alias follows the current generation (Opus 5.6), so
+    // Opus 5.5 stays reachable only through its versioned aliases.
     const auto opus = registry.lookup("opus");
     REQUIRE(opus);
-    CHECK(opus->canonical_id == "claude-opus-5-5");
+    CHECK(opus->canonical_id == "claude-opus-5-6");
 }
 
 TEST_CASE("ModelRegistry::lookup - knows Claude 5 model metadata", "[llm][registry]") {
     auto& registry = ModelRegistry::instance();
+    // Opus/Sonnet 5.6 share their predecessors' price and window
+    // (platform.claude.com/docs/en/models/overview).
+    for (const auto* model : {"claude-opus-5-6", "claude-sonnet-5-6"}) {
+        CAPTURE(model);
+        const auto info = registry.get_info(model);
+        REQUIRE(info.has_value());
+        CHECK(info->context_window == 1'000'000);
+        CHECK(info->max_output_tokens == 128'000);
+        CHECK(info->knowledge_cutoff == "2026-10");
+    }
+    const auto opus56 = registry.get_info("claude-opus-5-6");
+    REQUIRE(opus56.has_value());
+    CHECK(opus56->pricing.input_per_mtok == Catch::Approx(4.0));
+    CHECK(opus56->pricing.output_per_mtok == Catch::Approx(20.0));
+    const auto sonnet56 = registry.get_info("claude-sonnet-5-6");
+    REQUIRE(sonnet56.has_value());
+    CHECK(sonnet56->pricing.input_per_mtok == Catch::Approx(2.0));
+    CHECK(sonnet56->pricing.output_per_mtok == Catch::Approx(10.0));
 
     const auto sonnet = registry.get_info("claude-sonnet-5");
     REQUIRE(sonnet.has_value());
@@ -881,12 +901,42 @@ TEST_CASE("Claude alias predicates agree with the registered cards",
         CHECK(card->canonical_id
               == std::string(core::llm::claude::kDefaultOpus55));
     }
+    for (const auto* alias : {"opus-5-6", "opus-5.6", "claude-opus-5.6"}) {
+        CAPTURE(alias);
+        CHECK(core::llm::claude::is_opus_56_alias(alias));
+        const auto card = registry.lookup(alias);
+        REQUIRE(card);
+        CHECK(card->canonical_id
+              == std::string(core::llm::claude::kDefaultOpus56));
+    }
+    for (const auto* alias : {"sonnet-5-6", "sonnet-5.6", "claude-sonnet-5.6"}) {
+        CAPTURE(alias);
+        CHECK(core::llm::claude::is_sonnet_56_alias(alias));
+        const auto card = registry.lookup(alias);
+        REQUIRE(card);
+        CHECK(card->canonical_id
+              == std::string(core::llm::claude::kDefaultSonnet56));
+    }
+    for (const auto* alias : {"sonnet-5-5", "sonnet-5.5", "claude-sonnet-5.5"}) {
+        CAPTURE(alias);
+        CHECK(core::llm::claude::is_sonnet_55_alias(alias));
+        const auto card = registry.lookup(alias);
+        REQUIRE(card);
+        CHECK(card->canonical_id
+              == std::string(core::llm::claude::kDefaultSonnet55));
+    }
+    CHECK(core::llm::claude::kDefaultSonnet == core::llm::claude::kDefaultSonnet56);
 
-    // Bare `opus` staying on Claude Opus 5 is deliberate, so pin it.
+    // Bare family aliases track the current generation of each family.
     const auto opus = registry.lookup("opus");
     REQUIRE(opus);
     CHECK(opus->canonical_id
           == std::string(core::llm::claude::kDefaultOpus));
+    CHECK(core::llm::claude::kDefaultOpus == core::llm::claude::kDefaultOpus56);
+    const auto sonnet = registry.lookup("sonnet");
+    REQUIRE(sonnet);
+    CHECK(sonnet->canonical_id
+          == std::string(core::llm::claude::kDefaultSonnet));
 }
 
 TEST_CASE("ModelRegistry carries Claude wire constraints", "[llm][registry][wire]") {

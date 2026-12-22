@@ -257,9 +257,12 @@ TEST_CASE("Anthropic advisor resolves Claude aliases to concrete models",
     CHECK(resolve_advisor_model("fable") == "claude-fable-5-2");
     CHECK(resolve_advisor_model("best") == "claude-fable-5-2");
     CHECK(resolve_advisor_model("claude-fable") == "claude-fable-5-2");
-    CHECK(resolve_advisor_model("opus") == "claude-opus-5-5");
+    CHECK(resolve_advisor_model("opus") == "claude-opus-5-6");
+    CHECK(resolve_advisor_model("opus-5.6") == "claude-opus-5-6");
     CHECK(resolve_advisor_model("opus-5.5") == "claude-opus-5-5");
-    CHECK(resolve_advisor_model("sonnet") == "claude-sonnet-5-5");
+    CHECK(resolve_advisor_model("sonnet") == "claude-sonnet-5-6");
+    CHECK(resolve_advisor_model("sonnet-5.6") == "claude-sonnet-5-6");
+    CHECK(resolve_advisor_model("sonnet-5.5") == "claude-sonnet-5-5");
     CHECK(resolve_advisor_model("haiku") == "claude-haiku-5-5");
     CHECK(resolve_advisor_model("claude-fable-5-2") == "claude-fable-5-2");
     CHECK(resolve_advisor_model("").empty());
@@ -331,7 +334,8 @@ TEST_CASE("The advisor's answer agrees with the request the wire sends",
     const auto support = wire.advisor_support();
     REQUIRE(support);
 
-    for (const auto* model : {"claude-opus-5-5", "claude-fable-5-2", "claude-fable-5-1",
+    for (const auto* model : {"claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5",
+                              "claude-fable-5-2", "claude-fable-5-1",
                               "claude-mythos-5-2", "claude-mythos-5-1", "claude-sonnet-5-5",
                               "claude-haiku-5-5", "claude-opus-5", "claude-sonnet-5"}) {
         CAPTURE(model);

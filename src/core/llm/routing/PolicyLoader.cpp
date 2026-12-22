@@ -628,7 +628,7 @@ RouterConfig make_default_router_config() {
         "debug", "root cause", "architecture", "design", "migration", "refactor", "reasoning"
     };
     deep_reasoning.candidates = {
-        RouteCandidate{.provider = "claude", .model = "claude-sonnet-5-5", .weight = 1, .retries = 1},
+        RouteCandidate{.provider = "claude", .model = "claude-sonnet-5-6", .weight = 1, .retries = 1},
         RouteCandidate{.provider = "grok", .model = "grok-4.6", .weight = 1, .retries = 1},
         RouteCandidate{.provider = "openai", .model = "gpt-6.2-sol", .weight = 1, .retries = 1},
     };

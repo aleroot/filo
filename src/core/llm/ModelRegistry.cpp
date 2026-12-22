@@ -381,10 +381,36 @@ std::vector<ModelInfo> build_anthropic_catalog() {
             .constraints = kClaudeConstraints,
             .max_tool_calls = 32
         },
+        // Claude Opus 5.6
+        {
+            .canonical_id = "claude-opus-5-6",
+            .aliases = {"opus", "claude-opus", "opus-5-6", "opus-5.6", "claude-opus-5.6"},
+            .display_name = "Claude Opus 5.6",
+            .provider = "anthropic",
+            .context_window = 1'000'000,
+            .max_output_tokens = 128'000,
+            .max_reasoning_tokens = 0,
+            .capabilities = CAP_FULL |
+                static_cast<uint32_t>(ModelCapability::PromptCaching) |
+                static_cast<uint32_t>(ModelCapability::TokenCounting) |
+                static_cast<uint32_t>(ModelCapability::Reasoning) |
+                static_cast<uint32_t>(ModelCapability::PdfInput) |
+                static_cast<uint32_t>(ModelCapability::Citations) |
+                static_cast<uint32_t>(ModelCapability::CodeExecution) |
+                static_cast<uint32_t>(ModelCapability::Batch) |
+                static_cast<uint32_t>(ModelCapability::ContextManagement),
+            .reasoning = claude::model_policy("opus-5-6")->reasoning(),
+            .wire = claude::model_policy("opus-5-6")->wire,
+            .tier = ModelTier::Powerful,
+            .pricing = {4.0, 20.0, 0.20, 5.0},
+            .knowledge_cutoff = "2026-10",
+            .constraints = kClaudeConstraints,
+            .max_tool_calls = 32
+        },
         // Claude Opus 5.5
         {
             .canonical_id = "claude-opus-5-5",
-            .aliases = {"opus", "claude-opus", "opus-5-5", "opus-5.5", "claude-opus-5.5"},
+            .aliases = {"opus-5-5", "opus-5.5", "claude-opus-5.5"},
             .display_name = "Claude Opus 5.5",
             .provider = "anthropic",
             .context_window = 1'000'000,
@@ -430,8 +456,27 @@ std::vector<ModelInfo> build_anthropic_catalog() {
             .max_tool_calls = 32
         },
         {
+            .canonical_id = "claude-sonnet-5-6",
+            .aliases = {"sonnet", "claude-sonnet", "sonnet-5-6", "sonnet-5.6", "claude-sonnet-5.6"},
+            .display_name = "Claude Sonnet 5.6",
+            .provider = "anthropic",
+            .context_window = 1'000'000,
+            .max_output_tokens = 128'000,
+            .capabilities = CAP_FULL |
+                static_cast<uint32_t>(ModelCapability::PromptCaching) |
+                static_cast<uint32_t>(ModelCapability::TokenCounting) |
+                static_cast<uint32_t>(ModelCapability::Reasoning),
+            .reasoning = claude::model_policy("sonnet-5-6")->reasoning(),
+            .wire = claude::model_policy("sonnet-5-6")->wire,
+            .tier = ModelTier::Balanced,
+            .pricing = {2.0, 10.0, 0.10, 2.5},
+            .knowledge_cutoff = "2026-10",
+            .constraints = kClaudeConstraints,
+            .max_tool_calls = 32
+        },
+        {
             .canonical_id = "claude-sonnet-5-5",
-            .aliases = {"sonnet", "claude-sonnet", "sonnet-5-5", "sonnet-5.5", "claude-sonnet-5.5"},
+            .aliases = {"sonnet-5-5", "sonnet-5.5", "claude-sonnet-5.5"},
             .display_name = "Claude Sonnet 5.5",
             .provider = "anthropic",
             .context_window = 1'000'000,
