@@ -526,6 +526,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/PromptCacheRenewal.cpp
     src/core/agent/CompactionCoordinator.cpp
     src/core/agent/LoopBreaker.cpp
+    src/core/agent/Conversation.cpp
     src/core/agent/WorkerCompletion.cpp
     src/core/agent/WorkerChain.cpp
     src/core/agent/MemoryMaintenance.cpp
@@ -1020,6 +1021,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_tool_dispatcher.cpp
     tests/test_compaction_coordinator.cpp
     tests/test_loop_breaker.cpp
+    tests/test_agent_conversation.cpp
     tests/test_worker_completion.cpp
     tests/test_sleep_tool.cpp
     tests/test_response_item_ids.cpp

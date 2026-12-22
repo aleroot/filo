@@ -153,7 +153,7 @@ Agent::ToolBatchRunner::Judged Agent::ToolBatchRunner::judge() {
     const auto& callbacks = batch_.turn_callbacks;
     std::string mode;
     {
-        std::lock_guard lock(agent.history_mutex_);
+        std::lock_guard lock(agent.conversation_mutex_);
         mode = std::string(to_string(agent.current_mode_));
     }
     const bool read_only = is_read_only_mode(agent_mode_from_string(mode));
@@ -322,17 +322,17 @@ Agent::ToolBatchRunner::Results Agent::ToolBatchRunner::execute() {
     // The user's latest prompt, which a long result is condensed for.
     std::string task;
     {
-        std::lock_guard lock(agent.history_mutex_);
+        std::lock_guard lock(agent.conversation_mutex_);
         scope.provider = turn.provider;
         scope.provider_name = turn.provider_name.empty() ? batch_.provider_name : turn.provider_name;
         scope.model = turn.model;
         scope.parent_mode = std::string(to_string(agent.current_mode_));
         if (delegates) {
             scope.parent_history =
-                std::make_shared<const std::vector<core::llm::Message>>(agent.history_);
-            scope.parent_summary = agent.context_summary_;
+                std::make_shared<const std::vector<core::llm::Message>>(agent.conversation_.messages());
+            scope.parent_summary = agent.conversation_.summary();
         }
-        for (const auto& message : agent.history_ | std::views::reverse) {
+        for (const auto& message : agent.conversation_.messages() | std::views::reverse) {
             if (message.role == "user" && !message.synthetic) {
                 task = message.content;
                 break;

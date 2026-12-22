@@ -121,7 +121,7 @@ void Agent::ReplyStream::stop_turn() {
 void Agent::ReplyStream::reset_attempt(const core::llm::StreamChunk& chunk) {
     auto& agent = *agent_;
     {
-        std::lock_guard lock(agent.history_mutex_);
+        std::lock_guard lock(agent.conversation_mutex_);
         if (agent.execution_journal_) {
             auto payload = core::session::ExecutionJournal::message_payload(core::llm::Message{
                 .role = "assistant", .content = text_, .tool_calls = calls_,
@@ -364,7 +364,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
         });
     }
     {
-        std::lock_guard lock(agent.history_mutex_);
+        std::lock_guard lock(agent.conversation_mutex_);
         if (agent.execution_journal_) {
             core::utils::JsonWriter event;
             {
@@ -407,7 +407,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
     }
 
     {
-        std::lock_guard lock(agent.history_mutex_);
+        std::lock_guard lock(agent.conversation_mutex_);
         if (!chunk.is_error && usage.prompt_tokens > 0) {
             auto measurement = step_.measurement;
             measurement.prompt_tokens = static_cast<std::size_t>(usage.prompt_tokens);
@@ -416,7 +416,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
         // Calibrated by the usage just recorded: an estimate can still be
         // far from what the provider counts.
         const auto context_window = core::context::ContextWindowTracker::snapshot(
-            agent.history_, provider, turn.model, &agent.context_calibration_);
+            agent.conversation_.messages(), provider, turn.model, &agent.context_calibration_);
         agent.efficiency_controller_.record_turn({
             .prompt_tokens = usage.prompt_tokens,
             .completion_tokens = usage.completion_tokens,

@@ -98,8 +98,8 @@ public:
     std::atomic<int> runs{0};
 };
 
-struct Conversation {
-    explicit Conversation(std::vector<OrchestratorProvider::Reply> script)
+struct HandoffChat {
+    explicit HandoffChat(std::vector<OrchestratorProvider::Reply> script)
         : provider(std::make_shared<OrchestratorProvider>(std::move(script))) {
         tools.register_tool(write);
         agent = std::make_shared<Agent>(provider, tools, test_support::make_workspace_session_context());
@@ -152,7 +152,7 @@ TEST_CASE("A plan moves the turn to the execution model and back", "[agent][plan
 }
 
 TEST_CASE("An orchestrator turn edits on the execution model only", "[agent][plan-handoff]") {
-    Conversation chat({{kWrite, "{}"}, {kExit, kPlan}, {kWrite, "{}"}});
+    HandoffChat chat({{kWrite, "{}"}, {kExit, kPlan}, {kWrite, "{}"}});
     chat.send("add a file");
 
     CHECK(chat.provider->models() == std::vector<std::string>{"planner", "planner", "worker", "worker"});
@@ -169,14 +169,14 @@ TEST_CASE("An orchestrator turn edits on the execution model only", "[agent][pla
 }
 
 TEST_CASE("The execution model hands back to the planning model", "[agent][plan-handoff]") {
-    Conversation chat({{kExit, kPlan}, {kEnter, kReport}, {kExit, kPlan}});
+    HandoffChat chat({{kExit, kPlan}, {kEnter, kReport}, {kExit, kPlan}});
     chat.send("add a file");
     CHECK(chat.provider->models() == std::vector<std::string>{"planner", "worker", "planner", "worker"});
 }
 
 TEST_CASE("The planning model reads what arrives during execution", "[agent][plan-handoff]") {
     Agent* agent = nullptr;
-    Conversation chat({{kExit, kPlan}, {kWrite, "{}", [&] {
+    HandoffChat chat({{kExit, kPlan}, {kWrite, "{}", [&] {
         CHECK(agent->steer({.role = "user", .content = "wait, use JSON"}, Agent::SteeringSender::Filo));
     }}});
     agent = chat.agent.get();
@@ -186,7 +186,7 @@ TEST_CASE("The planning model reads what arrives during execution", "[agent][pla
 
 TEST_CASE("A turn that cannot hand off keeps its model and its tools", "[agent][plan-handoff]") {
     SECTION("a model with no execution model") {
-        Conversation chat({{kWrite, "{}"}, {kExit, kPlan}});
+        HandoffChat chat({{kWrite, "{}"}, {kExit, kPlan}});
         chat.agent->set_active_model("solo");
         chat.send("add a file");
         CHECK(chat.provider->models() == std::vector<std::string>{"solo", "solo", "solo"});
@@ -194,19 +194,19 @@ TEST_CASE("A turn that cannot hand off keeps its model and its tools", "[agent][
         CHECK_FALSE(offers(chat.provider->requests()[0], kExit));
     }
     SECTION("an allow-list without the handoff") {
-        Conversation chat({{kWrite, "{}"}});
+        HandoffChat chat({{kWrite, "{}"}});
         chat.send("add a file", {.allowed_tools = {kWrite}});
         CHECK(chat.provider->models() == std::vector<std::string>{"planner", "planner"});
         CHECK(chat.write->runs == 1);
     }
     SECTION("an allow-list with no way back") {
-        Conversation chat({{kWrite, "{}"}});
+        HandoffChat chat({{kWrite, "{}"}});
         chat.send("add a file", {.allowed_tools = {kWrite, kExit}});
         CHECK(chat.write->runs == 1);
         CHECK_FALSE(offers(chat.provider->requests()[0], kExit));
     }
     SECTION("a read-only mode") {
-        Conversation chat({{kExit, kPlan}});
+        HandoffChat chat({{kExit, kPlan}});
         chat.agent->set_mode("PLAN");
         chat.send("plan it");
         CHECK(chat.provider->models() == std::vector<std::string>{"planner", "planner"});

@@ -188,10 +188,10 @@ public:
         return agent_.session_context_snapshot();
     }
     [[nodiscard]] ConversationSnapshot snapshot() const override {
-        std::lock_guard lock(agent_.history_mutex_);
+        std::lock_guard lock(agent_.conversation_mutex_);
         return {
-            .history = std::make_shared<const std::vector<core::llm::Message>>(agent_.history_),
-            .summary = agent_.context_summary_,
+            .history = std::make_shared<const std::vector<core::llm::Message>>(agent_.conversation_.messages()),
+            .summary = agent_.conversation_.summary(),
         };
     }
     [[nodiscard]] std::string conversation_scope() const override {
@@ -203,15 +203,15 @@ public:
     }
     [[nodiscard]] std::string root_turn_id() const override { return agent_.root_turn_id(); }
     [[nodiscard]] std::optional<WebRunOffer> web_run_offer() const override {
-        std::lock_guard lock(agent_.history_mutex_);
+        std::lock_guard lock(agent_.conversation_mutex_);
         const auto web = agent_.prompt_framing_ ? agent_.prompt_framing_->standalone_web_search()
                                                 : std::nullopt;
         if (!web) return std::nullopt;
         return WebRunOffer{.model = agent_.active_model_, .literature_search = web->literature_search};
     }
     [[nodiscard]] std::string web_run_input() const override {
-        std::lock_guard lock(agent_.history_mutex_);
-        return core::tools::web_run_recent_input(agent_.history_);
+        std::lock_guard lock(agent_.conversation_mutex_);
+        return core::tools::web_run_recent_input(agent_.conversation_.messages());
     }
     [[nodiscard]] bool sleep_interrupted() const override {
         return agent_.steering_pending() || agent_.is_stop_requested();
@@ -238,7 +238,7 @@ public:
     explicit CompactionHostView(Agent& agent) noexcept : agent_(agent) {}
 
     [[nodiscard]] CompactionDraft draft_manual() override {
-        std::lock_guard lock(agent_.history_mutex_);
+        std::lock_guard lock(agent_.conversation_mutex_);
         auto draft = agent_.draft_compaction_unlocked();
         draft.cached = agent_.cached_compaction_unlocked();
         return draft;
@@ -246,7 +246,7 @@ public:
 
     [[nodiscard]] std::optional<CompactionDraft> draft_automatic(
         CompactionTrigger trigger, std::size_t incoming_tokens) override {
-        std::lock_guard lock(agent_.history_mutex_);
+        std::lock_guard lock(agent_.conversation_mutex_);
         // A refused request cannot go out until the conversation is smaller,
         // whatever the trigger setting.
         const int threshold = trigger == CompactionTrigger::Now
@@ -255,7 +255,7 @@ public:
         if (threshold <= 0) return std::nullopt;
         const bool due = trigger == CompactionTrigger::Now
             || core::context::ContextWindowTracker::compaction_decision(
-                   agent_.history_, agent_.provider_, agent_.active_model_,
+                   agent_.conversation_.messages(), agent_.provider_, agent_.active_model_,
                    agent_.auto_compact_policy_, agent_.context_calibration_unlocked(),
                    incoming_tokens)
                    .should_compact;
@@ -267,11 +267,11 @@ public:
     }
 
     [[nodiscard]] std::optional<CompactionDraft> draft_ahead() override {
-        std::lock_guard lock(agent_.history_mutex_);
+        std::lock_guard lock(agent_.conversation_mutex_);
         if (agent_.turn_in_progress_.load(std::memory_order_acquire)) return std::nullopt;
         auto replay = agent_.prompt_cache_.replay();
         if (!replay) return std::nullopt;
-        auto answer = final_answer_after(agent_.history_, replay->history_size);
+        auto answer = final_answer_after(agent_.conversation_.messages(), replay->history_size);
         if (!answer) return std::nullopt;
         auto draft = agent_.draft_compaction_unlocked();
         draft.provider = replay->provider;
@@ -286,8 +286,8 @@ public:
                              std::optional<core::llm::ContinuationItem> checkpoint) override {
         std::shared_ptr<core::llm::LLMProvider> provider;
         {
-            std::lock_guard lock(agent_.history_mutex_);
-            if (agent_.history_revision_ != draft.revision) return false;
+            std::lock_guard lock(agent_.conversation_mutex_);
+            if (agent_.conversation_.revision() != draft.revision) return false;
             agent_.apply_compaction_unlocked(std::move(summary), std::move(draft.plan),
                                              std::move(draft.active_skill_context),
                                              std::move(checkpoint));
@@ -301,13 +301,13 @@ public:
     }
 
     [[nodiscard]] std::uint64_t revision() const override {
-        std::lock_guard lock(agent_.history_mutex_);
-        return agent_.history_revision_;
+        std::lock_guard lock(agent_.conversation_mutex_);
+        return agent_.conversation_.revision();
     }
 
     void cache_renewed(const std::shared_ptr<const core::llm::ChatRequest>& request,
                        std::chrono::system_clock::time_point started_at) override {
-        std::lock_guard lock(agent_.history_mutex_);
+        std::lock_guard lock(agent_.conversation_mutex_);
         agent_.prompt_cache_.renewed(request, started_at);
     }
 
@@ -394,7 +394,7 @@ Agent::Agent(std::shared_ptr<core::llm::LLMProvider> provider,
 void Agent::set_execution_journal(
     std::shared_ptr<core::session::ExecutionJournal> journal,
     std::string actor, std::string parent_tool_call_id) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (turn_in_progress_.load(std::memory_order_acquire)) return;
     execution_journal_ = std::move(journal);
     journal_request_context_.clear();
@@ -408,7 +408,7 @@ void Agent::set_execution_journal(
 }
 
 std::shared_ptr<core::session::ExecutionJournal> Agent::execution_journal() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return execution_journal_;
 }
 
@@ -433,7 +433,7 @@ void Agent::journal_unlocked(std::string_view event,
 void Agent::journal_tool_event(std::string_view event,
                                const core::llm::Message& message,
                                std::string_view parent_tool_call_id) const noexcept {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (!execution_journal_) return;
     try {
         // Only this agent's own calls reach history; an `exec` script's
@@ -503,7 +503,7 @@ std::shared_ptr<Agent> Agent::make_isolated_agent(
     std::string mode;
     std::string prompt_cache_key;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         provider_name = active_provider_name_;
         model = active_model_;
         mode = std::string(to_string(current_mode_));
@@ -543,7 +543,7 @@ void Agent::request_stop() {
     stop_requested_.store(true, std::memory_order_release);
     std::shared_ptr<core::llm::LLMProvider> provider;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         provider = turn_provider_.lock();
         if (!provider) {
             provider = provider_;
@@ -614,7 +614,7 @@ std::optional<core::llm::protocols::RateLimitInfo> Agent::last_turn_rate_limit()
 }
 
 std::vector<std::string> Agent::offered_tool_names() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return offered_tool_names_;
 }
 
@@ -633,7 +633,7 @@ Agent::run_verification_recipe(std::string_view recipe_id,
   std::string provider_name;
   std::string model_name;
   {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     provider = provider_;
     provider_name = active_provider_name_;
     model_name = active_model_;
@@ -697,7 +697,7 @@ Agent::run_workspace_task(std::string_view description,
   std::string model_name;
   std::string parent_mode;
   {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     provider = provider_;
     memory_system = memory_system_;
     provider_name = active_provider_name_;
@@ -733,8 +733,8 @@ bool Agent::confirm_tool_call(std::string_view tool_name, std::string_view argum
 }
 
 bool Agent::is_turn_current(const std::shared_ptr<TurnState>& turn_state) const {
-    std::lock_guard lock(history_mutex_);
-    return turn_state->conversation_generation == conversation_generation_;
+    std::lock_guard lock(conversation_mutex_);
+    return turn_state->conversation_generation == conversation_.generation();
 }
 
 namespace {
@@ -793,65 +793,69 @@ core::changes::TurnChanges Agent::publish_turn_changes(
     }
     changes.id = core::utils::random_uuid_v4();
 
-    std::lock_guard lock(history_mutex_);
-    if (turn_state->conversation_generation != conversation_generation_) {
+    std::lock_guard lock(conversation_mutex_);
+    if (turn_state->conversation_generation != conversation_.generation()) {
         return {};
     }
-    for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
-        if (it->role == "user" && !it->synthetic) {
-            break;  // The turn produced no assistant message to carry them.
+    const bool carried = conversation_.annotate([&](Conversation::Messages& messages) {
+        for (auto& message : messages | std::views::reverse) {
+            if (message.role == "user" && !message.synthetic) {
+                return false;  // The turn produced no assistant message to carry them.
+            }
+            if (message.role == "assistant") {
+                message.turn_changes = changes;
+                return true;
+            }
         }
-        if (it->role == "assistant") {
-            it->turn_changes = changes;
-            std::string event;
-            core::changes::append_turn_changes_json(event, changes);
-            journal_unlocked("turn_changes", event);
-            return changes;
-        }
-    }
-    return {};
+        return false;
+    });
+    if (!carried) return {};
+    std::string event;
+    core::changes::append_turn_changes_json(event, changes);
+    journal_unlocked("turn_changes", event);
+    return changes;
 }
 
 bool Agent::mark_latest_turn_changes_reverted() {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     // The same walk `publish_turn_changes` made, backwards: the newest summary
     // is the one a revert just put back.
-    for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
-        if (it->turn_changes.empty()) {
-            continue;
+    const bool marked = conversation_.annotate([](Conversation::Messages& messages) {
+        for (auto& message : messages | std::views::reverse) {
+            if (message.turn_changes.empty()) continue;
+            if (message.turn_changes.reverted) return false;
+            message.turn_changes.reverted = true;
+            return true;
         }
-        if (it->turn_changes.reverted) {
-            return false;
-        }
-        it->turn_changes.reverted = true;
-        journal_unlocked("revert", "{}");
-        return true;
-    }
-    return false;
+        return false;
+    });
+    if (marked) journal_unlocked("revert", "{}");
+    return marked;
 }
 
 bool Agent::set_turn_annotations(std::string_view turn_id,
                                  std::vector<core::review::Annotation> annotations) {
     if (turn_id.empty()) return false;
-    std::lock_guard lock(history_mutex_);
-    for (auto& message : history_) {
-        if (message.turn_changes.id != turn_id) {
-            continue;
-        }
-        message.turn_changes.annotations = std::move(annotations);
-        std::string event;
-        core::changes::append_turn_changes_json(event, message.turn_changes);
-        journal_unlocked("turn_changes", event);
-        return true;
-    }
-    return false;
+    std::lock_guard lock(conversation_mutex_);
+    const auto event = conversation_.annotate([&](Conversation::Messages& messages)
+                                                  -> std::optional<std::string> {
+        const auto annotated = std::ranges::find(messages, turn_id,
+            [](const core::llm::Message& message) -> std::string_view { return message.turn_changes.id; });
+        if (annotated == messages.end()) return std::nullopt;
+        annotated->turn_changes.annotations = std::move(annotations);
+        std::string json;
+        core::changes::append_turn_changes_json(json, annotated->turn_changes);
+        return json;
+    });
+    if (event) journal_unlocked("turn_changes", *event);
+    return event.has_value();
 }
 
 void Agent::prepare_turn_model_metadata(const TurnCallbacks& turn_callbacks) {
     std::shared_ptr<core::llm::LLMProvider> provider;
     std::string model;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         provider = turn_callbacks.provider_override ? turn_callbacks.provider_override : provider_;
         model = turn_callbacks.model_override.empty() ? active_model_ : turn_callbacks.model_override;
     }
@@ -862,7 +866,7 @@ void Agent::prepare_turn_model_metadata(const TurnCallbacks& turn_callbacks) {
 
 void Agent::capture_turn_provider_snapshot_unlocked(
     TurnState& turn_state, const TurnCallbacks& turn_callbacks) {
-    turn_state.conversation_generation = conversation_generation_;
+    turn_state.conversation_generation = conversation_.generation();
     turn_state.provider = turn_callbacks.provider_override
         ? turn_callbacks.provider_override
         : provider_;
@@ -1068,7 +1072,7 @@ AutoGraphOrchestrator::Hooks Agent::make_auto_graph_hooks(
 void Agent::set_mode(const std::string &mode) {
   const AgentMode parsed = agent_mode_from_string(mode);
 
-  std::lock_guard lock(history_mutex_);
+  std::lock_guard lock(conversation_mutex_);
   if (current_mode_ != parsed) {
     current_mode_ = parsed;
     // The prompt states the mode whatever its framing, so it is rebuilt even
@@ -1080,17 +1084,17 @@ void Agent::set_mode(const std::string &mode) {
 }
 
 void Agent::set_session_id(std::string session_id) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (session_context_.session_id != session_id) {
         session_context_.session_id = std::move(session_id);
         mark_stable_prompt_prefix_dirty();
-        ++history_revision_;
+        conversation_.invalidate();
     }
 }
 
 std::size_t Agent::grant_workspace_paths(
     const std::vector<std::filesystem::path>& paths) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     const auto directories_before =
         session_context_.workspace_view().additional_directories();
     const auto added = session_context_.extend_workspace(paths);
@@ -1106,7 +1110,7 @@ std::size_t Agent::grant_workspace_paths(
 }
 
 bool Agent::remove_workspace_directory(const std::filesystem::path& directory) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (!session_context_.remove_workspace_directory(directory)) {
         return false;
     }
@@ -1115,7 +1119,7 @@ bool Agent::remove_workspace_directory(const std::filesystem::path& directory) {
 }
 
 bool Agent::change_workspace_root(const std::filesystem::path& new_primary) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     const bool changed = session_context_.set_workspace_primary(new_primary);
     if (changed) {
         refresh_stable_prompt_state_unlocked();
@@ -1143,12 +1147,11 @@ void Agent::append_session_update_unlocked() {
     if (content.empty()) {
         return;
     }
-    history_.push_back(core::llm::Message{
+    append_unlocked(core::llm::Message{
         .role = "user",
         .content = std::move(content),
         .synthetic = true,
     });
-    journal_message_unlocked(history_.back());
 }
 
 void Agent::forget_announced_context_unlocked() noexcept {
@@ -1181,14 +1184,14 @@ core::workspace::SessionWorkspace Agent::workspace_snapshot() const {
 }
 
 void Agent::set_session_goal(std::optional<core::session::SessionGoal> goal) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     session_goal_ = std::move(goal);
     ensure_system_prompt();
     refresh_context_window_snapshot_unlocked();
 }
 
 void Agent::set_goal_graph_context_fn(std::function<std::string()> fn) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     goal_graph_context_fn_ = std::move(fn);
     ensure_system_prompt();
     refresh_context_window_snapshot_unlocked();
@@ -1226,13 +1229,13 @@ void Agent::clear_todos() {
 }
 
 void Agent::set_memory_thread_policy(core::memory::MemoryThreadPolicy policy) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     session_context_.memory_policy = policy;
     refresh_stable_prompt_state_unlocked();
 }
 
 core::memory::MemoryThreadPolicy Agent::memory_thread_policy() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return session_context_.memory_policy;
 }
 
@@ -1255,8 +1258,8 @@ std::shared_ptr<core::memory::MemorySystem> Agent::memory_system() const {
 
 void Agent::run_memory_review_async(std::function<void(std::string)> status_callback) {
     auto input = [&]() {
-        std::lock_guard lock(history_mutex_);
-        auto history = history_;
+        std::lock_guard lock(conversation_mutex_);
+        auto history = conversation_.messages();
         std::erase_if(history, [](const core::llm::Message& msg) {
             return msg.role == "system";
         });
@@ -1289,7 +1292,7 @@ void Agent::run_memory_maintenance_async(bool force,
     if (!memory_system_) return;
     std::optional<MaintenanceRequest> request;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         // Workers and side conversations are not where a project is looked
         // after; the conversation the user is in is.
         if (!force && (session_context_.delegation_depth > 0 || journal_actor_ != "agent")) return;
@@ -1335,8 +1338,8 @@ void Agent::run_memory_background_review(
     core::llm::protocols::RateLimitInfo rate_limit,
     std::function<void(const std::string&)> status_log_callback) {
     auto input = [&]() {
-        std::lock_guard lock(history_mutex_);
-        auto history = history_;
+        std::lock_guard lock(conversation_mutex_);
+        auto history = conversation_.messages();
         std::erase_if(history, [](const core::llm::Message& msg) {
             return msg.role == "system";
         });
@@ -1360,12 +1363,12 @@ void Agent::run_memory_background_review(
 }
 
 void Agent::refresh_system_prompt() {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     refresh_stable_prompt_state_unlocked();
 }
 
 Agent::PromptSeed Agent::prompt_seed() {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     // The plan last built is the one the conversation's requests carry; a
     // rebuild here would re-rank the memory block and describe a prompt the
     // provider never saw. Only a conversation without one builds it.
@@ -1384,7 +1387,7 @@ Agent::PromptSeed Agent::prompt_seed() {
 }
 
 void Agent::adopt_prompt_seed(PromptSeed seed) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     prompt_framing_ = std::move(seed.framing);
     stable_prompt_plan_ = std::move(seed.plan);
     stable_prompt_prefix_ = std::move(seed.prefix);
@@ -1454,7 +1457,7 @@ void Agent::retarget_prompt_unlocked(std::string_view model) {
 }
 
 core::context::SessionContext Agent::session_context_snapshot() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return session_context_;
 }
 
@@ -1466,7 +1469,7 @@ void Agent::apply_auto_compact_setting(const core::config::AppConfig& app_config
 }
 
 void Agent::reload_subagent_profiles(const core::config::AppConfig& app_config) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     orchestrator_.reload_profiles(app_config);
 }
 
@@ -1485,19 +1488,19 @@ std::string Agent::build_session_state_prompt(
     const std::shared_ptr<core::llm::LLMProvider>& provider, std::string_view model) const {
     // Rarely changing: the summary is frozen at compaction, and compaction
     // rewrites the history anyway, so it can ride the cached prompt prefix.
-    if (context_summary_.empty()) return {};
+    if (conversation_.summary().empty()) return {};
     if (native_checkpoint_replayed_unlocked(provider, model)) {
-        const std::string companion = checkpoint_companion_sections(context_summary_);
+        const std::string companion = checkpoint_companion_sections(conversation_.summary());
         if (companion.empty()) return {};
         return "\n\nPreserved from earlier conversation context:\n" + companion;
     }
-    return "\n\nSummary of earlier conversation context:\n" + context_summary_;
+    return "\n\nSummary of earlier conversation context:\n" + conversation_.summary();
 }
 
 bool Agent::native_checkpoint_replayed_unlocked(
     const std::shared_ptr<core::llm::LLMProvider>& provider, std::string_view model) const {
     if (!provider) return false;
-    for (const auto& message : history_) {
+    for (const auto& message : conversation_.messages()) {
         for (const auto& item : message.continuation_items) {
             if (item.kind == core::llm::kCheckpointContinuationKind) {
                 return provider->replays(item, model);
@@ -1542,12 +1545,11 @@ void Agent::append_task_state_update_unlocked() {
         "earlier updates.\n";
     content += state.empty() ? std::string_view("No goal or task plan is active.") : state;
     announced_task_state_ = std::move(now);
-    history_.push_back(core::llm::Message{
+    append_unlocked(core::llm::Message{
         .role = "user",
         .content = std::move(content),
         .synthetic = true,
     });
-    journal_message_unlocked(history_.back());
 }
 
 void Agent::append_project_facts_update_unlocked(
@@ -1572,12 +1574,14 @@ void Agent::append_project_facts_update_unlocked(
     project_facts_snapshot_ = std::move(current);
 
     if (!content.empty()) {
-        for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
-            if (!is_repository_context_message(*it)) continue;
-            it->input_text.clear();
-            break;
-        }
-        history_.push_back(core::llm::Message{
+        // Only the latest snapshot carries the state a resumed session
+        // restores.
+        conversation_.edit([](Conversation::Messages& messages) {
+            const auto latest = std::ranges::find_if(messages | std::views::reverse,
+                                                     is_repository_context_message);
+            if (latest != messages.rend()) latest->input_text.clear();
+        });
+        append_unlocked(core::llm::Message{
             .role = "user",
             .content = std::move(content),
             .name = std::string(kRepositoryContextMessageName),
@@ -1586,7 +1590,6 @@ void Agent::append_project_facts_update_unlocked(
                 project_facts_snapshot_->tree),
             .synthetic = true,
         });
-        journal_message_unlocked(history_.back());
     }
 }
 
@@ -1599,7 +1602,7 @@ void Agent::refresh_stable_prompt_prefix_unlocked() {
     auto memory_projection = memory_system_->semantic_prompt_projection(
         session_context_,
         core::memory::PromptProjection{
-            .relevance_query = core::memory::conversation_relevance_query(history_),
+            .relevance_query = core::memory::conversation_relevance_query(conversation_.messages()),
             .tools = {
                 .memory = tool_selection_.offers(core::tools::names::kMemory),
                 .conversation = tool_selection_.offers(core::tools::names::kConversation),
@@ -1635,36 +1638,29 @@ void Agent::ensure_system_prompt() {
     prompt += build_session_state_prompt();
     prompt += build_task_state_prompt();
 
-    if (history_.empty() || history_[0].role != "system") {
-        history_.insert(history_.begin(), {"system", prompt, "", "", {}});
-    } else {
-        history_[0].content = prompt;
-    }
+    conversation_.set_system_prompt(std::move(prompt));
 }
 
 void Agent::refresh_context_window_snapshot_unlocked() noexcept {
     // The whole prompt counts: the system prompt and tools take the same
     // window the conversation does.
     context_window_snapshot_ = core::context::ContextWindowTracker::snapshot(
-        history_,
+        conversation_.messages(),
         provider_,
         active_model_,
         context_calibration_unlocked());
     context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
 }
 
-void Agent::history_changed_unlocked() noexcept {
-    ++history_revision_;
-    refresh_context_window_snapshot_unlocked();
+void Agent::append_unlocked(core::llm::Message message) {
+    journal_message_unlocked(message);
+    conversation_.append(std::move(message));
 }
 
 void Agent::append_steering_unlocked(std::vector<core::llm::Message> messages) {
     if (messages.empty()) return;
-    for (auto& message : messages) {
-        journal_message_unlocked(message);
-        history_.push_back(std::move(message));
-    }
-    history_changed_unlocked();
+    for (auto& message : messages) append_unlocked(std::move(message));
+    refresh_context_window_snapshot_unlocked();
 }
 
 int32_t Agent::auto_compact_tokens_unlocked() const noexcept {
@@ -1676,7 +1672,9 @@ int32_t Agent::auto_compact_tokens_unlocked() const noexcept {
 
 void Agent::record_prompt_measurement_unlocked(
     std::string target, const core::context::ContextMeasurement& measurement) {
-    context_calibration_.record_on_history(std::move(target), measurement, history_);
+    conversation_.annotate([&](Conversation::Messages& messages) {
+        context_calibration_.record_on_history(std::move(target), measurement, messages);
+    });
 }
 
 const core::context::ContextCalibration* Agent::context_calibration_unlocked() noexcept {
@@ -1684,7 +1682,7 @@ const core::context::ContextCalibration* Agent::context_calibration_unlocked() n
     calibration_restore_pending_ = false;
     try {
         context_calibration_.restore_from_history(
-            provider_->context_key(active_model_), history_,
+            provider_->context_key(active_model_), conversation_.messages(),
             [this](std::span<const core::llm::Message> measured) {
                 return core::context::ContextWindowTracker::estimate_for(
                     std::vector(measured.begin(), measured.end()), provider_, active_model_);
@@ -1720,13 +1718,11 @@ std::optional<core::llm::AdvisorBinding> Agent::advisor_in_use() const {
 void Agent::clear_history() {
     std::shared_ptr<core::llm::LLMProvider> provider;
     {
-        std::lock_guard lock(history_mutex_);
-        ++conversation_generation_;
+        std::lock_guard lock(conversation_mutex_);
         journal_unlocked("clear", "{}");
-        history_.clear();
+        conversation_.replace();
         tool_dispatcher_.conversation_replaced(/*forget_script_values=*/true);
         recent_files_.clear();
-        context_summary_.clear();
         forget_announced_context_unlocked();
         loop_breaker_.reset();
         orchestrator_.clear_sessions();
@@ -1737,7 +1733,7 @@ void Agent::clear_history() {
         // released with it.
         advisor_.reset();
         ensure_system_prompt();
-        history_changed_unlocked();
+        refresh_context_window_snapshot_unlocked();
     }
     if (provider) {
         provider->reset_conversation_state();
@@ -1747,7 +1743,7 @@ void Agent::clear_history() {
 void Agent::compact_history(std::string summary) {
     std::shared_ptr<core::llm::LLMProvider> provider;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         auto draft = draft_compaction_unlocked();
         apply_compaction_unlocked(std::move(summary), std::move(draft.plan),
                                   std::move(draft.active_skill_context));
@@ -1761,12 +1757,12 @@ void Agent::compact_history(std::string summary) {
 CompactionDraft Agent::draft_compaction_unlocked() const {
     return CompactionDraft{
         .plan = HistoryCompactionPlanner::plan(
-            history_, context_summary_, compaction_policy(provider_, active_model_)),
-        .active_skill_context = collect_active_skill_context(history_),
+            conversation_.messages(), conversation_.summary(), compaction_policy(provider_, active_model_)),
+        .active_skill_context = collect_active_skill_context(conversation_.messages()),
         .provider = provider_,
         .model = active_model_,
         .native_request = native_compaction_request_unlocked(),
-        .revision = history_revision_,
+        .revision = conversation_.revision(),
     };
 }
 
@@ -1780,7 +1776,7 @@ void Agent::apply_compaction_unlocked(
         {
             auto object = event.object();
             event.kv_str("summary", summary).comma();
-            event.kv_num("messages_before", history_.size()).comma();
+            event.kv_num("messages_before", conversation_.messages().size()).comma();
             event.kv_num("messages_retained", plan.retained_history.size());
         }
         journal_unlocked("compaction", event.view());
@@ -1794,16 +1790,14 @@ void Agent::apply_compaction_unlocked(
         session_context_.workspace_view().primary());
     const bool journal_keeps_turns = execution_journal_ && journal_actor_ == "agent"
         && core::session::is_session_id(session_context_.session_id);
-    context_summary_ = compose_compacted_summary({
+    conversation_.compact(compose_compacted_summary({
         .summary = summary,
         .execution_record = plan.execution_checkpoint,
         .skill_context = active_skill_context,
         .journal_session_id = journal_keeps_turns ? std::string_view(session_context_.session_id)
                                                   : std::string_view{},
         .current_files = current_files,
-    });
-
-    history_.clear();
+    }));
     forget_announced_context_unlocked();
     // Efficiency samples describe the old prompt shape and must start a fresh
     // baseline. Execution-owned state (loop breaker, todos, goals, resumable
@@ -1817,26 +1811,28 @@ void Agent::apply_compaction_unlocked(
     // asked for once more.
     advisor_.reset();
     ensure_system_prompt();
-    history_.insert(
-        history_.end(),
-        std::make_move_iterator(plan.retained_history.begin()),
-        std::make_move_iterator(plan.retained_history.end()));
     // The provider's own checkpoint rides on the last retained user message:
     // the model and endpoint that produced it read it there in place of the
     // condensed history; any other provider drops it and reads the summary.
-    if (checkpoint.has_value()) {
-        const auto last_user = std::ranges::find_if(history_.rbegin(), history_.rend(),
+    const bool carries_checkpoint = conversation_.edit([&](Conversation::Messages& messages) {
+        messages.insert(messages.end(),
+                        std::make_move_iterator(plan.retained_history.begin()),
+                        std::make_move_iterator(plan.retained_history.end()));
+        if (!checkpoint) return false;
+        const auto last_user = std::ranges::find_if(messages | std::views::reverse,
             [](const core::llm::Message& message) { return message.role == "user"; });
-        if (last_user != history_.rend()) {
-            last_user->continuation_items.push_back(std::move(*checkpoint));
-            // The system prompt now carries only what the checkpoint lacks.
-            ensure_system_prompt();
-        } else {
-            core::logging::warn("[compaction] No retained user message to carry the native checkpoint; "
-                                "keeping the summary only");
-        }
+        if (last_user == messages.rend()) return false;
+        last_user->continuation_items.push_back(std::move(*checkpoint));
+        return true;
+    });
+    if (carries_checkpoint) {
+        // The system prompt now carries only what the checkpoint lacks.
+        ensure_system_prompt();
+    } else if (checkpoint) {
+        core::logging::warn("[compaction] No retained user message to carry the native checkpoint; "
+                            "keeping the summary only");
     }
-    history_changed_unlocked();
+    refresh_context_window_snapshot_unlocked();
 }
 
 void Agent::microcompact_history_unlocked(
@@ -1845,8 +1841,10 @@ void Agent::microcompact_history_unlocked(
     if (const auto visit = prompt_cache_.visit(active_provider_name_, active_model_)) {
         last_exchange = visit->last_used;
     }
-    const auto report = history_microcompaction::microcompact(
-        history_, last_exchange, std::chrono::system_clock::now());
+    const auto report = conversation_.edit([&](Conversation::Messages& messages) {
+        return history_microcompaction::microcompact(
+            messages, last_exchange, std::chrono::system_clock::now());
+    });
     if (!report.changed()) return;
     // A full re-read of a file whose earlier read was just cleared must
     // return the content, not a stub claiming it is still in context.
@@ -1871,7 +1869,7 @@ void Agent::microcompact_history_unlocked(
     // and the efficiency samples describe the old prompt shape.
     prompt_cache_.reset();
     reset_efficiency_tracking_unlocked();
-    history_changed_unlocked();
+    refresh_context_window_snapshot_unlocked();
     if (status_log) {
         status_log(std::format(
             "Microcompaction ({}): cleared {} old tool result(s){} (~{} tokens).",
@@ -1886,10 +1884,10 @@ void Agent::microcompact_history_unlocked(
 std::shared_ptr<const core::llm::ChatRequest> Agent::native_compaction_request_unlocked() const {
     if (!provider_ || !provider_->capabilities().supports_native_compaction) return {};
     const auto replay = current_replay_unlocked();
-    if (!replay.has_value() || replay->history_size > history_.size()) return {};
+    if (!replay.has_value() || replay->history_size > conversation_.messages().size()) return {};
     auto request = std::make_shared<core::llm::ChatRequest>(*replay->request);
     request->messages.insert(request->messages.end(),
-        history_.begin() + static_cast<std::ptrdiff_t>(replay->history_size), history_.end());
+        conversation_.messages().begin() + static_cast<std::ptrdiff_t>(replay->history_size), conversation_.messages().end());
     return request;
 }
 
@@ -1930,7 +1928,7 @@ void Agent::record_cold_cache_decision(const PromptCacheAssessment& assessment,
                                        std::string_view question,
                                        std::string_view choice,
                                        std::chrono::milliseconds decided_after) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (!execution_journal_) return;
     core::utils::JsonWriter event;
     {
@@ -1946,7 +1944,7 @@ void Agent::record_cold_cache_decision(const PromptCacheAssessment& assessment,
 
 void Agent::journal_compaction_attempt(const HistoryCompactionReport& report) const noexcept {
     try {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         if (!execution_journal_) return;
         core::utils::JsonWriter event;
         {
@@ -1968,7 +1966,7 @@ void Agent::journal_compaction_attempt(const HistoryCompactionReport& report) co
 // ---------------------------------------------------------------------------
 
 void Agent::record_prompt_cache_exchange(PromptCacheTracker::Exchange exchange) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     prompt_cache_.record(std::move(exchange));
 }
 
@@ -1980,10 +1978,10 @@ PromptCacheState Agent::prompt_cache_state_unlocked() const {
 }
 
 PromptCacheState Agent::prompt_cache_state() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     auto state = prompt_cache_state_unlocked();
     state.conversation_turns = static_cast<int>(std::ranges::count_if(
-        history_, [](const core::llm::Message& message) {
+        conversation_.messages(), [](const core::llm::Message& message) {
             return message.role == "user" && !message.synthetic;
         }));
     return state;
@@ -1993,7 +1991,7 @@ SwitchCacheEstimate Agent::switch_cache_estimate(std::string_view provider_name,
                                                  std::string_view model) const {
     const auto now = std::chrono::system_clock::now();
     const auto current = PromptCacheGuard::assess(prompt_cache_state(), now);
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return estimate_switch(current,
                            prompt_cache_.visit(provider_name, model),
                            static_cast<std::int64_t>(context_window_snapshot_.estimated_context_tokens),
@@ -2004,7 +2002,7 @@ void Agent::restore_prompt_cache_activity(
     std::chrono::system_clock::time_point last_exchange_at,
     std::string_view provider_name,
     std::string_view model) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     // Any other provider or model starts from an empty cache.
     if (provider_name != active_provider_name_ || model != active_model_) {
         return;
@@ -2072,7 +2070,7 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
     std::optional<PromptCacheTracker::Replay> replay;
     std::string session_id;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         replay = prompt_cache_.replay();
         session_id = session_context_.session_id;
     }
@@ -2113,7 +2111,7 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
                     .billable = worker->should_estimate_cost(),
                 });
             }
-            std::lock_guard lock(self->history_mutex_);
+            std::lock_guard lock(self->conversation_mutex_);
             self->prompt_cache_.renewed(request, started_at);
         }
         done(std::move(result));
@@ -2161,7 +2159,7 @@ std::optional<CachedCompaction> Agent::cached_compaction_unlocked() const {
     if (turn_in_progress_.load(std::memory_order_acquire)) return std::nullopt;
     const auto replay = current_replay_unlocked();
     if (!replay.has_value()) return std::nullopt;
-    auto answer = final_answer_after(history_, replay->history_size);
+    auto answer = final_answer_after(conversation_.messages(), replay->history_size);
     if (!answer.has_value()) return std::nullopt;
     // Expired: the summary still continues this request, which shows the
     // model the conversation exactly as it ran, but nothing can be read
@@ -2184,7 +2182,7 @@ std::optional<CachedCompaction> Agent::cached_auto_compaction_unlocked() const {
             .warmth != PromptCacheWarmth::Warm) {
         return std::nullopt;
     }
-    auto settled = settled_messages_after(history_, replay->history_size);
+    auto settled = settled_messages_after(conversation_.messages(), replay->history_size);
     if (!settled.has_value()) return std::nullopt;
     return CachedCompaction{.request = replay->request, .answer = std::move(*settled), .warm = true};
 }
@@ -2207,32 +2205,32 @@ void Agent::drop_idle_summary() {
 }
 
 void Agent::undo_last() {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (turn_in_progress_.load(std::memory_order_acquire)) {
         return;
     }
+    const auto& messages = conversation_.messages();
     const auto last_user = std::find_if(
-        history_.rbegin(),
-        history_.rend(),
+        messages.rbegin(),
+        messages.rend(),
         [](const core::llm::Message& message) {
             return message.role == "user" && !message.synthetic;
         });
-    if (last_user == history_.rend()) {
+    if (last_user == messages.rend()) {
         return;
     }
     const auto erase_from = std::prev(last_user.base());
     core::utils::JsonWriter event;
     {
         auto object = event.object();
-        event.kv_num("messages_removed", std::distance(erase_from, history_.end()));
+        event.kv_num("messages_removed", std::distance(erase_from, messages.end()));
     }
     journal_unlocked("rewind", event.view());
-    history_.erase(erase_from, history_.end());
+    conversation_.rewind_to(static_cast<std::size_t>(std::distance(messages.begin(), erase_from)));
     // The rewound turn may have carried a session update; the next frozen
     // prompt describes the settings instead.
     announced_settings_.reset();
-    ++conversation_generation_;
-    history_changed_unlocked();
+    refresh_context_window_snapshot_unlocked();
 }
 
 std::string Agent::last_user_message() {
@@ -2247,8 +2245,8 @@ bool Agent::has_user_turn() const {
 }
 
 std::optional<core::llm::Message> Agent::last_user_turn() const {
-    std::lock_guard lock(history_mutex_);
-    for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
+    std::lock_guard lock(conversation_mutex_);
+    for (auto it = conversation_.messages().rbegin(); it != conversation_.messages().rend(); ++it) {
         if (it->role == "user" && !it->synthetic) {
             return *it;
         }
@@ -2388,7 +2386,7 @@ void Agent::append_context_updates_unlocked(
 }
 
 bool Agent::continues_conversation_unlocked() const {
-    return std::ranges::any_of(history_, [](const core::llm::Message& message) {
+    return std::ranges::any_of(conversation_.messages(), [](const core::llm::Message& message) {
         return message.role == "user" && !message.synthetic;
     });
 }
@@ -2481,7 +2479,7 @@ void Agent::run_claimed_turn(core::llm::Message user_message,
         close_steering();
         auto unread_steering = take_steering();
         {
-            std::lock_guard lock(history_mutex_);
+            std::lock_guard lock(conversation_mutex_);
             append_steering_unlocked(std::move(unread_steering));
             core::utils::JsonWriter event;
             {
@@ -2564,7 +2562,7 @@ void Agent::run_claimed_turn(core::llm::Message user_message,
     // not summarized. A first prompt has nothing to compact.
     std::size_t incoming_tokens = 0;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         if (continues_conversation_unlocked()) {
             append_context_updates_unlocked(std::move(project_facts));
             incoming_tokens = core::context::ContextWindowTracker::estimate_for(
@@ -2589,21 +2587,21 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
     std::optional<AutoModeContext> auto_context;
     bool steerable = false;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         // Again after a compaction, which forgets what was announced.
         append_context_updates_unlocked(std::move(prompt.project_facts));
         mode_snapshot = std::string(to_string(current_mode_));
         capture_turn_provider_snapshot_unlocked(*prompt.turn_state, prompt.turn_callbacks);
         // The advisor this turn declares, decided once: a turn keeps one tool
         // list for every step it takes.
-        resolve_turn_advisor(*prompt.turn_state, prompt.turn_callbacks, history_);
+        resolve_turn_advisor(*prompt.turn_state, prompt.turn_callbacks, conversation_.messages());
         if (is_auto_mode(current_mode_) || prompt.boost_requested) {
           const auto user_count = std::ranges::count_if(
-              history_, [](const core::llm::Message &message) {
+              conversation_.messages(), [](const core::llm::Message &message) {
                 return message.role == "user" && !message.synthetic;
               });
           const bool has_tool_history = std::ranges::any_of(
-              history_, [](const core::llm::Message &message) {
+              conversation_.messages(), [](const core::llm::Message &message) {
                 return message.role == "tool";
               });
           auto_context = AutoModeContext{
@@ -2631,8 +2629,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
             journal_tool_results_.clear();
             journal_tool_arguments_.clear();
         }
-        journal_message_unlocked(prompt.message);
-        history_.push_back(std::move(prompt.message));
+        append_unlocked(std::move(prompt.message));
         steerable = prompt_framing_ && prompt_framing_->describes_mid_turn_messages();
         // After the prompt joins history: the memory block in the stable prefix
         // is ranked against the conversation, and this prompt is the one that
@@ -2641,11 +2638,11 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
             mark_stable_prompt_prefix_dirty();
         }
         ensure_system_prompt();
-        if (!workflow_hints_.empty() && !history_.back().synthetic
+        if (!workflow_hints_.empty() && !conversation_.messages().back().synthetic
             && core::context::allows_memory_prompt(session_context_)) {
-            prompt.turn_state->workflow_hint = workflow_hints_.for_turn(history_.back().content);
+            prompt.turn_state->workflow_hint = workflow_hints_.for_turn(conversation_.messages().back().content);
         }
-        history_changed_unlocked();
+        refresh_context_window_snapshot_unlocked();
         loop_breaker_.reset();  // new user input
         prompt.turn_state->max_steps = sanitize_max_steps_per_turn(
             prompt.turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
@@ -2843,11 +2840,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         turn_state->change_tracker = make_change_tracker(session_context);
         turn_state->tracked_workspace_version = session_context.workspace_view().version();
         prepare_turn_model_metadata(turn_callbacks);
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         turn_state->max_steps = sanitize_max_steps_per_turn(
             turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
         capture_turn_provider_snapshot_unlocked(*turn_state, turn_callbacks);
-        resolve_turn_advisor(*turn_state, turn_callbacks, history_);
+        resolve_turn_advisor(*turn_state, turn_callbacks, conversation_.messages());
     }
 
     if (turn_callbacks.cancellation_requested && turn_callbacks.cancellation_requested()) {
@@ -2860,7 +2857,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     // What the user sent since the last request joins the conversation now,
     // after the previous step's tool results.
     if (auto steering = take_steering(); !steering.empty()) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         append_steering_unlocked(std::move(steering));
         if (turn_state->plan_handoff) turn_state->plan_handoff->plan_again();
     }
@@ -2896,10 +2893,9 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             "Stopped after reaching the per-turn step limit ({} model steps) without a final response.",
             turn_state->max_steps);
         {
-            std::lock_guard lock(history_mutex_);
-            history_.push_back({"assistant", message, "", "", {}});
-            journal_message_unlocked(history_.back());
-            history_changed_unlocked();
+            std::lock_guard lock(conversation_mutex_);
+            append_unlocked({.role = "assistant", .content = message});
+            refresh_context_window_snapshot_unlocked();
         }
         text_callback(message);
         check_auto_compact(turn_callbacks.on_status_log
@@ -2927,22 +2923,22 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     std::string advisor_refusal;
     bool stale_turn = false;
     {
-        std::lock_guard lock(history_mutex_);
-        if (turn_state->conversation_generation != conversation_generation_) {
+        std::lock_guard lock(conversation_mutex_);
+        if (turn_state->conversation_generation != conversation_.generation()) {
             stale_turn = true;
         } else {
             // Stale tool results leave the history before the request freezes
             // it, so every later step of the loop reads the smaller prefix.
             microcompact_history_unlocked(turn_callbacks.on_status_log);
             step = step_scope_unlocked();
-            request.messages = history_;
+            request.messages = conversation_.messages();
             // Legacy providers and the journal read the system message. Mirror
             // the plan's turn-only layer on the request copy, never in history.
             if (!turn_state->workflow_hint.empty() && !request.messages.empty()
                 && request.messages.front().role == "system") {
                 request.messages.front().content += turn_state->workflow_hint;
             }
-            request_history_size = history_.size();
+            request_history_size = conversation_.messages().size();
             if (turn_state->plan_handoff) turn_state->model = turn_state->plan_handoff->model();
             request.model = turn_state->model;
             request.effort = turn_effort(effort_level_, turn_callbacks);
@@ -3131,7 +3127,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
         std::shared_ptr<const core::context::PromptFraming> framing;
         {
-            std::lock_guard lock(history_mutex_);
+            std::lock_guard lock(conversation_mutex_);
             framing = prompt_framing_;
         }
         // The framing decides which of these its prompt makes sense of.
@@ -3203,7 +3199,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     }
 
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         // A final step that withholds tools does not take back what earlier
         // steps offered.
         if (!request.tools.empty()) {
@@ -3274,7 +3270,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
 
     std::vector<std::string> recalled_memory_entry_ids;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         if (!turn_state->memory_recall_recorded
             && !request_memory_entry_ids.empty()) {
             turn_state->memory_recall_recorded = true;
@@ -3313,10 +3309,10 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
 // ---------------------------------------------------------------------------
 
 std::vector<core::llm::Message> Agent::get_history() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     std::vector<core::llm::Message> result;
-    result.reserve(history_.size());
-    for (const auto& msg : history_) {
+    result.reserve(conversation_.messages().size());
+    for (const auto& msg : conversation_.messages()) {
         if (msg.role != "system") result.push_back(msg);
     }
     // Keep snapshots safe even when a caller supplied legacy history through
@@ -3345,7 +3341,7 @@ bool Agent::append_history_message(core::llm::Message message) {
                 discarded);
         }
     }
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (turn_in_progress_.load(std::memory_order_acquire)) {
         core::logging::warn(
             "Ignored out-of-band history append while an agent turn was active.");
@@ -3355,10 +3351,9 @@ bool Agent::append_history_message(core::llm::Message message) {
     if (message.role.empty()) {
         message.role = "user";
     }
-    journal_message_unlocked(message);
-    history_.push_back(std::move(message));
+    append_unlocked(std::move(message));
     mark_stable_prompt_prefix_dirty();
-    history_changed_unlocked();
+    refresh_context_window_snapshot_unlocked();
     return true;
 }
 
@@ -3401,12 +3396,10 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
 
   std::shared_ptr<core::llm::LLMProvider> provider_to_reset;
   {
-    std::lock_guard lock(history_mutex_);
-    ++conversation_generation_;
+    std::lock_guard lock(conversation_mutex_);
     // A set-aside conversation comes back with the values its scripts stored.
     tool_dispatcher_.conversation_replaced(kind == HistoryLoad::Resume);
     current_mode_ = agent_mode_from_string(mode);
-    context_summary_ = context_summary;
     recent_files_.reset(messages, session_context_);
     forget_announced_context_unlocked();
     for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
@@ -3446,7 +3439,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
       core::utils::JsonWriter event;
       {
         auto object = event.object();
-        event.kv_num("messages_before", std::ranges::count_if(history_,
+        event.kv_num("messages_before", std::ranges::count_if(conversation_.messages(),
             [](const core::llm::Message& m) { return m.role != "system"; })).comma();
         event.kv_num("messages_after", messages.size());
       }
@@ -3478,9 +3471,8 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
       }
       journal_unlocked("resume", event.view());
     }
-    history_ = std::move(messages);
+    conversation_.replace(std::move(messages), context_summary);
     calibration_restore_pending_ = true;
-    ++history_revision_;
     refresh_stable_prompt_state_unlocked();
   }
   if (provider_to_reset) {
@@ -3489,27 +3481,27 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
 }
 
 std::string Agent::get_mode() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return std::string(to_string(current_mode_));
 }
 
 std::string Agent::get_context_summary() const {
-    std::lock_guard lock(history_mutex_);
-    return context_summary_;
+    std::lock_guard lock(conversation_mutex_);
+    return conversation_.summary();
 }
 
 core::context::ContextWindowSnapshot Agent::context_window_snapshot() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return context_window_snapshot_;
 }
 
 std::string Agent::get_active_model_name() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return active_model_;
 }
 
 void Agent::set_tool_selection(core::tools::ToolSelection selection) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     if (selection == tool_selection_) return;
     tool_selection_ = std::move(selection);
     // The prompt names tools (subagents, memory, the shell rule).
@@ -3521,12 +3513,12 @@ void Agent::apply_tool_setting(const core::config::AppConfig& app_config) {
 }
 
 core::tools::ToolSelection Agent::tool_selection() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return tool_selection_;
 }
 
 void Agent::set_effort_level(std::string effort) {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     std::erase_if(effort, [](unsigned char ch) {
         return std::isspace(ch);
     });
@@ -3537,7 +3529,7 @@ void Agent::set_effort_level(std::string effort) {
 }
 
 std::string Agent::get_effort_level() const {
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     return effort_level_;
 }
 
@@ -3553,7 +3545,7 @@ void Agent::run_efficiency_rotation_if_needed(double min_context_utilization_for
     std::function<void(const core::session::SessionEfficiencyDecision&)> efficiency_fn;
     core::session::SessionEfficiencyDecision efficiency_decision;
     {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         efficiency_decision = current_efficiency_decision_unlocked();
         efficiency_fn = efficiency_decision_fn_;
     }
@@ -3753,7 +3745,7 @@ void Agent::update_session_context(std::function<void(core::context::SessionCont
     if (!modifier) {
         return;
     }
-    std::lock_guard lock(history_mutex_);
+    std::lock_guard lock(conversation_mutex_);
     modifier(session_context_);
     mark_stable_prompt_prefix_dirty();
 }

@@ -32,6 +32,7 @@
 #include "AutoTurnCoordinator.hpp"
 #include "CompactionCoordinator.hpp"
 #include "CompactionFiles.hpp"
+#include "Conversation.hpp"
 #include "ConversationIdentity.hpp"
 #include "LoopBreaker.hpp"
 #include "HistoryCompactionPlanner.hpp"
@@ -613,7 +614,7 @@ public:
     }
 
     void set_auto_compact_policy(core::context::CompactionTriggerPolicy policy) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         auto_compact_policy_ = policy;
         // Only the threshold changes: the history and its revision stay.
         context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
@@ -623,18 +624,18 @@ public:
     void apply_auto_compact_setting(const core::config::AppConfig& app_config);
 
     void set_loop_limits(LoopLimits limits) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         loop_limits_.max_steps_per_turn = sanitize_max_steps_per_turn(limits.max_steps_per_turn);
     }
 
     [[nodiscard]] LoopLimits get_loop_limits() const {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         return loop_limits_;
     }
 
     // The active model name used for cost estimation.
     void set_active_model(std::string model) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         active_model_ = std::move(model);
         calibration_restore_pending_ = true;
         retarget_prompt_unlocked(active_model_);
@@ -642,7 +643,7 @@ public:
     }
 
     void set_provider(std::shared_ptr<core::llm::LLMProvider> provider) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         provider_ = std::move(provider);
         calibration_restore_pending_ = true;
         refresh_context_window_snapshot_unlocked();
@@ -652,7 +653,7 @@ public:
     /// touch conversation history (goal planning, verification judging,
     /// reflection). Callers own the returned handle for the call's duration.
     [[nodiscard]] std::shared_ptr<core::llm::LLMProvider> get_provider() const {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         return provider_;
     }
 
@@ -664,12 +665,12 @@ public:
         std::shared_ptr<core::llm::LLMProvider> provider) const;
 
     void set_active_provider_name(std::string provider_name) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         active_provider_name_ = std::move(provider_name);
     }
 
     [[nodiscard]] std::string get_active_provider_name() const {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         return active_provider_name_;
     }
 
@@ -726,7 +727,7 @@ public:
 
     void set_efficiency_decision_fn(
         std::function<void(const core::session::SessionEfficiencyDecision&)> fn) {
-        std::lock_guard lock(history_mutex_);
+        std::lock_guard lock(conversation_mutex_);
         efficiency_decision_fn_ = std::move(fn);
     }
 
@@ -858,7 +859,7 @@ private:
                            std::function<void()> not_compacted = {});
 
     // True while the turn identified by `turn_state` still owns the current
-    // conversation. Destructive history replacement bumps conversation_generation_
+    // conversation. Clearing, rewinding or replacing the conversation starts a new generation
     // and makes every older turn stale.
     [[nodiscard]] bool is_turn_current(
         const std::shared_ptr<TurnState>& turn_state) const;
@@ -942,7 +943,7 @@ private:
 
     // Freeze provider selection (and the conversation generation) into the turn
     // state so a live model switch applies to the next user turn, not halfway
-    // through a tool-use/result exchange. Caller must hold history_mutex_.
+    // through a tool-use/result exchange. Caller must hold conversation_mutex_.
     /// Has the turn's provider load its live card for the turn's model, so
     /// the prompt framed at turn start reads it (LLMProvider::prepare_model_metadata).
     void prepare_turn_model_metadata(const TurnCallbacks& turn_callbacks);
@@ -986,7 +987,7 @@ private:
         std::function<void(const SubagentEvent&)> on_subagent_event,
         bool boost, std::vector<std::string> allowed_tools, std::string effort);
 
-    // Run `mutator` against the live history under history_mutex_, but only if
+    // Run `mutator` against the live history under conversation_mutex_, but only if
     // the turn's conversation generation is still current. Returns false (doing
     // nothing) when the conversation was replaced after the turn began — callers
     // must abort the turn in that case. Refreshes the context snapshot when
@@ -996,15 +997,15 @@ private:
     bool apply_to_history_if_turn_current(
         const std::shared_ptr<TurnState>& turn_state,
         Mutator&& mutator) {
-        std::lock_guard lock(history_mutex_);
-        if (turn_state->conversation_generation != conversation_generation_) {
+        std::lock_guard lock(conversation_mutex_);
+        if (turn_state->conversation_generation != conversation_.generation()) {
             return false;
         }
-        const auto previous_size = history_.size();
-        std::forward<Mutator>(mutator)(history_);
-        for (auto i = previous_size; i < history_.size(); ++i)
-            journal_message_unlocked(history_[i]);
-        history_changed_unlocked();
+        const auto previous_size = conversation_.messages().size();
+        conversation_.edit(std::forward<Mutator>(mutator));
+        const auto& messages = conversation_.messages();
+        for (auto i = previous_size; i < messages.size(); ++i) journal_message_unlocked(messages[i]);
+        refresh_context_window_snapshot_unlocked();
         return true;
     }
 
@@ -1042,7 +1043,7 @@ private:
     /// whose tools are the same says so instead of repeating ~20 KB of schema.
     std::string journal_request_tools_;
     std::string journal_context_session_id_;
-    /// What offered_tool_names() returns; guarded by history_mutex_.
+    /// What offered_tool_names() returns; guarded by conversation_mutex_.
     std::vector<std::string> offered_tool_names_;
     /// Raw tool output journaled as `tool_result`, by call, until its history
     /// message is journaled: when that message carries the same text, it
@@ -1104,10 +1105,8 @@ private:
                           std::function<void()> done_callback,
                           TurnCallbacks turn_callbacks,
                           bool waited_for_compaction);
-    /// Records that the conversation's messages changed: a summary written
-    /// from the earlier messages is stale. Prompt, goal, model and provider
-    /// changes leave the messages alone and must not call it.
-    void history_changed_unlocked() noexcept;
+    /// Journals @p message and appends it to the conversation.
+    void append_unlocked(core::llm::Message message);
     /// Steering messages that reached the conversation, journaled and kept.
     void append_steering_unlocked(std::vector<core::llm::Message> messages);
     /// Where auto-compaction starts for the snapshot's window; 0 when off.
@@ -1166,7 +1165,7 @@ private:
     [[nodiscard]] static int sanitize_max_steps_per_turn(int value) noexcept;
 
     std::shared_ptr<core::llm::LLMProvider> provider_;
-    // Guarded by history_mutex_. The current turn keeps its provider even if
+    // Guarded by conversation_mutex_. The current turn keeps its provider even if
     // provider_ changes; cancellation must reach that same frozen instance.
     std::weak_ptr<core::llm::LLMProvider> turn_provider_;
     std::shared_ptr<core::power::SleepInhibitor> sleep_inhibitor_;
@@ -1188,14 +1187,18 @@ private:
     // agent that owns its turns. Fixed at construction: it is read from the
     // agent thread without a lock.
     const std::shared_ptr<core::changes::TurnChangeTracker> inherited_change_tracker_;
-    std::vector<core::llm::Message> history_;
-    mutable std::mutex history_mutex_;
+    /// The messages, the summary of what compaction replaced, and the
+    /// counters that tell readers they changed.
+    Conversation conversation_;
+    /// Guards the conversation and everything a request is built from with
+    /// it (prompt state, mode, model, settings), so a request reads one
+    /// consistent snapshot. State that stands on its own has a leaf lock of
+    /// its own (core::utils::Synchronized).
+    mutable std::mutex conversation_mutex_;
     // The advisor this conversation declares in its requests, and who runs
     // it (core/llm/advisor/ConversationAdvisor.hpp).
     core::llm::advisor::ConversationAdvisor advisor_;
-    std::uint64_t history_revision_ = 0;
-    std::uint64_t conversation_generation_ = 0;
-    // Guarded by history_mutex_.
+    // Guarded by conversation_mutex_.
     PromptCacheTracker prompt_cache_;
     std::once_flag turn_cache_keeper_once_;
     std::shared_ptr<TurnCacheKeeper> turn_cache_keeper_;
@@ -1236,7 +1239,6 @@ private:
     /// is worth the longest cache retention; false for an isolated (review or
     /// exploration) agent. Delegated workers are recognised by their depth.
     bool holds_user_conversation_ = true;
-    std::string context_summary_;
     std::optional<core::session::SessionGoal> session_goal_;
     std::function<std::string()> goal_graph_context_fn_;
     std::optional<core::context::ProjectFactsSnapshot> project_facts_snapshot_;
@@ -1259,7 +1261,7 @@ private:
     /// Rebuild once at a turn boundary when a cold Insights scan finishes.
     bool awaiting_insights_ = false;
     core::session::WorkflowHints workflow_hints_;
-    /// Guarded by history_mutex_.
+    /// Guarded by conversation_mutex_.
     core::tools::ToolSelection tool_selection_;
     /// How the stable prompt is written for the current model and mode
     /// (context::prompt_framing_for).
@@ -1287,7 +1289,7 @@ private:
     /// Prompt sizes each target (provider, endpoint, model) reported for this
     /// conversation; calibrates the context gauge and compaction per target,
     /// so a switch or a turn served elsewhere never borrows another
-    /// tokenizer's numbers. Guarded by history_mutex_.
+    /// tokenizer's numbers. Guarded by conversation_mutex_.
     core::context::ContextCalibration context_calibration_;
     /// The history or its target changed since the calibration was restored.
     bool calibration_restore_pending_ = true;
