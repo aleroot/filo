@@ -1,5 +1,6 @@
 #include "ExecutionJournal.hpp"
 #include "JournalMembers.hpp"
+#include "../llm/Models.hpp"
 #include "../utils/Base64.hpp"
 #include "../utils/Crypto.hpp"
 #include "../utils/InterprocessFile.hpp"
@@ -253,6 +254,15 @@ std::string ExecutionJournal::message_payload(const core::llm::Message& message)
 void ExecutionJournal::add_member(std::string& payload, std::string_view member) {
     if (payload.size() < 2 || payload.back() != '}') return;
     payload.insert(payload.size() - 1, std::string(payload.size() > 2 ? "," : "") + std::string(member));
+}
+
+void ExecutionJournal::write_token_usage(core::utils::JsonWriter& event,
+                                         const core::llm::TokenUsage& usage) {
+    event.kv_num("prompt_tokens", usage.prompt_tokens).comma();
+    event.kv_num("completion_tokens", usage.completion_tokens).comma();
+    event.kv_num("cached_prompt_tokens", usage.cached_prompt_tokens).comma();
+    event.kv_num("cache_creation_prompt_tokens", usage.cache_creation_prompt_tokens).comma();
+    event.kv_num("reasoning_tokens", usage.reasoning_tokens);
 }
 
 bool ExecutionJournal::append(std::string_view id, std::string_view actor,

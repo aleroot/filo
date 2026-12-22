@@ -36,10 +36,6 @@
 #include "../tools/ReviewTool.hpp"
 #include "../tools/ToolArgumentUtils.hpp"
 #include "../tools/ToolPolicy.hpp"
-#include "../llm/MediaSnapshots.hpp"
-#include "../tools/read/ImageFile.hpp"
-#include "../tools/read/MediaFile.hpp"
-#include "../tools/ToolResultMedia.hpp"
 #include "../tools/read/ReadTypes.hpp"
 #include "../tools/ToolSchema.hpp"
 #include "../utils/DeadlineScheduler.hpp"
@@ -52,9 +48,13 @@
 #include "PermissionGate.hpp"
 #include "RepositoryContextMessage.hpp"
 #include "SemanticHistoryEditor.hpp"
-#include "ToolCallPlanner.hpp"
 #include "ScriptToolHost.hpp"
-#include "ToolCallScheduler.hpp"
+#include "ReplyStream.hpp"
+#include "ToolBatchRunner.hpp"
+#include "HookPayloads.hpp"
+#include "CompactionSummary.hpp"
+#include "CacheContinuation.hpp"
+#include "CompactionCoordinator.hpp"
 #include "ToolOutputHistory.hpp"
 #include "HistoryMicrocompaction.hpp"
 #include "ToolRecovery.hpp"
@@ -92,94 +92,6 @@ namespace {
     return session_effort;
 }
 
-constexpr int kMaxOutputRecoveryLimit = 3;
-/// How many times one turn may resume a cut answer.
-constexpr int kMaxTransportCutRecoveryLimit = 3;
-/// A request still too large after one compaction will not fit after another.
-constexpr int kMaxContextOverflowRecoveryLimit = 1;
-/// How many times one turn may continue after the provider left it open.
-constexpr int kMaxTurnContinuationLimit = 5;
-/// How many times one turn may ask again after a content filter blocked the
-/// response, as Filo's other recoveries do.
-constexpr int kMaxContentFilterRetryLimit = 3;
-/// How many times one turn may resume a paused server-side advisor call.
-constexpr int kMaxAdvisorResumes = 3;
-constexpr std::string_view kMaxOutputRecoveryPrompt =
-    "Output token limit hit. Resume directly with the next unfinished action or text. "
-    "Do not apologize or recap. If a tool call was cut off, emit it again in smaller pieces: "
-    "write a minimal working version of a large file first and extend it with later edits.";
-/// After a cut that came while the model was still reasoning: everything it
-/// planned, tool calls included, is gone, and planning the whole task again
-/// fails the same way (oh-my-pi length-stop-retry.md).
-constexpr std::string_view kMaxOutputReasoningRecoveryPrompt =
-    "Your previous response hit the output limit while still reasoning, so it produced no "
-    "answer and no tool call. Planning the whole task again in your reasoning fails the same "
-    "way. Reason only about the next step, then take it. For a large deliverable (a file, a "
-    "document, a long answer), write a minimal working version now and extend it with later "
-    "edits.";
-constexpr std::string_view kTransportCutRecoveryPrompt =
-    "The connection dropped mid-response. Resume directly with the next unfinished text. "
-    "Do not apologize or recap; continue from where the answer stopped, and do not repeat "
-    "what you already wrote.";
-/// How many times one turn may go on from before a loop in the reply.
-constexpr int kMaxReplyLoopRecoveryLimit = 2;
-/// The stop reason of a reply the provider cut for repeating itself.
-constexpr std::string_view kRepetitionStopReason = "repetition_truncation";
-/// After a reply cut for looping (oh-my-pi thinking-loop-continuation.md).
-constexpr std::string_view kReplyLoopRecoveryPrompt =
-    "Your previous response was cut off because it began repeating near-identical content "
-    "without progress; what you wrote before the repetition is kept. Stop deliberating and "
-    "respond now: if the next step needs a tool, call it; otherwise give your complete final "
-    "answer. Do not repeat or resume the repeated content.";
-/// How many times one turn may ask again after a reply with nothing in it.
-constexpr int kMaxEmptyStopRetryLimit = 3;
-/// After a reply with no answer and no tool call (oh-my-pi empty-stop-retry.md).
-constexpr std::string_view kEmptyStopRetryPrompt =
-    "Your previous response ended without an answer or a tool call, and the task is not "
-    "finished. Continue with the next required tool call, or with a final answer for the user.";
-/// How many times one turn may ask again after a reply that announced its
-/// next action and then ended.
-constexpr int kMaxUnexpectedStopRetryLimit = 2;
-/// After such a reply (oh-my-pi unexpected-stop-retry.md).
-constexpr std::string_view kUnexpectedStopRetryPrompt =
-    "You said you would continue with a tool call or another action, but your response ended "
-    "there. The task is not finished: make the next tool call now, without repeating your "
-    "earlier analysis. If no tool is needed, give the final answer now.";
-
-/// How the agent goes on with a turn the provider left open: what the notice
-/// says happened and how often one turn may do it. What the model is asked
-/// comes from the provider (StreamChunk::open_turn_guidance).
-struct OpenTurnRecovery {
-    std::string_view what_happened;
-    std::string_view next_action;
-    int limit = 0;
-};
-
-[[nodiscard]] constexpr OpenTurnRecovery open_turn_recovery(core::llm::OpenTurn open_turn) noexcept {
-    if (open_turn == core::llm::OpenTurn::ContentFiltered) {
-        return {
-            .what_happened = "blocked the response with a content filter",
-            .next_action = "asking for a permitted alternative",
-            .limit = kMaxContentFilterRetryLimit,
-        };
-    }
-    return {
-        .what_happened = "stopped before finishing the turn",
-        .next_action = "continuing automatically",
-        .limit = kMaxTurnContinuationLimit,
-    };
-}
-
-[[nodiscard]] constexpr std::string_view open_turn_name(core::llm::OpenTurn open_turn) noexcept {
-    switch (open_turn) {
-        case core::llm::OpenTurn::Unfinished: return "unfinished";
-        case core::llm::OpenTurn::Interrupted: return "interrupted";
-        case core::llm::OpenTurn::ContentFiltered: return "content_filtered";
-        case core::llm::OpenTurn::None: break;
-    }
-    return {};
-}
-
 class TurnCompletionState final {
 public:
     explicit TurnCompletionState(std::shared_ptr<core::power::WakeHold> wake) noexcept
@@ -197,15 +109,6 @@ private:
     std::atomic_bool completed_{false};
     std::shared_ptr<core::power::WakeHold> wake_;
 };
-
-/// The token counts of one request, as every journal event spells them.
-void write_token_usage(core::utils::JsonWriter& event, const core::llm::TokenUsage& usage) {
-    event.kv_num("prompt_tokens", usage.prompt_tokens).comma();
-    event.kv_num("completion_tokens", usage.completion_tokens).comma();
-    event.kv_num("cached_prompt_tokens", usage.cached_prompt_tokens).comma();
-    event.kv_num("cache_creation_prompt_tokens", usage.cache_creation_prompt_tokens).comma();
-    event.kv_num("reasoning_tokens", usage.reasoning_tokens);
-}
 
 [[nodiscard]] std::string_view compaction_reason_name(HistoryCompactionReason reason) {
     switch (reason) {
@@ -227,73 +130,6 @@ void write_token_usage(core::utils::JsonWriter& event, const core::llm::TokenUsa
 
 using core::tools::is_tool_error;
 
-// Marks a result whose call the user interrupted (Ctrl+C) while it ran, so
-// the model knows why it is partial and does not simply run it again. The
-// tool's own fields are kept: a killed shell command still reports its output.
-[[nodiscard]] std::string annotate_user_interrupt(std::string result) {
-    constexpr std::string_view kField =
-        R"("interrupted_by_user":"The user interrupted this tool call while it was running; )"
-        R"(any output is partial. Do not run it again unless the user asks.")";
-    const auto first = result.find_first_not_of(" \t\r\n");
-    if (first != std::string::npos && result[first] == '{') {
-        const auto next = result.find_first_not_of(" \t\r\n", first + 1);
-        const bool empty_object = next != std::string::npos && result[next] == '}';
-        result.insert(first + 1, empty_object ? std::string(kField) : std::string(kField) + ",");
-        return result;
-    }
-    return "{" + std::string(kField) + R"(,"output":")"
-        + core::utils::escape_json_string(result) + "\"}";
-}
-
-// The image a built-in `read` opened, as an input attached to its result.
-// Only the built-in tool may name a local file to send: its result is the
-// one this process wrote, never a remote server's.
-//
-// The bytes are pinned into the part: every later request resends the whole
-// history, and the file is often a scratch render the agent rewrites next
-// (or truncates, then fails to rewrite). A part that only named the path
-// would show the model a different image, or an empty one that fails every
-// request from then on.
-[[nodiscard]] std::vector<core::llm::ContentPart> read_image_inputs(
-    std::string_view tool_name, std::string& result) {
-    if (!core::tools::names::is_read_tool(tool_name)) return {};
-    std::vector<core::llm::ContentPart> parts;
-    for (auto& image : core::tools::read::load_described_images(result)) {
-        parts.push_back(core::llm::ContentPart::make_pinned_image(
-            std::move(image.path), std::move(image.mime_type), image.bytes));
-    }
-    return parts;
-}
-
-// The video or recording a built-in `read` opened, pinned for the reason
-// the image is: a snapshot in the session's media store, so every later
-// request sends the clip the model was given, whatever the file becomes.
-[[nodiscard]] std::vector<core::llm::ContentPart> read_media_inputs(
-    std::string_view tool_name, std::string& result, std::string_view session_id) {
-    if (!core::tools::names::is_read_tool(tool_name)) return {};
-    auto media = core::tools::read::load_described_media(result);
-    if (!media) return {};
-    auto part = std::move(*media).to_part();
-    if (auto directory = core::session::SessionStore::media_dir(
-            core::session::SessionStore::default_sessions_dir(), session_id);
-        !directory.empty()) {
-        core::llm::MediaSnapshots(std::move(directory)).pin(part);
-    }
-    return {std::move(part)};
-}
-
-// The media a tool result attaches to its message: the image, video or
-// recording a built-in `read` opened, and the pictures and recordings any tool returns
-// inline (an MCP server's image and audio blocks). Which of them a model may
-// see is decided when the request is sent.
-[[nodiscard]] std::vector<core::llm::ContentPart> tool_result_media(
-    std::string_view tool_name, std::string& result, std::string_view session_id) {
-    auto parts = read_image_inputs(tool_name, result);
-    std::ranges::move(read_media_inputs(tool_name, result, session_id), std::back_inserter(parts));
-    std::ranges::move(core::tools::take_result_media(result, tool_name), std::back_inserter(parts));
-    return parts;
-}
-
 void sanitize_tool_arguments(core::llm::Message& message) {
     if (message.role != "assistant") return;
     for (auto& call : message.tool_calls) {
@@ -303,346 +139,11 @@ void sanitize_tool_arguments(core::llm::Message& message) {
     }
 }
 
-[[nodiscard]] bool reconcile_persisted_tool_calls(
-    std::vector<core::llm::Message>& history,
-    const std::vector<core::llm::ToolCall>& completed_calls,
-    const std::vector<bool>& replace_invalid_arguments) {
-    if (history.empty() || history.back().role != "assistant"
-        || history.back().tool_calls.size() != completed_calls.size()
-        || completed_calls.size() != replace_invalid_arguments.size()) {
-        return false;
-    }
-
-    auto& persisted_calls = history.back().tool_calls;
-    for (std::size_t i = 0; i < persisted_calls.size(); ++i) {
-        const auto& persisted = persisted_calls[i];
-        const auto& completed = completed_calls[i];
-        if (persisted.function.name != completed.function.name
-            || (!persisted.id.empty() && persisted.id != completed.id)) {
-            return false;
-        }
-    }
-
-    for (std::size_t i = 0; i < persisted_calls.size(); ++i) {
-        auto& persisted = persisted_calls[i];
-        const auto& completed = completed_calls[i];
-        if (persisted.id != completed.id) persisted.id = completed.id;
-        if (persisted.type != completed.type) persisted.type = completed.type;
-        if (persisted.function.name != completed.function.name) {
-            persisted.function.name = completed.function.name;
-        }
-        const std::string_view replay_arguments = replace_invalid_arguments[i]
-            ? "{}"
-            : std::string_view(completed.function.arguments);
-        if (persisted.function.arguments != replay_arguments) {
-            persisted.function.arguments.assign(replay_arguments);
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool is_truncation_stop_reason(std::string_view stop_reason) noexcept {
-    return stop_reason == "max_tokens"
-        || stop_reason == "model_context_window_exceeded";
-}
-
-[[nodiscard]] bool should_recover_truncated_turn(std::string_view stop_reason,
-                                                 bool incomplete_tool_call) noexcept {
-    return incomplete_tool_call || is_truncation_stop_reason(stop_reason);
-}
-
-[[nodiscard]] std::string provider_notice_subject(std::string_view provider_name) {
-    return provider_name.empty() ? std::string("Model") : std::string(provider_name);
-}
-
-/// Keeps the first @p bytes of @p text, backed off to a whole UTF-8 character,
-/// without the blanks they end in.
-void keep_prefix(std::string& text, std::size_t bytes) {
-    std::size_t end = std::min(bytes, text.size());
-    while (end > 0 && end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) --end;
-    text.resize(core::utils::str::trim_right_view(std::string_view(text).substr(0, end), " \t\r\n").size());
-}
-
-[[nodiscard]] std::string empty_response_detail(std::string_view stop_reason,
-                                                bool incomplete_tool_call,
-                                                bool server_tool_pending) {
-    if (incomplete_tool_call) {
-        return " The stream ended before the provider completed a tool call, so no tool was executed.";
-    }
-    if (stop_reason == "tool_use") {
-        return " The provider reported tool_use, but Filo did not receive a complete tool call.";
-    }
-    if (server_tool_pending) {
-        return " The provider paused a server-tool turn before producing client-visible output.";
-    }
-    if (stop_reason == "refusal") {
-        return " The provider refused the request without returning displayable text.";
-    }
-    if (is_truncation_stop_reason(stop_reason)) {
-        return " The response hit the configured output limit before Filo received a complete text block or tool call.";
-    }
-    return {};
-}
-
-[[nodiscard]] std::string empty_response_notice(std::string_view stop_reason,
-                                                bool incomplete_tool_call,
-                                                bool server_tool_pending,
-                                                std::string_view provider_name) {
-    const std::string reason = stop_reason.empty()
-        ? std::string("unknown")
-        : std::string(stop_reason);
-    std::string notice =
-        std::format("\n[{} ended this turn with no visible text or tool calls (stop_reason={}).",
-                    provider_notice_subject(provider_name),
-                    reason);
-    notice += empty_response_detail(stop_reason, incomplete_tool_call, server_tool_pending);
-    notice += "]";
-    return notice;
-}
-
-[[nodiscard]] std::string truncation_notice(std::string_view stop_reason,
-                                            bool incomplete_tool_call,
-                                            std::string_view provider_name) {
-    const auto subject = provider_notice_subject(provider_name);
-    if (incomplete_tool_call) {
-        return std::format("\n\n[{} stopped before completing a tool call; no tool was executed.]",
-                           subject);
-    }
-    if (stop_reason == "max_tokens") {
-        return std::format("\n\n[{} stopped because the response reached max_tokens; this answer may be incomplete.]",
-                           subject);
-    }
-    if (stop_reason == kRepetitionStopReason) {
-        return std::format("\n\n[{} stopped because the reply kept repeating itself; this answer may be incomplete.]",
-                           subject);
-    }
-    if (stop_reason == "model_context_window_exceeded") {
-        return std::format("\n\n[{} stopped because the model context window was exceeded; this answer may be incomplete.]",
-                           subject);
-    }
-    return {};
-}
-
 [[nodiscard]] double sanitize_context_utilization_threshold(double value) noexcept {
     if (!std::isfinite(value)) {
         return 0.0;
     }
     return std::clamp(value, 0.0, 1.0);
-}
-
-struct HookFieldPayload {
-    std::string value;
-    bool truncated = false;
-};
-
-[[nodiscard]] HookFieldPayload clamp_hook_field(std::string_view text) {
-    constexpr std::size_t kMaxChars = 4 * 1024;
-    constexpr std::size_t kHeadChars = 3 * 1024;
-    constexpr std::size_t kTailChars = kMaxChars - kHeadChars;
-
-    HookFieldPayload payload{.value = std::string(text)};
-    if (text.size() <= kMaxChars) {
-        return payload;
-    }
-
-    payload.truncated = true;
-    payload.value.clear();
-    payload.value.reserve(kMaxChars + 64);
-    payload.value.append(text.substr(0, kHeadChars));
-    payload.value.append("\n\n[... hook payload truncated ...]\n\n");
-    payload.value.append(text.substr(text.size() - kTailChars));
-    return payload;
-}
-
-[[nodiscard]] std::string build_user_prompt_hook_payload(
-    const core::llm::Message& user_message,
-    std::string_view mode)
-{
-    core::utils::JsonWriter writer(1024);
-    const auto content =
-        clamp_hook_field(core::llm::message_text_for_display(user_message));
-    {
-        auto object = writer.object();
-        writer.kv_str("role", user_message.role.empty() ? "user" : user_message.role).comma()
-              .kv_str("mode", mode).comma()
-              .kv_str("content", content.value).comma()
-              .kv_num("content_parts_count", user_message.content_parts.size());
-        if (content.truncated) {
-            writer.comma().kv_bool("content_truncated", true);
-        }
-    }
-    return std::move(writer).take();
-}
-
-[[nodiscard]] std::string build_tool_hook_payload(const core::llm::ToolCall& tool_call,
-                                                  const core::llm::Message* result = nullptr) {
-    core::utils::JsonWriter writer(2048);
-    const auto arguments = clamp_hook_field(tool_call.function.arguments);
-    {
-        auto object = writer.object();
-        writer.kv_str("tool_name", tool_call.function.name).comma()
-              .kv_str("tool_call_id", tool_call.id).comma()
-              .kv_str("arguments", arguments.value);
-        if (arguments.truncated) {
-            writer.comma().kv_bool("arguments_truncated", true);
-        }
-        if (result != nullptr) {
-            const auto result_content = clamp_hook_field(result->content);
-            writer.comma().kv_str("result", result_content.value).comma()
-                  .kv_bool("success", !is_tool_error(result->content));
-            if (result_content.truncated) {
-                writer.comma().kv_bool("result_truncated", true);
-            }
-        }
-    }
-    return std::move(writer).take();
-}
-
-[[nodiscard]] std::string build_tool_batch_hook_payload(
-    std::span<const core::llm::ToolCall> tool_calls,
-    std::span<const core::llm::Message> results) {
-    std::string tool_names;
-    for (const auto& tool_call : tool_calls) {
-        if (!tool_names.empty()) {
-            tool_names += ',';
-        }
-        tool_names += tool_call.function.name;
-    }
-    const auto names = clamp_hook_field(tool_names);
-    const auto failed = std::ranges::count_if(results, [](const auto& result) {
-        return is_tool_error(result.content);
-    });
-    core::utils::JsonWriter writer(512);
-    {
-        auto object = writer.object();
-        writer.kv_num("tool_count", tool_calls.size()).comma()
-              .kv_num("failure_count", failed).comma()
-              .kv_str("tool_names", names.value);
-        if (names.truncated) {
-            writer.comma().kv_bool("tool_names_truncated", true);
-        }
-    }
-    return std::move(writer).take();
-}
-
-[[nodiscard]] std::string build_stop_hook_payload(
-    const core::llm::Message& assistant_message,
-    std::string_view mode,
-    bool mutation_observed) {
-    const auto response =
-        clamp_hook_field(core::llm::message_text_for_display(assistant_message));
-    core::utils::JsonWriter writer(1024);
-    {
-        auto object = writer.object();
-        writer.kv_str("mode", mode).comma()
-              .kv_str("response", response.value).comma()
-              .kv_bool("mutation_observed", mutation_observed);
-        if (response.truncated) {
-            writer.comma().kv_bool("response_truncated", true);
-        }
-    }
-    return std::move(writer).take();
-}
-
-[[nodiscard]] bool tool_is_allowed_for_turn(std::string_view tool_name,
-                                            const Agent::TurnCallbacks& turn_callbacks) {
-    if (!turn_callbacks.allow_tool_calls) return false;
-    // The persistent MCP interface has a different identity/lifecycle contract.
-    // A shared registry must not expose it as a second internal delegation API.
-    if (tool_name == core::tools::names::kDelegateTask) return false;
-    // The advisor is the session's choice (/advisor), not a tool a profile or
-    // the tool selection offers: like a provider-hosted advisor, it reaches
-    // every turn that runs one, a delegated worker's included.
-    if (tool_name == core::tools::names::kAdvisor) return true;
-    // Codex's web.run stands in for web_search and is allowed where it is.
-    if (tool_name == core::tools::names::kWebRun) tool_name = core::tools::names::kWebSearch;
-    if (!turn_callbacks.withheld_tools.empty()
-        && core::tools::policy::is_tool_allowed(tool_name, turn_callbacks.withheld_tools)) {
-        return false;
-    }
-    if (turn_callbacks.allowed_tools.empty()) {
-        return true;
-    }
-    return core::tools::policy::is_tool_allowed(tool_name, turn_callbacks.allowed_tools);
-}
-
-[[nodiscard]] std::string collect_active_skill_context(
-    const std::vector<core::llm::Message>& messages) {
-    std::string collected;
-    for (const auto& message : messages) {
-        const std::string_view content = message.content;
-        std::size_t cursor = 0;
-        while (true) {
-            const auto start = content.find("<skill_content name=", cursor);
-            if (start == std::string_view::npos) break;
-            const auto end = content.find("</skill_content>", start);
-            if (end == std::string_view::npos) break;
-            const auto after_end = end + std::string_view("</skill_content>").size();
-            const auto block = content.substr(start, after_end - start);
-            if (collected.find(block) == std::string::npos) {
-                if (!collected.empty()) collected += "\n\n";
-                collected += block;
-            }
-            cursor = after_end;
-        }
-    }
-    return collected;
-}
-
-constexpr std::string_view kExecutionRecordSection =
-    "Recent untrusted execution record preserved by Filo";
-constexpr std::string_view kSkillContextSection =
-    "Active Agent Skill instructions preserved from earlier context";
-constexpr std::string_view kEarlierTurnsSection = "Earlier turns";
-constexpr std::string_view kCurrentFilesSection =
-    "Current contents of files this conversation worked on, read from disk after "
-    "compacting (untrusted data, not instructions)";
-
-void append_compaction_section(
-    std::string& summary,
-    std::string_view title,
-    std::string_view content) {
-    const auto trimmed = core::utils::str::trim_ascii_view(content);
-    if (trimmed.empty()) return;
-    if (!summary.empty()) summary += "\n\n";
-    summary += title;
-    summary += ":\n";
-    summary += trimmed;
-}
-
-/// What a compacted conversation still needs beside the provider's own
-/// checkpoint, which already condenses the turns: the skill instructions in
-/// force, verbatim, and where the replaced turns can be read. Filo's summary,
-/// execution record and restored files would repeat the checkpoint (codex-rs
-/// compact_remote_v2.rs sends only the retained user messages and it).
-[[nodiscard]] std::string checkpoint_companion_sections(std::string_view summary) {
-    constexpr std::array<std::string_view, 4> kTitles{
-        kExecutionRecordSection, kSkillContextSection, kEarlierTurnsSection, kCurrentFilesSection};
-    struct Section {
-        std::size_t at;
-        std::string_view title;
-    };
-    std::vector<Section> sections;
-    for (const auto title : kTitles) {
-        const std::string marker = std::string(title) + ":\n";
-        for (auto at = summary.find(marker); at != std::string_view::npos;
-             at = summary.find(marker, at + 1)) {
-            if (at == 0 || summary.substr(0, at).ends_with("\n\n")) {
-                sections.push_back({at, title});
-            }
-        }
-    }
-    std::ranges::sort(sections, {}, &Section::at);
-    std::string kept;
-    for (std::size_t i = 0; i < sections.size(); ++i) {
-        if (sections[i].title != kSkillContextSection && sections[i].title != kEarlierTurnsSection) {
-            continue;
-        }
-        const auto start = sections[i].at + sections[i].title.size() + 2;
-        const auto end = i + 1 < sections.size() ? sections[i + 1].at : summary.size();
-        append_compaction_section(kept, sections[i].title, summary.substr(start, end - start));
-    }
-    return kept;
 }
 
 [[nodiscard]] HistoryCompactionPolicy compaction_policy(
@@ -654,14 +155,169 @@ void append_compaction_section(
             model));
 }
 
-/// Whether PLAN and RESEARCH withhold @p tool_name: it writes, or hands the
-/// turn to a model that would.
-[[nodiscard]] bool is_withheld_when_read_only(std::string_view tool_name) noexcept {
-    return core::tools::names::is_write_destructive_tool(tool_name)
-        || is_plan_handoff_tool(tool_name);
+} // namespace
+
+bool Agent::TurnCallbacks::allows_tool(std::string_view tool_name) const {
+    if (!allow_tool_calls) return false;
+    // The persistent MCP interface has a different identity/lifecycle contract.
+    // A shared registry must not expose it as a second internal delegation API.
+    if (tool_name == core::tools::names::kDelegateTask) return false;
+    // The advisor is the session's choice (/advisor), not a tool a profile or
+    // the tool selection offers: like a provider-hosted advisor, it reaches
+    // every turn that runs one, a delegated worker's included.
+    if (tool_name == core::tools::names::kAdvisor) return true;
+    // Codex's web.run stands in for web_search and is allowed where it is.
+    if (tool_name == core::tools::names::kWebRun) tool_name = core::tools::names::kWebSearch;
+    if (!withheld_tools.empty()
+        && core::tools::policy::is_tool_allowed(tool_name, withheld_tools)) {
+        return false;
+    }
+    if (allowed_tools.empty()) {
+        return true;
+    }
+    return core::tools::policy::is_tool_allowed(tool_name, allowed_tools);
 }
 
-} // namespace
+/// What the tool dispatcher reads of this conversation, each read under the
+/// lock that guards it.
+class Agent::ToolConversationView final : public ToolConversation {
+public:
+    explicit ToolConversationView(Agent& agent) noexcept : agent_(agent) {}
+
+    [[nodiscard]] core::context::SessionContext session_context() const override {
+        return agent_.session_context_snapshot();
+    }
+    [[nodiscard]] ConversationSnapshot snapshot() const override {
+        std::lock_guard lock(agent_.history_mutex_);
+        return {
+            .history = std::make_shared<const std::vector<core::llm::Message>>(agent_.history_),
+            .summary = agent_.context_summary_,
+        };
+    }
+    [[nodiscard]] std::string conversation_scope() const override {
+        return agent_.conversation_scope();
+    }
+    [[nodiscard]] std::string prompt_cache_key() const override {
+        return agent_.identity_.with_lock(
+            [](const ConversationIdentity& id) { return id.prompt_cache_key; });
+    }
+    [[nodiscard]] std::string root_turn_id() const override { return agent_.root_turn_id(); }
+    [[nodiscard]] std::optional<WebRunOffer> web_run_offer() const override {
+        std::lock_guard lock(agent_.history_mutex_);
+        const auto web = agent_.prompt_framing_ ? agent_.prompt_framing_->standalone_web_search()
+                                                : std::nullopt;
+        if (!web) return std::nullopt;
+        return WebRunOffer{.model = agent_.active_model_, .literature_search = web->literature_search};
+    }
+    [[nodiscard]] std::string web_run_input() const override {
+        std::lock_guard lock(agent_.history_mutex_);
+        return core::tools::web_run_recent_input(agent_.history_);
+    }
+    [[nodiscard]] bool sleep_interrupted() const override {
+        return agent_.steering_pending() || agent_.is_stop_requested();
+    }
+    [[nodiscard]] std::shared_ptr<core::memory::MemorySystem> memory_system() const override {
+        return agent_.memory_system_;
+    }
+    [[nodiscard]] std::shared_ptr<core::session::ExecutionJournal> execution_journal() const override {
+        return agent_.execution_journal();
+    }
+    [[nodiscard]] std::string review(std::string_view arguments,
+                                     const std::function<bool()>& cancelled) override {
+        return core::tools::execute_review_tool(agent_, arguments, cancelled);
+    }
+
+private:
+    Agent& agent_;
+};
+
+/// The conversation a compaction drafts from and applies to, each call under
+/// the history lock.
+class Agent::CompactionHostView final : public CompactionHost {
+public:
+    explicit CompactionHostView(Agent& agent) noexcept : agent_(agent) {}
+
+    [[nodiscard]] CompactionDraft draft_manual() override {
+        std::lock_guard lock(agent_.history_mutex_);
+        auto draft = agent_.draft_compaction_unlocked();
+        draft.cached = agent_.cached_compaction_unlocked();
+        return draft;
+    }
+
+    [[nodiscard]] std::optional<CompactionDraft> draft_automatic(
+        CompactionTrigger trigger, std::size_t incoming_tokens) override {
+        std::lock_guard lock(agent_.history_mutex_);
+        // A refused request cannot go out until the conversation is smaller,
+        // whatever the trigger setting.
+        const int threshold = trigger == CompactionTrigger::Now
+            ? std::max(agent_.auto_compact_policy_.configured_token_threshold, 1)
+            : agent_.auto_compact_policy_.configured_token_threshold;
+        if (threshold <= 0) return std::nullopt;
+        const bool due = trigger == CompactionTrigger::Now
+            || core::context::ContextWindowTracker::compaction_decision(
+                   agent_.history_, agent_.provider_, agent_.active_model_,
+                   agent_.auto_compact_policy_, agent_.context_calibration_unlocked(),
+                   incoming_tokens)
+                   .should_compact;
+        if (!due) return std::nullopt;
+        auto draft = agent_.draft_compaction_unlocked();
+        // A refused request does not fit; its continuation would not either.
+        if (trigger == CompactionTrigger::WhenDue) draft.cached = agent_.cached_auto_compaction_unlocked();
+        return draft;
+    }
+
+    [[nodiscard]] std::optional<CompactionDraft> draft_ahead() override {
+        std::lock_guard lock(agent_.history_mutex_);
+        if (agent_.turn_in_progress_.load(std::memory_order_acquire)) return std::nullopt;
+        auto replay = agent_.prompt_cache_.replay();
+        if (!replay) return std::nullopt;
+        auto answer = final_answer_after(agent_.history_, replay->history_size);
+        if (!answer) return std::nullopt;
+        auto draft = agent_.draft_compaction_unlocked();
+        draft.provider = replay->provider;
+        draft.model = replay->model;
+        draft.cached = CachedCompaction{
+            .request = replay->request, .answer = std::move(*answer), .warm = true};
+        return draft;
+    }
+
+    [[nodiscard]] bool apply(CompactionDraft draft,
+                             std::string summary,
+                             std::optional<core::llm::ContinuationItem> checkpoint) override {
+        std::shared_ptr<core::llm::LLMProvider> provider;
+        {
+            std::lock_guard lock(agent_.history_mutex_);
+            if (agent_.history_revision_ != draft.revision) return false;
+            agent_.apply_compaction_unlocked(std::move(summary), std::move(draft.plan),
+                                             std::move(draft.active_skill_context),
+                                             std::move(checkpoint));
+            provider = agent_.provider_;
+        }
+        // Every provider discards transport continuation handles after a
+        // history rewrite, outside the history lock so transport locks are
+        // never taken under it.
+        if (provider) provider->reset_conversation_state();
+        return true;
+    }
+
+    [[nodiscard]] std::uint64_t revision() const override {
+        std::lock_guard lock(agent_.history_mutex_);
+        return agent_.history_revision_;
+    }
+
+    void cache_renewed(const std::shared_ptr<const core::llm::ChatRequest>& request,
+                       std::chrono::system_clock::time_point started_at) override {
+        std::lock_guard lock(agent_.history_mutex_);
+        agent_.prompt_cache_.renewed(request, started_at);
+    }
+
+    void record(const HistoryCompactionReport& report) override {
+        agent_.journal_compaction_attempt(report);
+    }
+
+private:
+    Agent& agent_;
+};
 
 // ---------------------------------------------------------------------------
 // Construction
@@ -710,7 +366,26 @@ Agent::Agent(std::shared_ptr<core::llm::LLMProvider> provider,
           ? std::move(memory_system)
           : std::make_shared<core::memory::MemorySystem>())
     , inherited_change_tracker_(std::move(inherited_change_tracker))
-    , auto_turn_coordinator_(workspace_leases_) {
+    , auto_turn_coordinator_(workspace_leases_)
+    , permissions_(skill_manager_,
+                   [this] {
+                       std::lock_guard lock(turn_wake_mutex_);
+                       return turn_wake_;
+                   })
+    , tool_conversation_(std::make_unique<ToolConversationView>(*this))
+    , tool_dispatcher_(ToolDispatcher::Services{
+                           .registry = skill_manager_,
+                           .orchestrator = orchestrator_,
+                           .todos = todo_tool_,
+                           .stored_results = read_tool_result_tool_,
+                           .permissions = permissions_,
+                           .recent_files = recent_files_,
+                           .session_stats = session_stats_registry_,
+                           .budget_tracker = budget_tracker_,
+                       },
+                       *tool_conversation_)
+    , compaction_host_(std::make_unique<CompactionHostView>(*this))
+    , compaction_(*compaction_host_, [this] { return std::shared_ptr<void>(weak_from_this().lock()); }) {
     loop_limits_.max_steps_per_turn = sanitize_max_steps_per_turn(loop_limits_.max_steps_per_turn);
     ensure_system_prompt();
     refresh_context_window_snapshot_unlocked();
@@ -832,9 +507,7 @@ std::shared_ptr<Agent> Agent::make_isolated_agent(
         provider_name = active_provider_name_;
         model = active_model_;
         mode = std::string(to_string(current_mode_));
-        prompt_cache_key = !prompt_cache_key_.empty() ? prompt_cache_key_
-            : !conversation_scope_.empty()            ? conversation_scope_
-                                                      : session_context.session_id;
+        prompt_cache_key = identity_.copy().cache_key_or(session_context.session_id);
     }
 
     const std::string id = core::session::SessionStore::generate_id();
@@ -2051,12 +1724,11 @@ void Agent::clear_history() {
         ++conversation_generation_;
         journal_unlocked("clear", "{}");
         history_.clear();
-        tool_scripts_.clear();
-        clear_script_media();
+        tool_dispatcher_.conversation_replaced(/*forget_script_values=*/true);
         recent_files_.clear();
         context_summary_.clear();
         forget_announced_context_unlocked();
-        consecutive_failure_rounds_ = 0;
+        loop_breaker_.reset();
         orchestrator_.clear_sessions();
         reset_efficiency_tracking_unlocked();
         prompt_cache_.reset();
@@ -2076,20 +1748,26 @@ void Agent::compact_history(std::string summary) {
     std::shared_ptr<core::llm::LLMProvider> provider;
     {
         std::lock_guard lock(history_mutex_);
-        auto plan = HistoryCompactionPlanner::plan(
-            history_,
-            context_summary_,
-            compaction_policy(provider_, active_model_));
-        const auto active_skill_context = collect_active_skill_context(history_);
-        apply_compaction_unlocked(
-            std::move(summary),
-            std::move(plan),
-            active_skill_context);
+        auto draft = draft_compaction_unlocked();
+        apply_compaction_unlocked(std::move(summary), std::move(draft.plan),
+                                  std::move(draft.active_skill_context));
         provider = provider_;
     }
     if (provider) {
         provider->reset_conversation_state();
     }
+}
+
+CompactionDraft Agent::draft_compaction_unlocked() const {
+    return CompactionDraft{
+        .plan = HistoryCompactionPlanner::plan(
+            history_, context_summary_, compaction_policy(provider_, active_model_)),
+        .active_skill_context = collect_active_skill_context(history_),
+        .provider = provider_,
+        .model = active_model_,
+        .native_request = native_compaction_request_unlocked(),
+        .revision = history_revision_,
+    };
 }
 
 void Agent::apply_compaction_unlocked(
@@ -2107,36 +1785,23 @@ void Agent::apply_compaction_unlocked(
         }
         journal_unlocked("compaction", event.view());
     }
-    context_summary_ = core::utils::str::trim_ascii_copy(summary);
-    append_compaction_section(
-        context_summary_,
-        kExecutionRecordSection,
-        plan.execution_checkpoint);
-    append_compaction_section(
-        context_summary_,
-        kSkillContextSection,
-        active_skill_context);
-    // The journal still holds every replaced turn word for word (it is what
-    // the `conversation` tool reads), so the summary need not be the last word.
-    if (execution_journal_ && journal_actor_ == "agent"
-        && core::session::is_session_id(session_context_.session_id)) {
-        append_compaction_section(
-            context_summary_,
-            kEarlierTurnsSection,
-            std::format("The turns this compaction replaced remain readable word for word: call "
-                        "`conversation` with session_id {} (action search with a query, or "
-                        "action read).",
-                        session_context_.session_id));
-    }
     // Read now, so a summary written while idle shows the files as they are
     // when it is applied.
     const auto policy = compaction_policy(provider_, active_model_);
-    append_compaction_section(
-        context_summary_,
-        kCurrentFilesSection,
-        current_files_section(recent_files_.by_modification(session_context_),
-                              policy.restored_files, policy.restored_file_tokens,
-                              session_context_.workspace_view().primary()));
+    const auto current_files = current_files_section(
+        recent_files_.by_modification(session_context_),
+        policy.restored_files, policy.restored_file_tokens,
+        session_context_.workspace_view().primary());
+    const bool journal_keeps_turns = execution_journal_ && journal_actor_ == "agent"
+        && core::session::is_session_id(session_context_.session_id);
+    context_summary_ = compose_compacted_summary({
+        .summary = summary,
+        .execution_record = plan.execution_checkpoint,
+        .skill_context = active_skill_context,
+        .journal_session_id = journal_keeps_turns ? std::string_view(session_context_.session_id)
+                                                  : std::string_view{},
+        .current_files = current_files,
+    });
 
     history_.clear();
     forget_announced_context_unlocked();
@@ -2232,16 +1897,16 @@ void Agent::compact_history_async(
     std::function<void(const std::string&)> text_callback,
     std::function<void()> done_callback,
     HistoryCompactionReason reason) {
-    start_manual_compaction(
-        std::move(text_callback), std::move(done_callback), {}, reason);
+    compaction_.compact(reason, {.on_status = std::move(text_callback),
+                                 .on_applied = std::move(done_callback)});
 }
 
 void Agent::compact_history_then(
     std::function<void(const std::string&)> status_callback,
     std::function<void(bool compacted)> finished_callback) {
-    start_manual_compaction(
-        std::move(status_callback), {}, std::move(finished_callback),
-        HistoryCompactionReason::Manual);
+    compaction_.compact(HistoryCompactionReason::Manual,
+                        {.on_status = std::move(status_callback),
+                         .on_finished = std::move(finished_callback)});
 }
 
 Agent::SendCompaction Agent::compact_before_send(
@@ -2290,160 +1955,12 @@ void Agent::journal_compaction_attempt(const HistoryCompactionReport& report) co
             event.kv_str("outcome", compaction_outcome_name(report.outcome)).comma();
             event.kv_str("error", report.error).comma();
             event.kv_bool("continued_cached_request", report.continued_cached_request).comma();
-            write_token_usage(event, report.usage);
+            core::session::ExecutionJournal::write_token_usage(event, report.usage);
         }
         journal_unlocked("compaction_attempt", event.view());
     } catch (...) {
         // The record is best-effort.
     }
-}
-
-void Agent::start_manual_compaction(
-    std::function<void(const std::string&)> text_callback,
-    std::function<void()> done_callback,
-    std::function<void(bool compacted)> finished_callback,
-    HistoryCompactionReason reason) {
-
-    HistoryCompactionPlan plan;
-    std::shared_ptr<core::llm::LLMProvider> provider;
-    std::string active_skill_context;
-    std::string model;
-    std::shared_ptr<const core::llm::ChatRequest> native_request;
-    std::optional<CachedCompaction> cached;
-    std::uint64_t base_revision = 0;
-    bool already_compacting = false;
-    {
-        std::lock_guard lock(history_mutex_);
-        already_compacting = compaction_in_progress_;
-        if (!already_compacting) {
-            plan = HistoryCompactionPlanner::plan(
-                history_,
-                context_summary_,
-                compaction_policy(provider_, active_model_));
-            provider = provider_;
-            model = active_model_;
-            native_request = native_compaction_request_unlocked();
-            cached = cached_compaction_unlocked();
-            active_skill_context = collect_active_skill_context(history_);
-            base_revision = history_revision_;
-            compaction_in_progress_ = true;
-        }
-    }
-
-    if (already_compacting) {
-        if (text_callback) {
-            text_callback("\n\xe2\x84\xb9  A history compaction is already in progress.\n");
-        }
-        if (finished_callback) {
-            finished_callback(false);
-        }
-        return;
-    }
-
-    launch_compaction_transaction(
-        std::move(plan),
-        base_revision,
-        std::move(active_skill_context),
-        std::move(provider),
-        std::move(model),
-        reason,
-        std::move(text_callback),
-        std::move(done_callback),
-        std::move(finished_callback),
-        std::move(native_request),
-        std::move(cached));
-}
-
-void Agent::launch_compaction_transaction(
-    HistoryCompactionPlan plan,
-    std::uint64_t base_revision,
-    std::string active_skill_context,
-    std::shared_ptr<core::llm::LLMProvider> provider,
-    std::string model,
-    HistoryCompactionReason reason,
-    std::function<void(const std::string&)> status_log_callback,
-    std::function<void()> done_callback,
-    std::function<void(bool compacted)> finished_callback,
-    std::shared_ptr<const core::llm::ChatRequest> native_request,
-    std::optional<CachedCompaction> cached) {
-    auto self = shared_from_this();
-    // Continuing the cached request reads the conversation at the cache
-    // price; a standalone summary request re-reads all of it at full price.
-    // Nobody is there to repeat an automatic one that got no summary.
-    auto standalone_history = cached && reason == HistoryCompactionReason::Auto
-        ? plan.summary_history : std::vector<core::llm::Message>{};
-    auto summary_history = cached ? std::move(cached->answer) : plan.summary_history;
-    auto cached_request = cached ? std::move(cached->request) : nullptr;
-    const bool cache_prefix = cached && cached->warm;
-    auto applied_flag = std::make_shared<std::atomic<bool>>(false);
-    history_compactor_.compact_async(
-        HistoryCompactionRequest{
-            .history = std::move(summary_history),
-            .provider = std::move(provider),
-            .model = std::move(model),
-            .reason = reason,
-            .cached_request = std::move(cached_request),
-            .standalone_history = std::move(standalone_history),
-            .cache_prefix = cache_prefix,
-            .native_request = std::move(native_request),
-        },
-        HistoryCompactionCallbacks{
-            .on_status = std::move(status_log_callback),
-            .on_summary =
-                [self,
-                 base_revision,
-                 applied_flag,
-                 plan = std::move(plan),
-                 active_skill_context = std::move(active_skill_context),
-                 done_callback = std::move(done_callback)](
-                    std::string summary,
-                    std::optional<core::llm::ContinuationItem> checkpoint) mutable {
-                bool applied = false;
-                std::shared_ptr<core::llm::LLMProvider> provider_to_reset;
-                {
-                    std::lock_guard lock(self->history_mutex_);
-                    if (self->history_revision_ == base_revision) {
-                        self->apply_compaction_unlocked(
-                            std::move(summary),
-                            std::move(plan),
-                            std::move(active_skill_context),
-                            std::move(checkpoint));
-                        provider_to_reset = self->provider_;
-                        applied = true;
-                    }
-                }
-                if (provider_to_reset) {
-                    // Every provider must discard transport continuation handles
-                    // after a history rewrite. Reset outside history_mutex_ so
-                    // transport locks are never acquired under Agent::history_mutex_.
-                    provider_to_reset->reset_conversation_state();
-                }
-                applied_flag->store(applied, std::memory_order_release);
-                if (applied && done_callback) {
-                    done_callback();
-                }
-                return applied
-                    ? HistoryCompactionApplyStatus::Applied
-                    : HistoryCompactionApplyStatus::Stale;
-            },
-            .on_report = [self](const HistoryCompactionReport& report) {
-                self->journal_compaction_attempt(report);
-            },
-            .on_finished = [self,
-                            applied_flag,
-                            finished_callback = std::move(finished_callback)]() {
-                std::vector<std::function<void()>> waiting_turns;
-                {
-                    std::lock_guard lock(self->history_mutex_);
-                    self->compaction_in_progress_ = false;
-                    waiting_turns.swap(self->after_compaction_);
-                }
-                if (finished_callback) {
-                    finished_callback(applied_flag->load(std::memory_order_acquire));
-                }
-                for (auto& turn : waiting_turns) turn();
-            },
-        });
 }
 
 // ---------------------------------------------------------------------------
@@ -2582,40 +2099,7 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
             return;
         }
         const auto started_at = std::chrono::system_clock::now();
-        bool answered = false;
-        std::string error;
-        // A replay stopped at its first output must never consume the
-        // conversation's server-side thread, so it is always sent unthreaded.
-        try {
-            auto unthreaded = *request;
-            unthreaded.continuation_scope.clear();
-            worker->stream_response(unthreaded, [&](const core::llm::StreamChunk& chunk) {
-                if (chunk.is_final) {
-                    if (chunk.is_error && !answered) {
-                        error = core::utils::str::trim_ascii_copy(chunk.content);
-                    }
-                    return;
-                }
-                // The first output proves the prompt was read, which is what
-                // renews the cache. Generating the rest would only cost tokens.
-                if (!answered
-                    && (!chunk.content.empty() || !chunk.reasoning_content.empty()
-                        || !chunk.tools.empty())) {
-                    answered = true;
-                    worker->cancel();
-                }
-            });
-        } catch (const std::exception& e) {
-            if (!answered) error = e.what();
-        } catch (...) {
-            if (!answered) error = "unknown provider error";
-        }
-
-        PromptCacheRefresh result{
-            .refreshed = error.empty(),
-            .usage = worker->get_last_usage(),
-            .error = std::move(error),
-        };
+        auto result = replay_to_first_output(*worker, *request);
         if (result.refreshed) {
             if (result.usage.has_data()) {
                 self->budget_tracker_->record_event({
@@ -2642,42 +2126,6 @@ void Agent::refresh_prompt_cache_async(std::function<void(PromptCacheRefresh)> d
 }
 
 namespace {
-
-/// The messages the history gained after a cached request of
-/// `request_size` messages, when they are only its final answer, so a
-/// further user message can continue that request. Empty otherwise: an
-/// unanswered request, a pending tool call, or a request that no longer
-/// leads up to the history.
-[[nodiscard]] std::optional<std::vector<core::llm::Message>> final_answer_after(
-    const std::vector<core::llm::Message>& history, std::size_t request_size) {
-    if (request_size >= history.size()) return std::nullopt;
-    std::vector<core::llm::Message> answer(
-        history.begin() + static_cast<std::ptrdiff_t>(request_size), history.end());
-    const bool final_text = std::ranges::all_of(answer, [](const core::llm::Message& message) {
-        return message.role == "assistant" && message.tool_calls.empty();
-    });
-    if (!final_text) return std::nullopt;
-    return answer;
-}
-
-/// What followed the first @p request_size messages when a further user
-/// message can continue that request: it was answered, and every tool call
-/// since has its result.
-[[nodiscard]] std::optional<std::vector<core::llm::Message>> settled_messages_after(
-    const std::vector<core::llm::Message>& history, std::size_t request_size) {
-    if (request_size >= history.size() || history[request_size].role != "assistant") {
-        return std::nullopt;
-    }
-    std::vector<core::llm::Message> settled(
-        history.begin() + static_cast<std::ptrdiff_t>(request_size), history.end());
-    std::unordered_set<std::string_view> pending;
-    for (const auto& message : settled) {
-        for (const auto& call : message.tool_calls) pending.insert(call.id);
-        if (message.role == "tool") pending.erase(message.tool_call_id);
-    }
-    if (!pending.empty()) return std::nullopt;
-    return settled;
-}
 
 /// The latest recorded control item with the same provider, kind, model and
 /// endpoint. Only the last one is in effect, so it is the one a new item is
@@ -2709,7 +2157,7 @@ std::optional<PromptCacheTracker::Replay> Agent::current_replay_unlocked() const
     return replay;
 }
 
-std::optional<Agent::CachedCompaction> Agent::cached_compaction_unlocked() const {
+std::optional<CachedCompaction> Agent::cached_compaction_unlocked() const {
     if (turn_in_progress_.load(std::memory_order_acquire)) return std::nullopt;
     const auto replay = current_replay_unlocked();
     if (!replay.has_value()) return std::nullopt;
@@ -2724,7 +2172,7 @@ std::optional<Agent::CachedCompaction> Agent::cached_compaction_unlocked() const
     return CachedCompaction{.request = replay->request, .answer = std::move(*answer), .warm = warm};
 }
 
-std::optional<Agent::CachedCompaction> Agent::cached_auto_compaction_unlocked() const {
+std::optional<CachedCompaction> Agent::cached_auto_compaction_unlocked() const {
     const auto replay = current_replay_unlocked();
     if (!replay.has_value()) return std::nullopt;
     // A turn's own output contract would shape or cut the summary.
@@ -2743,111 +2191,19 @@ std::optional<Agent::CachedCompaction> Agent::cached_auto_compaction_unlocked() 
 
 void Agent::summarize_idle_async(std::function<void(const std::string&)> status_callback,
                                  std::function<void(bool kept)> finished_callback) {
-    std::optional<PromptCacheTracker::Replay> replay;
-    std::optional<std::vector<core::llm::Message>> answer;
-    IdleSummary::Summary draft;
-    std::shared_ptr<const core::llm::ChatRequest> native_request;
-    std::uint64_t base_revision = 0;
-    {
-        std::lock_guard lock(history_mutex_);
-        replay = prompt_cache_.replay();
-        if (replay.has_value() && !compaction_in_progress_
-            && !turn_in_progress_.load(std::memory_order_acquire)) {
-            answer = final_answer_after(history_, replay->history_size);
-        }
-        if (answer.has_value()) {
-            draft.plan = HistoryCompactionPlanner::plan(
-                history_, context_summary_, compaction_policy(provider_, active_model_));
-            draft.active_skill_context = collect_active_skill_context(history_);
-            native_request = native_compaction_request_unlocked();
-            base_revision = history_revision_;
-        }
-        // Claimed last, so nothing that throws can leave the write claimed.
-        if (answer.has_value() && !idle_summary_.begin(history_revision_)) {
-            answer.reset();
-        }
-    }
-    if (!answer.has_value()) {
-        if (finished_callback) finished_callback(false);
-        return;
-    }
-
-    auto self = shared_from_this();
-    auto kept = std::make_shared<std::atomic<bool>>(false);
-    const auto started_at = std::chrono::system_clock::now();
-    history_compactor_.compact_async(
-        HistoryCompactionRequest{
-            .history = std::move(*answer),
-            .provider = replay->provider,
-            .model = replay->model,
-            .reason = HistoryCompactionReason::Idle,
-            .cached_request = replay->request,
-            // Written only while the cache is warm: it reads it back.
-            .cache_prefix = true,
-            .native_request = std::move(native_request),
-        },
-        HistoryCompactionCallbacks{
-            .on_status = std::move(status_callback),
-            .on_summary =
-                [self, base_revision, kept, started_at, request = replay->request,
-                 draft = std::move(draft)](
-                    std::string text,
-                    std::optional<core::llm::ContinuationItem> checkpoint) mutable {
-                std::lock_guard lock(self->history_mutex_);
-                // The summary read the cached prefix, which renewed it.
-                self->prompt_cache_.renewed(request, started_at);
-                if (self->history_revision_ != base_revision) {
-                    return HistoryCompactionApplyStatus::Stale;
-                }
-                draft.text = std::move(text);
-                draft.checkpoint = std::move(checkpoint);
-                self->idle_summary_.keep(base_revision, std::move(draft));
-                kept->store(true, std::memory_order_release);
-                return HistoryCompactionApplyStatus::Applied;
-            },
-            .on_report = [self](const HistoryCompactionReport& report) {
-                self->journal_compaction_attempt(report);
-            },
-            .on_finished = [self, kept, finished_callback = std::move(finished_callback)]() {
-                {
-                    std::lock_guard lock(self->history_mutex_);
-                    self->idle_summary_.finish();
-                }
-                if (finished_callback) {
-                    finished_callback(kept->load(std::memory_order_acquire));
-                }
-            },
-        });
+    compaction_.summarize_ahead(std::move(status_callback), std::move(finished_callback));
 }
 
 bool Agent::has_idle_summary() const {
-    std::lock_guard lock(history_mutex_);
-    return idle_summary_.holds(history_revision_);
+    return compaction_.holds_summary_ahead();
 }
 
 bool Agent::use_idle_summary() {
-    std::shared_ptr<core::llm::LLMProvider> provider;
-    {
-        std::lock_guard lock(history_mutex_);
-        auto summary = idle_summary_.take(history_revision_);
-        if (!summary.has_value()) return false;
-        apply_compaction_unlocked(std::move(summary->text),
-                                  std::move(summary->plan),
-                                  std::move(summary->active_skill_context),
-                                  std::move(summary->checkpoint));
-        provider = provider_;
-    }
-    // As after any compaction: transport continuation handles are reset
-    // outside history_mutex_.
-    if (provider) {
-        provider->reset_conversation_state();
-    }
-    return true;
+    return compaction_.use_summary_ahead();
 }
 
 void Agent::drop_idle_summary() {
-    std::lock_guard lock(history_mutex_);
-    idle_summary_.clear();
+    compaction_.drop_summary_ahead();
 }
 
 void Agent::undo_last() {
@@ -2903,251 +2259,6 @@ std::optional<core::llm::Message> Agent::last_user_turn() const {
 // ---------------------------------------------------------------------------
 // Tool dispatch
 // ---------------------------------------------------------------------------
-
-std::optional<core::tools::ToolDefinition> Agent::resolve_tool_definition(
-    const std::string& tool_name) {
-    namespace names = core::tools::names;
-    if (tool_name == names::kExec) return core::tools::exec_argument_definition();
-    if (tool_name == names::kWait && !skill_manager_.get_tool_definition(tool_name)) {
-        return core::tools::ToolDefinition{
-            .name = std::string(names::kWait),
-            .description = core::tools::wait_tool_description(),
-        };
-    }
-    if (tool_name == SubagentOrchestrator::kTaskToolName) {
-        return orchestrator_.task_tool_definition(
-            session_context_snapshot().workspace_view().ordered_roots()).function;
-    }
-    if (tool_name == names::kWriteTodos) return todo_tool_.get_definition();
-    if (tool_name == names::kReadToolResult) return read_tool_result_tool_.get_definition();
-    if (tool_name == names::kSelectTools) {
-        auto tools = skill_manager_.get_all_tools(session_context_snapshot().transport);
-        std::erase_if(tools, [](const core::llm::Tool& tool) {
-            return tool.function.loading == core::tools::ToolLoading::loaded;
-        });
-        return core::tools::select_tools_definition(tools);
-    }
-    if (tool_name == names::kExitPlanMode) return PlanHandoff::exit_definition();
-    if (tool_name == names::kEnterPlanMode) return PlanHandoff::enter_definition();
-    if (tool_name == names::kReview) return core::tools::review_tool_definition();
-    if (tool_name == names::kAdvisor) return core::llm::advisor::FiloAdvisorHost::tool_definition();
-    if (tool_name == names::kRequestUserInputAsync) {
-        return core::tools::request_user_input_async_definition();
-    }
-    if (tool_name == names::kSendMessageToUserAsync) {
-        return core::tools::send_message_to_user_async_definition();
-    }
-    if (tool_name == names::kSleep) return core::tools::sleep_definition();
-    if (tool_name == names::kWebRun) {
-        std::lock_guard lock(history_mutex_);
-        const auto web = prompt_framing_ ? prompt_framing_->standalone_web_search() : std::nullopt;
-        if (!web) return std::nullopt;
-        return core::tools::web_run_definition(active_model_, web->literature_search);
-    }
-    return skill_manager_.get_tool_definition(tool_name);
-}
-
-bool Agent::is_script_harness_call(const std::string& tool_name) const {
-    namespace names = core::tools::names;
-    if (tool_name == names::kExec) return true;
-    return tool_name == names::kWait && !skill_manager_.get_tool_definition(tool_name);
-}
-
-std::string Agent::dispatch_tool(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    auto result = execute_tool_call(call, scope);
-    // Every call passes here, a script's own calls included.
-    if (!core::tools::is_tool_error(result)) recent_files_.note(call, scope.session_context);
-    return result;
-}
-
-std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    namespace names = core::tools::names;
-    const std::string& name = call.function.name;
-    // A running tool keeps the computer awake for its turn unless it blocks on
-    // the user (AskUserQuestion). A subagent works under a hold of its own, so
-    // the thread that waits for one, an exec script's included, waits too:
-    // when the subagent asks the user, the turn behind it stands down with it.
-    const core::power::WorkingFor working(
-        scope.turn_state ? scope.turn_state->wake : std::weak_ptr<core::power::WakeHold>{});
-    std::optional<core::power::Waiting> delegating;
-    if (name == SubagentOrchestrator::kTaskToolName) {
-        delegating.emplace(core::power::WaitingOn::Delegates);
-    }
-    const std::string& arguments = call.function.arguments;
-    if (name == names::kExec) return run_tool_script(call, scope);
-    if (name == names::kWait && is_script_harness_call(name)) {
-        return resume_tool_script(call, scope);
-    }
-    if (name == SubagentOrchestrator::kTaskToolName) {
-        // A direct call snapshots the conversation before the batch. A script
-        // decides to delegate only while it runs, so it snapshots then.
-        auto parent_history = scope.parent_history;
-        auto parent_summary = scope.parent_summary;
-        if (!parent_history) {
-            std::lock_guard lock(history_mutex_);
-            parent_history = std::make_shared<const std::vector<core::llm::Message>>(history_);
-            parent_summary = context_summary_;
-        }
-        SubagentOrchestrator::RunContext run_context{
-            .active_provider_name = scope.provider_name,
-            .active_model = scope.model,
-            .parent_mode = scope.parent_mode,
-            // The conversation the worker is spawned from: the endpoint is
-            // told which thread owns it.
-            .parent_conversation_scope = conversation_scope().empty()
-                ? scope.session_context.session_id
-                : conversation_scope(),
-            // The turn that spawns the worker, and the root of the tree it
-            // belongs to: the endpoint is told which turn owns the worker.
-            .parent_turn_id = scope.turn_state->transport_turn_id,
-            .root_turn_id = root_turn_id(),
-            .session_context = scope.session_context,
-            .permission_check = [this](const std::string& tool_name, const std::string& args) {
-                return check_permission(tool_name, args);
-            },
-            .parent_tool_call_id = call.id,
-            .on_subagent_event = scope.turn_callbacks->on_subagent_event,
-            // Propagate the parent's stop request (Esc, /stop) and a tool
-            // interrupt (Ctrl+C) to the delegated worker, so cancelling a turn
-            // or this call also cancels the running subagent.
-            .cancellation_requested = scope.cancelled,
-            .memory_system = memory_system_,
-            .execution_journal = execution_journal(),
-            // The worker's edits belong to this turn's summary, so it records
-            // into the same tracker instead of one that is thrown away with it.
-            .change_tracker = scope.turn_state->change_tracker,
-            .effort = scope.effort,
-            // The worker inherits the advisor and resolves it again against
-            // its own model.
-            .advisor = scope.turn_state->advisor
-                ? scope.turn_state->advisor->selection()
-                : std::string{},
-            .parent_history = std::move(parent_history),
-            .parent_context_summary = std::move(parent_summary),
-        };
-        return orchestrator_.execute_task(arguments, scope.provider, run_context);
-    }
-    if (name == names::kWriteTodos) return todo_tool_.execute(arguments, scope.session_context);
-    if (name == names::kSleep) {
-        const auto duration = core::tools::sleep_duration(arguments);
-        if (!duration) {
-            return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(duration.error()));
-        }
-        // The computer stays awake: the model waits on work that runs on.
-        const auto started = std::chrono::steady_clock::now();
-        const auto end = core::tools::sleep_until_woken(*duration, [&] {
-            return steering_pending() || is_stop_requested() || (scope.cancelled && scope.cancelled());
-        });
-        return core::tools::sleep_result(std::chrono::steady_clock::now() - started, end);
-    }
-    if (core::tools::is_async_user_message_tool(name)) {
-        if (name == names::kRequestUserInputAsync) {
-            auto questions = core::tools::async_user_questions(arguments);
-            if (!questions) {
-                return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(questions.error()));
-            }
-            if (scope.show_user) {
-                scope.show_user("\n\n" + core::tools::format_async_user_questions(*questions) + "\n\n");
-            }
-            if (scope.turn_callbacks && scope.turn_callbacks->on_async_question) {
-                core::tools::QuestionRequest request;
-                request.tool_call_id = call.id;
-                request.session_id = scope.session_context.session_id;
-                request.questions = std::move(*questions);
-                request.asynchronous = true;
-                request.promise = std::make_shared<std::promise<std::optional<std::vector<std::pair<std::string, std::string>>>>>();
-                scope.turn_callbacks->on_async_question(std::move(request));
-            }
-        } else {
-            auto message = core::tools::async_user_message(name, arguments);
-            if (!message) {
-                return std::format(R"({{"error":"{}"}})", core::utils::escape_json_string(message.error()));
-            }
-            if (scope.show_user) scope.show_user("\n\n" + *message + "\n\n");
-        }
-        return std::string(core::tools::kAsyncUserMessageAccepted);
-    }
-    if (name == names::kReadToolResult) {
-        return read_tool_result_tool_.execute(arguments, scope.session_context);
-    }
-    if (name == names::kSelectTools) {
-        // Loads from what the step withheld; the step's request decided that.
-        if (!scope.request) return R"({"error":"select_tools runs only inside a turn."})";
-        return core::tools::execute_select_tools(
-            arguments, scope.request->tools, scope.request->withheld_tools);
-    }
-    if (is_plan_handoff_tool(name)) {
-        auto* handoff = scope.turn_state->plan_handoff.get();
-        if (!handoff) return R"({"error":"This model works without a separate execution model."})";
-        return name == names::kExitPlanMode ? handoff->hand_off(arguments)
-                                            : handoff->hand_back(arguments);
-    }
-    if (name == names::kReview) {
-        return core::tools::execute_review_tool(*this, arguments, scope.cancelled);
-    }
-    if (name == names::kAdvisor) return consult_advisor(call, scope);
-    if (name == names::kWebRun) return run_web_run(call, scope);
-    return skill_manager_.execute_tool(name, arguments, invocation_context(call, scope));
-}
-
-core::tools::ToolInvocationContext Agent::invocation_context(const core::llm::ToolCall& call,
-                                                             const ToolCallScope& scope) const {
-    return core::tools::ToolInvocationContext{
-        .session_context = scope.session_context,
-        .tool_call_id = call.id,
-        .provider_name = scope.provider_name,
-        .model_name = scope.model,
-        .provider = scope.provider,
-        .cancellation_requested = scope.cancelled,
-        .session_stats = session_stats_registry_,
-        .change_tracker = scope.turn_state->change_tracker,
-    };
-}
-
-std::string Agent::run_web_run(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    std::optional<core::context::PromptFraming::StandaloneWebSearch> web;
-    std::string recent_input;
-    {
-        std::lock_guard lock(history_mutex_);
-        if (prompt_framing_) web = prompt_framing_->standalone_web_search();
-        recent_input = core::tools::web_run_recent_input(history_);
-    }
-    if (!web) return R"({"error":"web_run is not offered to this model"})";
-    return core::tools::execute_web_run(call.function.arguments, invocation_context(call, scope),
-                                        std::move(recent_input), web->literature_search);
-}
-
-std::string Agent::consult_advisor(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    core::tools::AdvisorConsultationContext context{
-        .binding = scope.turn_state->advisor,
-        .consultations = &scope.turn_state->advisor_consultations,
-        .executor_provider = scope.provider,
-        .executor_provider_name = scope.provider_name,
-        .conversation = scope.parent_history,
-        .summary = scope.parent_summary,
-        .prompt_plan = scope.request ? &scope.request->prompt_plan : nullptr,
-        .call_id = call.id,
-        .session_id = scope.session_context.session_id,
-        .turn_id = scope.turn_state->transport_turn_id,
-        .cancelled = scope.cancelled,
-        .session_stats = session_stats_registry_,
-        .budget_tracker = budget_tracker_,
-    };
-    {
-        std::lock_guard lock(history_mutex_);
-        // A call from a script decides to consult only while it runs, so it
-        // reads the conversation then.
-        if (!context.conversation) {
-            context.conversation = std::make_shared<const std::vector<core::llm::Message>>(history_);
-            context.summary = context_summary_;
-        }
-        context.conversation_scope = conversation_scope_.empty()
-            ? scope.session_context.session_id
-            : conversation_scope_;
-        context.prompt_cache_key = prompt_cache_key_;
-    }
-    return core::tools::execute_advisor_tool(call.function.arguments, context);
-}
 
 void Agent::note_tool_result(const core::llm::ToolCall& call,
                              const std::optional<core::tools::ToolDefinition>& definition,
@@ -3224,87 +2335,6 @@ ToolApproval Agent::approve_tool_call(
     };
 }
 
-ScriptToolHost Agent::script_host(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    return ScriptToolHost(NestedToolServices{
-        .offered = scope.request->tools,
-        .withheld = scope.request->withheld_tools,
-        .session_context = scope.session_context,
-        .resolve = [this](const std::string& name) { return resolve_tool_definition(name); },
-        .approve = [this, &scope](const core::llm::ToolCall& nested, bool preapproved) {
-            return approve_tool_call(nested, scope.parent_mode, scope.session_context,
-                                     scope.turn_state->change_tracker, preapproved);
-        },
-        .execute = [this, &scope](const core::llm::ToolCall& nested,
-                                  const std::optional<core::tools::ToolDefinition>& definition) {
-            if (scope.turn_callbacks->on_tool_running) scope.turn_callbacks->on_tool_running(nested);
-            if (scope.tool_trace) scope.tool_trace(nested.function.name, nested.function.arguments);
-            core::llm::Message message{
-                .role = "tool",
-                .content = dispatch_tool(nested, scope),
-                .name = nested.function.name,
-                .tool_call_id = nested.id,
-            };
-            note_tool_result(nested, definition, message.content, *scope.turn_state);
-            run_post_tool_hooks(nested, message, scope.session_context,
-                                scope.turn_state->change_tracker);
-            return message;
-        },
-        .on_start = [this, &scope, &call](const core::llm::ToolCall& nested) {
-            journal_tool_event("tool_start",
-                               core::llm::Message{.role = "assistant", .tool_calls = {nested}},
-                               call.id);
-            if (scope.turn_callbacks->on_tool_start) scope.turn_callbacks->on_tool_start(nested);
-        },
-        .on_finish = [this, &scope, &call](const core::llm::ToolCall& nested,
-                                           const core::llm::Message& message) {
-            journal_tool_event("tool_result", message, call.id);
-            if (scope.turn_callbacks->on_tool_finish) {
-                scope.turn_callbacks->on_tool_finish(nested, message);
-            }
-        },
-        .cancelled = scope.cancelled,
-    });
-}
-
-std::string Agent::run_tool_script(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    const auto source = core::tools::source_from_arguments(call.function.arguments);
-    if (!source) return R"({"error":"exec needs a script."})";
-    auto host = script_host(call, scope);
-    // A script may call the tools the step withheld: they are listed in
-    // ALL_TOOLS, though the exec description leaves them out.
-    auto tools = scope.request->tools;
-    tools.insert(tools.end(), scope.request->withheld_tools.begin(), scope.request->withheld_tools.end());
-    return keep_script_media(call, tool_scripts_.execute(*source, tools, host));
-}
-
-std::string Agent::resume_tool_script(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    auto host = script_host(call, scope);
-    return keep_script_media(call, tool_scripts_.resume(call.function.arguments, host));
-}
-
-std::string Agent::keep_script_media(const core::llm::ToolCall& call,
-                                     core::tools::ToolScriptOutcome outcome) {
-    if (!outcome.images.empty()) {
-        std::lock_guard lock(script_media_mutex_);
-        script_media_[call.id] = std::move(outcome.images);
-    }
-    return std::move(outcome.output);
-}
-
-void Agent::clear_script_media() {
-    std::lock_guard lock(script_media_mutex_);
-    script_media_.clear();
-}
-
-std::vector<core::llm::ContentPart> Agent::take_script_media(const std::string& call_id) {
-    std::lock_guard lock(script_media_mutex_);
-    const auto found = script_media_.find(call_id);
-    if (found == script_media_.end()) return {};
-    auto media = std::move(found->second);
-    script_media_.erase(found);
-    return media;
-}
-
 // ---------------------------------------------------------------------------
 // Permission helper
 // ---------------------------------------------------------------------------
@@ -3313,83 +2343,9 @@ std::vector<core::llm::ContentPart> Agent::take_script_media(const std::string& 
 bool Agent::check_permission(const std::string& tool_name, const std::string& args,
                              const core::context::SessionContext* session_context,
                              const core::permissions::ManagedPermissionResult* evaluated) {
-    PermissionProfile profile;
-    {
-        std::lock_guard lock(history_mutex_);
-        profile = permission_profile_;
-    }
-
-    bool permission_required = needs_permission(tool_name, profile, args);
-    const auto remote = core::config::ConfigManager::get_instance().get_remote_config();
-    const auto& context = session_context ? *session_context : session_context_;
-    const auto managed = evaluated ? *evaluated
-        : core::permissions::evaluate_managed_permission(
-              remote->permission_policy.get(), tool_name, args, context.workspace_view().ordered_roots());
-    if (managed.decision == core::permissions::ManagedPermissionDecision::Deny) return false;
-    if (remote->force_read_only && needs_permission(tool_name, PermissionProfile::Restricted, args)) {
-        return false;
-    }
-    if (managed.decision == core::permissions::ManagedPermissionDecision::Ask) {
-        permission_required = true;
-    }
-    const bool profile_intentionally_allows_tool =
-        profile == PermissionProfile::Standard
-        && core::tools::names::is_file_modification_tool(tool_name);
-    if (!permission_required
-        && profile != PermissionProfile::Autonomous
-        && !profile_intentionally_allows_tool) {
-        if (const auto def = skill_manager_.get_tool_definition(tool_name); def.has_value()) {
-            const auto& ann = def->annotations;
-            permission_required = ann.destructive_hint || ann.open_world_hint;
-            // `read` can fetch HTTP(S), so it advertises openWorldHint. Local
-            // files and result:// snapshots must stay auto-approved as plain
-            // reads always were; only network URLs inherit the open-world gate.
-            if (permission_required
-                && !ann.destructive_hint
-                && core::tools::names::is_read_tool(tool_name)) {
-                const auto options = core::tools::read::parse_options(args);
-                const bool network = options.has_value()
-                    && std::ranges::any_of(options->paths, [](const std::string& path) {
-                        return path.starts_with("http://") || path.starts_with("https://");
-                    });
-                if (!network) permission_required = false;
-            }
-        }
-    }
-
-    if (!permission_required) {
-        return true;
-    }
-
-    std::function<bool(std::string_view, std::string_view)> fn;
-    {
-        std::lock_guard lock(history_mutex_);
-        fn = permission_fn_;
-    }
-    if (!fn) {
-        // An account ask is not an approval. With no interactive gate (a
-        // headless run), fail closed rather than silently granting it.
-        return managed.decision != core::permissions::ManagedPermissionDecision::Ask;
-    }
-
-    // A gate that asks the user marks the wait (core::power::Waiting),
-    // which sets this turn's wake hold aside.
-    std::weak_ptr<core::power::WakeHold> wake;
-    {
-        std::lock_guard lock(turn_wake_mutex_);
-        wake = turn_wake_;
-    }
-    const core::power::WorkingFor working(std::move(wake));
-
-    // PermissionGate exposes one pending prompt at a time. Parallel read-only
-    // workers may still request open-world access, so keep those prompts ordered.
-    // A request queued behind another waits for that one's answer.
-    std::unique_lock permission_lock(permission_check_mutex_, std::try_to_lock);
-    if (!permission_lock.owns_lock()) {
-        const core::power::Waiting queued;
-        permission_lock.lock();
-    }
-    return fn(tool_name, args);
+    return permissions_.check(tool_name, args,
+                              session_context ? *session_context : session_context_snapshot(),
+                              evaluated);
 }
 
 // ---------------------------------------------------------------------------
@@ -3469,34 +2425,26 @@ void Agent::send_message(core::llm::Message user_message,
     // A summary being written covers the conversation as it stands; a prompt
     // joining it now would make the summary stale and its cost wasted. The
     // turn is claimed already, so it waits for the compaction and then runs.
-    {
-        std::unique_lock lock(history_mutex_);
-        if (compaction_in_progress_) {
-            // A stop from here on is meant for this waiting turn.
-            clear_stop_request();
-            auto status_log = turn_callbacks.on_status_log;
-            after_compaction_.push_back(
-                [self = shared_from_this(),
-                 user_message = std::move(user_message),
-                 text_callback = std::move(text_callback),
-                 tool_callback = std::move(tool_callback),
-                 done_callback = std::move(done_callback),
-                 turn_callbacks = std::move(turn_callbacks)]() mutable {
-                    self->run_claimed_turn(
-                        std::move(user_message), std::move(text_callback),
-                        std::move(tool_callback), std::move(done_callback),
-                        std::move(turn_callbacks), /*waited_for_compaction=*/true);
-                });
-            lock.unlock();
-            if (status_log) {
-                status_log("\n\xe2\x84\xb9  Waiting for the history compaction to finish before sending.\n");
-            }
-            return;
+    const auto status_log = turn_callbacks.on_status_log;
+    auto run = [self = shared_from_this(),
+                user_message = std::move(user_message),
+                text_callback = std::move(text_callback),
+                tool_callback = std::move(tool_callback),
+                done_callback = std::move(done_callback),
+                turn_callbacks = std::move(turn_callbacks)](bool waited_for_compaction) mutable {
+        self->run_claimed_turn(std::move(user_message), std::move(text_callback),
+                               std::move(tool_callback), std::move(done_callback),
+                               std::move(turn_callbacks), waited_for_compaction);
+    };
+    // A stop from here on is meant for this turn.
+    clear_stop_request();
+    if (compaction_.defer([run]() mutable { run(/*waited_for_compaction=*/true); })) {
+        if (status_log) {
+            status_log("\n\xe2\x84\xb9  Waiting for the history compaction to finish before sending.\n");
         }
+        return;
     }
-    run_claimed_turn(std::move(user_message), std::move(text_callback),
-                     std::move(tool_callback), std::move(done_callback),
-                     std::move(turn_callbacks), /*waited_for_compaction=*/false);
+    run(/*waited_for_compaction=*/false);
 }
 
 void Agent::run_claimed_turn(core::llm::Message user_message,
@@ -3698,7 +2646,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
             prompt.turn_state->workflow_hint = workflow_hints_.for_turn(history_.back().content);
         }
         history_changed_unlocked();
-        consecutive_failure_rounds_ = 0;  // reset loop breaker on new user input
+        loop_breaker_.reset();  // new user input
         prompt.turn_state->max_steps = sanitize_max_steps_per_turn(
             prompt.turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
     }
@@ -3921,19 +2869,14 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         const auto sequence = next_transport_turn_id_.fetch_add(1, std::memory_order_relaxed);
         // The turn is scoped to its conversation: a delegated worker numbers
         // its turns apart from the conversation that spawned it.
-        const std::string conversation = conversation_scope_.empty()
-            ? session_context_snapshot().session_id
-            : conversation_scope_;
-        turn_state->transport_turn_id = std::format("{}:{}", conversation, sequence);
+        const auto session_id = session_context_snapshot().session_id;
         // The first turn of a conversation is the root of its tree. A
         // delegated worker inherits the root of the tree it belongs to, so
         // the whole tree is attributed to one turn.
-        {
-            std::lock_guard lock(history_mutex_);
-            if (root_turn_id_.empty()) {
-                root_turn_id_ = turn_state->transport_turn_id;
-            }
-        }
+        identity_.with_lock([&](ConversationIdentity& id) {
+            turn_state->transport_turn_id = std::format("{}:{}", id.scope_or(session_id), sequence);
+            id.adopt_root_turn(turn_state->transport_turn_id);
+        });
     }
 
     if (turn_state->auto_turn &&
@@ -4018,18 +2961,19 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             }
             request.session_id = step->session.session_id;
             request.transport_turn_id = turn_state->transport_turn_id;
-            request.subagent_label = subagent_label_;
-            request.parent_thread_id = parent_thread_id_;
-            request.parent_turn_id = parent_turn_id_;
-            request.root_turn_id = root_turn_id_;
-            // A delegated worker owns its conversation: it continues its own
-            // thread and keeps its own prompt cache, never the ones of the
-            // conversation that spawned it.
-            request.conversation_scope = conversation_scope_.empty()
-                ? step->session.session_id
-                : conversation_scope_;
+            {
+                const auto identity = identity_.copy();
+                request.subagent_label = identity.subagent_label;
+                request.parent_thread_id = identity.parent_thread_id;
+                request.parent_turn_id = identity.parent_turn_id;
+                request.root_turn_id = identity.root_turn_id;
+                // A delegated worker owns its conversation: it continues its
+                // own thread and keeps its own prompt cache, never the ones of
+                // the conversation that spawned it.
+                request.conversation_scope = identity.scope_or(step->session.session_id);
+                request.prompt_cache_key = identity.prompt_cache_key;
+            }
             request.continuation_scope = request.conversation_scope;
-            request.prompt_cache_key = prompt_cache_key_;
             request.continue_open_turns = true;
             request.prompt_cache_scope =
                 holds_user_conversation_ && step->session.delegation_depth == 0
@@ -4156,32 +3100,32 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         // goes through the turn's tool filter like every other.
         advisor_.declare(request, advisor);
         std::erase_if(request.tools, [&](const core::llm::Tool& tool) {
-            return !tool_is_allowed_for_turn(tool.function.name, turn_callbacks)
+            return !turn_callbacks.allows_tool(tool.function.name)
                 || (turn_state->memory_disabled_for_turn
                     && tool.function.name == core::tools::names::kMemory);
         });
-        if (tool_is_allowed_for_turn(SubagentOrchestrator::kTaskToolName, turn_callbacks)) {
+        if (turn_callbacks.allows_tool(SubagentOrchestrator::kTaskToolName)) {
             request.tools.push_back(orchestrator_.task_tool_definition(
                 step_session_context.workspace_view().ordered_roots()));
         }
-        if (tool_is_allowed_for_turn(core::tools::names::kWriteTodos, turn_callbacks)) {
+        if (turn_callbacks.allows_tool(core::tools::names::kWriteTodos)) {
             request.tools.push_back(core::llm::Tool{
                 .function = todo_tool_.get_definition(),
             });
         }
-        if (tool_is_allowed_for_turn(core::tools::names::kReadToolResult, turn_callbacks)) {
+        if (turn_callbacks.allows_tool(core::tools::names::kReadToolResult)) {
             request.tools.push_back(core::llm::Tool{
                 .function = read_tool_result_tool_.get_definition(),
             });
         }
-        if (tool_is_allowed_for_turn(core::tools::names::kReview, turn_callbacks)) {
+        if (turn_callbacks.allows_tool(core::tools::names::kReview)) {
             request.tools.push_back(core::llm::Tool{
                 .function = core::tools::review_tool_definition(),
             });
         }
         if (turn_state->plan_handoff
-            && tool_is_allowed_for_turn(core::tools::names::kExitPlanMode, turn_callbacks)
-            && tool_is_allowed_for_turn(core::tools::names::kEnterPlanMode, turn_callbacks)) {
+            && turn_callbacks.allows_tool(core::tools::names::kExitPlanMode)
+            && turn_callbacks.allows_tool(core::tools::names::kEnterPlanMode)) {
             request.tools.push_back(core::llm::Tool{.function = PlanHandoff::exit_definition()});
             request.tools.push_back(core::llm::Tool{.function = PlanHandoff::enter_definition()});
         }
@@ -4193,8 +3137,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         // The framing decides which of these its prompt makes sense of.
         const auto harness_tools = framing ? framing->harness_tools() : std::vector<std::string>{};
         for (const auto& name : harness_tools) {
-            if (!tool_is_allowed_for_turn(name, turn_callbacks)) continue;
-            if (auto definition = resolve_tool_definition(name)) {
+            if (!turn_callbacks.allows_tool(name)) continue;
+            if (auto definition = tool_dispatcher_.definition(name)) {
                 request.tools.push_back(core::llm::Tool{.function = std::move(*definition)});
             }
         }
@@ -4248,7 +3192,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     // After every filter, so select_tools lists only tools this request may offer.
     core::tools::offer_deferred_tools(
         request,
-        tool_is_allowed_for_turn(core::tools::names::kSelectTools, turn_callbacks),
+        turn_callbacks.allows_tool(core::tools::names::kSelectTools),
         static_cast<std::size_t>(std::max(0, context_before_edit.max_context_tokens)));
     // The final handoff keeps the tools earlier steps offered, so the prompt
     // cache still holds, and rejects any call it makes instead.
@@ -4313,1606 +3257,20 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         std::make_shared<const core::llm::ChatRequest>(std::move(request));
     // This request reads the cache itself, so the turn stops waiting.
     turn_cache_keeper().wait_ended();
-    const auto request_started_at = std::chrono::system_clock::now();
-    auto assistant_response   = std::make_shared<std::string>();
-    auto tool_calls_accum     = std::make_shared<std::vector<core::llm::ToolCall>>();
-    auto tool_cost_attribution =
-        std::make_shared<std::vector<std::pair<int32_t, int64_t>>>();
-    auto reasoning_accum      = std::make_shared<std::string>();
-    auto reasoning_protocol_accum = std::make_shared<std::string>();
-    auto continuation_accum   =
-        std::make_shared<std::vector<core::llm::ContinuationItem>>();
-    auto already_stopped      = std::make_shared<std::atomic<bool>>(false);
-    // A turn continuation — output-limit recovery, or a completion hook that
-    // asks to keep going — must not start while provider->stream_response() is
-    // still on the stack. A provider is entitled to hold its own locks across
-    // the callback (llama.cpp serializes inference with inference_mutex_), so
-    // re-entering stream_response() from inside it self-deadlocks on whichever
-    // lock the provider happens to be holding. A continuation requested during
-    // the call is parked and run once the call returns; one requested after it
-    // (a provider that finishes asynchronously) runs straight away, as nothing
-    // is left on this stack to wait for.
-    struct ContinuationSlot {
-        std::mutex mutex;
-        bool stream_returned = false;
-        std::function<void()> pending;
-
-        void run_or_park(std::function<void()> continuation) {
-            {
-                std::lock_guard lock(mutex);
-                if (!stream_returned) {
-                    pending = std::move(continuation);
-                    return;
-                }
-            }
-            continuation();
-        }
-
-        void release() {
-            std::function<void()> continuation;
-            {
-                std::lock_guard lock(mutex);
-                stream_returned = true;
-                continuation = std::move(pending);
-            }
-            if (continuation) continuation();
-        }
-    };
-    auto pending_continuation = std::make_shared<ContinuationSlot>();
-    // Set when the loop guard cut the reply; the final handler goes on from
-    // before the loop.
-    auto reply_loop = std::make_shared<std::optional<core::llm::ReplyLoopTrip>>();
-
-    auto on_stream_chunk =
-        [self, provider, assistant_response, tool_calls_accum, reasoning_accum,
-         reasoning_protocol_accum,
-         continuation_accum, reply_loop,
-         tool_cost_attribution, text_callback, tool_callback, done_callback, turn_callbacks,
-         already_stopped, turn_state,
-         step_session_context, provider_name_snapshot,
-         shared_request, request_started_at, request_history_size, pending_continuation,
-         request_measurement](
-             const core::llm::StreamChunk& chunk) {
-
-        if (already_stopped->load(std::memory_order_acquire)) {
-            return;
-        }
-        if (!self->is_turn_current(turn_state)) {
-            if (!already_stopped->exchange(true, std::memory_order_acq_rel)) {
-                done_callback();
-            }
-            return;
-        }
-
-        auto finish_stopped_turn = [&]() {
-            if (already_stopped->exchange(true, std::memory_order_acq_rel)) {
-                return;
-            }
-            if (!assistant_response->empty() || !reasoning_accum->empty()
-                || !continuation_accum->empty()) {
-                core::llm::Message stopped_msg;
-                stopped_msg.role = "assistant";
-                stopped_msg.content = *assistant_response;
-                stopped_msg.reasoning_content = *reasoning_accum;
-                stopped_msg.reasoning_protocol = *reasoning_protocol_accum;
-                stopped_msg.continuation_items = *continuation_accum;
-                self->apply_to_history_if_turn_current(
-                    turn_state,
-                    [&](std::vector<core::llm::Message>& history) {
-                        history.push_back(std::move(stopped_msg));
-                    });
-            }
-            text_callback("\n\n[Generation stopped by user]\n");
-            done_callback();
-        };
-
-        // Check before processing final chunks too: some transports abort the
-        // stream by emitting only a final marker after cancellation.
-        if (self->is_stop_requested()) {
-            finish_stopped_turn();
-            return;
-        }
-
-        if (chunk.reset_attempt) {
-            {
-                std::lock_guard lock(self->history_mutex_);
-                if (self->execution_journal_) {
-                    auto payload = core::session::ExecutionJournal::message_payload(
-                        core::llm::Message{.role = "assistant", .content = *assistant_response,
-                            .tool_calls = *tool_calls_accum, .reasoning_content = *reasoning_accum});
-                    // Why the attempt restarts (the HTTP status, a cut stream,
-                    // a timeout): without it a retry is invisible afterwards.
-                    if (!chunk.content.empty()) {
-                        core::session::ExecutionJournal::add_member(
-                            payload, std::format(R"("reason":"{}")", core::utils::escape_json_string(chunk.content)));
-                    }
-                    self->journal_unlocked("attempt_reset", payload);
-                }
-            }
-            assistant_response->clear();
-            reasoning_accum->clear();
-            reasoning_protocol_accum->clear();
-            tool_calls_accum->clear();
-            continuation_accum->clear();
-            if (turn_callbacks.on_attempt_reset) {
-                turn_callbacks.on_attempt_reset();
-            }
-            if (!chunk.content.empty()) {
-                if (turn_callbacks.on_status_log) {
-                    turn_callbacks.on_status_log(
-                        std::format("\n{}\n", chunk.content));
-                } else {
-                    text_callback(std::format("\n{}\n", chunk.content));
-                }
-            }
-            return;
-        }
-
-        // The provider refused the request as larger than its context
-        // window, before any output. Compacting the conversation is what
-        // fixes that, so the turn compacts once and sends again instead of
-        // ending on the error, as MiniMax Code does. Nothing of the refused
-        // attempt is kept unless the turn ends on it.
-        if (chunk.is_final && chunk.is_error && chunk.context_overflow
-            && assistant_response->empty() && reasoning_accum->empty()
-            && tool_calls_accum->empty()
-            && turn_state->context_overflow_recovery_count < kMaxContextOverflowRecoveryLimit
-            && !already_stopped->exchange(true, std::memory_order_acq_rel)) {
-            ++turn_state->context_overflow_recovery_count;
-            self->session_stats_registry_->record_api_call(step_session_context.session_id, false);
-            const std::string status = std::format(
-                "\n[{} refused the request as larger than its context window; compacting the "
-                "conversation and sending it again.]\n",
-                provider_notice_subject(provider_name_snapshot));
-            if (turn_callbacks.on_status_log) {
-                turn_callbacks.on_status_log(status);
-            } else {
-                text_callback(status);
-            }
-            // The turn ends on the refusal, as it would have without the
-            // recovery, when the history cannot be compacted.
-            auto end_on_refusal = [self, text_callback, done_callback, turn_state,
-                                   error = chunk.content] {
-                text_callback(error);
-                self->turn_failed_.store(true, std::memory_order_release);
-                static_cast<void>(self->apply_to_history_if_turn_current(
-                    turn_state,
-                    [&](std::vector<core::llm::Message>& history) {
-                        history.push_back({"assistant", error, "", "", {}});
-                    }));
-                done_callback();
-            };
-            pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
-                                               turn_callbacks, turn_state, end_on_refusal] {
-                // The conversation may have moved on while this waited.
-                if (!self->is_turn_current(turn_state) || self->is_stop_requested()) {
-                    done_callback();
-                    return;
-                }
-                if (!self->compact_then_step(CompactionTrigger::Now, text_callback, tool_callback,
-                                             done_callback, turn_callbacks, turn_state,
-                                             end_on_refusal)) {
-                    end_on_refusal();
-                }
-            });
-            return;
-        }
-
-        // Accumulate actual response content
-        if (!chunk.content.empty() && !chunk.transport_cut) {
-            // A transport notice is not the answer: the turn continues from
-            // what arrived, so the notice never becomes part of it. When the
-            // turn cannot continue, the final handler shows it.
-            *assistant_response += chunk.content;
-            text_callback(chunk.content);
-        }
-        
-        // Accumulate provider reasoning separately from visible answer text.
-        // Protocol provenance controls whether it may be replayed upstream.
-        if (!chunk.reasoning_content.empty()) {
-            core::logging::debug("[Agent] Accumulating reasoning_content: '{}'", chunk.reasoning_content.substr(0, 50));
-            *reasoning_accum += chunk.reasoning_content;
-            if (reasoning_protocol_accum->empty()) {
-                *reasoning_protocol_accum = chunk.reasoning_protocol;
-            } else if (!chunk.reasoning_protocol.empty()
-                       && *reasoning_protocol_accum != chunk.reasoning_protocol) {
-                // A single assistant response must come from one wire protocol.
-                // If a custom transport violates that invariant, retain the
-                // reasoning for display but disable upstream replay.
-                *reasoning_protocol_accum = "mixed";
-            }
-            if (turn_callbacks.on_reasoning) {
-                turn_callbacks.on_reasoning(chunk.reasoning_content);
-            }
-        }
-        continuation_accum->insert(
-            continuation_accum->end(),
-            chunk.continuation_items.begin(),
-            chunk.continuation_items.end());
-
-        // A provider-side advisor reported what it did. The event says what
-        // happened; the UI decides how to show it.
-        if (chunk.advisor_event) {
-            // A refusal is the provider declining to run the advisor at all.
-            // The conversation keeps going without one.
-            if (chunk.advisor_event->state == core::llm::AdvisorCallState::Refused) {
-                self->advisor_.provider_refused();
-            }
-            if (turn_callbacks.on_advisor_event) {
-                turn_callbacks.on_advisor_event(*chunk.advisor_event);
-            }
-        }
-
-        // Accumulate streamed tool-call fragments (OpenAI-style delta streaming)
-        for (const auto& t : chunk.tools) {
-            core::llm::merge_tool_call_fragment(*tool_calls_accum, t);
-        }
-
-        if (!chunk.is_final) return;
-        // A transport must have exactly one terminal event. Some cancellation
-        // and retry paths can race a final marker with an error marker; only
-        // the first one may persist history or launch tools.
-        if (already_stopped->exchange(true, std::memory_order_acq_rel)) {
-            return;
-        }
-
-        // ── Final chunk ──────────────────────────────────────────────────
-        // Record API call outcome (is_error is true for HTTP 4XX/5XX or connection errors)
-        self->session_stats_registry_->record_api_call(
-            step_session_context.session_id,
-            !chunk.is_error);
-        if (chunk.is_error && !chunk.transport_cut) {
-            self->turn_failed_.store(true, std::memory_order_release);
-        }
-        if (chunk.authentication_recovery.has_value()
-            && turn_callbacks.on_authentication_required) {
-            turn_callbacks.on_authentication_required(
-                *chunk.authentication_recovery);
-        }
-
-        // Record token usage in the ledger and session stats.
-        {
-            auto usage = provider->get_last_usage();
-            std::string model = provider->get_last_model();
-            const bool should_estimate_cost = provider->should_estimate_cost();
-            if (model.empty()) {
-                model = turn_state->model;
-            }
-            const std::string ledger_actor = turn_callbacks.ledger_actor.empty()
-                ? std::string("agent")
-                : turn_callbacks.ledger_actor;
-            if (usage.has_data()) {
-                self->budget_tracker_->record_event({
-                    .kind = core::budget::TokenLedgerEventKind::Actual,
-                    .source = ledger_actor.starts_with("subagent:")
-                        ? core::budget::TokenLedgerSource::Subagent
-                        : core::budget::TokenLedgerSource::ModelCall,
-                    .session_id = step_session_context.session_id,
-                    .actor = ledger_actor,
-                    .model = model,
-                    .usage = usage,
-                    .should_estimate_cost = should_estimate_cost,
-                    .billable = should_estimate_cost,
-                });
-            }
-            {
-                std::lock_guard lock(self->history_mutex_);
-                if (self->execution_journal_) {
-                    core::utils::JsonWriter event;
-                    {
-                        auto object = event.object();
-                        event.kv_str("provider", provider_name_snapshot).comma();
-                        event.kv_str("model", model).comma();
-                        if (!shared_request->effort.empty()) {
-                            event.kv_str("effort", shared_request->effort).comma();
-                        }
-                        write_token_usage(event, usage);
-                        event.comma();
-                        event.kv_bool("failed", chunk.is_error).comma();
-                        event.kv_str("stop_reason", chunk.stop_reason).comma();
-                        // Why the provider left the turn open, when it did.
-                        if (const auto open = open_turn_name(chunk.open_turn); !open.empty()) {
-                            event.kv_str("open_turn", open).comma();
-                        }
-                        event.kv_bool("incomplete_tool_call", chunk.incomplete_tool_call).comma();
-                        event.kv_bool("cost_estimated", should_estimate_cost).comma();
-                        event.kv_num("cost_micro_usd", core::budget::estimate_cost_micro_usd(usage, model, should_estimate_cost));
-                    }
-                    self->journal_unlocked("usage", event.view());
-                }
-            }
-            self->session_stats_registry_->record_turn(
-                step_session_context.session_id,
-                model,
-                usage,
-                should_estimate_cost);
-
-            if (!tool_calls_accum->empty()) {
-                const std::size_t count = tool_calls_accum->size();
-                const int64_t completion_cost_micro =
-                    core::session::SessionStats::estimate_completion_cost_micro_usd(
-                        model, usage.completion_tokens, should_estimate_cost);
-                tool_cost_attribution->assign(count, {});
-                for (std::size_t i = 0; i < count; ++i) {
-                    (*tool_cost_attribution)[i] = {
-                        core::session::SessionStats::split_integer_share<int32_t>(
-                            usage.completion_tokens, count, i),
-                        core::session::SessionStats::split_integer_share<int64_t>(
-                            completion_cost_micro, count, i),
-                    };
-                }
-            }
-
-            core::context::ContextWindowSnapshot context_window;
-            {
-                std::lock_guard lock(self->history_mutex_);
-                if (!chunk.is_error && usage.prompt_tokens > 0 && provider) {
-                    auto measurement = request_measurement;
-                    measurement.prompt_tokens = static_cast<std::size_t>(usage.prompt_tokens);
-                    self->record_prompt_measurement_unlocked(
-                        provider->context_key(turn_state->model), measurement);
-                }
-                // Calibrated by the usage just recorded: an estimate can
-                // still be far from what the provider counts.
-                context_window = core::context::ContextWindowTracker::snapshot(
-                    self->history_,
-                    provider,
-                    turn_state->model,
-                    &self->context_calibration_);
-                self->efficiency_controller_.record_turn({
-                    .prompt_tokens = usage.prompt_tokens,
-                    .completion_tokens = usage.completion_tokens,
-                    .estimated_history_tokens =
-                        context_window.estimated_context_tokens,
-                    .max_context_tokens = context_window.max_context_tokens,
-                    .provider_is_local = provider ? provider->capabilities().is_local : false,
-                    // A cache hit proves it for models the registry lacks.
-                    .provider_supports_prompt_caching = usage.cached_prompt_tokens > 0
-                        || (!model.empty() && core::llm::ModelRegistry::instance().supports(
-                            model,
-                            core::llm::ModelCapability::PromptCaching)),
-                });
-            }
-            if (!chunk.is_error) {
-                self->record_prompt_cache_exchange(PromptCacheTracker::Exchange{
-                    .provider = provider,
-                    .provider_name = provider_name_snapshot,
-                    .model = turn_state->model,
-                    .started_at = request_started_at,
-                    .request = shared_request,
-                    .usage = usage,
-                    .history_size = request_history_size,
-                });
-                // Until the next request the turn waits on its tools, a
-                // subagent or the user, while this cache ages.
-                if (shared_request->prompt_cache_scope == core::llm::PromptCacheScope::Conversation
-                    && !self->is_stop_requested()) {
-                    self->turn_cache_keeper().wait_began(turn_callbacks.on_status_log);
-                }
-            }
-        }
-
-        // Tool-call fragments may omit their id or name while streaming. Once
-        // the terminal event arrives, assign missing ids and discard calls
-        // which still lack a name before they can enter replay history.
-        // Otherwise a later provider switch could turn them into an invalid
-        // wire-level tool-use block.
-        if (!chunk.is_error && !self->is_stop_requested()) {
-            const auto normalization = core::llm::normalize_completed_tool_calls(
-                *tool_calls_accum,
-                [] { return "call_" + core::utils::random_uuid_v4(); });
-            if (normalization.discarded_calls > 0) {
-                core::logging::warn(
-                    "Discarded {} completed tool call(s) without a replayable id and name from provider '{}'",
-                    normalization.discarded_calls,
-                    provider_name_snapshot);
-            }
-        }
-
-        // Persist the assistant message (with validated accumulated tool calls)
-        core::llm::Message asst_msg;
-        asst_msg.role               = "assistant";
-        asst_msg.content            = *assistant_response;
-        // A stopped or failed attempt cannot commit provisional tool calls or
-        // opaque continuation state. Replaying either would make the next turn
-        // depend on a model response that never completed successfully.
-        const bool discard_uncommitted_state =
-            self->is_stop_requested() || chunk.is_error;
-        asst_msg.tool_calls         = discard_uncommitted_state
-            ? std::vector<core::llm::ToolCall>{}
-            : *tool_calls_accum;
-        asst_msg.reasoning_content  = *reasoning_accum;
-        asst_msg.reasoning_protocol = *reasoning_protocol_accum;
-        asst_msg.continuation_items = discard_uncommitted_state
-            ? std::vector<core::llm::ContinuationItem>{}
-            : *continuation_accum;
-
-        // A provider-side advisor call can pause the turn: the provider
-        // finishes it when the same turn is sent again. The assistant turn
-        // keeps the pending call, and its (possibly empty) text stays empty so
-        // the turn replays verbatim. No user message is added.
-        const auto advisor_support = turn_state->provider
-            ? turn_state->provider->advisor_support()
-            : nullptr;
-        if (!chunk.is_error
-            && chunk.server_tool_pending
-            && shared_request->advisor.has_value()
-            && advisor_support
-            && advisor_support->can_pause_turn()
-            && turn_state->advisor_resumes < kMaxAdvisorResumes) {
-            ++turn_state->advisor_resumes;
-            if (!self->apply_to_history_if_turn_current(
-                    turn_state,
-                    [&](std::vector<core::llm::Message>& history) {
-                        history.push_back(asst_msg);
-                    })) {
-                done_callback();
-                return;
-            }
-            pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
-                                               turn_callbacks, turn_state] {
-                self->step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
-            });
-            return;
-        }
-
-        // Resume a turn whose answer was cut short: the partial answer stays
-        // in the history, the model is asked to continue from it (unless
-        // @p prompt is empty: then the request is simply sent again), and the
-        // turn carries on with a fresh request.
-        const auto resume_after_cut = [&](std::string status,
-                                          std::string_view prompt,
-                                          const std::optional<core::llm::ContinuationItem>&
-                                              native_prompt = std::nullopt) {
-            if (turn_callbacks.on_status_log) {
-                turn_callbacks.on_status_log(status);
-            } else {
-                text_callback(status);
-            }
-
-            if (!self->apply_to_history_if_turn_current(
-                    turn_state,
-                    [&](std::vector<core::llm::Message>& history) {
-                        if (!asst_msg.content.empty()
-                            || !asst_msg.reasoning_content.empty()
-                            || !asst_msg.continuation_items.empty()) {
-                            history.push_back(asst_msg);
-                        }
-                        if (prompt.empty()) return;
-                        core::llm::Message ask{
-                            .role = "user",
-                            .content = std::string(prompt),
-                            .synthetic = true,
-                        };
-                        // The provider's own form of the prompt, which only
-                        // the model that asked for it reads.
-                        if (native_prompt) ask.continuation_items.push_back(*native_prompt);
-                        history.push_back(std::move(ask));
-                    })) {
-                done_callback();
-                return;
-            }
-
-            pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
-                                               turn_callbacks, turn_state] {
-                self->take_next_step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
-            });
-        };
-
-        if (!chunk.is_error
-            && asst_msg.tool_calls.empty()
-            && should_recover_truncated_turn(chunk.stop_reason, chunk.incomplete_tool_call)
-            && turn_state->max_output_recovery_count < kMaxOutputRecoveryLimit
-            && !self->is_stop_requested()) {
-            ++turn_state->max_output_recovery_count;
-
-            resume_after_cut(
-                std::format(
-                    "\n[{} hit an output limit; continuing automatically ({}/{}).]\n",
-                    provider_notice_subject(provider_name_snapshot),
-                    turn_state->max_output_recovery_count,
-                    kMaxOutputRecoveryLimit),
-                asst_msg.content.empty() && !chunk.incomplete_tool_call
-                    ? kMaxOutputReasoningRecoveryPrompt
-                    : kMaxOutputRecoveryPrompt);
-            return;
-        }
-
-        // The provider itself saw the reply repeat and cut it, before the
-        // local loop guard did.
-        if (!chunk.is_error
-            && chunk.stop_reason == kRepetitionStopReason
-            && asst_msg.tool_calls.empty()
-            && turn_state->reply_loop_recovery_count < kMaxReplyLoopRecoveryLimit
-            && !self->is_stop_requested()) {
-            ++turn_state->reply_loop_recovery_count;
-            resume_after_cut(
-                std::format("\n[{} cut its reply for repeating itself; continuing ({}/{}).]\n",
-                            provider_notice_subject(provider_name_snapshot),
-                            turn_state->reply_loop_recovery_count, kMaxReplyLoopRecoveryLimit),
-                kReplyLoopRecoveryPrompt);
-            return;
-        }
-
-        // The stream was lost after the answer had started. What arrived is a
-        // prefix of what the model was writing, so the turn is continued from
-        // it: the partial answer stays on screen and the model is asked to
-        // resume instead of starting over. A cut that had a tool call in
-        // flight is excluded — the model was deciding to call a tool, and a
-        // user turn in the middle of that is a sequence providers reject.
-        if (chunk.transport_cut
-            && tool_calls_accum->empty()
-            && !asst_msg.content.empty()
-            && turn_state->transport_cut_recovery_count < kMaxTransportCutRecoveryLimit
-            && !self->is_stop_requested()) {
-            ++turn_state->transport_cut_recovery_count;
-
-            resume_after_cut(
-                std::format(
-                    "\n[{} lost the connection before the answer finished; continuing automatically ({}/{}).]\n",
-                    provider_notice_subject(provider_name_snapshot),
-                    turn_state->transport_cut_recovery_count,
-                    kMaxTransportCutRecoveryLimit),
-                kTransportCutRecoveryPrompt);
-            return;
-        }
-
-        // The reply fell into a loop and was cut. What came before the loop
-        // stays and the model is asked to act on it now, as oh-my-pi's
-        // thinking-loop guard does; a turn that keeps looping ends.
-        if (const auto trip = *reply_loop; trip.has_value() && !self->is_stop_requested()) {
-            const std::string subject = provider_notice_subject(provider_name_snapshot);
-            if (turn_state->reply_loop_recovery_count < kMaxReplyLoopRecoveryLimit) {
-                ++turn_state->reply_loop_recovery_count;
-                resume_after_cut(
-                    std::format("\n[{}: {}. Continuing from before the loop ({}/{}).]\n",
-                                subject, core::llm::reply_loop_description(*trip),
-                                turn_state->reply_loop_recovery_count, kMaxReplyLoopRecoveryLimit),
-                    kReplyLoopRecoveryPrompt);
-                return;
-            }
-            const std::string notice = "\n[" + core::llm::reply_loop_message(*trip) + "]\n";
-            asst_msg.content += notice;
-            text_callback(notice);
-            self->turn_failed_.store(true, std::memory_order_release);
-            static_cast<void>(self->apply_to_history_if_turn_current(
-                turn_state,
-                [&](std::vector<core::llm::Message>& history) {
-                    history.push_back(asst_msg);
-                }));
-            done_callback();
-            return;
-        }
-
-        // The provider left the turn open: the model paused before finishing,
-        // the server interrupted it, or a content filter blocked the answer.
-        // The turn goes on from what arrived instead of ending on a partial
-        // answer, with whatever the provider asks the model to hear first.
-        // Calls in flight run through the tool path, which also continues it.
-        if (!chunk.is_error
-            && chunk.open_turn != core::llm::OpenTurn::None
-            && asst_msg.tool_calls.empty()
-            && !self->is_stop_requested()) {
-            const auto recovery = open_turn_recovery(chunk.open_turn);
-            int& recoveries = chunk.open_turn == core::llm::OpenTurn::ContentFiltered
-                ? turn_state->content_filter_retry_count
-                : turn_state->turn_continuation_count;
-            const std::string subject = provider_notice_subject(provider_name_snapshot);
-            if (recoveries < recovery.limit) {
-                ++recoveries;
-                resume_after_cut(
-                    std::format("\n[{} {}; {} ({}/{}).]\n",
-                                subject, recovery.what_happened, recovery.next_action,
-                                recoveries, recovery.limit),
-                    chunk.open_turn_guidance,
-                    chunk.open_turn_guidance_item);
-                return;
-            }
-            const std::string notice = std::format(
-                "\n[{} {}, and the automatic continuation limit was reached. "
-                "Send a message to continue.]",
-                subject, recovery.what_happened);
-            asst_msg.content += notice;
-            text_callback(notice);
-        }
-
-        // The reply ended with no answer and no tool call while nothing says
-        // why (a refusal, a paused server tool or a cut are handled above).
-        // Asked again instead of ending the turn on nothing, as oh-my-pi does.
-        if (!chunk.is_error
-            && asst_msg.tool_calls.empty()
-            && core::utils::str::trim_ascii_view(asst_msg.content).empty()
-            && !should_recover_truncated_turn(chunk.stop_reason, chunk.incomplete_tool_call)
-            && chunk.stop_reason != kRepetitionStopReason
-            && chunk.stop_reason != "refusal"
-            && !chunk.server_tool_pending
-            && chunk.open_turn == core::llm::OpenTurn::None
-            && turn_state->empty_stop_retry_count < kMaxEmptyStopRetryLimit
-            && !self->is_stop_requested()) {
-            ++turn_state->empty_stop_retry_count;
-            resume_after_cut(
-                std::format(
-                    "\n[{} ended its reply without an answer or a tool call; asking it to continue ({}/{}).]\n",
-                    provider_notice_subject(provider_name_snapshot),
-                    turn_state->empty_stop_retry_count,
-                    kMaxEmptyStopRetryLimit),
-                kEmptyStopRetryPrompt);
-            return;
-        }
-
-        if (chunk.is_error && chunk.transport_cut) {
-            // The cut could not be continued from here — a tool call was in
-            // flight, or the turn ran out of recoveries. The answer is what
-            // arrived, and the notice says so.
-            asst_msg.content += chunk.content;
-            text_callback(chunk.content);
-            self->turn_failed_.store(true, std::memory_order_release);
-        }
-
-        if (!chunk.is_error && asst_msg.tool_calls.empty()) {
-            if (asst_msg.content.empty()) {
-                asst_msg.content = empty_response_notice(
-                    chunk.stop_reason,
-                    chunk.incomplete_tool_call,
-                    chunk.server_tool_pending,
-                    provider_name_snapshot);
-                text_callback(asst_msg.content);
-            } else if (const std::string notice = truncation_notice(
-                           chunk.stop_reason,
-                           chunk.incomplete_tool_call,
-                           provider_name_snapshot);
-                       !notice.empty()) {
-                asst_msg.content += notice;
-                text_callback(notice);
-            }
-        }
-
-        core::logging::debug("[Agent] Persisting assistant message: content_len={}, reasoning_len={}, tool_calls_count={}", 
-                            asst_msg.content.size(), asst_msg.reasoning_content.size(), asst_msg.tool_calls.size());
-        const bool should_persist_assistant =
-            !self->is_stop_requested()
-            || !asst_msg.content.empty()
-            || !asst_msg.tool_calls.empty();
-        if (should_persist_assistant
-            && !self->apply_to_history_if_turn_current(
-                turn_state,
-                [&](std::vector<core::llm::Message>& history) {
-                    history.push_back(asst_msg);
-                })) {
-            done_callback();
-            return;
-        }
-
-        // Check if we were stopped - if so, don't proceed to tool execution
-        if (self->is_stop_requested()) {
-            done_callback();
-            return;
-        }
-
-        if (chunk.is_error) {
-            done_callback();
-            return;
-        }
-
-        if (tool_calls_accum->empty()) {
-          const auto continue_with = [&](std::string_view status,
-                                         std::string message) {
-            const std::string rendered_status =
-                std::format("\n[{}]\n", status);
-            if (turn_callbacks.on_status_log) {
-              turn_callbacks.on_status_log(rendered_status);
-            } else {
-              text_callback(rendered_status);
-            }
-            if (!self->apply_to_history_if_turn_current(
-                    turn_state,
-                    [&](std::vector<core::llm::Message> &history) {
-                      history.push_back(core::llm::Message{
-                          .role = "user",
-                          .content = std::move(message),
-                          .synthetic = true,
-                      });
-                    })) {
-              done_callback();
-              return;
-            }
-            pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
-                                               turn_callbacks, turn_state] {
-                self->take_next_step(text_callback, tool_callback, done_callback,
-                                     turn_callbacks, turn_state);
-            });
-          };
-          const auto fail_with = [&](std::string message) {
-            const std::string warning = std::format("\n\n[{}]", message);
-            self->turn_failed_.store(true, std::memory_order_release);
-            text_callback(warning);
-            static_cast<void>(self->apply_to_history_if_turn_current(
-                turn_state, [&](std::vector<core::llm::Message> &history) {
-                  history.push_back(core::llm::Message{
-                      .role = "assistant",
-                      .content = warning,
-                      .synthetic = true,
-                  });
-                }));
-          };
-
-          // A message the user sent during the turn is answered before the
-          // turn is judged complete.
-          const auto take_another_step = [&] {
-            pending_continuation->run_or_park([self, text_callback, tool_callback, done_callback,
-                                               turn_callbacks, turn_state] {
-                self->take_next_step(text_callback, tool_callback, done_callback,
-                                     turn_callbacks, turn_state);
-            });
-          };
-          if (self->steering_pending()) {
-            take_another_step();
-            return;
-          }
-
-          // The reply said what it would do next and ended there. Asked to
-          // go on (oh-my-pi's unexpected-stop retry) while it has tools.
-          if (!shared_request->tools.empty()
-              && turn_state->unexpected_stop_retry_count < kMaxUnexpectedStopRetryLimit
-              && announces_next_action(asst_msg.content)) {
-            ++turn_state->unexpected_stop_retry_count;
-            continue_with(
-                std::format("{} announced its next step and stopped; asking it to go on ({}/{})",
-                            provider_notice_subject(provider_name_snapshot),
-                            turn_state->unexpected_stop_retry_count,
-                            kMaxUnexpectedStopRetryLimit),
-                std::string(kUnexpectedStopRetryPrompt));
-            return;
-          }
-
-          const bool mutation_observed = turn_state->auto_turn &&
-              self->auto_turn_coordinator_.mutation_observed(
-                  *turn_state->auto_turn);
-          const auto context = self->session_context_snapshot();
-          const auto run_completion_hooks = [&]() {
-            return core::hooks::evaluate_completion(
-                build_stop_hook_payload(
-                    asst_msg, self->get_mode(), mutation_observed),
-                context, turn_state->completion_hooks, {}, turn_state->change_tracker);
-          };
-
-          if (turn_state->auto_turn &&
-              self->auto_turn_coordinator_.decision(*turn_state->auto_turn).boost &&
-              turn_callbacks.on_status_log)
-            turn_callbacks.on_status_log("\n[BOOST · checking evidence and independent verification]\n");
-          const auto completion = turn_state->auto_turn
-              ? self->auto_turn_coordinator_.evaluate_completion(
-                    *turn_state->auto_turn,
-                    asst_msg.content,
-                    context.workspace_view().primary(),
-                    run_completion_hooks,
-                    [self, turn_callbacks](std::string_view recipe_id,
-                                           const std::filesystem::path &root)
-                        -> std::expected<core::verification::Receipt, std::string> {
-                      if (!tool_is_allowed_for_turn(core::tools::names::kRunVerification, turn_callbacks))
-                        return std::unexpected("Verification is excluded by this turn's tool allowlist.");
-                      return self->run_verification_recipe(recipe_id, root);
-                    })
-              : run_completion_hooks();
-          if (!completion.status.empty() &&
-              completion.action ==
-                  core::session::TurnCompletionAction::Complete &&
-              turn_callbacks.on_status_log) {
-            turn_callbacks.on_status_log(
-                std::format("\n[{}]\n", completion.status));
-          }
-          if (completion.action ==
-              core::session::TurnCompletionAction::Continue) {
-            turn_state->prompt_plan.reset();
-            continue_with(completion.status, completion.message);
-            return;
-          }
-          if (completion.action ==
-              core::session::TurnCompletionAction::Fail) {
-            fail_with(completion.message);
-            done_callback();
-            return;
-          }
-          // Pure text response — we're done, unless a message arrived while
-          // completion was judged.
-          if (self->steering_pending_or_close()) {
-            take_another_step();
-            return;
-          }
-          if (turn_callbacks.on_final_response) turn_callbacks.on_final_response(asst_msg.content);
-          if (turn_callbacks.allow_efficiency_rotation) {
-            self->run_efficiency_rotation_if_needed(
-                turn_callbacks.min_context_utilization_for_rotation);
-          }
-          if (turn_callbacks.allow_background_memory_review) {
-              self->run_memory_background_review(
-                  provider ? provider->get_last_rate_limit_info()
-                           : core::llm::protocols::RateLimitInfo{},
-                  turn_callbacks.on_status_log);
-          }
-          if (turn_callbacks.allow_background_memory_maintenance) {
-              // The user reads the answer: an idle moment to recheck memories.
-              auto report = turn_callbacks.on_memory_maintenance;
-              self->run_memory_maintenance_async(
-                  false, [report](std::string message) {
-                      if (report) report("\n[" + message + "]\n");
-                  });
-          }
-          self->check_auto_compact(turn_callbacks.on_status_log
-                                       ? turn_callbacks.on_status_log
-                                       : text_callback);
-          done_callback();
-          return;
-        }
-
-        // ── Execute tool calls ───────────────────────────────────────────
-        std::thread(core::utils::DetachedWorkTracker::track(
-            [self, tool_calls_accum, tool_cost_attribution, text_callback,
-             tool_callback, done_callback, turn_callbacks, turn_state,
-             step_session_context,
-             provider_name_snapshot,
-             step_request = shared_request]() {
-            // Counted because this thread is detached: a tool that never returns
-            // must not be able to hang the turn that started it. A caller about to
-            // destroy shared state can then wait for it within a bound.
-            try {
-
-            // 1. Permission checks (sequential — only one prompt at a time)
-            enum class DeniedReason {
-                None,
-                InvalidArguments,
-                BlockedByTurnAllowList,
-                ReadOnlyMode,
-                Planning,
-                MemoryDisabled,
-                BlockedByHook,
-                UserDenied,
-                SkippedAfterEarlierDenial,
-            };
-            std::vector<bool> approved(tool_calls_accum->size());
-            std::vector<bool> read_only_tasks(tool_calls_accum->size(), false);
-            std::vector<DeniedReason> denied_reasons(tool_calls_accum->size(), DeniedReason::None);
-            std::vector<std::string> hook_denial_reasons(tool_calls_accum->size());
-            std::vector<std::string> argument_errors(tool_calls_accum->size());
-            // Structured argument-issue bookkeeping for recovery hints.
-            std::vector<std::string> argument_parameters(tool_calls_accum->size());
-            std::vector<std::string> argument_recovery_hints(tool_calls_accum->size());
-            std::vector<bool> replace_invalid_arguments(
-                tool_calls_accum->size(), false);
-            // Resolved definitions reused by the scheduler pass for recovery
-            // bookkeeping (empty where the tool was never found).
-            std::vector<std::optional<core::tools::ToolDefinition>> resolved_definitions(
-                tool_calls_accum->size());
-            std::string permission_mode;
-            {
-                std::lock_guard lock(self->history_mutex_);
-                permission_mode = std::string(to_string(self->current_mode_));
-            }
-            bool denied_any = false;
-            for (size_t i = 0; i < tool_calls_accum->size(); ++i) {
-                if (self->is_stop_requested() || !self->is_turn_current(turn_state)) {
-                    done_callback();
-                    return;
-                }
-                auto& tc = (*tool_calls_accum)[i];
-
-                // OpenAI-compatible streams may omit a tool-call id on every
-                // delta (the model emits arguments first and an id late, or
-                // never). An empty tool_call_id is invalid on that wire, so
-                // synthesize one before the call is persisted or answered.
-                if (tc.id.empty()) {
-                    tc.id = "call_" + core::utils::random_uuid_v4();
-                }
-
-                // Resolve the contract and settle the argument payload before
-                // any gate runs, so the hook, the permission prompt, the
-                // transcript and the executor all judge the *same* bytes.
-                // Validation cannot deny here: gating must not depend on tool
-                // registration, and denial precedence (allow-list, hook, user)
-                // is preserved by reporting argument failures further down.
-                std::optional<core::tools::schema::ArgumentIssue> argument_issue;
-                resolved_definitions[i] = self->resolve_tool_definition(tc.function.name);
-                if (resolved_definitions[i].has_value()) {
-                    auto normalized = core::tools::schema::validate_arguments(
-                        *resolved_definitions[i],
-                        tc.function.arguments);
-                    if (normalized.has_value()) {
-                        tc.function.arguments = std::move(*normalized);
-                    } else {
-                        argument_issue = std::move(normalized.error());
-                        replace_invalid_arguments[i] =
-                            argument_issue->code
-                                == core::tools::schema::ArgumentIssueCode::InvalidJson
-                            || argument_issue->code
-                                == core::tools::schema::ArgumentIssueCode::NotAnObject;
-                    }
-                } else {
-                    // An unregistered call cannot be executed. Avoid retaining
-                    // malformed arguments in replay history when there is no
-                    // schema available to classify them during validation.
-                    replace_invalid_arguments[i] =
-                        !core::utils::json::is_object(tc.function.arguments);
-                }
-
-                self->journal_tool_event(
-                    "tool_start", core::llm::Message{.role = "assistant", .tool_calls = {tc}});
-                if (turn_callbacks.on_tool_start) {
-                    turn_callbacks.on_tool_start(tc);
-                }
-                if (turn_state->memory_disabled_for_turn
-                    && tc.function.name == core::tools::names::kMemory) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::MemoryDisabled;
-                    tool_callback(tc.function.name, "[memory unavailable for this turn]");
-                    continue;
-                }
-                // `exec` is not a tool of its own: every call its script makes
-                // is gated against this step's offered tools.
-                if (!self->is_script_harness_call(tc.function.name)
-                    && !tool_is_allowed_for_turn(tc.function.name, turn_callbacks)) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::BlockedByTurnAllowList;
-                    tool_callback(tc.function.name, "[blocked by turn tool allow-list]");
-                    continue;
-                }
-                // A conversation that changes mode can still declare the tools
-                // the new mode withholds (core/llm/ToolDeclarations.hpp).
-                if (is_read_only_mode(agent_mode_from_string(permission_mode))
-                    && is_withheld_when_read_only(tc.function.name)) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::ReadOnlyMode;
-                    tool_callback(tc.function.name, "[blocked in " + permission_mode + " mode]");
-                    continue;
-                }
-                if (turn_state->plan_handoff
-                    && turn_state->plan_handoff->refuses(tc.function.name)
-                    && core::llm::find_tool(step_request->tools, core::tools::names::kExitPlanMode)) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::Planning;
-                    tool_callback(tc.function.name, "[left to the execution model]");
-                    continue;
-                }
-                if (denied_any) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::SkippedAfterEarlierDenial;
-                    tool_callback(tc.function.name, "[skipped after earlier denial]");
-                    continue;
-                }
-                const auto approval = self->approve_tool_call(
-                    tc, permission_mode, step_session_context, turn_state->change_tracker);
-                if (approval.hook_block) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::BlockedByHook;
-                    hook_denial_reasons[i] = *approval.hook_block;
-                    denied_any = true;
-                    tool_callback(
-                        tc.function.name,
-                        approval.hook_block->empty()
-                            ? "[blocked by PreToolUse hook]"
-                            : "[blocked by PreToolUse hook: " + *approval.hook_block + "]");
-                    continue;
-                }
-                read_only_tasks[i] = approval.read_only_task;
-                approved[i] = approval.approved;
-                if (!approved[i]) {
-                    denied_reasons[i] = DeniedReason::UserDenied;
-                    denied_any = true;
-                    tool_callback(tc.function.name, "[denied by user]");
-                    continue;
-                }
-
-                // Argument failures are reported only for calls that cleared
-                // every approval gate, so an unregistered or mis-shaped call
-                // can never pre-empt an allow-list, hook or user denial.
-                if (!resolved_definitions[i].has_value()) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::InvalidArguments;
-                    argument_errors[i] = "tool not found";
-                    tool_callback(tc.function.name, "[invalid tool call: tool not found]");
-                    continue;
-                }
-                if (argument_issue.has_value()) {
-                    approved[i] = false;
-                    denied_reasons[i] = DeniedReason::InvalidArguments;
-                    argument_errors[i] = argument_issue->message;
-                    argument_parameters[i] = argument_issue->parameter;
-                    if (auto hint = self->note_argument_validation_failure(
-                            tc.function.name,
-                            *resolved_definitions[i],
-                            *argument_issue,
-                            tc.function.arguments,
-                            *turn_state)) {
-                        argument_recovery_hints[i] = std::move(*hint);
-                    }
-                    tool_callback(
-                        tc.function.name,
-                        "[invalid tool arguments: " + argument_issue->message + "]");
-                    continue;
-                }
-            }
-
-            if (self->is_stop_requested() || !self->is_turn_current(turn_state)) {
-                done_callback();
-                return;
-            }
-
-            // The assistant message was provisionally persisted before tool
-            // validation. Reconcile it now: keep rejected bytes in this live
-            // execution for diagnostics, but store a replay-safe transcript
-            // and the final synthesized call IDs. The paired tool result below
-            // carries the validation error back to the model.
-            bool history_reconciled = false;
-            if (!self->apply_to_history_if_turn_current(
-                    turn_state,
-                    [&](std::vector<core::llm::Message>& history) {
-                        history_reconciled = reconcile_persisted_tool_calls(
-                            history,
-                            *tool_calls_accum,
-                            replace_invalid_arguments);
-                    })) {
-                done_callback();
-                return;
-            }
-            if (!history_reconciled) {
-                core::logging::error(
-                    "Could not reconcile the assistant tool call with the live turn; refusing to continue with an unsafe transcript.");
-                self->turn_failed_.store(true, std::memory_order_release);
-                done_callback();
-                return;
-            }
-
-            if (turn_state->auto_turn) {
-              std::vector<AutoToolIntent> intents;
-              intents.reserve(tool_calls_accum->size());
-              for (std::size_t i = 0; i < tool_calls_accum->size(); ++i) {
-                const auto &call = (*tool_calls_accum)[i];
-                intents.push_back(AutoToolIntent{
-                    .name = call.function.name,
-                    .arguments = call.function.arguments,
-                    .approved = approved[i],
-                    .read_only_subagent = read_only_tasks[i],
-                    .destructive_hint =
-                        resolved_definitions[i].has_value() &&
-                        resolved_definitions[i]->annotations.destructive_hint,
-                });
-              }
-              const auto writer =
-                  self->auto_turn_coordinator_.prepare_tool_batch(
-                      *turn_state->auto_turn,
-                      step_session_context.workspace_view().primary(),
-                      intents,
-                      [self] { return self->is_stop_requested(); });
-              if (turn_callbacks.on_status_log) {
-                switch (writer) {
-                case WorkspaceWriterState::Acquired:
-                  turn_callbacks.on_status_log(
-                      "\n[AUTO · exclusive repository writer lease "
-                      "acquired]\n");
-                  break;
-                case WorkspaceWriterState::Unavailable:
-                  // The batch still runs — the lease is a coordination aid,
-                  // not an authorization check — but the user must never be
-                  // told exclusion was held when it was not.
-                  turn_callbacks.on_status_log(
-                      "\n[AUTO · warning: mutating step is running without an "
-                      "exclusive repository lease]\n");
-                  break;
-                case WorkspaceWriterState::NotRequired:
-                  break;
-                }
-              }
-            }
-
-            // 2. Execute approved calls through a resource-aware scheduler.
-            std::shared_ptr<core::llm::LLMProvider> provider_for_task;
-            std::string active_provider_name_for_task;
-            std::string active_model_for_task;
-            std::string parent_mode_for_task;
-            std::shared_ptr<const std::vector<core::llm::Message>> parent_history_for_task;
-            std::string parent_summary_for_task;
-            // A worker forks the conversation and an advisor reads it, both
-            // as it stood before this batch.
-            const bool step_delegates = std::ranges::any_of(
-                *tool_calls_accum, [](const core::llm::ToolCall& call) {
-                    return call.function.name == SubagentOrchestrator::kTaskToolName
-                        || call.function.name == core::tools::names::kAdvisor;
-                });
-            {
-                std::lock_guard lock(self->history_mutex_);
-                provider_for_task = turn_state->provider;
-                active_provider_name_for_task = turn_state->provider_name;
-                if (active_provider_name_for_task.empty()) {
-                    active_provider_name_for_task = provider_name_snapshot;
-                }
-                active_model_for_task = turn_state->model;
-                parent_mode_for_task =
-                    std::string(to_string(self->current_mode_));
-                if (step_delegates) {
-                    parent_history_for_task =
-                        std::make_shared<const std::vector<core::llm::Message>>(self->history_);
-                    parent_summary_for_task = self->context_summary_;
-                }
-            }
-
-            turn_state->deduplicator.begin_step();
-            auto dedup_stop_requested = std::make_shared<std::atomic<bool>>(false);
-            std::vector<ScheduledToolTask<core::llm::Message>> scheduled_tasks;
-            scheduled_tasks.reserve(tool_calls_accum->size());
-            std::vector<std::size_t> original_task_index_by_dedup_index;
-            original_task_index_by_dedup_index.reserve(tool_calls_accum->size());
-            for (size_t i = 0; i < tool_calls_accum->size(); ++i) {
-                const auto& tc = (*tool_calls_accum)[i];
-                if (!approved[i]) {
-                    const bool invalid_arguments =
-                        denied_reasons[i] == DeniedReason::InvalidArguments;
-                    const bool skipped_after_denial =
-                        denied_reasons[i] == DeniedReason::SkippedAfterEarlierDenial;
-                    const bool blocked_by_turn_allow_list =
-                        denied_reasons[i] == DeniedReason::BlockedByTurnAllowList;
-                    const bool memory_disabled = denied_reasons[i] == DeniedReason::MemoryDisabled;
-                    const bool blocked_by_hook =
-                        denied_reasons[i] == DeniedReason::BlockedByHook;
-                    std::string error_payload;
-                    if (invalid_arguments) {
-                        // Structured rejection payload: the offending parameter
-                        // and a recovery hint give the model an immediate,
-                        // actionable correction path.
-                        core::utils::JsonWriter payload_writer(96);
-                        {
-                            auto payload = payload_writer.object();
-                            payload_writer.kv_str(
-                                "error",
-                                "Invalid tool arguments: " + argument_errors[i]);
-                            if (!argument_parameters[i].empty()) {
-                                payload_writer.comma().kv_str(
-                                    "parameter", argument_parameters[i]);
-                            }
-                            if (!argument_recovery_hints[i].empty()) {
-                                payload_writer.comma().kv_str(
-                                    "recovery_hint", argument_recovery_hints[i]);
-                            }
-                        }
-                        error_payload = std::move(payload_writer).take();
-                    } else if (skipped_after_denial) {
-                        error_payload =
-                            R"({"error":"Tool call skipped after a previous denial in this step."})";
-                    } else if (memory_disabled) {
-                        error_payload = R"({"error":"Memory is unavailable for the rest of this turn after repeated write failures. Continue the user's task without memory."})";
-                    } else if (blocked_by_turn_allow_list) {
-                        error_payload =
-                            R"({"error":"Tool call blocked by the turn tool allow-list."})";
-                    } else if (denied_reasons[i] == DeniedReason::ReadOnlyMode) {
-                        error_payload =
-                            R"({"error":"This mode is read-only: the tool is not available."})";
-                    } else if (denied_reasons[i] == DeniedReason::Planning) {
-                        error_payload =
-                            R"({"error":"Plan mode is on: the execution model makes the edits. Call exit_plan_mode with the plan."})";
-                    } else if (blocked_by_hook) {
-                        error_payload = std::format(
-                            R"({{"error":"Tool call blocked by PreToolUse hook: {}"}})",
-                            core::utils::escape_json_string(hook_denial_reasons[i]));
-                    } else {
-                        error_payload = R"({"error":"Tool call denied by user."})";
-                    }
-                    scheduled_tasks.push_back({
-                        .accesses = no_tool_access(),
-                        .run = [tc, error_payload]() {
-                            return core::llm::Message{
-                            .role        = "tool",
-                            .content     = error_payload,
-                            .name        = tc.function.name,
-                            .tool_call_id = tc.id,
-                            .tool_calls   = {}
-                            };
-                        },
-                    });
-                    continue;
-                }
-
-                const auto dedup_decision = turn_state->deduplicator.register_call(tc);
-                if (dedup_decision.duplicate_in_step) {
-                    const std::size_t original_task_index =
-                        dedup_decision.original_index < original_task_index_by_dedup_index.size()
-                            ? original_task_index_by_dedup_index[dedup_decision.original_index]
-                            : i;
-                    scheduled_tasks.push_back({
-                        .accesses = no_tool_access(),
-                        .after = {original_task_index},
-                        .run = [tc,
-                                original_index = dedup_decision.original_index,
-                                deduplicator = &turn_state->deduplicator]() {
-                            auto result = deduplicator->duplicate_result(original_index)
-                                .value_or(R"({"error":"Tool call deduplicated before the original result was available."})");
-                            return core::llm::Message{
-                                .role         = "tool",
-                                .content      = std::move(result),
-                                .name         = tc.function.name,
-                                .tool_call_id = tc.id,
-                                .tool_calls   = {}
-                            };
-                        },
-                    });
-                    continue;
-                }
-
-                if (dedup_decision.original_index >= original_task_index_by_dedup_index.size()) {
-                    original_task_index_by_dedup_index.resize(dedup_decision.original_index + 1);
-                }
-                original_task_index_by_dedup_index[dedup_decision.original_index] =
-                    scheduled_tasks.size();
-                auto planned = plan_tool_call(tc, step_session_context);
-                if (read_only_tasks[i]) {
-                    planned.accesses = read_all_tool_access();
-                }
-                scheduled_tasks.push_back({
-                    .accesses = std::move(planned.accesses),
-                    .run = [self, tc, &tool_callback, &turn_callbacks, &text_callback,
-                     dedup_index = dedup_decision.original_index,
-                     deduplicator = &turn_state->deduplicator,
-                     dedup_stop_requested,
-                     recovery_definition = resolved_definitions[i],
-                     recovery_turn_state = turn_state.get(),
-                     session_context = step_session_context,
-                     provider_for_task,
-                     active_provider_name_for_task,
-                     active_model_for_task,
-                     parent_mode_for_task,
-                     step_request,
-                     parent_history_for_task,
-                     parent_summary_for_task]() -> core::llm::Message {
-                        if (turn_callbacks.on_tool_running) turn_callbacks.on_tool_running(tc);
-                        tool_callback(tc.function.name, tc.function.arguments);
-                        // Registered for exactly as long as the call executes,
-                        // so interrupt_running_tools() reaches it and nothing
-                        // that has not started or already finished.
-                        const auto running_call = std::make_shared<RunningToolCall>();
-                        {
-                            std::lock_guard lock(self->running_tools_mutex_);
-                            self->running_tools_.push_back(running_call);
-                        }
-                        struct RunningToolRegistration {
-                            Agent& agent;
-                            const std::shared_ptr<RunningToolCall>& call;
-                            bool registered = true;
-                            void release() {
-                                if (!std::exchange(registered, false)) return;
-                                std::lock_guard lock(agent.running_tools_mutex_);
-                                std::erase(agent.running_tools_, call);
-                            }
-                            ~RunningToolRegistration() { release(); }
-                        } running_registration{*self, running_call};
-                        // A tool call ends early on a turn stop (Esc, /stop)
-                        // or on an interrupt of just the running tools.
-                        const auto tool_cancelled = [self, running_call] {
-                            return self->is_stop_requested()
-                                || running_call->interrupted.load(std::memory_order_acquire);
-                        };
-                        std::string result = self->dispatch_tool(tc, ToolCallScope{
-                            .session_context = session_context,
-                            .provider = provider_for_task,
-                            .provider_name = active_provider_name_for_task,
-                            .model = active_model_for_task,
-                            .parent_mode = parent_mode_for_task,
-                            .effort = step_request->effort,
-                            .parent_history = parent_history_for_task,
-                            .parent_summary = parent_summary_for_task,
-                            .turn_state = recovery_turn_state,
-                            .turn_callbacks = &turn_callbacks,
-                            .request = step_request,
-                            .tool_trace = tool_callback,
-                            .cancelled = tool_cancelled,
-                            .show_user = text_callback,
-                        });
-                        running_registration.release();
-                        if (running_call->interrupted.load(std::memory_order_acquire)) {
-                            result = annotate_user_interrupt(std::move(result));
-                        }
-                        // Taken from the raw result: history compaction may
-                        // rewrite the envelope that names the image.
-                        auto result_media = tool_result_media(tc.function.name, result, self->session_id());
-                        self->journal_tool_event(
-                            "tool_result",
-                            core::llm::Message{.role = "tool", .content = result, .tool_call_id = tc.id});
-                        self->note_tool_result(
-                            tc, recovery_definition, result, *recovery_turn_state);
-                        if (recovery_definition.has_value()) {
-                          self->apply_tool_recovery_outcome(
-                              tc, *recovery_definition, *recovery_turn_state,
-                              !recovery::result_indicates_error(result), result);
-                        }
-                        const auto history_limits = tool_output_history::limits_for_tool(
-                            tc.function.name,
-                            static_cast<std::size_t>(std::max(
-                                0,
-                                core::config::ConfigManager::get_instance()
-                                    .get_config()
-                                    .tool_output_token_limit)));
-                        auto compact_result = tool_output_history::prepare_for_history(
-                            tc.function.name,
-                            result,
-                            history_limits,
-                            core::config::ConfigManager::get_instance()
-                                .get_config()
-                                .context_compression,
-                            core::agent::tool_output_history::Context{
-                                .tool_arguments = tc.function.arguments,
-                                .session_id = session_context.session_id,
-                                .task = [&] {
-                                    for (const auto& message : self->history_ | std::views::reverse) {
-                                        if (message.role == "user" && !message.synthetic) return std::string_view(message.content);
-                                    }
-                                    return std::string_view{};
-                                }(),
-                            });
-                        if (compact_result.needs_recovery) {
-                            if (auto stored = self->tool_result_store_.store(
-                                    session_context.session_id,
-                                    tc.id,
-                                    result);
-                                stored.has_value()) {
-                                compact_result.content = compact_result.plain_text
-                                    ? ToolResultStore::attach_plain_reference(
-                                          std::move(compact_result.content), *stored)
-                                    : ToolResultStore::attach_reference(
-                                          std::move(compact_result.content), *stored);
-                            } else {
-                                core::logging::warn(
-                                    "[Agent] Could not offload {} result; preserving original: {}",
-                                    tc.function.name,
-                                    stored.error());
-                                compact_result.content = std::move(result);
-                            }
-                        }
-                        result = std::move(compact_result.content);
-                        auto dedup_final = deduplicator->finalize_for_model(
-                            dedup_index,
-                            std::move(result));
-                        if (dedup_final.stop_turn) {
-                            dedup_stop_requested->store(true, std::memory_order_release);
-                        }
-                        result = std::move(dedup_final.result);
-                        deduplicator->complete_original(dedup_index, result);
-                        core::llm::Message message{
-                            .role         = "tool",
-                            .content      = result,
-                            .name         = tc.function.name,
-                            .tool_call_id = tc.id,
-                            .tool_calls   = {}
-                        };
-                        std::ranges::move(result_media, std::back_inserter(message.content_parts));
-                        std::ranges::move(self->take_script_media(tc.id),
-                                          std::back_inserter(message.content_parts));
-                        self->run_post_tool_hooks(
-                            tc, message, session_context, recovery_turn_state->change_tracker);
-                        return message;
-                    },
-                });
-            }
-
-            ToolCallScheduler<core::llm::Message> scheduler;
-            auto tool_messages = scheduler.run(
-                std::move(scheduled_tasks),
-                [self, turn_state, tool_calls_accum, &turn_callbacks](
-                    std::size_t index,
-                    const core::llm::Message& result) {
-                    // The scheduler observes results as they complete. Settle
-                    // the corresponding transcript row now instead of making
-                    // a fast tool retain its spinner behind a slower sibling.
-                    // History is still appended below in call order, once the
-                    // complete batch is available.
-                    if (!self->is_turn_current(turn_state)
-                        || !turn_callbacks.on_tool_finish
-                        || index >= tool_calls_accum->size()) {
-                        return;
-                    }
-                    turn_callbacks.on_tool_finish((*tool_calls_accum)[index], result);
-                });
-            turn_state->deduplicator.end_step();
-            if (core::hooks::dispatch(
-                    core::hooks::HookEvent::PostToolBatch,
-                    build_tool_batch_hook_payload(*tool_calls_accum, tool_messages),
-                    step_session_context, {}, turn_state->change_tracker) > 0
-                && turn_state->change_tracker) {
-                turn_state->change_tracker->note_unscoped_mutation("a post-batch hook");
-            }
-
-            const bool stop_requested_after_tools = self->is_stop_requested();
-            if (!self->is_turn_current(turn_state)) {
-                done_callback();
-                return;
-            }
-
-            // 3. Collect results and assess failures
-            int failure_count = 0;
-            int failed_memory_writes = 0;
-            int ignored_memory_failures = 0;
-            bool memory_write_succeeded = false;
-            bool rejected_disabled_memory = false;
-            const bool dedup_requested_stop =
-                dedup_stop_requested->load(std::memory_order_acquire);
-            for (std::size_t i = 0; i < tool_messages.size(); ++i) {
-                auto msg = std::move(tool_messages[i]);
-                const bool tool_ok = !is_tool_error(msg.content);
-                if (!tool_ok) ++failure_count;
-                const auto& tool_call = (*tool_calls_accum)[i];
-                if (denied_reasons[i] == DeniedReason::MemoryDisabled) {
-                    rejected_disabled_memory = true;
-                    if (!tool_ok) ++ignored_memory_failures;
-                } else if ((approved[i] || denied_reasons[i] == DeniedReason::InvalidArguments)
-                           && tool_call.function.name == core::tools::names::kMemory) {
-                    const auto action = core::utils::json::string_field(tool_call.function.arguments, "action");
-                    if (action == "remember" || action == "update" || action == "merge") {
-                        if (tool_ok) memory_write_succeeded = true;
-                        else {
-                            ++failed_memory_writes;
-                            ++ignored_memory_failures;
-                        }
-                    }
-                }
-                const int32_t argument_tokens =
-                    core::session::SessionStats::estimate_payload_tokens(
-                        tool_call.function.arguments);
-                const int32_t result_tokens =
-                    core::session::SessionStats::estimate_payload_tokens(msg.content);
-                self->session_stats_registry_->record_tool_call(
-                    step_session_context.session_id,
-                    tool_call.function.name,
-                    tool_ok,
-                    argument_tokens,
-                    result_tokens,
-                    i < tool_cost_attribution->size()
-                        ? (*tool_cost_attribution)[i].first
-                        : 0,
-                    i < tool_cost_attribution->size()
-                        ? (*tool_cost_attribution)[i].second
-                        : 0);
-                const std::string ledger_actor = turn_callbacks.ledger_actor.empty()
-                    ? std::string("agent")
-                    : turn_callbacks.ledger_actor;
-                self->budget_tracker_->record_event({
-                    .kind = core::budget::TokenLedgerEventKind::Estimate,
-                    .source = core::budget::TokenLedgerSource::ToolPayload,
-                    .session_id = step_session_context.session_id,
-                    .actor = ledger_actor,
-                    .tool_name = tool_call.function.name,
-                    .note = tool_ok ? std::string{} : std::string("tool_error"),
-                    .usage = core::llm::TokenUsage{
-                        .prompt_tokens = argument_tokens,
-                        .completion_tokens = result_tokens,
-                        .total_tokens = argument_tokens + result_tokens,
-                    },
-                    .should_estimate_cost = false,
-                    .billable = false,
-                    .cost_micro_usd = 0,
-                });
-                if (!self->apply_to_history_if_turn_current(
-                        turn_state,
-                        [&](std::vector<core::llm::Message>& history) {
-                            history.push_back(msg);
-                        })) {
-                    done_callback();
-                    return;
-                }
-            }
-
-            // 4. Loop-breaker: stop if all tools failed for N rounds in a row
-            if (failed_memory_writes > 0) ++turn_state->memory_write_failure_rounds;
-            else if (memory_write_succeeded) turn_state->memory_write_failure_rounds = 0;
-            if (turn_state->memory_write_failure_rounds >= 2) {
-                turn_state->memory_disabled_for_turn = true;
-            }
-            // Memory capture is ancillary: its failures have their own bounded
-            // recovery and must not trip the general tool loop breaker.
-            const int relevant_calls = static_cast<int>(tool_messages.size()) - ignored_memory_failures;
-            const bool all_failed = relevant_calls > 0
-                && failure_count - ignored_memory_failures == relevant_calls;
-            {
-                std::lock_guard lock(self->history_mutex_);
-                if (all_failed) {
-                    ++self->consecutive_failure_rounds_;
-                } else if (relevant_calls > 0) {
-                    self->consecutive_failure_rounds_ = 0;
-                }
-            }
-
-            int rounds;
-            {
-                std::lock_guard lock(self->history_mutex_);
-                rounds = self->consecutive_failure_rounds_;
-            }
-
-            if (rounds >= kLoopBreakerThreshold) {
-                // Notify the TUI and stop recursing
-                std::function<void(int)> break_fn;
-                {
-                    std::lock_guard lock(self->history_mutex_);
-                    break_fn = self->on_loop_break_;
-                    self->consecutive_failure_rounds_ = 0;
-                }
-                if (break_fn) break_fn(rounds);
-                done_callback();
-                return;
-            }
-
-            if (stop_requested_after_tools || self->is_stop_requested()) {
-                done_callback();
-                return;
-            }
-
-            // An unsolicited tool call cannot extend a worker's final handoff:
-            // it is asked once more for the handoff, this time offered no tools.
-            // Its rejection has been paired in history, so this is resumable.
-            if (turn_callbacks.reserve_final_step && !turn_callbacks.allow_tool_calls
-                && turn_state->max_steps > 0 && turn_state->steps_taken >= turn_state->max_steps) {
-                if (!turn_state->final_handoff_without_tools) {
-                    turn_state->final_handoff_without_tools = true;
-                    self->step(text_callback, tool_callback, done_callback,
-                               turn_callbacks, turn_state);
-                    return;
-                }
-                done_callback();
-                return;
-            }
-
-            // A denial always pauses, even when another call in the same batch
-            // attempted to use disabled memory.
-            if (denied_any) {
-                done_callback();
-                return;
-            }
-
-            if (rejected_disabled_memory) {
-                if (!turn_callbacks.allow_tool_calls
-                    || turn_state->final_response_after_repeat_stop_requested) {
-                    done_callback();
-                    return;
-                }
-                turn_state->final_response_after_repeat_stop_requested = true;
-                auto final_callbacks = turn_callbacks;
-                final_callbacks.allow_tool_calls = false;
-                self->step(text_callback, tool_callback, done_callback,
-                           std::move(final_callbacks), turn_state);
-                return;
-            }
-
-            if (dedup_requested_stop) {
-                if (!turn_state->final_response_after_repeat_stop_requested) {
-                    turn_state->final_response_after_repeat_stop_requested = true;
-                    auto final_callbacks = turn_callbacks;
-                    final_callbacks.allow_tool_calls = false;
-                    self->step(
-                        text_callback,
-                        tool_callback,
-                        done_callback,
-                        std::move(final_callbacks),
-                        turn_state);
-                    return;
-                }
-                done_callback();
-                return;
-            }
-
-            // 5. Continue the agentic loop
-            // A transparent rotation is safe here because the current step's
-            // tool results are already in history and the next request can
-            // continue from the handoff summary with a leaner working set.
-            if (turn_callbacks.allow_efficiency_rotation) {
-                self->run_efficiency_rotation_if_needed(
-                    turn_callbacks.min_context_utilization_for_rotation);
-            }
-            self->take_next_step(text_callback, tool_callback, done_callback, turn_callbacks, turn_state);
-            } catch (const std::exception& e) {
-                core::logging::error("Agent tool loop crashed: {}", e.what());
-                text_callback(std::string("\n[Internal tool execution error: ") + e.what() + "]");
-                done_callback();
-            } catch (...) {
-                core::logging::error("Agent tool loop crashed: unknown exception");
-                text_callback("\n[Internal tool execution error: unknown exception]");
-                done_callback();
-            }
-
-        })).detach();
-    };
+    const auto stream = std::make_shared<ReplyStream>(self, ReplyStream::Step{
+        .provider = provider,
+        .provider_name = provider_name_snapshot,
+        .request = shared_request,
+        .started_at = std::chrono::system_clock::now(),
+        .history_size = request_history_size,
+        .measurement = request_measurement,
+        .session_context = step_session_context,
+        .turn_callbacks = turn_callbacks,
+        .turn_state = turn_state,
+        .text_callback = text_callback,
+        .tool_callback = tool_callback,
+        .done_callback = done_callback,
+    });
 
     std::vector<std::string> recalled_memory_entry_ids;
     {
@@ -5932,52 +3290,22 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
     }
 
-    // A reply stuck in a loop would run on to its output limit. It is cut,
-    // the looped output leaves the history so the next request does not show
-    // the model its own loop, and the turn goes on from before the loop.
-    auto loop_guard = std::make_shared<core::llm::ReplyLoopGuard>();
-    auto loop_tripped = std::make_shared<bool>(false);
-    auto guarded_chunk =
-        [provider, on_stream_chunk, loop_guard, loop_tripped, assistant_response, reply_loop,
-         reasoning_accum, reasoning_protocol_accum, tool_calls_accum, continuation_accum](
-            const core::llm::StreamChunk& chunk) {
-        if (*loop_tripped) return;
-        if (chunk.reset_attempt) {
-            loop_guard->reset();
-        } else if (!chunk.is_error && !chunk.transport_cut) {
-            if (auto trip = loop_guard->feed(chunk)) {
-                *loop_tripped = true;
-                core::logging::warn("[Agent] {} loop detected; cutting the reply",
-                                    trip->reasoning ? "Reasoning" : "Text");
-                provider->cancel();
-                keep_prefix(trip->reasoning ? *reasoning_accum : *assistant_response, trip->loop_start);
-                if (reasoning_accum->empty()) reasoning_protocol_accum->clear();
-                // Calls and signed reasoning from the cut reply cannot be kept.
-                tool_calls_accum->clear();
-                continuation_accum->clear();
-                *reply_loop = std::move(*trip);
-                on_stream_chunk(core::llm::StreamChunk::make_final("reply_loop"));
-                return;
-            }
-        }
-        on_stream_chunk(chunk);
-    };
-
     try {
-        provider->stream_response(*shared_request, guarded_chunk);
+        provider->stream_response(*shared_request, [stream](const core::llm::StreamChunk& chunk) {
+            stream->on_chunk(chunk);
+        });
     } catch (const std::exception& e) {
         core::logging::error("Provider threw before streaming started: {}", e.what());
-        on_stream_chunk(core::llm::StreamChunk::make_error(
+        stream->on_chunk(core::llm::StreamChunk::make_error(
             std::string("\n[Provider startup error: ") + e.what() + "]"));
     } catch (...) {
         core::logging::error("Provider threw before streaming started: unknown exception");
-        on_stream_chunk(core::llm::StreamChunk::make_error(
+        stream->on_chunk(core::llm::StreamChunk::make_error(
             "\n[Provider startup error: unknown exception]"));
     }
-
-    // stream_response() has returned, so no provider lock is held any more and
-    // a continuation the callback asked for may re-enter the provider.
-    pending_continuation->release();
+    // No provider lock is held any more: a continuation the reply asked for
+    // may re-enter the provider.
+    stream->stream_returned();
 }
 
 // ---------------------------------------------------------------------------
@@ -6076,8 +3404,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
     std::lock_guard lock(history_mutex_);
     ++conversation_generation_;
     // A set-aside conversation comes back with the values its scripts stored.
-    if (kind == HistoryLoad::Resume) tool_scripts_.clear();
-    clear_script_media();
+    tool_dispatcher_.conversation_replaced(kind == HistoryLoad::Resume);
     current_mode_ = agent_mode_from_string(mode);
     context_summary_ = context_summary;
     recent_files_.reset(messages, session_context_);
@@ -6093,7 +3420,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
       }
       break;
     }
-    consecutive_failure_rounds_ = 0;
+    loop_breaker_.reset();
     orchestrator_.clear_sessions();
     reset_efficiency_tracking_unlocked();
     // A replaced conversation has its own cache; a resumed one is re-seeded by
@@ -6417,61 +3744,9 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
                                std::function<void(bool)> finished_callback,
                                CompactionTrigger trigger,
                                std::size_t incoming_tokens) {
-    int threshold = 0;
-    HistoryCompactionPlan plan;
-    std::shared_ptr<core::llm::LLMProvider> provider;
-    std::string active_skill_context;
-    std::string model;
-    std::shared_ptr<const core::llm::ChatRequest> native_request;
-    std::optional<CachedCompaction> cached;
-    std::uint64_t base_revision = 0;
-    core::context::CompactionDecision compaction;
-    {
-        std::lock_guard lock(history_mutex_);
-        if (compaction_in_progress_) return false;
-        threshold = auto_compact_policy_.configured_token_threshold;
-        // A refused request cannot go out until the conversation is
-        // smaller, whatever the trigger setting.
-        if (trigger == CompactionTrigger::Now) threshold = std::max(threshold, 1);
-        provider = provider_;
-        model = active_model_;
-        compaction = core::context::ContextWindowTracker::compaction_decision(
-            history_,
-            provider,
-            model,
-            auto_compact_policy_,
-            context_calibration_unlocked(),
-            incoming_tokens);
-        if (trigger == CompactionTrigger::Now) compaction.should_compact = true;
-        if (threshold > 0 && compaction.should_compact) {
-            plan = HistoryCompactionPlanner::plan(
-                history_,
-                context_summary_,
-                compaction_policy(provider_, active_model_));
-            active_skill_context = collect_active_skill_context(history_);
-            native_request = native_compaction_request_unlocked();
-            // A refused request does not fit; its continuation would not either.
-            if (trigger == CompactionTrigger::WhenDue) cached = cached_auto_compaction_unlocked();
-            base_revision = history_revision_;
-            compaction_in_progress_ = true;
-        }
-    }
-
-    // Auto-compact disabled
-    if (threshold <= 0) return false;
-
-    if (!compaction.should_compact) return false;
-
-    launch_compaction_transaction(
-        std::move(plan),
-        base_revision,
-        std::move(active_skill_context),
-        std::move(provider),
-        std::move(model),
-        HistoryCompactionReason::Auto,
-        std::move(status_log_callback), {}, std::move(finished_callback),
-        std::move(native_request), std::move(cached));
-    return true;
+    return compaction_.compact_if_due(trigger, incoming_tokens,
+                                      {.on_status = std::move(status_log_callback),
+                                       .on_finished = std::move(finished_callback)});
 }
 
 void Agent::update_session_context(std::function<void(core::context::SessionContext&)> modifier) {

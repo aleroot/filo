@@ -514,6 +514,18 @@ set(FILO_CORE_SOURCES
     src/core/agent/AutoTurnCoordinator.cpp
     src/core/agent/DelegatedAgentRunner.cpp
     src/core/agent/StepBudget.cpp
+    src/core/agent/ToolBatch.cpp
+    src/core/agent/ToolBatchRunner.cpp
+    src/core/agent/HookPayloads.cpp
+    src/core/agent/ReplyRecovery.cpp
+    src/core/agent/ReplyStream.cpp
+    src/core/agent/ToolPermissions.cpp
+    src/core/agent/ToolDispatcher.cpp
+    src/core/agent/CompactionSummary.cpp
+    src/core/agent/CacheContinuation.cpp
+    src/core/agent/PromptCacheRenewal.cpp
+    src/core/agent/CompactionCoordinator.cpp
+    src/core/agent/LoopBreaker.cpp
     src/core/agent/WorkerCompletion.cpp
     src/core/agent/WorkerChain.cpp
     src/core/agent/MemoryMaintenance.cpp
@@ -1003,6 +1015,11 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_reasoning_capabilities.cpp
     tests/test_reply_loop_guard.cpp
     tests/test_unfinished_reply.cpp
+    tests/test_tool_batch.cpp
+    tests/test_reply_recovery.cpp
+    tests/test_tool_dispatcher.cpp
+    tests/test_compaction_coordinator.cpp
+    tests/test_loop_breaker.cpp
     tests/test_worker_completion.cpp
     tests/test_sleep_tool.cpp
     tests/test_response_item_ids.cpp

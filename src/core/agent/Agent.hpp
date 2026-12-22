@@ -30,18 +30,24 @@
 #include "../verification/Verification.hpp"
 #include "AgentMode.hpp"
 #include "AutoTurnCoordinator.hpp"
+#include "CompactionCoordinator.hpp"
 #include "CompactionFiles.hpp"
+#include "ConversationIdentity.hpp"
+#include "LoopBreaker.hpp"
 #include "HistoryCompactionPlanner.hpp"
 #include "HistoryCompactor.hpp"
-#include "IdleSummary.hpp"
 #include "PermissionGate.hpp"
 #include "PlanHandoff.hpp"
 #include "PromptCacheGuard.hpp"
+#include "PromptCacheRenewal.hpp"
 #include "PromptCacheTracker.hpp"
+#include "ReplyRecovery.hpp"
 #include "RequestFingerprint.hpp"
 #include "SubagentEvents.hpp"
 #include "SubagentOrchestrator.hpp"
 #include "ToolApproval.hpp"
+#include "ToolDispatcher.hpp"
+#include "ToolPermissions.hpp"
 #include "ToolCallDeduplicator.hpp"
 #include "ToolResultStore.hpp"
 #include "TurnCacheKeeper.hpp"
@@ -187,6 +193,10 @@ public:
         /// An advisor Filo hosts is a tool call, reported like any other.
         std::function<void(const core::llm::AdvisorEvent&)> on_advisor_event = {};
         std::function<bool()> cancellation_requested = {};
+
+        /// The turn may call @p tool_name: tool calls are on, and the
+        /// allow-list and the withheld tools let it through.
+        [[nodiscard]] bool allows_tool(std::string_view tool_name) const;
     };
 
     /// Dependency-injection constructor. Execution roots that run concurrent
@@ -348,8 +358,7 @@ public:
 
     // Set the permission profile (Interactive, Standard, Autonomous).
     void set_permission_profile(PermissionProfile profile) {
-        std::lock_guard lock(history_mutex_);
-        permission_profile_ = profile;
+        permissions_.set_profile(profile);
     }
 
     /// Hands @p message to the turn that is running; it joins the
@@ -443,11 +452,7 @@ public:
                                        std::string_view provider_name,
                                        std::string_view model);
 
-    struct PromptCacheRefresh {
-        bool refreshed = false;
-        core::llm::TokenUsage usage = {};
-        std::string error = {};
-    };
+    using PromptCacheRefresh = core::agent::PromptCacheRefresh;
 
     /// Re-sends the last request on an isolated provider instance and stops
     /// it at the first output, which renews the provider's cache lifetime
@@ -585,14 +590,12 @@ public:
     // When null, all tool calls are executed without approval (headless mode).
     // -----------------------------------------------------------------------
     void set_permission_fn(std::function<bool(std::string_view, std::string_view)> fn) {
-        std::lock_guard lock(history_mutex_);
-        permission_fn_ = std::move(fn);
+        permissions_.set_gate(std::move(fn));
     }
 
     // Called by TUI when the loop breaker fires (agent stuck).
     void set_loop_break_fn(std::function<void(int)> fn) {
-        std::lock_guard lock(history_mutex_);
-        on_loop_break_ = std::move(fn);
+        loop_breaker_.set_on_break(std::move(fn));
     }
 
     void set_auto_compact_threshold(int threshold) {
@@ -674,23 +677,20 @@ public:
     /// attribute the requests it sends (codex-rs `x-openai-subagent`). A
     /// conversation's own agent leaves it empty.
     void set_subagent_label(std::string label) {
-        std::lock_guard lock(history_mutex_);
-        subagent_label_ = std::move(label);
+        identity_.with_lock([&](ConversationIdentity& id) { id.subagent_label = std::move(label); });
     }
 
     /// The conversation this agent runs as. Empty for the conversation the
     /// user talks to; a delegated worker owns its own conversation and never
     /// continues the one that spawned it.
     void set_conversation_scope(std::string scope) {
-        std::lock_guard lock(history_mutex_);
-        conversation_scope_ = std::move(scope);
+        identity_.with_lock([&](ConversationIdentity& id) { id.conversation_scope = std::move(scope); });
     }
 
     /// The conversation this agent runs as, empty when it runs as the
     /// conversation the user talks to.
     [[nodiscard]] std::string conversation_scope() const {
-        std::lock_guard lock(history_mutex_);
-        return conversation_scope_;
+        return identity_.with_lock([](const ConversationIdentity& id) { return id.conversation_scope; });
     }
 
     /// The prompt-cache key this conversation's requests carry. Empty, the
@@ -698,30 +698,28 @@ public:
     /// prompt starts like its parent's sets the parent's key, so a provider
     /// that routes by key finds the prefix they share.
     void set_prompt_cache_key(std::string key) {
-        std::lock_guard lock(history_mutex_);
-        prompt_cache_key_ = std::move(key);
+        identity_.with_lock([&](ConversationIdentity& id) { id.prompt_cache_key = std::move(key); });
     }
 
     /// The thread that spawned this conversation, empty for the conversation
     /// the user started. The endpoint is told which thread owns a worker.
     void set_parent_thread_id(std::string thread_id) {
-        std::lock_guard lock(history_mutex_);
-        parent_thread_id_ = std::move(thread_id);
+        identity_.with_lock([&](ConversationIdentity& id) { id.parent_thread_id = std::move(thread_id); });
     }
 
     /// The first turn of the tree this conversation belongs to.
     [[nodiscard]] std::string root_turn_id() const {
-        std::lock_guard lock(history_mutex_);
-        return root_turn_id_;
+        return identity_.with_lock([](const ConversationIdentity& id) { return id.root_turn_id; });
     }
 
     /// The turn that spawned this conversation and the first turn of the tree
     /// it belongs to, empty for the conversation the user started. The
     /// endpoint is told which turn owns a worker.
     void set_turn_ancestry(std::string parent_turn_id, std::string root_turn_id) {
-        std::lock_guard lock(history_mutex_);
-        parent_turn_id_ = std::move(parent_turn_id);
-        root_turn_id_ = std::move(root_turn_id);
+        identity_.with_lock([&](ConversationIdentity& id) {
+            id.parent_turn_id = std::move(parent_turn_id);
+            id.root_turn_id = std::move(root_turn_id);
+        });
     }
 
     void reload_subagent_profiles(const core::config::AppConfig& app_config);
@@ -751,24 +749,8 @@ private:
     struct TurnState {
         int steps_taken = 0;
         int max_steps = LoopLimits::kDefaultMaxStepsPerTurn;
-        int max_output_recovery_count = 0;
-        // How many times this turn resumed an answer the transport cut.
-        int transport_cut_recovery_count = 0;
-        // How many times this turn continued after the provider left it open.
-        int turn_continuation_count = 0;
-        // How many times this turn asked again after a content filter.
-        int content_filter_retry_count = 0;
-        // How many times this turn went on from before a reply loop.
-        int reply_loop_recovery_count = 0;
-        // How many times this turn asked again after a reply with no answer
-        // and no tool call.
-        int empty_stop_retry_count = 0;
-        // How many times this turn asked again after a reply that announced
-        // its next action and then ended.
-        int unexpected_stop_retry_count = 0;
-        // How many times this turn compacted and sent again after the
-        // provider refused the request as larger than its context window.
-        int context_overflow_recovery_count = 0;
+        /// The recoveries this turn took from replies that ended badly.
+        ReplyRecoveries recoveries;
         std::string transport_turn_id;
         std::optional<core::context::PromptPlan> prompt_plan;
         ToolCallDeduplicator deduplicator;
@@ -812,8 +794,6 @@ private:
         std::shared_ptr<core::changes::TurnChangeTracker> change_tracker;
         // The workspace version change_tracker follows (follow_step_workspace).
         std::uint64_t tracked_workspace_version = 0;
-        // How many times this turn resumed a paused server-side advisor call.
-        int advisor_resumes = 0;
         // The advisor this turn runs. A delegated worker inherits it and
         // resolves it again against its own model.
         std::optional<core::llm::AdvisorBinding> advisor = {};
@@ -865,14 +845,6 @@ private:
         std::optional<core::context::ProjectFactsSnapshot> project_facts);
     /// The conversation already holds a prompt of the user's.
     [[nodiscard]] bool continues_conversation_unlocked() const;
-    /// When a compaction may start.
-    enum class CompactionTrigger {
-        /// Once the history has grown past the auto-compact threshold.
-        WhenDue,
-        /// Right away, whatever the threshold or auto-compact setting: the
-        /// provider refused the request as larger than its context window.
-        Now,
-    };
     /// Compacts the history, then takes the turn's next step. When the
     /// compaction ends without compacting, @p not_compacted runs instead; an
     /// empty one steps anyway. Returns false, and does nothing, when no
@@ -938,50 +910,17 @@ private:
                                      bool executed_ok,
                                      std::string& result);
 
-    /// Everything an approved tool call needs to run, besides itself.
-    struct ToolCallScope {
-        core::context::SessionContext session_context;
-        std::shared_ptr<core::llm::LLMProvider> provider;
-        std::string provider_name;
-        std::string model;
-        std::string parent_mode;
-        std::string effort;
-        std::shared_ptr<const std::vector<core::llm::Message>> parent_history;
-        std::string parent_summary;
-        TurnState* turn_state = nullptr;
-        const TurnCallbacks* turn_callbacks = nullptr;
-        /// The request this step answered: its tools are all a script may call.
-        std::shared_ptr<const core::llm::ChatRequest> request;
-        std::function<void(const std::string&, const std::string&)> tool_trace;
-        std::function<bool()> cancelled;
-        /// Shows the user text in the turn's transcript.
-        std::function<void(const std::string&)> show_user;
-    };
+    /// Takes the reply to a step's request as it streams (ReplyStream.hpp).
+    class ReplyStream;
+    /// Runs the tool calls a step ended with (ToolBatchRunner.hpp).
+    class ToolBatchRunner;
+    /// What the tool dispatcher reads of this conversation (Agent.cpp).
+    class ToolConversationView;
+    /// What a compaction drafts from and applies to (Agent.cpp).
+    class CompactionHostView;
 
-    /// The argument contract of @p tool_name, wherever the tool is served.
-    [[nodiscard]] std::optional<core::tools::ToolDefinition>
-    resolve_tool_definition(const std::string& tool_name);
-    /// `exec`, and `wait` when no real tool has that name: the harness a
-    /// script model is shown instead of the tools its script calls.
-    [[nodiscard]] bool is_script_harness_call(const std::string& tool_name) const;
-    /// Runs one call that already cleared every gate.
-    /// Runs @p call and notes the files it used when it succeeded.
-    [[nodiscard]] std::string dispatch_tool(const core::llm::ToolCall& call,
-                                            const ToolCallScope& scope);
-    [[nodiscard]] std::string execute_tool_call(const core::llm::ToolCall& call,
-                                                const ToolCallScope& scope);
-    /// One consultation of the advisor Filo hosts for this turn: the
-    /// conversation as it stands, briefed to the advisor's model.
-    /// What a tool @p call made in @p scope runs with.
-    [[nodiscard]] core::tools::ToolInvocationContext invocation_context(
-        const core::llm::ToolCall& call, const ToolCallScope& scope) const;
-    /// Codex's web.run (CodexWebRun.hpp), with the conversation tail it sends.
-    [[nodiscard]] std::string run_web_run(const core::llm::ToolCall& call,
-                                          const ToolCallScope& scope);
-    [[nodiscard]] std::string consult_advisor(const core::llm::ToolCall& call,
-                                              const ToolCallScope& scope);
-    /// AUTO's observation of a finished call, direct or nested in a script,
-    /// and the prompt refresh after a memory write. Reads the raw result.
+    /// AUTO's observation of a finished call, direct or nested in a script.
+    /// Reads the raw result.
     void note_tool_result(const core::llm::ToolCall& call,
                           const std::optional<core::tools::ToolDefinition>& definition,
                           const std::string& result,
@@ -1000,19 +939,6 @@ private:
         const core::context::SessionContext& session_context,
         const std::shared_ptr<core::changes::TurnChangeTracker>& change_tracker,
         bool script_preapproved = false);
-    /// Runs an `exec` script through a ScriptToolHost wired to the members
-    /// above, so its nested calls take the same path as direct ones.
-    [[nodiscard]] std::string run_tool_script(const core::llm::ToolCall& call,
-                                              const ToolCallScope& scope);
-    /// Resumes a yielded exec cell. `wait`'s arguments name the cell.
-    [[nodiscard]] std::string resume_tool_script(const core::llm::ToolCall& call,
-                                                 const ToolCallScope& scope);
-    /// The result text of an exec or wait call; the images its script
-    /// attached wait for the call's result message (take_script_media).
-    [[nodiscard]] std::string keep_script_media(const core::llm::ToolCall& call,
-                                                core::tools::ToolScriptOutcome outcome);
-    [[nodiscard]] ScriptToolHost script_host(const core::llm::ToolCall& call,
-                                             const ToolCallScope& scope);
 
     // Freeze provider selection (and the conversation generation) into the turn
     // state so a live model switch applies to the next user turn, not halfway
@@ -1211,15 +1137,8 @@ private:
     /// The keeper of the conversation's cache while its turn waits, made on
     /// first use (it holds the agent weakly, which a constructor cannot).
     [[nodiscard]] TurnCacheKeeper& turn_cache_keeper();
-    /// A summary written as a continuation of the conversation's last
-    /// request, so the provider reads the conversation from its warm cache:
-    /// that request, and the final answer that followed it.
-    struct CachedCompaction {
-        std::shared_ptr<const core::llm::ChatRequest> request;
-        std::vector<core::llm::Message> answer;
-        /// Whether the provider still holds request's prefix.
-        bool warm = false;
-    };
+    /// The conversation as it stands, for a compaction to work from.
+    [[nodiscard]] CompactionDraft draft_compaction_unlocked() const;
     /// The last request, when this provider and model sent it.
     [[nodiscard]] std::optional<PromptCacheTracker::Replay> current_replay_unlocked() const;
     /// The cached continuation a compaction can take now, or nullopt when
@@ -1232,24 +1151,6 @@ private:
     [[nodiscard]] std::optional<CachedCompaction> cached_auto_compaction_unlocked() const;
     /// The cache the next request would read, without the turn count.
     [[nodiscard]] PromptCacheState prompt_cache_state_unlocked() const;
-    void launch_compaction_transaction(
-        HistoryCompactionPlan plan,
-        std::uint64_t base_revision,
-        std::string active_skill_context,
-        std::shared_ptr<core::llm::LLMProvider> provider,
-        std::string model,
-        HistoryCompactionReason reason,
-        std::function<void(const std::string&)> status_log_callback,
-        std::function<void()> done_callback = {},
-        std::function<void(bool compacted)> finished_callback = {},
-        std::shared_ptr<const core::llm::ChatRequest> native_request = {},
-        std::optional<CachedCompaction> cached = std::nullopt);
-    void start_manual_compaction(
-        std::function<void(const std::string&)> status_callback,
-        std::function<void()> done_callback,
-        std::function<void(bool compacted)> finished_callback,
-        HistoryCompactionReason reason);
-
     void record_prompt_cache_exchange(PromptCacheTracker::Exchange exchange);
 
     // Returns true if the tool call was approved (or doesn't need permission).
@@ -1282,8 +1183,6 @@ private:
     core::tools::TodoTool todo_tool_;
     ToolResultStore tool_result_store_;
     core::tools::ReadToolResultTool read_tool_result_tool_;
-    // Running exec cells and what `store()` keeps between this conversation's scripts.
-    core::tools::ToolScriptSession tool_scripts_;
     std::shared_ptr<core::memory::MemorySystem> memory_system_;
     // Parent's tracker when this agent runs as a delegated worker; null for an
     // agent that owns its turns. Fixed at construction: it is read from the
@@ -1296,22 +1195,14 @@ private:
     core::llm::advisor::ConversationAdvisor advisor_;
     std::uint64_t history_revision_ = 0;
     std::uint64_t conversation_generation_ = 0;
-    bool compaction_in_progress_ = false;
-    /// Turns claimed while a compaction ran; they start once it finishes.
-    std::vector<std::function<void()>> after_compaction_;
-    // Guarded by history_mutex_.
-    IdleSummary idle_summary_;
     // Guarded by history_mutex_.
     PromptCacheTracker prompt_cache_;
     std::once_flag turn_cache_keeper_once_;
     std::shared_ptr<TurnCacheKeeper> turn_cache_keeper_;
     AgentMode current_mode_ = AgentMode::Build;
     AutoTurnCoordinator auto_turn_coordinator_;
-    PermissionProfile permission_profile_ = PermissionProfile::Interactive;
 
-    // Loop-breaker state
-    static constexpr int kLoopBreakerThreshold = 3;
-    int consecutive_failure_rounds_ = 0;
+    LoopBreaker loop_breaker_;
     core::context::CompactionTriggerPolicy auto_compact_policy_{
         .configured_token_threshold = 0,
         .use_model_aware_default_threshold = false,
@@ -1319,37 +1210,28 @@ private:
     LoopLimits loop_limits_{};
 
     // Callbacks set by the TUI
-    std::mutex permission_check_mutex_;
-    std::function<bool(std::string_view, std::string_view)> permission_fn_;
     /// The files this conversation's tool calls used, for compaction.
     RecentFiles recent_files_;
     // The running turn's wake hold, which a permission prompt sets aside.
     // Expired between turns. Its own mutex: the UI reads it every frame.
     mutable std::mutex turn_wake_mutex_;
     std::weak_ptr<core::power::WakeHold> turn_wake_;
-    std::function<void(int)> on_loop_break_;
+    /// Whether a tool call may run without asking.
+    ToolPermissions permissions_;
+    std::unique_ptr<ToolConversationView> tool_conversation_;
+    /// Runs the calls that cleared every gate.
+    ToolDispatcher tool_dispatcher_;
+    std::unique_ptr<CompactionHostView> compaction_host_;
+    /// Runs one compaction at a time, and the summary written ahead.
+    CompactionCoordinator compaction_;
 
     // Model name for budget tracking
     std::string active_provider_name_;
     std::string active_model_;
     std::string effort_level_;
-    /// The delegated worker this agent runs as, empty for a conversation's
-    /// own agent. Travels on the request so the provider's wire can name it.
-    std::string subagent_label_;
-    /// The conversation this agent runs as, empty for the conversation the
-    /// user talks to. A delegated worker owns its own conversation.
-    std::string conversation_scope_;
-    /// See set_prompt_cache_key.
-    std::string prompt_cache_key_;
-    /// The thread that spawned this conversation, empty for the conversation
-    /// the user started.
-    std::string parent_thread_id_;
-    /// The turn that spawned this conversation, empty for the conversation
-    /// the user started.
-    std::string parent_turn_id_;
-    /// The first turn of the tree this conversation belongs to. A delegated
-    /// worker keeps the root of the tree it belongs to.
-    std::string root_turn_id_;
+    /// How this conversation names itself on the wire. Its own lock: the
+    /// identity is set once and read by every request.
+    core::utils::Synchronized<ConversationIdentity> identity_;
     /// Whether this agent holds the user's conversation, whose prompt prefix
     /// is worth the longest cache retention; false for an isolated (review or
     /// exploration) agent. Delegated workers are recognised by their depth.
@@ -1388,13 +1270,6 @@ private:
     std::vector<core::llm::Message> steering_;
     bool steering_open_ = false;
     bool user_steering_ = false;
-    /// Images an exec or wait call's script attached, until the call's
-    /// result message takes them. Guarded by script_media_mutex_.
-    std::mutex script_media_mutex_;
-    std::unordered_map<std::string, std::vector<core::llm::ContentPart>> script_media_;
-    [[nodiscard]] std::vector<core::llm::ContentPart> take_script_media(const std::string& call_id);
-    /// Drops images no result took: the conversation they belonged to is gone.
-    void clear_script_media();
     /// Opens the running turn to Filo's messages, and to the user's when
     /// @p user_messages.
     void open_steering(bool user_messages);
@@ -1417,7 +1292,6 @@ private:
     /// The history or its target changed since the calibration was restored.
     bool calibration_restore_pending_ = true;
     core::session::SessionEfficiencyController efficiency_controller_;
-    HistoryCompactor history_compactor_;
     std::function<void(const core::session::SessionEfficiencyDecision&)> efficiency_decision_fn_;
 
     // Cancellation support

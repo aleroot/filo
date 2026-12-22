@@ -9,6 +9,13 @@
 #include <string_view>
 #include <vector>
 
+namespace core::llm {
+struct TokenUsage;
+}
+namespace core::utils {
+class JsonWriter;
+}
+
 namespace core::session {
 
 /// Append-only observable execution history, independent of resume snapshots.
@@ -71,6 +78,11 @@ public:
 
     /// Adds @p member (`"key":value`) to the JSON object @p payload.
     static void add_member(std::string& payload, std::string_view member);
+
+    /// Writes the token counts of one request into the open object @p event,
+    /// as every journal event spells them.
+    static void write_token_usage(core::utils::JsonWriter& event,
+                                  const core::llm::TokenUsage& usage);
 
     /// payload is a JSON object produced by Filo's serializers, not model text.
     bool append(std::string_view session_id, std::string_view actor,
