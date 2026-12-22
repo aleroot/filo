@@ -1257,6 +1257,14 @@ PromptCacheProfile KimiProtocol::prompt_cache_profile(
     // dynamically_loaded_tools), on models whose catalog sets
     // `supports_dynamic_tools`.
     profile.tool_changes_in_conversation = true;
+    // Observed on Kimi Code (k3.1-pro, 2026-12-22): resuming at another effort
+    // read only the shared system prompt; the first effort's cache stayed warm.
+    profile.keyed_by_effort = is_kimi_k3_model(model);
+    // A Kimi Code endpoint publishes its own estimate, which is longer.
+    if (const auto lifetime = cache_lifetimes_->find(model)) {
+        profile.ttl = *lifetime;
+        profile.basis = PromptCacheBasis::Estimated;
+    }
     if (is_kimi_k3_model(model)) {
         profile = profile.with_costs(
             /*read_percent=*/10, /*write_percent=*/100);
@@ -1464,6 +1472,7 @@ void KimiProtocol::prepare_headers(cpr::Header& headers,
     // cancelled or failed request never waits for the usage endpoint.
     usage_prefetch_ = {};
     if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return;
+    cache_lifetimes_->refresh_in_background(base_url, headers);
     try {
         auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
         auto future = reading->get_future();
@@ -1496,6 +1505,7 @@ QuotaReading KimiProtocol::refresh_rate_limit(std::string_view base_url,
                                       const cpr::Header& request_headers,
                                       std::string_view) {
     if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return QuotaReading::Unavailable;
+    cache_lifetimes_->refresh_in_background(base_url, request_headers);
     auto usage = usage_->read(base_url, request_headers);
     if (!usage) return QuotaReading::Failed;
     merge_kimi_usage(last_rate_limit_, std::move(*usage));

@@ -191,23 +191,36 @@ void HistoryCompactor::compact_async(HistoryCompactionRequest request,
         bool called_tool = false;
         try {
             const auto reason = request.reason;
-            core::llm::ChatRequest llm_request = build_request(request);
-            provider->stream_response(
-                llm_request,
-                [&summary, &completed, &failed, &called_tool](const core::llm::StreamChunk& chunk) {
-                    if (chunk.reset_attempt) {
-                        summary.clear();
-                        called_tool = false;
-                        return;
-                    }
-                    if (!chunk.content.empty()) summary += chunk.content;
-                    if (!chunk.tools.empty()) called_tool = true;
-                    if (!chunk.is_final) return;
+            const auto ask = [&] {
+                provider->stream_response(
+                    build_request(request),
+                    [&summary, &completed, &failed, &called_tool](const core::llm::StreamChunk& chunk) {
+                        if (chunk.reset_attempt) {
+                            summary.clear();
+                            called_tool = false;
+                            return;
+                        }
+                        if (!chunk.content.empty()) summary += chunk.content;
+                        if (!chunk.tools.empty()) called_tool = true;
+                        if (!chunk.is_final) return;
 
-                    completed = true;
-                    failed = chunk.is_error;
-                });
-            if (own_usage) report.usage = provider->get_last_usage();
+                        completed = true;
+                        failed = chunk.is_error;
+                    });
+                if (own_usage) report.usage += provider->get_last_usage();
+            };
+            ask();
+            if (completed && !failed && called_tool && !request.standalone_history.empty()) {
+                core::logging::info("[compaction] The model called a tool instead of summarizing; "
+                                    "asking again without tools");
+                request.history = std::move(request.standalone_history);
+                request.cached_request.reset();
+                request.cache_prefix = false;
+                report.continued_cached_request = false;
+                summary.clear();
+                completed = called_tool = false;
+                ask();
+            }
 
             if (!completed) {
                 fail("stream ended without a final response",

@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,8 +29,9 @@ public:
     struct Log {
         std::mutex mutex;
         std::vector<core::llm::ChatRequest> requests;
-        /// Answers with a tool call instead of text, from the next request on.
-        bool reply_with_tool_call = false;
+        /// How many of the next requests a tool call answers instead of text.
+        int tool_call_replies = 0;
+        bool mid_turn_compaction = false;
     };
 
     explicit CachingProvider(core::llm::PromptCacheProfile profile,
@@ -42,7 +44,8 @@ public:
         {
             std::lock_guard lock(log_->mutex);
             log_->requests.push_back(request);
-            tool_call = log_->reply_with_tool_call;
+            tool_call = log_->tool_call_replies > 0;
+            if (tool_call) --log_->tool_call_replies;
         }
         set_last_usage(core::llm::TokenUsage{
             .prompt_tokens = 2'000,
@@ -62,9 +65,20 @@ public:
         callback(core::llm::StreamChunk::make_final());
     }
 
-    void reply_with_tool_call() {
+    /// Answers with a tool call instead of text, from the next request on.
+    void reply_with_tool_call(int times = std::numeric_limits<int>::max()) {
         std::lock_guard lock(log_->mutex);
-        log_->reply_with_tool_call = true;
+        log_->tool_call_replies = times;
+    }
+
+    void support_mid_turn_compaction() {
+        std::lock_guard lock(log_->mutex);
+        log_->mid_turn_compaction = true;
+    }
+
+    [[nodiscard]] core::llm::ProviderCapabilities capabilities() const override {
+        std::lock_guard lock(log_->mutex);
+        return {.supports_mid_turn_compaction = log_->mid_turn_compaction};
     }
 
     [[nodiscard]] core::llm::PromptCacheProfile prompt_cache_profile(

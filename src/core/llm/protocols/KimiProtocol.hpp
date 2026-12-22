@@ -58,6 +58,7 @@
  */
 
 #include "OpenAIProtocol.hpp"
+#include "../KimiCacheLifetimes.hpp"
 #include "../KimiUsageClient.hpp"
 #include <chrono>
 #include <future>
@@ -100,10 +101,13 @@ public:
     // Match official kimi-cli behavior: always request usage in streaming mode.
     explicit KimiProtocol(
         PromptCacheTtl cache_ttl = PromptCacheTtl::Standard,
-        std::shared_ptr<IKimiUsageSource> usage = {})
+        std::shared_ptr<IKimiUsageSource> usage = {},
+        std::shared_ptr<KimiCacheLifetimes> cache_lifetimes = {})
         : OpenAIProtocol(/*stream_usage=*/true),
           cache_ttl_(cache_ttl),
-          usage_(usage ? std::move(usage) : make_kimi_usage_source()) {}
+          usage_(usage ? std::move(usage) : make_kimi_usage_source()),
+          cache_lifetimes_(cache_lifetimes ? std::move(cache_lifetimes)
+                                           : std::make_shared<KimiCacheLifetimes>()) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "kimi"; }
     /// Kimi's own ids (`functions.<name>:<index>`) can pass 40 characters and
@@ -124,6 +128,10 @@ public:
      * existing prefixes retain their original tier, which the API omits.
      * Non-K3 Kimi models publish no cache prices, so their cost ratios stay
      * zero and only manual renewal is offered.
+     *
+     * A Kimi Code endpoint publishes its own, longer estimate per model. Once
+     * read it replaces the 5 minutes, which would expire a cache that is still
+     * there: needless renewals, and warnings about a cold prompt that is not.
      */
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(
         std::string_view model) const noexcept override;
@@ -145,9 +153,10 @@ public:
         return policy;
     }
 
-    /// A fresh instance: a clone shares the usage source, never a reading.
+    /// A fresh instance: a clone shares the usage source, never a reading,
+    /// and the endpoint's cache lifetimes.
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
-        return std::make_unique<KimiProtocol>(cache_ttl_, usage_);
+        return std::make_unique<KimiProtocol>(cache_ttl_, usage_, cache_lifetimes_);
     }
 
     void reset_attempt_state() override { stop_reason_.clear(); }
@@ -226,7 +235,8 @@ public:
      */
     void on_response(const HttpResponse& response) override;
 
-    /// Starts this attempt's `/usages` reading on Kimi Code endpoints.
+    /// Starts this attempt's `/usages` reading on Kimi Code endpoints, and the
+    /// daily one of their cache lifetimes.
     void prepare_headers(cpr::Header& headers,
                          const ChatRequest& request,
                          std::string_view base_url) override;
@@ -241,7 +251,7 @@ public:
     void enrich_rate_limit(std::string_view base_url,
                            const cpr::Header& request_headers,
                            const HttpResponse& response) override;
-    /// The same `/usages` reading, before any request.
+    /// The same readings, before any request.
     [[nodiscard]] QuotaReading refresh_rate_limit(std::string_view base_url,
                                           const cpr::Header& request_headers,
                                           std::string_view model) override;
@@ -277,6 +287,7 @@ private:
     std::string stop_reason_;
     PromptCacheTtl cache_ttl_ = PromptCacheTtl::Standard;
     std::shared_ptr<IKimiUsageSource> usage_;
+    std::shared_ptr<KimiCacheLifetimes> cache_lifetimes_;
     std::future<std::optional<RateLimitInfo>> usage_prefetch_;
 };
 

@@ -1,10 +1,10 @@
 #include "KimiUsageClient.hpp"
+#include "KimiAccountHttp.hpp"
 #include "UsageSnapshotCache.hpp"
 #include "transport/HttpHeaderUtils.hpp"
 #include "core/utils/Crypto.hpp"
 #include "core/utils/TimeUtils.hpp"
 #include <simdjson.h>
-#include <cpr/cpr.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -99,20 +99,6 @@ std::optional<simdjson::dom::element> parse(simdjson::dom::parser& parser,
     return doc;
 }
 
-std::string get_body(const std::string& url, const cpr::Header& headers) {
-    std::string body;
-    const auto response = cpr::Get(
-        cpr::Url{url}, headers,
-        cpr::Timeout{5000}, cpr::ConnectTimeout{3000}, cpr::Redirect{false},
-        cpr::WriteCallback{[&](std::string_view bytes, intptr_t) {
-            if (bytes.size() > kMaxBodyBytes - body.size()) return false;
-            body.append(bytes);
-            return true;
-        }});
-    if (response.error.code != cpr::ErrorCode::OK || response.status_code != 200) return {};
-    return body;
-}
-
 std::string trimmed_base(std::string_view base_url) {
     while (base_url.ends_with('/')) base_url.remove_suffix(1);
     return std::string(base_url);
@@ -125,19 +111,16 @@ UsageSnapshotCache<std::string>& plan_cache() {
 }
 
 std::optional<RateLimitInfo> fetch_usage(std::string_view base_url, const cpr::Header& request_headers) {
-    cpr::Header headers = request_headers;
-    headers.erase("Content-Type");
-    headers["Accept"] = "application/json";
     const std::string base = trimmed_base(base_url);
-    auto info = parse_kimi_usages(get_body(base + "/usages", headers));
+    auto info = parse_kimi_usages(read_kimi_account_document(base, "/usages", request_headers));
     if (!info) return std::nullopt;
     // Keyed by credential: a device id outlives a re-login and is shared by
     // every API key, so it cannot name the account. An OAuth token rotates
     // every quarter hour, which re-reads the plan at most that often.
-    const auto auth = transport::find_header(headers, "Authorization");
+    const auto auth = transport::find_header(request_headers, "Authorization");
     const std::string identity = base + "|" + core::utils::crypto::sha256_hex(auth.value_or(""));
     if (auto plan = plan_cache().get(identity, [&]() -> std::optional<std::string> {
-            auto label = parse_kimi_plan_label(get_body(base + "/me", headers));
+            auto label = parse_kimi_plan_label(read_kimi_account_document(base, "/me", request_headers));
             if (label.empty()) return std::nullopt;
             return label;
         })) {

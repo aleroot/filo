@@ -19,6 +19,7 @@
 #include "core/llm/protocols/OpenAIUsage.hpp"
 #include "core/session/ExecutionJournal.hpp"
 #include "core/tools/ToolManager.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 
 #include <simdjson.h>
 
@@ -720,6 +721,59 @@ TEST_CASE("A manual compaction between turns reads the conversation from the war
     CHECK(summary.continuation_scope.empty());
     CHECK(summary.cache_prefix);  // it reads the warm prefix back
     CHECK(agent->get_context_summary().find("ok") != std::string::npos);
+}
+
+TEST_CASE("An automatic compaction reads the conversation from the warm cache",
+          "[prompt-cache][agent][compaction]") {
+    auto provider = std::make_shared<test_support::CachingProvider>(PromptCacheProfile::documented(5min, true));
+    auto agent = test_support::make_prompt_cache_agent(provider);
+    const auto settle = [] {
+        REQUIRE(core::utils::DetachedWorkTracker::instance().wait_for_idle(5s));
+    };
+    const auto continues = [](const core::llm::ChatRequest& summary,
+                              const core::llm::ChatRequest& cached, std::size_t since) {
+        REQUIRE(summary.messages.size() == cached.messages.size() + since + 1);
+        for (std::size_t i = 0; i < cached.messages.size(); ++i) {
+            CHECK(summary.messages[i].content == cached.messages[i].content);
+        }
+        CHECK(summary.tools.size() == cached.tools.size());
+        CHECK(summary.cache_prefix);
+        CHECK_THAT(summary.messages.back().content, ContainsSubstring("[Filo checkpoint request]"));
+    };
+
+    SECTION("before a prompt") {
+        test_support::send_prompt_and_wait(agent, "hello");
+        agent->set_auto_compact_threshold(1);
+        test_support::send_prompt_and_wait(agent, "next");
+        settle();
+        const auto requests = provider->requests();
+        REQUIRE(requests.size() >= 3);
+        continues(requests[1], requests[0], 1);
+    }
+    SECTION("between a turn's steps, once its tool calls have results") {
+        provider->support_mid_turn_compaction();
+        agent->set_auto_compact_threshold(1);
+        provider->reply_with_tool_call(1);
+        test_support::send_prompt_and_wait(agent, "hello");
+        settle();
+        const auto requests = provider->requests();
+        REQUIRE(requests.size() >= 3);
+        continues(requests[1], requests[0], 2);
+        CHECK(requests[1].messages[requests[0].messages.size() + 1].role == "tool");
+    }
+    SECTION("a tool call instead of a summary is asked again without tools") {
+        test_support::send_prompt_and_wait(agent, "hello");
+        agent->set_auto_compact_threshold(1);
+        provider->reply_with_tool_call(1);
+        test_support::send_prompt_and_wait(agent, "next");
+        settle();
+        const auto requests = provider->requests();
+        REQUIRE(requests.size() >= 4);
+        continues(requests[1], requests[0], 1);
+        CHECK(requests[2].tools.empty());
+        CHECK_FALSE(requests[2].cache_prefix);
+        CHECK(agent->get_context_summary().find("ok") != std::string::npos);
+    }
 }
 
 TEST_CASE("A summary of an expired cache continues the conversation without writing it",

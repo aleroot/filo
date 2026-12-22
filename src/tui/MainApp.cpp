@@ -5581,7 +5581,7 @@ RunResult run(RunOptions opts) {
         return describe_effort_status(status);
     };
 
-    auto switch_effort = [&](std::string_view requested) -> std::string {
+    auto select_effort = [&](std::string_view requested) -> std::string {
         auto trim_ascii = [](std::string_view s) -> std::string_view {
             const auto start = s.find_first_not_of(" \t\r\n");
             if (start == std::string_view::npos) return {};
@@ -5635,6 +5635,19 @@ RunResult run(RunOptions opts) {
                    "models without persistent mode use their default.";
         }
         return std::format("Set effort to {}.", normalized);
+    };
+
+    auto switch_effort = [&](std::string_view requested) -> std::string {
+        const auto running_effort = [&] {
+            return resolve_effective_effort(session_effort_value, active_effort_target()).runs_as;
+        };
+        const auto before = running_effort();
+        std::string reply = select_effort(requested);
+        if (running_effort() != before) {
+            reply += prompt_cache::effort_switch_note(core::agent::PromptCacheGuard::assess(
+                agent->prompt_cache_state(), std::chrono::system_clock::now()));
+        }
+        return reply;
     };
 
     // The advisor the session asks for, the one this conversation declares,

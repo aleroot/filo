@@ -111,6 +111,12 @@ struct SwitchPrice {
 [[nodiscard]] std::string switch_hint(const core::agent::SwitchCacheEstimate& estimate,
                                       const SwitchPrice& price);
 
+/// Sentence after an effort change that leaves the conversation's warm cache
+/// behind. Empty when the provider's cache does not depend on the effort, or
+/// when there is no heavy warm cache to lose.
+[[nodiscard]] std::string effort_switch_note(
+    const core::agent::PromptCacheAssessment& assessment);
+
 /// Transcript line when "compact, then switch" could not compact and switched
 /// with the whole history.
 [[nodiscard]] std::string compact_before_switch_skipped_notice();

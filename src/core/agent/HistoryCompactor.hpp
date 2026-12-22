@@ -34,6 +34,10 @@ struct HistoryCompactionRequest {
     /// instruction. The summary then re-reads the warm cache instead of
     /// sending the conversation again under a new prefix.
     std::shared_ptr<const core::llm::ChatRequest> cached_request;
+    /// The conversation to summarize on its own when the continuation of
+    /// `cached_request` is answered with a tool call, which a model paused in
+    /// the middle of its work may do. Empty: that attempt fails instead.
+    std::vector<core::llm::Message> standalone_history = {};
     /// Whether the summary request marks cache breakpoints. Only a
     /// continuation of a cached request that is still warm reads anything
     /// back; any other summary request is a prefix sent once, and writing it
@@ -60,7 +64,7 @@ struct HistoryCompactionReport {
     HistoryCompactionOutcome outcome = HistoryCompactionOutcome::Failed;
     /// Why a failed attempt failed; empty otherwise.
     std::string error = {};
-    /// The summary request's usage, when the provider reported one.
+    /// The usage of its summary requests, when the provider reported one.
     core::llm::TokenUsage usage = {};
     /// Whether the summary continued the conversation's cached request.
     bool continued_cached_request = false;

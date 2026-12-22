@@ -2201,11 +2201,8 @@ void Agent::microcompact_history_unlocked(
 
 std::shared_ptr<const core::llm::ChatRequest> Agent::native_compaction_request_unlocked() const {
     if (!provider_ || !provider_->capabilities().supports_native_compaction) return {};
-    const auto replay = prompt_cache_.replay();
-    if (!replay.has_value() || replay->provider != provider_ || replay->model != active_model_
-        || replay->history_size > history_.size()) {
-        return {};
-    }
+    const auto replay = current_replay_unlocked();
+    if (!replay.has_value() || replay->history_size > history_.size()) return {};
     auto request = std::make_shared<core::llm::ChatRequest>(*replay->request);
     request->messages.insert(request->messages.end(),
         history_.begin() + static_cast<std::ptrdiff_t>(replay->history_size), history_.end());
@@ -2353,6 +2350,9 @@ void Agent::launch_compaction_transaction(
     auto self = shared_from_this();
     // Continuing the cached request reads the conversation at the cache
     // price; a standalone summary request re-reads all of it at full price.
+    // Nobody is there to repeat an automatic one that got no summary.
+    auto standalone_history = cached && reason == HistoryCompactionReason::Auto
+        ? plan.summary_history : std::vector<core::llm::Message>{};
     auto summary_history = cached ? std::move(cached->answer) : plan.summary_history;
     auto cached_request = cached ? std::move(cached->request) : nullptr;
     const bool cache_prefix = cached && cached->warm;
@@ -2364,6 +2364,7 @@ void Agent::launch_compaction_transaction(
             .model = std::move(model),
             .reason = reason,
             .cached_request = std::move(cached_request),
+            .standalone_history = std::move(standalone_history),
             .cache_prefix = cache_prefix,
             .native_request = std::move(native_request),
         },
@@ -2639,6 +2640,25 @@ namespace {
     return answer;
 }
 
+/// What followed the first @p request_size messages when a further user
+/// message can continue that request: it was answered, and every tool call
+/// since has its result.
+[[nodiscard]] std::optional<std::vector<core::llm::Message>> settled_messages_after(
+    const std::vector<core::llm::Message>& history, std::size_t request_size) {
+    if (request_size >= history.size() || history[request_size].role != "assistant") {
+        return std::nullopt;
+    }
+    std::vector<core::llm::Message> settled(
+        history.begin() + static_cast<std::ptrdiff_t>(request_size), history.end());
+    std::unordered_set<std::string_view> pending;
+    for (const auto& message : settled) {
+        for (const auto& call : message.tool_calls) pending.insert(call.id);
+        if (message.role == "tool") pending.erase(message.tool_call_id);
+    }
+    if (!pending.empty()) return std::nullopt;
+    return settled;
+}
+
 /// The latest recorded control item with the same provider, kind, model and
 /// endpoint. Only the last one is in effect, so it is the one a new item is
 /// compared against.
@@ -2660,12 +2680,19 @@ namespace {
 
 } // namespace
 
+std::optional<PromptCacheTracker::Replay> Agent::current_replay_unlocked() const {
+    auto replay = prompt_cache_.replay();
+    if (replay.has_value()
+        && (replay->provider != provider_ || replay->model != active_model_)) {
+        replay.reset();
+    }
+    return replay;
+}
+
 std::optional<Agent::CachedCompaction> Agent::cached_compaction_unlocked() const {
     if (turn_in_progress_.load(std::memory_order_acquire)) return std::nullopt;
-    const auto replay = prompt_cache_.replay();
-    if (!replay.has_value() || replay->provider != provider_ || replay->model != active_model_) {
-        return std::nullopt;
-    }
+    const auto replay = current_replay_unlocked();
+    if (!replay.has_value()) return std::nullopt;
     auto answer = final_answer_after(history_, replay->history_size);
     if (!answer.has_value()) return std::nullopt;
     // Expired: the summary still continues this request, which shows the
@@ -2675,6 +2702,23 @@ std::optional<Agent::CachedCompaction> Agent::cached_compaction_unlocked() const
                                                std::chrono::system_clock::now())
                           .warmth != PromptCacheWarmth::Expired;
     return CachedCompaction{.request = replay->request, .answer = std::move(*answer), .warm = warm};
+}
+
+std::optional<Agent::CachedCompaction> Agent::cached_auto_compaction_unlocked() const {
+    const auto replay = current_replay_unlocked();
+    if (!replay.has_value()) return std::nullopt;
+    // A turn's own output contract would shape or cut the summary.
+    if (replay->request->response_format.type != core::llm::ResponseFormat::Type::Text
+        || replay->request->max_tokens) {
+        return std::nullopt;
+    }
+    if (PromptCacheGuard::assess(prompt_cache_state_unlocked(), std::chrono::system_clock::now())
+            .warmth != PromptCacheWarmth::Warm) {
+        return std::nullopt;
+    }
+    auto settled = settled_messages_after(history_, replay->history_size);
+    if (!settled.has_value()) return std::nullopt;
+    return CachedCompaction{.request = replay->request, .answer = std::move(*settled), .warm = true};
 }
 
 void Agent::summarize_idle_async(std::function<void(const std::string&)> status_callback,
@@ -6300,6 +6344,7 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
     std::string active_skill_context;
     std::string model;
     std::shared_ptr<const core::llm::ChatRequest> native_request;
+    std::optional<CachedCompaction> cached;
     std::uint64_t base_revision = 0;
     core::context::CompactionDecision compaction;
     {
@@ -6326,6 +6371,8 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
                 compaction_policy(provider_, active_model_));
             active_skill_context = collect_active_skill_context(history_);
             native_request = native_compaction_request_unlocked();
+            // A refused request does not fit; its continuation would not either.
+            if (trigger == CompactionTrigger::WhenDue) cached = cached_auto_compaction_unlocked();
             base_revision = history_revision_;
             compaction_in_progress_ = true;
         }
@@ -6344,7 +6391,7 @@ bool Agent::check_auto_compact(std::function<void(const std::string&)> status_lo
         std::move(model),
         HistoryCompactionReason::Auto,
         std::move(status_log_callback), {}, std::move(finished_callback),
-        std::move(native_request));
+        std::move(native_request), std::move(cached));
     return true;
 }
 

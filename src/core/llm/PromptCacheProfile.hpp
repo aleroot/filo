@@ -82,6 +82,9 @@ struct PromptCacheProfile {
     /// sets it when its wire can say so; the provider clears it for a model
     /// its endpoint's catalog says does not accept it.
     bool tool_changes_in_conversation = false;
+    /// The provider keeps a separate cache per reasoning effort: a
+    /// conversation moved to another level is re-sent uncached once.
+    bool keyed_by_effort = false;
 
     [[nodiscard]] constexpr bool remote() const noexcept {
         return ttl.count() > 0;

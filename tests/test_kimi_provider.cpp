@@ -3,6 +3,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +26,7 @@
 #include "core/auth/KimiOAuthFlow.hpp"
 #include "core/auth/KimiSessionStore.hpp"
 #include "core/auth/OAuthTokenManager.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include "core/llm/KimiModelTraits.hpp"
 #include "core/llm/KimiUsageClient.hpp"
@@ -487,6 +489,68 @@ TEST_CASE("KimiProtocol - prompt cache profile documents Moonshot's cache",
     CHECK(unpriced.ttl == std::chrono::minutes{5});
     CHECK(unpriced.read_cost_percent == 0);
     CHECK(unpriced.write_cost_percent == 0);
+
+    CHECK(standard.keyed_by_effort);
+    CHECK_FALSE(unpriced.keyed_by_effort);
+}
+
+TEST_CASE("parse_kimi_cache_lifetimes reads the estimated_cache_duration document",
+          "[kimi][prompt-cache]") {
+    // As served to a Kimi Code subscription on 2026-12-22.
+    const auto table = parse_kimi_cache_lifetimes(
+        R"({"config":{"config":{"k3.1-pro":{"cache_duration":1800,"min_tokens_to_hint":200000},)"
+        R"("kimi-for-coding":{"cache_duration":3600,"min_tokens_to_hint":200000},)"
+        R"("bad":{"cache_duration":-1},"absurd":{"cache_duration":1e300},"none":{}},)"
+        R"("version":1},"name":"estimated_cache_duration"})");
+    REQUIRE(table);
+    CHECK(*table == KimiCacheLifetimeTable{{"k3.1-pro", std::chrono::minutes{30}},
+                                           {"kimi-for-coding", std::chrono::hours{1}}});
+
+    for (const std::string_view body : {
+             std::string_view{""}, std::string_view{"not json"}, std::string_view{"[]"},
+             std::string_view{R"({"error":{"message":"not found"}})"},
+             std::string_view{R"({"name":"recommended_effort","config":{"k3":{}}})"},
+             std::string_view{
+                 R"({"name":"estimated_cache_duration","config":{"version":2,"config":{"k3":{"cache_duration":60}}}})"},
+             std::string_view{
+                 R"({"name":"estimated_cache_duration","config":{"version":1,"config":{}}})"}}) {
+        CAPTURE(body);
+        CHECK_FALSE(parse_kimi_cache_lifetimes(body));
+    }
+}
+
+TEST_CASE("KimiProtocol - a Kimi Code endpoint's cache lifetime replaces the documented one",
+          "[kimi][prompt-cache]") {
+    std::atomic<int> reads{0};
+    auto lifetimes = std::make_shared<KimiCacheLifetimes>(
+        [&](std::string_view, const cpr::Header&) -> std::optional<KimiCacheLifetimeTable> {
+            ++reads;
+            return KimiCacheLifetimeTable{{"k3.1-pro", std::chrono::minutes{30}}};
+        });
+    auto usage = make_kimi_usage_source(
+        [](std::string_view, const cpr::Header&) { return std::nullopt; });
+    KimiProtocol provider_protocol(PromptCacheTtl::Standard, usage, lifetimes);
+    const cpr::Header headers{{"Authorization", "Bearer test-token"}};
+    CHECK(provider_protocol.prompt_cache_profile("k3.1-pro").ttl == std::chrono::minutes{5});
+
+    // The public API publishes no such document.
+    (void)provider_protocol.refresh_rate_limit("https://api.moonshot.ai/v1", headers, {});
+    CHECK(reads == 0);
+
+    // A request runs on a clone; what it reads serves the provider.
+    const auto request_protocol = provider_protocol.clone();
+    (void)request_protocol->refresh_rate_limit("https://api.kimi.ai/coding/v1", headers, {});
+    (void)request_protocol->refresh_rate_limit("https://api.kimi.ai/coding/v1", headers, {});
+    REQUIRE(core::utils::DetachedWorkTracker::instance().wait_for_idle(std::chrono::seconds{5}));
+    CHECK(reads == 1);
+
+    const auto profile = provider_protocol.prompt_cache_profile("k3.1-pro");
+    CHECK(profile.ttl == std::chrono::minutes{30});
+    CHECK(profile.basis == core::llm::PromptCacheBasis::Estimated);
+    CHECK(profile.replay_renews);
+    CHECK(profile.read_cost_percent == 10);
+    // A model the endpoint does not list keeps the documented lifetime.
+    CHECK(provider_protocol.prompt_cache_profile("k3").ttl == std::chrono::minutes{5});
 }
 
 TEST_CASE("KimiProtocol - pins the extended prompt cache TTL on the wire",
@@ -1616,7 +1680,9 @@ TEST_CASE("KimiProtocol reads /usages before any request, on Kimi Code only",
         return parse_kimi_usages(
             R"({"usages":{"limit_5h":{"used_ratio":0.4,"reset_time":"2026-12-10T09:47:17Z"}}})");
     });
-    KimiProtocol protocol(PromptCacheTtl::Standard, usage);
+    KimiProtocol protocol(PromptCacheTtl::Standard, usage,
+                          std::make_shared<KimiCacheLifetimes>(
+                              [](std::string_view, const cpr::Header&) { return std::nullopt; }));
     const cpr::Header headers{{"Authorization", "Bearer test-token"}};
 
     CHECK(protocol.refresh_rate_limit("https://api.kimi.ai/coding/v1", headers, {})

@@ -164,6 +164,26 @@ TEST_CASE("The model picker notes what a switch does to the prompt cache",
     CHECK(prompt_cache::switch_hint(rewrite, {}) == "re-sends 160k");
 }
 
+TEST_CASE("An effort change says when it leaves the prompt cache behind",
+          "[prompt-cache][dialog][switch]") {
+    using core::agent::PromptCacheWarmth;
+    core::agent::PromptCacheAssessment warm{.warmth = PromptCacheWarmth::Warm,
+                                            .context_tokens = 160'000};
+    warm.profile.keyed_by_effort = true;
+    CHECK_THAT(prompt_cache::effort_switch_note(warm),
+               ContainsSubstring("re-sends about 160k tokens uncached"));
+
+    auto expired = warm;
+    expired.warmth = PromptCacheWarmth::Expired;
+    CHECK(prompt_cache::effort_switch_note(expired).empty());
+    auto light = warm;
+    light.context_tokens = 5'000;
+    CHECK(prompt_cache::effort_switch_note(light).empty());
+    auto shared = warm;
+    shared.profile.keyed_by_effort = false;
+    CHECK(prompt_cache::effort_switch_note(shared).empty());
+}
+
 TEST_CASE("On a ChatGPT plan the switch hint counts plan credits",
           "[prompt-cache][dialog][switch][credits]") {
     using core::agent::SwitchCacheCost;

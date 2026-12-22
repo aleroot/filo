@@ -1216,10 +1216,16 @@ private:
         /// Whether the provider still holds request's prefix.
         bool warm = false;
     };
+    /// The last request, when this provider and model sent it.
+    [[nodiscard]] std::optional<PromptCacheTracker::Replay> current_replay_unlocked() const;
     /// The cached continuation a compaction can take now, or nullopt when
     /// the last request is not this provider and model's, or more than its
     /// final answer followed it.
     [[nodiscard]] std::optional<CachedCompaction> cached_compaction_unlocked() const;
+    /// The same for an automatic compaction, which also runs between a
+    /// turn's steps: tool calls may follow the last request once each has its
+    /// result. nullopt unless the cache is warm.
+    [[nodiscard]] std::optional<CachedCompaction> cached_auto_compaction_unlocked() const;
     /// The cache the next request would read, without the turn count.
     [[nodiscard]] PromptCacheState prompt_cache_state_unlocked() const;
     void launch_compaction_transaction(

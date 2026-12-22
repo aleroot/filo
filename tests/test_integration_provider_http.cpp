@@ -1404,6 +1404,16 @@ TEST_CASE("Kimi protocol reads the /usages quota model and plan name",
                    res.set_content(R"({"user_level":25,"user_level_name":"Pro"})",
                                    "application/json");
                });
+    std::atomic<bool> asked_for_cache_lifetimes{false};
+    server.Post("/coding/v1/client_configs",
+                [&](const httplib::Request& req, httplib::Response& res) {
+                    asked_for_cache_lifetimes =
+                        req.body == R"({"name":"estimated_cache_duration"})";
+                    res.set_content(
+                        R"({"name":"estimated_cache_duration","config":{"version":1,)"
+                        R"("config":{"k3.1-pro":{"cache_duration":1800,"min_tokens_to_hint":200000}}}})",
+                        "application/json");
+                });
 
     const int port = server.bind_to_any_port("127.0.0.1");
     if (port <= 0) {
@@ -1444,6 +1454,15 @@ TEST_CASE("Kimi protocol reads the /usages quota model and plan name",
     next.enrich_rate_limit(base_url, headers, HttpResponse{200, "{}", {}});
     CHECK(usage_reads.load() == 1);
     CHECK(next.last_rate_limit().usage_windows.size() == 3);
+
+    CHECK(next.refresh_rate_limit(base_url, headers, {}) == QuotaReading::Read);
+    const auto read_by = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (next.prompt_cache_profile("k3.1-pro").ttl != std::chrono::minutes{30}
+           && std::chrono::steady_clock::now() < read_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    CHECK(next.prompt_cache_profile("k3.1-pro").ttl == std::chrono::minutes{30});
+    CHECK(asked_for_cache_lifetimes.load());
 }
 
 TEST_CASE("Z.ai protocol enriches usage windows from dashboard quota endpoint",

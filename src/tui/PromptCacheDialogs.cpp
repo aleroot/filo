@@ -241,6 +241,20 @@ std::string switch_hint(const core::agent::SwitchCacheEstimate& estimate,
     return hint;
 }
 
+std::string effort_switch_note(const core::agent::PromptCacheAssessment& assessment) {
+    // Below this a re-send costs less than reading about it.
+    constexpr std::int64_t kWorthMentioning = 20'000;
+    if (!assessment.profile.keyed_by_effort
+        || assessment.warmth != core::agent::PromptCacheWarmth::Warm
+        || assessment.context_tokens < kWorthMentioning) {
+        return {};
+    }
+    return std::format(
+        " This model caches the conversation separately for each effort: the next prompt re-sends "
+        "about {} tokens uncached, unless you used this level here recently.",
+        tokens(assessment.context_tokens));
+}
+
 std::string compact_before_switch_skipped_notice() {
     return "\n\xe2\x84\xb9  The conversation was not compacted; switched with the whole history.\n";
 }
