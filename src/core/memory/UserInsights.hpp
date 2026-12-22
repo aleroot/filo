@@ -25,8 +25,6 @@ public:
         std::size_t bytes = 0;
     };
     [[nodiscard]] Card card(std::span<const std::string> hidden, std::size_t budget) const;
-    [[nodiscard]] std::string prompt_block(std::span<const std::string> hidden,
-                                           std::size_t budget) const;
     [[nodiscard]] std::string audit(std::span<const std::string> hidden) const;
     /// True once the initial scan has published a snapshot, even an empty one.
     [[nodiscard]] bool ready() const;

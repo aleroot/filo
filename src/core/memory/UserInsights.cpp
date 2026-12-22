@@ -158,38 +158,15 @@ UserInsights::Card UserInsights::card(std::span<const std::string> hidden, std::
     // Keep established preferences in the stable prefix. Reserve only the
     // remaining space for checks, even when a turn mentions multiple steps.
     for (const auto& item : items) {
-        if (!item.before.empty()) continue;
+        if (!item.milestone.empty()) continue;
         if (std::max(header.size(), result.general.size()) + item.text.size() + 3 > limit) continue;
         if (result.general.empty()) result.general = header;
         result.general += std::format("- {}\n", item.text);
     }
-    result.bytes = result.general.size();
-    std::unordered_set<std::string_view> grouped;
-    for (const auto& item : items) {
-        if (item.before.empty() || !grouped.insert(item.before).second) continue;
-        const auto label = result.general.empty() ? header : turn_header;
-        const auto used = result.bytes + (result.workflows.lines.empty() ? label.size() : 0);
-        std::string line = std::format("- Before {}, favor checking ", item.before);
-        const auto prefix = line.size();
-        for (const auto& other : items) {
-            if (other.before != item.before) continue;
-            const std::string_view separator = line.size() == prefix ? "" : ", ";
-            if (used + line.size() + separator.size() + other.check.size() + 2 <= limit)
-                line.append(separator).append(other.check);
-        }
-        if (line.size() == prefix) continue;
-        result.bytes = used + line.size() + 2;
-        result.workflows.header = label;
-        result.workflows.lines.emplace_back(item.before, line + ".\n");
-    }
+    result.workflows = WorkflowHints::build(items, result.general.empty() ? header : turn_header,
+                                            limit - result.general.size());
+    result.bytes = result.general.size() + result.workflows.bytes();
     return result;
-}
-
-std::string UserInsights::prompt_block(std::span<const std::string> hidden, std::size_t budget) const {
-    auto result = card(hidden, budget);
-    result.general += result.workflows.header;
-    for (const auto& [_, line] : result.workflows.lines) result.general += line;
-    return result.general;
 }
 
 std::string UserInsights::audit(std::span<const std::string> hidden) const {

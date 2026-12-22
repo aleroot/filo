@@ -600,6 +600,28 @@ TEST_CASE("Insights learn ordered checks, not mere co-occurrence", "[insights]")
     }
 }
 
+TEST_CASE("Workflow checks match the requested milestone and respect prohibitions", "[insights]") {
+    using namespace core::session;
+    std::vector<ConversationSignals> history;
+    for (const auto* id : {"a", "b", "c"}) {
+        auto& conversation = history.emplace_back(ConversationSignals{id, {}});
+        observe_preferences(conversation, "Run benchmarks then push.", 1);
+        observe_preferences(conversation, "Verify the build before opening a PR.", 2);
+        observe_preferences(conversation, "Before finishing, check compatibility.", 3);
+    }
+    const auto items = recurring_preferences(history);
+    REQUIRE(items.size() == 3);
+    const auto hints = WorkflowHints::build(items, "", 640);
+    CHECK_THAT(hints.for_turn("Push."), ContainsSubstring("performance"));
+    CHECK_THAT(hints.for_turn("Open a pull request."), ContainsSubstring("build"));
+    CHECK_THAT(hints.for_turn("Finish."), ContainsSubstring("compatibility"));
+    CHECK(hints.for_turn("Don't commit or push.").empty());
+    CHECK(hints.for_turn("Do not open a PR.").empty());
+    CHECK(hints.for_turn("Don't finish yet.").empty());
+    CHECK(hints.for_turn("Explain push notifications.").empty());
+    CHECK(hints.for_turn("Push, open a PR and finish.").size() == hints.bytes());
+}
+
 TEST_CASE("Workflow checks share one bounded line but can be hidden individually", "[memory][insights]") {
     History history;
     const auto store = history.dir.path / "memory.json";
@@ -610,21 +632,21 @@ TEST_CASE("Workflow checks share one bounded line but can be hidden individually
     }
     core::memory::UserInsights insights(history.store, store);
     insights.refresh();
-    const auto card = insights.prompt_block({}, 640);
+    const auto projection = insights.card({}, 640);
+    const auto card = projection.workflows.for_turn("Please commit.");
     CHECK_THAT(card, ContainsSubstring("Before a requested commit, favor checking the diff for defects, test results."));
     const std::vector<std::string> hidden{"before-commit-review"};
-    const auto projection = insights.card({}, 640);
     CHECK(projection.general.empty());
     CHECK(projection.bytes == card.size());
-    CHECK(projection.workflows.for_turn("Please commit.") == card);
+    CHECK(projection.workflows.for_turn("Before committing, summarize the diff.") == card);
     CHECK(projection.workflows.for_turn("Explain the commit history.").empty());
     CHECK(projection.workflows.for_turn("Do not commit.").empty());
     CHECK(projection.workflows.for_turn("Push the branch.").empty());
-    const auto shorter = insights.prompt_block(hidden, 640);
+    const auto shorter = insights.card(hidden, 640).workflows.for_turn("Commit.");
     CHECK_THAT(shorter, ContainsSubstring("Before a requested commit, favor checking test results."));
     CHECK_FALSE(shorter.contains("defects"));
-    CHECK(insights.prompt_block({}, shorter.size()) == shorter);
-    CHECK(insights.prompt_block({}, shorter.size() - 1).empty());
+    CHECK(insights.card({}, shorter.size()).workflows.for_turn("Commit.") == shorter);
+    CHECK(insights.card({}, shorter.size() - 1).workflows.empty());
     CHECK_THAT(insights.audit(hidden), ContainsSubstring("before-commit-review · hidden"));
     CHECK_THAT(insights.audit(hidden), ContainsSubstring("before-commit-test-run · 3 conversations"));
 }
@@ -760,7 +782,7 @@ TEST_CASE("Every prompt opens with insights derived from the conversations",
         core::workspace::WorkspaceSnapshot{.primary = project},
         core::context::SessionTransport::cli, "33333333");
     CHECK_FALSE(system.semantic_prompt_block(elsewhere).contains("PDF template"));
-    const auto card = insights->prompt_block({}, 640);
+    const auto card = insights->card({}, 640).general;
     REQUIRE_FALSE(card.empty());
     const auto constrained = system.semantic_prompt_projection(context,
         core::memory::PromptProjection{.max_block_chars = card.size() + 40, .relevance_query = "quartz"});

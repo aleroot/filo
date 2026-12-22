@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <utility>
 
 namespace core::session {
 namespace {
@@ -76,17 +77,22 @@ struct Milestone {
     std::string_view then;
     std::string_view before;
     std::string_view before_you;
+    std::string_view exclusions;
 };
 
 constexpr Milestone kMilestones[] = {
     {"commit", "a requested commit", "commit|committing",
-     " then commit ", " before committing ", " before you commit "},
+     " then commit ", " before committing ", " before you commit ",
+     "commit message|commit hash|commit history|not commit|don't commit|never commit|no commit"},
     {"push", "a requested push", "push|pushing",
-     " then push ", " before pushing ", " before you push "},
-    {"pr", "opening a requested PR", "open a pr|open a pull request|create a pr|create a pull request",
-     " then open a pr ", " before opening a pr ", " before you open a pr "},
+     " then push ", " before pushing ", " before you push ",
+     "push notifications|push notification|not push|don't push|never push|no push|not commit or push|don't commit or push"},
+    {"pr", "opening a requested PR", "open a pr|open a pull request|create a pr|create a pull request|opening a pr|opening a pull request",
+     " then open a pr ", " before opening a pr ", " before you open a pr ",
+     "not open|don't open|never open|not create|don't create|never create"},
     {"finish", "reporting completion", "finish|finishing|wrap up|report completion",
-     " then finish ", " before finishing ", " before you finish "},
+     " then finish ", " before finishing ", " before you finish ",
+     "not finish|don't finish|never finish|not wrap up|don't wrap up|not report completion"},
 };
 
 struct Check {
@@ -263,20 +269,53 @@ void observe_sentence(ConversationSignals& conversation, std::string_view senten
 
 } // namespace
 
+WorkflowHints WorkflowHints::build(std::span<const RecurringPrompt> items,
+                                    std::string_view header, std::size_t budget) {
+    constexpr std::string_view ending = ".\n";
+    WorkflowHints hints;
+    if (header.size() >= budget) return hints;
+    budget -= header.size();
+    // Spend in evidence order. Use the same wording as the audit, sharing
+    // the lead-in when several checks apply to one milestone.
+    for (const auto& item : items) {
+        if (item.milestone.empty()) continue;
+        auto line = std::ranges::find(hints.lines_, item.milestone, &Line::milestone);
+        if (line == hints.lines_.end()) {
+            auto text = std::format("- {}", item.text);
+            if (text.ends_with('.')) text.pop_back();
+            if (text.size() + ending.size() > budget) continue;
+            budget -= text.size() + ending.size();
+            hints.lines_.push_back({item.milestone, std::move(text)});
+        } else {
+            const auto extra = std::format(", {}", item.check);
+            if (extra.size() > budget) continue;
+            budget -= extra.size();
+            line->text += extra;
+        }
+    }
+    for (auto& line : hints.lines_) line.text += ending;
+    if (!hints.empty()) hints.header_ = header;
+    return hints;
+}
+
+std::size_t WorkflowHints::bytes() const noexcept {
+    auto total = header_.size();
+    for (const auto& line : lines_) total += line.text.size();
+    return total;
+}
+
 std::string WorkflowHints::for_turn(std::string_view prompt) const {
-    if (lines.empty() || prompt.empty()) return {};
+    if (empty() || prompt.empty()) return {};
     const auto words = normalized(prompt.substr(0, 2048));
     std::string result;
-    for (const auto& [before, line] : lines) {
-        const auto milestone = std::ranges::find(kMilestones, before, &Milestone::label);
-        if (milestone == std::end(kMilestones) || !contains_phrase(words, milestone->triggers)) continue;
-        if (milestone->id == "commit" && contains_phrase(words,
-            "commit message|commit hash|commit history|not commit|don't commit|never commit|no commit")) continue;
-        if (milestone->id == "push" && contains_phrase(words,
-            "push notifications|push notification|not push|don't push|never push|no push|not commit or push")) continue;
-        result += line;
+    for (const auto& line : lines_) {
+        const auto milestone = std::ranges::find(kMilestones, line.milestone, &Milestone::id);
+        if (milestone == std::end(kMilestones) || !contains_phrase(words, milestone->triggers)
+            || contains_phrase(words, milestone->exclusions)) continue;
+        if (result.empty()) result = header_;
+        result += line.text;
     }
-    return result.empty() ? result : header + result;
+    return result;
 }
 
 bool known_preference(std::string_view id) {
@@ -321,7 +360,7 @@ std::vector<RecurringPrompt> recurring_preferences(std::span<const ConversationS
         collect({.id = std::string(rule.id), .text = rule.guidance, .session_id = {}});
     for (const auto& pair : workflows())
         collect({.id = pair.id, .text = pair.guidance, .session_id = {},
-                 .before = pair.milestone.label, .check = pair.check.label, .parent = pair.check.id});
+                 .milestone = pair.milestone.id, .check = pair.check.label, .parent = pair.check.id});
     std::ranges::stable_sort(out, std::greater{}, &RecurringPrompt::conversations);
     return out;
 }

@@ -3621,7 +3621,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
             mark_stable_prompt_prefix_dirty();
         }
         ensure_system_prompt();
-        if (!workflow_hints_.lines.empty() && !history_.back().synthetic
+        if (!workflow_hints_.empty() && !history_.back().synthetic
             && core::context::allows_memory_prompt(session_context_)) {
             prompt.turn_state->workflow_hint = workflow_hints_.for_turn(history_.back().content);
         }
