@@ -40,7 +40,8 @@ constexpr Preference kPreferences[] = {
      "avoid new dependencies|avoid adding dependencies|without new dependencies|without adding dependencies|no new dependencies"},
     {"benchmark", "For performance claims, compare measured results against a baseline.",
      "before and after benchmarks|benchmark before and after|measure the improvement|measure the impact|compare against the baseline"},
-    {"commit-style", "For requested commits, use a single-line commit message.",
+    {"commit-style", "Git commit messages should fit on ONE line with no body. "
+                     "Combine what changed and why in that line.",
      "single line commit|one line commit|commit message on one line|commit in one line",
      "multi line commit|multiline commit|detailed commit body"},
     {"pr-style", "For a requested PR description, match the user's style when examples are available.",
