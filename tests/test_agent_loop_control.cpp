@@ -5173,6 +5173,32 @@ private:
 
 } // namespace
 
+TEST_CASE("A read-only mode refuses a write tool the conversation still declares",
+          "[agent][tools][mode]") {
+    core::tools::ToolManager tools;
+    auto write = std::make_shared<CountingTool>(std::string(core::tools::names::kWriteFile));
+    tools.register_tool(write);
+    const auto provider = std::make_shared<OneToolCallProvider>(std::string(core::tools::names::kWriteFile));
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+    agent->set_permission_profile(core::agent::PermissionProfile::Autonomous);
+
+    SECTION("PLAN") {
+        agent->set_mode("PLAN");
+        send_and_wait(agent, "plan it");
+        CHECK(write->execution_count() == 0);
+        const auto requests = provider->requests_snapshot();
+        REQUIRE(requests.size() == 2);
+        CHECK_THAT(requests[1].messages.back().content,
+                   Catch::Matchers::ContainsSubstring("read-only"));
+    }
+    SECTION("BUILD") {
+        agent->set_mode("BUILD");
+        send_and_wait(agent, "write it");
+        CHECK(write->execution_count() == 1);
+    }
+}
+
 TEST_CASE("A tool selection withholds built-in tools from requests, prompt and execution",
           "[agent][tools]") {
     core::tools::ToolManager tools;

@@ -1,4 +1,5 @@
 #include "GeminiProtocol.hpp"
+#include "GeminiToolRelay.hpp"
 #include "ProviderLimits.hpp"
 #include "SseUtils.hpp"
 #include "../Models.hpp"
@@ -386,8 +387,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
     if (!req.tools.empty()) {
         // One element holding every declaration, as the Antigravity hub sends.
         payload += R"("tools":[{"functionDeclarations":[)";
-        for (size_t i = 0; i < req.tools.size(); ++i) {
-            const auto& def = req.tools[i].function;
+        const auto append_declaration = [&](const core::tools::ToolDefinition& def) {
             payload += R"({"name":")";
             payload += core::utils::escape_json_string(def.name);
             payload += R"(","description":")";
@@ -397,7 +397,14 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 core::tools::schema::canonical_input_schema(def),
                 gemini_model_requires_property_ordering(effective_model));
             payload += '}';
-            if (i < req.tools.size() - 1) payload += ',';
+        };
+        for (size_t i = 0; i < req.tools.size(); ++i) {
+            if (i > 0) payload += ',';
+            append_declaration(req.tools[i].function);
+        }
+        if (req.tool_declarations_replayed) {
+            payload += ',';
+            append_declaration(gemini_tool_relay::declaration().function);
         }
         payload += "]}],";
     }
@@ -458,6 +465,9 @@ std::string serialize_gemini_request(const ChatRequest& req,
     const std::size_t contents_at = payload.size();
     // Contents (the conversation).
     payload += R"("contents":[)";
+    gemini_tool_relay::Routing routing(req);
+    // Tool changes waiting for the content they follow to close.
+    std::string tool_changes;
     for (size_t i = 0; i < filtered_messages.size(); ++i) {
         const auto& msg = filtered_messages[i];
         const bool tool_result = msg.role == "tool";
@@ -507,7 +517,7 @@ std::string serialize_gemini_request(const ChatRequest& req,
                 payload += R"(",)";
             }
             payload += R"("name":")";
-            payload += core::utils::escape_json_string(msg.name);
+            payload += core::utils::escape_json_string(routing.wire_name(msg.name));
             // Google's own clients (the Antigravity hub, gemini-cli) wrap the
             // tool's output as `{"output": …}`.
             payload += R"(","response":{"output":)";
@@ -590,10 +600,9 @@ std::string serialize_gemini_request(const ChatRequest& req,
                     payload += R"(",)";
                 }
                 payload += R"("name":")";
-                payload += core::utils::escape_json_string(tc.function.name);
+                payload += core::utils::escape_json_string(routing.wire_name(tc.function.name));
                 payload += R"(","args":)";
-                payload += core::utils::json::object_or_empty(
-                    tc.function.arguments);
+                payload += routing.wire_arguments(tc.function);
                 payload += "}}";
                 if (j < msg.tool_calls.size() - 1) payload += ',';
             }
@@ -637,8 +646,20 @@ std::string serialize_gemini_request(const ChatRequest& req,
             append_text_part(payload, msg.content, signatures, replay_thinking);
         }
 
+        if (const auto& change = msg.tool_declarations;
+            req.tool_declarations_replayed && !change.baseline && !change.empty()) {
+            if (!tool_changes.empty()) tool_changes += '\n';
+            tool_changes += gemini_tool_relay::change_notice(change);
+            routing.apply(change);
+        }
         if (results_follow) continue;
         payload += "]}";
+        if (!tool_changes.empty()) {
+            payload += R"(,{"role":"user","parts":[{"text":")";
+            payload += core::utils::escape_json_string(tool_changes);
+            payload += R"("}]})";
+            tool_changes.clear();
+        }
         if (i < filtered_messages.size() - 1) payload += ',';
     }
     payload += ']';
@@ -764,6 +785,7 @@ GeminiChunkParts parse_gemini_sse_chunk(std::string_view json_sv) {
                 simdjson::dom::element args_el;
                 if (function_call["args"].get(args_el) == simdjson::SUCCESS)
                     call.function.arguments = simdjson::minify(args_el);
+                gemini_tool_relay::unwrap(call.function);
 
                 std::string_view signature_v;
                 if (part["thoughtSignature"].get(signature_v) == simdjson::SUCCESS
@@ -938,6 +960,9 @@ PromptCacheProfile gemini_prompt_cache_profile(std::string_view model) noexcept 
     auto profile = PromptCacheProfile::estimated(kEstimatedPromptCacheTtl);
     profile.continuation_reads = true;
     profile.keyed_by_effort = core::utils::ascii::istarts_with(model, "gemini-");
+    // As ordinary text and calls (GeminiToolRelay.hpp).
+    profile.tool_changes_in_conversation = true;
+    profile.tool_changes_need_catalog = false;
     return profile;
 }
 

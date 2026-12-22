@@ -366,6 +366,9 @@ struct ModelInfo {
     /// each (see CatalogSku). Provider-scoped like `wire_protocol`. Empty when
     /// the catalog does not describe SKUs.
     std::vector<CatalogSku> catalog_skus = {};
+    /// The model that carries out this one's plans, when the catalog pairs
+    /// them (core/agent/PlanHandoff.hpp). Provider-scoped like `wire_protocol`.
+    std::string execution_model = {};
     /// Provider-advertised automatic compaction threshold, when supplied.
     std::optional<int32_t> auto_compact_token_limit = {};
     /// Thresholds that replace `auto_compact_token_limit` for an account in

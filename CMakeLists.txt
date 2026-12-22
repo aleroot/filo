@@ -437,6 +437,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/KimiUsageClient.cpp
     src/core/llm/KimiCacheLifetimes.cpp
     src/core/llm/protocols/GeminiProtocol.cpp
+    src/core/llm/protocols/GeminiToolRelay.cpp
     src/core/llm/protocols/GeminiCodeAssistProtocol.cpp
     src/core/llm/protocols/GeminiAntigravityProtocol.cpp
     src/core/llm/protocols/OllamaProtocol.cpp
@@ -517,6 +518,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/HistoryCompactor.cpp
     src/core/agent/PromptCacheGuard.cpp
     src/core/agent/SessionUpdate.cpp
+    src/core/agent/PlanHandoff.cpp
     src/core/agent/PromptCacheTracker.cpp
     src/core/agent/TurnCacheKeeper.cpp
     src/core/agent/RequestFingerprint.cpp
@@ -1093,6 +1095,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_usage_snapshot_cache.cpp
     tests/test_kimi_provider.cpp
     tests/test_tool_declarations.cpp
+    tests/test_plan_handoff.cpp
     tests/test_select_tools.cpp
     tests/test_tool_search.cpp
     tests/test_tool_selection.cpp

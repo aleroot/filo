@@ -486,6 +486,27 @@ TEST_CASE("Gemini thought signatures round-trip on the call they signed",
     }
 }
 
+TEST_CASE("Antigravity signs the replayed calls of every tier since Gemini 3",
+          "[gemini][antigravity][signature]") {
+    // A conversation moved to another model has no signature of that model's,
+    // and the backend answers an unsigned call with a 400 (2026-12-22).
+    const auto signs = [](std::string model) {
+        ChatRequest req;
+        req.model = std::move(model);
+        Message turn{.role = "assistant"};
+        turn.tool_calls = {ToolCall{.id = "call_1", .function = {.name = "read", .arguments = "{}"}}};
+        req.messages = {Message{.role = "user", .content = "read it"}, turn,
+                        Message{.role = "tool", .content = "ok", .name = "read", .tool_call_id = "call_1"}};
+        return GeminiAntigravityProtocol{}.serialize(req).contains(kSkipThoughtSignatureValidator);
+    };
+    CHECK(signs("gemini-3-flash"));
+    CHECK(signs("gemini-4-hydrogen-low"));
+    CHECK(signs("gemini-helium-low"));
+    CHECK(signs("gemini-flash-worker-agy"));
+    CHECK_FALSE(signs("gemini-2.5-flash"));
+    CHECK_FALSE(signs("claude-sonnet-5-5-low"));
+}
+
 TEST_CASE("Gemini replays a signed reply's text with its signature",
           "[gemini][sse][signature]") {
     // Shape observed from the Antigravity 2.40.1 hub (2026-12-15): the reply's

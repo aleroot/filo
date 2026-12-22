@@ -94,6 +94,39 @@ void read_checkpoint_limits(simdjson::dom::object model, ModelInfo& info) {
     }
 }
 
+/// The wire enum of the model the hub executes @p model's plans with: the
+/// `executionModel` of its `plan-execute-config` experiment, a JSON document in
+/// a string. Empty for a model that works alone.
+[[nodiscard]] std::string execution_model_enum(simdjson::dom::object model) {
+    std::string_view config;
+    if (model.at_pointer("/modelExperiments/experiments/plan-execute-config/stringValue").get(config)
+        != simdjson::SUCCESS) {
+        return {};
+    }
+    simdjson::dom::parser parser;
+    std::string_view execution_model;
+    if (parser.parse(config.data(), config.size())["executionModel"].get(execution_model)
+        != simdjson::SUCCESS) {
+        return {};
+    }
+    return std::string(execution_model);
+}
+
+/// The id of the model in @p models whose wire enum is @p model_enum and that
+/// the account can use, or empty. The hub hides the execution model from its
+/// picker, so every entry is searched.
+[[nodiscard]] std::string id_of_enum(simdjson::dom::object models, std::string_view model_enum) {
+    if (model_enum.empty()) return {};
+    for (const auto field : models) {
+        std::string_view value;
+        if (field.value["model"].get(value) != simdjson::SUCCESS || value != model_enum) continue;
+        bool disabled = false;
+        if (field.value["disabled"].get(disabled) == simdjson::SUCCESS && disabled) continue;
+        return std::string(field.key);
+    }
+    return {};
+}
+
 [[nodiscard]] bool is_denied_model_id(std::string_view id) {
     for (const auto denied : kDeniedModelIds) {
         if (denied == id) return true;
@@ -442,6 +475,7 @@ ModelCatalogResult CodeAssistModelCatalogProvider::parse_models_response(
         }
         info.capabilities = capabilities;
         read_checkpoint_limits(model_object, info);
+        info.execution_model = id_of_enum(models, execution_model_enum(model_object));
 
         // What the hub sends for this id: its telemetry enum, output cap and
         // thinking level, which a folded family keeps per level.

@@ -35,6 +35,7 @@
 #include "HistoryCompactor.hpp"
 #include "IdleSummary.hpp"
 #include "PermissionGate.hpp"
+#include "PlanHandoff.hpp"
 #include "PromptCacheGuard.hpp"
 #include "PromptCacheTracker.hpp"
 #include "RequestFingerprint.hpp"
@@ -800,6 +801,9 @@ private:
         std::shared_ptr<core::llm::LLMProvider> provider;
         std::string provider_name;
         std::string model;
+        // Set when the turn's model plans for a cheaper one; `model` follows it
+        // at the start of every step.
+        std::unique_ptr<PlanHandoff> plan_handoff;
         std::unique_ptr<AutoTurnState> auto_turn;
         core::hooks::CompletionGateState completion_hooks;
         // Net file changes made during this turn. Shared rather than owned so

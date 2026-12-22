@@ -87,6 +87,10 @@ struct PromptCacheProfile {
     /// sets it when its wire can say so; the provider clears it for a model
     /// its endpoint's catalog says does not accept it.
     bool tool_changes_in_conversation = false;
+    /// The wire feature behind tool_changes_in_conversation is sent only to a
+    /// model whose catalog entry confirms it. False for a protocol that says
+    /// the change in ordinary messages, which any model takes.
+    bool tool_changes_need_catalog = true;
     /// The provider keeps a separate cache per reasoning effort: a
     /// conversation moved to another level is re-sent uncached once.
     bool keyed_by_effort = false;
@@ -99,6 +103,12 @@ struct PromptCacheProfile {
     /// sending it again or continuing it.
     [[nodiscard]] constexpr bool keeps_last_request() const noexcept {
         return remote() && (replay_renews || continuation_reads);
+    }
+
+    /// Whether a model can be sent tool changes, given whether its catalog
+    /// entry confirms the wire feature.
+    [[nodiscard]] constexpr bool accepts_tool_changes(bool catalog_confirms) const noexcept {
+        return tool_changes_in_conversation && (!tool_changes_need_catalog || catalog_confirms);
     }
 
     [[nodiscard]] static constexpr PromptCacheProfile none() noexcept {

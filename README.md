@@ -768,7 +768,9 @@ withholds them. A withheld tool is named, with a one-line summary, in a
 what it needs in `query` and gets the best matches (BM25 over each tool's name,
 description and parameters), then calls them from its next step. A loaded tool
 stays loaded for the conversation (until a compaction drops the call that loaded
-it). This works with every provider.
+it). This works with every provider. Where declaring a tool mid-conversation
+would lose the prompt cache, the model calls it through a fixed
+`call_added_tool` instead; permissions and the transcript see the real tool.
 
 Mark a server `"deferred": true` in `mcp_servers` (`config.json` or
 `./.filo/config.json`) to withhold its tools whatever their size:

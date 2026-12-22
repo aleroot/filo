@@ -60,6 +60,9 @@ inline constexpr std::string_view kSleep = "sleep";
 inline constexpr std::string_view kViewImage = "view_image";
 // Loads deferred tools into the conversation (SelectTools.hpp).
 inline constexpr std::string_view kSelectTools = "select_tools";
+// Hand a turn between a planning and an execution model (agent/PlanHandoff.hpp).
+inline constexpr std::string_view kExitPlanMode = "exit_plan_mode";
+inline constexpr std::string_view kEnterPlanMode = "enter_plan_mode";
 // The name an exec script searches the withheld tools by, as Codex's
 // `tool_search` (ExecTool.hpp).
 inline constexpr std::string_view kToolSearch = "tool_search";
@@ -74,6 +77,8 @@ inline constexpr std::string_view kReviewTitle = "Review";
 inline constexpr std::string_view kAdvisorTitle = "Advisor";
 inline constexpr std::string_view kSleepTitle = "Sleep";
 inline constexpr std::string_view kSelectToolsTitle = "Load Tools";
+inline constexpr std::string_view kExitPlanModeTitle = "Hand Off Plan";
+inline constexpr std::string_view kEnterPlanModeTitle = "Return to Planning";
 inline constexpr std::string_view kWebRunTitle = "Web";
 
 [[nodiscard]] constexpr std::string_view
@@ -85,6 +90,8 @@ agent_tool_title(std::string_view tool_name) noexcept {
     if (tool_name == kAdvisor) return kAdvisorTitle;
     if (tool_name == kSleep) return kSleepTitle;
     if (tool_name == kSelectTools) return kSelectToolsTitle;
+    if (tool_name == kExitPlanMode) return kExitPlanModeTitle;
+    if (tool_name == kEnterPlanMode) return kEnterPlanModeTitle;
     if (tool_name == kWebRun) return kWebRunTitle;
     return {};
 }

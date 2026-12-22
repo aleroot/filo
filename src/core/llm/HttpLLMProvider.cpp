@@ -202,8 +202,8 @@ PromptCacheProfile HttpLLMProvider::prompt_cache_profile(
     auto profile = protocol_->prompt_cache_profile(model);
     // A conversation may record tool changes before the catalog has answered;
     // apply_tool_declarations sends them only once it confirms the model.
-    profile.tool_changes_in_conversation = profile.tool_changes_in_conversation
-        && cards_.declares_tools(cards_.card_model(model)).value_or(true);
+    profile.tool_changes_in_conversation = profile.accepts_tool_changes(
+        cards_.declares_tools(cards_.card_model(model)).value_or(true));
     return profile;
 }
 
@@ -419,12 +419,12 @@ ChatRequest HttpLLMProvider::fit_to_endpoint(ChatRequest request) const {
     }
     cards_.project(request, model);
     apply_configured_effort(request);
-    // The catalog is loaded by now: send recorded changes only for a model
-    // it confirms.
+    // The catalog is loaded by now: where it must confirm the model, send
+    // recorded changes only once it does.
     apply_tool_declarations(
         request,
-        prompt_cache_profile(model).tool_changes_in_conversation
-            && cards_.declares_tools(model).value_or(false));
+        prompt_cache_profile(model).accepts_tool_changes(
+            cards_.declares_tools(model).value_or(false)));
 
     const auto card = cards_.resolved(model);
     if (!card) return request;

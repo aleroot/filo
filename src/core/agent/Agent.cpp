@@ -648,6 +648,13 @@ void append_compaction_section(
             model));
 }
 
+/// Whether PLAN and RESEARCH withhold @p tool_name: it writes, or hands the
+/// turn to a model that would.
+[[nodiscard]] bool is_withheld_when_read_only(std::string_view tool_name) noexcept {
+    return core::tools::names::is_write_destructive_tool(tool_name)
+        || is_plan_handoff_tool(tool_name);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1194,12 @@ void Agent::capture_turn_provider_snapshot_unlocked(
     turn_state.model = turn_callbacks.model_override.empty()
         ? active_model_
         : turn_callbacks.model_override;
+    if (const auto card = turn_state.provider ? turn_state.provider->catalog_card(turn_state.model)
+                                              : std::nullopt;
+        card && !card->execution_model.empty()) {
+        turn_state.plan_handoff =
+            std::make_unique<PlanHandoff>(turn_state.model, card->execution_model);
+    }
     retarget_prompt_unlocked(turn_state.model);
 }
 
@@ -2908,6 +2921,8 @@ std::optional<core::tools::ToolDefinition> Agent::resolve_tool_definition(
         });
         return core::tools::select_tools_definition(tools);
     }
+    if (tool_name == names::kExitPlanMode) return PlanHandoff::exit_definition();
+    if (tool_name == names::kEnterPlanMode) return PlanHandoff::enter_definition();
     if (tool_name == names::kReview) return core::tools::review_tool_definition();
     if (tool_name == names::kAdvisor) return core::llm::advisor::FiloAdvisorHost::tool_definition();
     if (tool_name == names::kRequestUserInputAsync) {
@@ -3054,6 +3069,12 @@ std::string Agent::execute_tool_call(const core::llm::ToolCall& call, const Tool
         if (!scope.request) return R"({"error":"select_tools runs only inside a turn."})";
         return core::tools::execute_select_tools(
             arguments, scope.request->tools, scope.request->withheld_tools);
+    }
+    if (is_plan_handoff_tool(name)) {
+        auto* handoff = scope.turn_state->plan_handoff.get();
+        if (!handoff) return R"({"error":"This model works without a separate execution model."})";
+        return name == names::kExitPlanMode ? handoff->hand_off(arguments)
+                                            : handoff->hand_back(arguments);
     }
     if (name == names::kReview) {
         return core::tools::execute_review_tool(*this, arguments, scope.cancelled);
@@ -3887,6 +3908,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     if (auto steering = take_steering(); !steering.empty()) {
         std::lock_guard lock(history_mutex_);
         append_steering_unlocked(std::move(steering));
+        if (turn_state->plan_handoff) turn_state->plan_handoff->plan_again();
     }
 
     if (turn_state->transport_turn_id.empty()) {
@@ -3972,6 +3994,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 request.messages.front().content += turn_state->workflow_hint;
             }
             request_history_size = history_.size();
+            if (turn_state->plan_handoff) turn_state->model = turn_state->plan_handoff->model();
             request.model = turn_state->model;
             request.effort = turn_effort(effort_level_, turn_callbacks);
             if (turn_state->auto_turn &&
@@ -4150,6 +4173,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 .function = core::tools::review_tool_definition(),
             });
         }
+        if (turn_state->plan_handoff
+            && tool_is_allowed_for_turn(core::tools::names::kExitPlanMode, turn_callbacks)
+            && tool_is_allowed_for_turn(core::tools::names::kEnterPlanMode, turn_callbacks)) {
+            request.tools.push_back(core::llm::Tool{.function = PlanHandoff::exit_definition()});
+            request.tools.push_back(core::llm::Tool{.function = PlanHandoff::enter_definition()});
+        }
         std::shared_ptr<const core::context::PromptFraming> framing;
         {
             std::lock_guard lock(history_mutex_);
@@ -4203,10 +4232,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         turn_callbacks.on_step_begin();
     }
 
-    // In PLAN/RESEARCH mode strip write-destructive tools
+    // In PLAN/RESEARCH mode strip write-destructive tools, and the handoff to a
+    // model that would use them.
     if (is_read_only_mode(agent_mode_from_string(mode_snapshot))) {
       std::erase_if(request.tools, [](const core::llm::Tool &t) {
-        return core::tools::names::is_write_destructive_tool(t.function.name);
+        return is_withheld_when_read_only(t.function.name);
       });
     }
     // After every filter, so select_tools lists only tools this request may offer.
@@ -5109,6 +5139,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 None,
                 InvalidArguments,
                 BlockedByTurnAllowList,
+                ReadOnlyMode,
+                Planning,
                 MemoryDisabled,
                 BlockedByHook,
                 UserDenied,
@@ -5198,6 +5230,23 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     approved[i] = false;
                     denied_reasons[i] = DeniedReason::BlockedByTurnAllowList;
                     tool_callback(tc.function.name, "[blocked by turn tool allow-list]");
+                    continue;
+                }
+                // A conversation that changes mode can still declare the tools
+                // the new mode withholds (core/llm/ToolDeclarations.hpp).
+                if (is_read_only_mode(agent_mode_from_string(permission_mode))
+                    && is_withheld_when_read_only(tc.function.name)) {
+                    approved[i] = false;
+                    denied_reasons[i] = DeniedReason::ReadOnlyMode;
+                    tool_callback(tc.function.name, "[blocked in " + permission_mode + " mode]");
+                    continue;
+                }
+                if (turn_state->plan_handoff
+                    && turn_state->plan_handoff->refuses(tc.function.name)
+                    && core::llm::find_tool(step_request->tools, core::tools::names::kExitPlanMode)) {
+                    approved[i] = false;
+                    denied_reasons[i] = DeniedReason::Planning;
+                    tool_callback(tc.function.name, "[left to the execution model]");
                     continue;
                 }
                 if (denied_any) {
@@ -5409,6 +5458,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     } else if (blocked_by_turn_allow_list) {
                         error_payload =
                             R"({"error":"Tool call blocked by the turn tool allow-list."})";
+                    } else if (denied_reasons[i] == DeniedReason::ReadOnlyMode) {
+                        error_payload =
+                            R"({"error":"This mode is read-only: the tool is not available."})";
+                    } else if (denied_reasons[i] == DeniedReason::Planning) {
+                        error_payload =
+                            R"({"error":"Plan mode is on: the execution model makes the edits. Call exit_plan_mode with the plan."})";
                     } else if (blocked_by_hook) {
                         error_payload = std::format(
                             R"({{"error":"Tool call blocked by PreToolUse hook: {}"}})",

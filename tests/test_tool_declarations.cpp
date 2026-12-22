@@ -5,6 +5,8 @@
 #include "core/llm/ToolDeclarations.hpp"
 #include "core/llm/ModelCatalogDiscovery.hpp"
 #include "core/llm/ModelCatalogProvider.hpp"
+#include "core/llm/protocols/GeminiProtocol.hpp"
+#include "core/llm/protocols/GeminiToolRelay.hpp"
 #include "core/llm/protocols/KimiProtocol.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/llm/HttpLLMProvider.hpp"
@@ -289,4 +291,147 @@ TEST_CASE("A replayed baseline sends an unchanged tool as it is offered",
     REQUIRE(apply_tool_declarations(request, true));
     REQUIRE(request.tools.size() == 1);
     CHECK(request.tools[0].function.annotations.read_only_hint);
+}
+
+namespace {
+
+/// @p request as the Gemini wire sends it once its record is applied.
+std::string gemini_wire(ChatRequest request) {
+    apply_tool_declarations(request, true);
+    return protocols::serialize_gemini_request(request, "gemini-3.8-flash");
+}
+
+Message tool_call_message(std::string id, std::string name, std::string arguments) {
+    Message message{.role = "assistant"};
+    message.tool_calls = {ToolCall{.id = std::move(id),
+                                   .function = {.name = std::move(name), .arguments = std::move(arguments)}}};
+    return message;
+}
+
+Message tool_result_message(std::string id, std::string name) {
+    return Message{.role = "tool", .content = "ok", .name = std::move(name), .tool_call_id = std::move(id)};
+}
+
+} // namespace
+
+TEST_CASE("A tool loaded mid-conversation leaves everything Gemini already read unchanged",
+          "[tool-declarations][gemini]") {
+    ChatRequest request;
+    request.messages = {user_message("one")};
+    request.tools = {make_tool("read"), make_tool("select_tools")};
+    record_tool_declarations(request.messages, request.tools);
+    const auto before = gemini_wire(request);
+
+    // Two results answer the turn; the load is recorded on the last one.
+    request.messages.push_back(tool_call_message("c1", "select_tools", R"({"names":["CreateIssue"]})"));
+    request.messages.back().tool_calls.push_back(
+        ToolCall{.id = "c2", .function = {.name = "read", .arguments = "{}"}});
+    request.messages.push_back(tool_result_message("c1", "select_tools"));
+    request.messages.push_back(tool_result_message("c2", "read"));
+    request.tools.push_back(make_tool("CreateIssue", "Creates an \"issue\"", "title"));
+    record_tool_declarations(request.messages, request.tools);
+    const auto loaded = gemini_wire(request);
+
+    // All of the first request up to the end of its contents is still there.
+    REQUIRE(before.ends_with("]}"));
+    CHECK(loaded.starts_with(before.substr(0, before.size() - 2)));
+    // The change follows the whole group of results as a user turn.
+    const auto last_result = loaded.find(R"("id":"c2","name":"read","response")");
+    const auto notice = loaded.find("[Tools changed]");
+    REQUIRE(last_result != std::string::npos);
+    REQUIRE(notice != std::string::npos);
+    CHECK(last_result < notice);
+    CHECK_THAT(loaded, ContainsSubstring(R"(\"name\":\"CreateIssue\")"));
+    CHECK_THAT(loaded, ContainsSubstring(R"(\"title\")"));
+
+    // A call of the loaded tool replays through the relay, others directly.
+    request.messages.push_back(tool_call_message("c3", "CreateIssue", R"({"title":"x"})"));
+    request.messages.push_back(tool_result_message("c3", "CreateIssue"));
+    record_tool_declarations(request.messages, request.tools);
+    const auto called = gemini_wire(request);
+    CHECK(called.starts_with(loaded.substr(0, loaded.size() - 2)));
+    CHECK_THAT(called, ContainsSubstring(
+        R"("name":"call_added_tool","args":{"name":"CreateIssue","arguments":{"title":"x"}})"));
+    CHECK_THAT(called, ContainsSubstring(R"("id":"c3","name":"call_added_tool","response")"));
+    CHECK_THAT(called, ContainsSubstring(R"("functionCall":{"id":"c2","name":"read")"));
+
+    simdjson::dom::parser parser;
+    CHECK(parser.parse(simdjson::padded_string(called)).error() == simdjson::SUCCESS);
+}
+
+TEST_CASE("A Gemini request without a record offers its tools directly",
+          "[tool-declarations][gemini]") {
+    ChatRequest request;
+    request.messages = {user_message("one"), tool_call_message("c1", "gone", "{}"),
+                        tool_result_message("c1", "gone")};
+    request.tools = {make_tool("read")};
+    const auto wire = gemini_wire(request);
+    CHECK_THAT(wire, !ContainsSubstring("call_added_tool"));
+    CHECK_THAT(wire, ContainsSubstring(R"("name":"gone")"));
+}
+
+TEST_CASE("Calls of a redefined tool replay through the relay from the change on",
+          "[tool-declarations][gemini]") {
+    ChatRequest request;
+    request.messages = {user_message("one")};
+    request.tools = {make_tool("search", "old")};
+    record_tool_declarations(request.messages, request.tools);
+    request.messages.push_back(tool_call_message("c1", "search", "{}"));
+    request.messages.push_back(tool_result_message("c1", "search"));
+    request.tools = {make_tool("search", "new")};
+    record_tool_declarations(request.messages, request.tools);
+    request.messages.push_back(tool_call_message("c2", "search", "{}"));
+    request.messages.push_back(tool_result_message("c2", "search"));
+    record_tool_declarations(request.messages, request.tools);
+
+    const auto wire = gemini_wire(request);
+    CHECK_THAT(wire, ContainsSubstring(R"("functionCall":{"id":"c1","name":"search")"));
+    CHECK_THAT(wire, ContainsSubstring(R"("id":"c1","name":"search","response")"));
+    CHECK_THAT(wire, ContainsSubstring(R"("functionCall":{"id":"c2","name":"call_added_tool")"));
+    CHECK_THAT(wire, ContainsSubstring(R"("id":"c2","name":"call_added_tool","response")"));
+}
+
+TEST_CASE("Gemini tells the model which tools a change takes back", "[tool-declarations][gemini]") {
+    ToolDeclarationChange change;
+    change.removed = {"write_file"};
+    const auto notice = gemini_tool_relay::change_notice(change);
+    CHECK_THAT(notice, ContainsSubstring("No longer available as declared before:\n- write_file"));
+    CHECK_THAT(notice, !ContainsSubstring("Available now"));
+}
+
+TEST_CASE("A relayed Gemini call is read as a call of the tool it names",
+          "[tool-declarations][gemini]") {
+    const auto unwrapped = [](std::string arguments) {
+        ToolCall::Function function{.name = std::string(gemini_tool_relay::kToolName),
+                                    .arguments = std::move(arguments)};
+        gemini_tool_relay::unwrap(function);
+        return function;
+    };
+    const auto call = unwrapped(R"({"name":"CreateIssue","arguments":{"title":"x"}})");
+    CHECK(call.name == "CreateIssue");
+    CHECK(call.arguments == R"({"title":"x"})");
+    // What the model wrote is what its next request replays.
+    CHECK(gemini_tool_relay::relayed_arguments(call)
+          == R"({"name":"CreateIssue","arguments":{"title":"x"}})");
+    CHECK(unwrapped(R"({"name":"a","arguments":"{\"b\":1}"})").arguments == R"({"b":1})");
+    CHECK(unwrapped(R"({"name":"a"})").arguments == "{}");
+    CHECK(unwrapped(R"({"arguments":{}})").name == gemini_tool_relay::kToolName);
+
+    const auto parts = protocols::parse_gemini_sse_chunk(
+        R"({"candidates":[{"content":{"parts":[{"functionCall":{"id":"c1","name":"call_added_tool",)"
+        R"("args":{"name":"CreateIssue","arguments":{"title":"x"}}}}]}}]})");
+    REQUIRE(parts.tools.size() == 1);
+    CHECK(parts.tools[0].id == "c1");
+    CHECK(parts.tools[0].function.name == "CreateIssue");
+}
+
+TEST_CASE("Gemini keeps its cache across tool changes without asking a catalog",
+          "[tool-declarations][gemini]") {
+    const HttpLLMProvider provider("https://generativelanguage.googleapis.com",
+                                   core::auth::ApiKeyCredentialSource::as_bearer("test"),
+                                   "gemini-3.8-flash", std::make_unique<protocols::GeminiProtocol>(),
+                                   core::config::ApiType::Gemini, "gemini-decl");
+    const auto profile = provider.prompt_cache_profile("gemini-3.8-flash");
+    CHECK(profile.tool_changes_in_conversation);
+    CHECK_FALSE(profile.tool_changes_need_catalog);
 }

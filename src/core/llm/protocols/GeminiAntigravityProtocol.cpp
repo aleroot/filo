@@ -88,7 +88,7 @@ constexpr std::array<WireProfileEntry, 48> kWireProfiles{{
     // listed as "Gemini Helium (Orchestrator)" on 2026-12-21 (Hydrogen before).
     {"gemini-pro-orchestrator-neon", {"MODEL_PLACEHOLDER_M537", kGemini4MaxOutputTokens}},
     {"gemini-pro-orchestrator", {"MODEL_PLACEHOLDER_M667", kGemini4MaxOutputTokens}},
-    {"gemini-flash-worker-agy", {"MODEL_PLACEHOLDER_M669", kGemini4MaxOutputTokens}},
+    {"gemini-flash-worker-agy", {"MODEL_PLACEHOLDER_M669", kGemini4MaxOutputTokens, "100"}},
     // Gemini 3.8 Flash. `-tiered` is the SKU the hub's own agent runs: it
     // carries no display name. The third field of a SKU whose id names no
     // level is the catalog's `thinkingLevel` (checked live against 2.40.1).
@@ -189,11 +189,14 @@ constexpr std::array<WireProfileEntry, 48> kWireProfiles{{
     return core::utils::str::to_lower_ascii_copy(model).starts_with("claude-");
 }
 
+/// Whether the backend requires a signature on @p model's replayed calls. An id
+/// without a version (`gemini-helium-low`, `gemini-pro-orchestrator`) is one of
+/// the tiers named since Gemini 4.
 [[nodiscard]] bool is_gemini3_or_newer(std::string_view model) {
     const std::string lowered = core::utils::str::to_lower_ascii_copy(model);
     if (!lowered.starts_with("gemini-")) return false;
     const auto digit = lowered.find_first_of("0123456789", 7);
-    return digit != std::string::npos && lowered[digit] >= '3';
+    return digit == std::string::npos || lowered[digit] >= '3';
 }
 
 /// The `thinkingLevel` the hub sends for a SKU whose live catalog entry says

@@ -2508,6 +2508,39 @@ TEST_CASE("CodeAssistModelCatalogProvider keeps each SKU's wire values",
     CHECK_FALSE(image.catalog_skus[0].thinking_level.has_value());
 }
 
+TEST_CASE("CodeAssistModelCatalogProvider pairs an orchestrator with its execution model",
+          "[llm][model-catalog][antigravity]") {
+    // Shape served on 2026-12-22 (2.42.0). The picker does not list the worker.
+    const auto parse = [](std::string_view worker_fields) {
+        CodeAssistModelCatalogProvider catalog;
+        return catalog.parse_models_response(std::format(R"JSON({{
+          "models": {{
+            "gemini-pro-orchestrator": {{"displayName": "Orchestrator (Carbon)",
+              "model": "MODEL_PLACEHOLDER_M667",
+              "modelExperiments": {{"experiments": {{"plan-execute-config": {{
+                "stringValue": "{{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}}"}}}}}}}},
+            "gemini-flash-worker-agy": {{"model": "MODEL_PLACEHOLDER_M669"{}}},
+            "gemini-3-flash": {{"displayName": "Gemini 3 Flash", "model": "MODEL_PLACEHOLDER_M18"}}
+          }}
+        }})JSON", worker_fields));
+    };
+    const auto result = parse("");
+    REQUIRE(result.ok());
+    REQUIRE(result.models.size() == 2);
+    const auto execution_model = [](const auto& parsed, std::string_view id) {
+        return std::ranges::find(parsed.models, id, &ModelInfo::canonical_id)->execution_model;
+    };
+    CHECK(execution_model(result, "gemini-pro-orchestrator") == "gemini-flash-worker-agy");
+    CHECK(execution_model(result, "gemini-3-flash").empty());
+
+    // A worker the plan does not include cannot run anything.
+    CHECK(execution_model(parse(R"(, "disabled": true)"), "gemini-pro-orchestrator").empty());
+    // It does not hide a usable entry of the same model.
+    CHECK(execution_model(parse(R"(, "disabled": true},
+              "gemini-flash-worker-next": {"model": "MODEL_PLACEHOLDER_M669")"),
+                          "gemini-pro-orchestrator") == "gemini-flash-worker-next");
+}
+
 TEST_CASE("CodeAssistModelCatalogProvider moves retired ids onto their successors",
           "[llm][model-catalog][antigravity]") {
     // Shape served on 2026-12-21 (2.42.0): `deprecatedModelIds` maps a retired
