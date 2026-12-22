@@ -69,9 +69,12 @@ bool contains_phrase(std::string_view words, std::string_view alternatives) {
 void observe_clause(ConversationSignals& conversation, std::string_view words,
                     std::size_t message) {
     const bool negated = contains_phrase(words,
-        "not|never|don't|don’t|dont|stop|no longer|no need|isn't|shouldn't|cannot|can't|unnecessary");
+        "not|never|don't|dont|stop|no longer|no need|isn't|shouldn't|cannot|can't|unnecessary");
     for (const auto& rule : kPreferences) {
         const bool opposed = contains_phrase(words, rule.contrary);
+        // "Don't skip tests" neither rejects tests nor asks to add new ones.
+        // Abstain when a negation could reverse the contrary phrase.
+        if (opposed && negated) continue;
         if (!opposed && !contains_phrase(words, rule.phrases)) continue;
         auto found = std::ranges::find(conversation.signals, rule.id, &PreferenceSignal::id);
         PreferenceSignal signal{std::string(rule.id), message, opposed || negated};
@@ -87,6 +90,11 @@ void observe_sentence(ConversationSignals& conversation, std::string_view senten
     if (sentence.empty() || sentence.size() > 320 || sentence.find_first_of("@/\\`<>") != sentence.npos
         || !std::isalpha(static_cast<unsigned char>(sentence.front()))) return;
     auto words = std::format(" {} ", core::utils::Bm25Query::terms_of(sentence));
+    for (auto pos = words.find("’"); pos != words.npos; pos = words.find("’", pos + 1))
+        words.replace(pos, std::string_view("’").size(), "'");
+    for (auto reminder : {" do not forget to ", " don't forget to ", " never forget to "}) {
+        if (words.starts_with(reminder)) words.erase(0, std::string_view(reminder).size() - 1);
+    }
     // A small number of negative constructions express positive safeguards.
     for (auto phrase : {" not regress ", " don't regress ", " dont regress ",
                         " didn't regress ", " not introducing regressions "}) {

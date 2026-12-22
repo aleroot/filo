@@ -118,7 +118,7 @@ UserInsights::UserInsights(SessionStore sessions, std::filesystem::path store)
     : snapshot_(std::make_shared<Snapshot>())
     , sessions_(std::move(sessions)), store_(std::move(store))
     // The version covers both the row format and the rules that generated it.
-    , cache_(sessions_.sessions_dir() / std::format("insights-v4-{:016x}.idx",
+    , cache_(sessions_.sessions_dir() / std::format("insights-v5-{:016x}.idx",
           core::utils::str::fnv1a64(store_.string()))) {}
 
 bool UserInsights::ready() const {

@@ -548,6 +548,21 @@ TEST_CASE("A regression check and a later commit style are independent observati
     CHECK_FALSE(conversation.signals[1].opposed);
 }
 
+TEST_CASE("Ambiguous double negatives do not retire an established preference", "[insights]") {
+    using namespace core::session;
+    ConversationSignals conversation{"aaaaaaaa", {}};
+    observe_preferences(conversation, "Don’t forget to add tests and don’t commit.", 1);
+    observe_preferences(conversation, "Do not skip tests. Never skip regression tests.", 2);
+    observe_preferences(conversation, "Don't break backward compatibility.", 3);
+    observe_preferences(conversation, "Do not use a multi-line commit message.", 4);
+    REQUIRE(conversation.signals.size() == 1);
+    CHECK(conversation.signals.front().id == "tests");
+    CHECK(conversation.signals.front().message == 1);
+    CHECK_FALSE(conversation.signals.front().opposed);
+    observe_preferences(conversation, "Skip tests.", 5);
+    CHECK(conversation.signals.front().opposed);
+}
+
 TEST_CASE("Insights count independent evidence and never quote arbitrary input", "[insights]") {
     using namespace core::session;
     std::vector<ConversationSignals> history;
