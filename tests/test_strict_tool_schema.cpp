@@ -167,6 +167,53 @@ TEST_CASE("the Anthropic projection leaves optionality alone",
     CHECK_THAT(*projected, !ContainsSubstring("maxLength"));
 }
 
+TEST_CASE("the Anthropic projection keeps only JSON Schema keywords",
+          "[tools][strict]") {
+    // An MCP server's schema, as OpenAPI tooling and schema libraries write it.
+    const auto projected = core::tools::schema::strict_input_schema(
+        R"({"type":"object","x-order":1,"properties":{)"
+        R"("name":{"type":"string","nullable":true,"example":"a","title":"Name"},)"
+        R"("mode":{"type":"string","enum":["fast","deep"],"nullable":true},)"
+        R"("pinned":{"const":"v1","nullable":true},)"
+        R"("target":{"anyOf":[{"type":"string"},{"type":"integer"}],"nullable":true},)"
+        R"("blob":{"nullable":true,"description":"Anything"},)"
+        R"("flag":{"type":"boolean","nullable":false,"markdownDescription":"**f**"})"
+        R"(},"required":["name"]})",
+        StrictDialect::Anthropic);
+    REQUIRE(projected.has_value());
+
+    for (const auto* keyword : {"nullable", "x-order", "example\"", "markdownDescription"}) {
+        CAPTURE(keyword);
+        CHECK_THAT(*projected, !ContainsSubstring(keyword));
+    }
+    simdjson::dom::parser parser;
+    simdjson::padded_string buffer;
+    const auto root = parse(parser, buffer, *projected);
+    const auto property = [&](std::string_view name) {
+        return simdjson::to_string(root["properties"][name]);
+    };
+    // A typed schema admits null through its type list.
+    CHECK(property("name") == R"({"type":["string","null"],"title":"Name"})");
+    // Fixed values admit null only as a second branch.
+    CHECK(property("mode")
+          == R"({"anyOf":[{"type":"string","enum":["fast","deep"]},{"type":"null"}]})");
+    CHECK(property("pinned") == R"({"anyOf":[{"const":"v1"},{"type":"null"}]})");
+    CHECK(property("target")
+          == R"({"anyOf":[{"type":"string"},{"type":"integer"},{"type":"null"}]})");
+    // An unconstrained schema admits null already.
+    CHECK(property("blob") == R"({"description":"Anything"})");
+    CHECK(property("flag") == R"({"type":"boolean"})");
+}
+
+TEST_CASE("the OpenAI projection leaves non-standard keywords to the endpoint",
+          "[tools][strict]") {
+    const auto projected = core::tools::schema::strict_input_schema(
+        R"({"type":"object","properties":{"a":{"type":"string","x-order":1}},"required":["a"]})",
+        StrictDialect::OpenAI);
+    REQUIRE(projected.has_value());
+    CHECK_THAT(*projected, ContainsSubstring("x-order"));
+}
+
 TEST_CASE("nested item contracts survive the projection", "[tools][strict]") {
     const auto projected = core::tools::schema::strict_input_schema(
         edit_tool(), StrictDialect::OpenAI);
@@ -361,4 +408,37 @@ TEST_CASE("Anthropic strict schemas respect the combined provider grammar budget
         if (tool["strict"].get(strict) == simdjson::SUCCESS && strict) ++strict_count;
     }
     CHECK(strict_count == 19);
+}
+
+TEST_CASE("Anthropic strict schemas on later models use the larger grammar budget",
+          "[strict-schema][claude]") {
+    ScopedStrictConfig config;
+    core::llm::ChatRequest request;
+    request.model = "claude-opus-5-6";
+    request.messages.push_back({.role = "user", .content = "Use the requested tool."});
+    // 30 tools with four optional parameters and a union each: far past the
+    // 20 tools, 24 optional and 16 union parameters of Claude 5.5 and earlier.
+    for (int i = 0; i < 30; ++i) {
+        core::llm::Tool tool;
+        tool.function.name = std::format("tool_{}", i);
+        tool.function.input_schema =
+            R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"},)"
+            R"("c":{"type":"string"},"d":{"type":["string","integer"]}},"additionalProperties":false})";
+        request.tools.push_back(tool);
+    }
+    const auto count_strict = [](const std::string& payload) {
+        simdjson::dom::parser parser;
+        const auto doc = parser.parse(payload);
+        int strict_count = 0;
+        for (const auto tool : doc["tools"].get_array().value()) {
+            bool strict = false;
+            if (tool["strict"].get(strict) == simdjson::SUCCESS && strict) ++strict_count;
+        }
+        return strict_count;
+    };
+    CHECK(count_strict(core::llm::protocols::ClaudeSerializer::serialize(request)) == 30);
+
+    request.model = "claude-opus-5-5";
+    // Six tools fill the 24 optional parameters.
+    CHECK(count_strict(core::llm::protocols::ClaudeSerializer::serialize(request)) == 6);
 }

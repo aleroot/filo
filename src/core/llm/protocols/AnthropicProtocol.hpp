@@ -5,9 +5,15 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace core::llm::protocols {
+/// Stop reason of a response the API ended because its output could not match
+/// the request's JSON output schema or a strict tool's input schema (models
+/// later than Claude 5.5). The response is to be discarded and sent again.
+inline constexpr std::string_view kSchemaEnforcementFailed = "schema_enforcement_failed";
+
 struct AnthropicToolBlockState {
     int index = -1;
     std::string id, name, accumulated_args, initial_args;
@@ -89,6 +95,8 @@ private:
     /// A held tool call whose arguments did not parse. A fallback that
     /// follows discards it; otherwise it fails the stream at `message_stop`.
     bool held_tool_error_ = false;
+    /// The response stopped with kSchemaEnforcementFailed.
+    bool schema_rejected_ = false;
     std::optional<AnthropicToolBlockState> current_tool_;
     std::optional<AnthropicContinuationBlockState> current_continuation_;
     int text_index_ = -1;

@@ -519,6 +519,10 @@ enum class OpenTurn : std::uint8_t {
     Interrupted,
     /// A content filter blocked the response; the answer is partial.
     ContentFiltered,
+    /// The provider ended a response that could not satisfy the request's
+    /// schema (Anthropic `schema_enforcement_failed`). Nothing in it may run
+    /// or stay in the conversation: the same request is sent again.
+    Discarded,
 };
 
 struct StreamChunk {

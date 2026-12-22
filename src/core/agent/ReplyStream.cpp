@@ -277,6 +277,9 @@ void Agent::ReplyStream::finish(const core::llm::StreamChunk& chunk) {
 
     if (const auto recovery = turn.recoveries.plan(end)) {
         const auto notice = recovery_notice(*recovery, end, subject_);
+        // A discarded reply was never the answer: what was shown of it is
+        // taken back, as for a restarted attempt.
+        if (end.discarded()) reset_attempt({});
         if (recovery->resumes) {
             resume(notice,
                    recovery->prompt,
@@ -455,6 +458,9 @@ core::llm::Message Agent::ReplyStream::reply_message(const ReplyEnd& end) const 
     const bool uncommitted = end.stop_requested || end.failed;
     core::llm::Message reply;
     reply.role = "assistant";
+    // The provider threw the response away: what was shown of it is not part
+    // of the conversation, and the request goes again as it stood.
+    if (end.discarded()) return reply;
     reply.content = text_;
     if (end.keeps_calls()) reply.tool_calls = calls_;
     reply.reasoning_content = reasoning_;

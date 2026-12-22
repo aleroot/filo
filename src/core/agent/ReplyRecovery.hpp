@@ -50,9 +50,13 @@ struct ReplyEnd {
     /// Set when the loop guard cut the reply.
     const core::llm::ReplyLoopTrip* loop = nullptr;
 
-    /// A failed or stopped reply cannot commit the calls it streamed.
+    /// A failed, stopped or discarded reply cannot commit the calls it streamed.
     [[nodiscard]] bool keeps_calls() const noexcept {
-        return calls_streamed && !failed && !stop_requested;
+        return calls_streamed && !failed && !stop_requested && !discarded();
+    }
+    /// The provider discarded the reply: none of it is kept.
+    [[nodiscard]] bool discarded() const noexcept {
+        return open_turn == core::llm::OpenTurn::Discarded;
     }
     /// The reply was cut at an output limit, or mid tool call.
     [[nodiscard]] bool truncated() const noexcept;
@@ -110,6 +114,7 @@ private:
     int reply_loop_ = 0;
     int turn_continuation_ = 0;
     int content_filter_ = 0;
+    int discarded_ = 0;
     int empty_stop_ = 0;
     int unexpected_stop_ = 0;
     int context_overflow_ = 0;

@@ -2602,6 +2602,122 @@ TEST_CASE("Agent asks for a permitted alternative after a content filter",
     }
 }
 
+namespace {
+
+/// Discards its first response the way Anthropic ends one that did not match
+/// the request's schema: text and a complete strict call arrive first, then
+/// the stop reason throws the whole response away.
+class SchemaDiscardingProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(const core::llm::ChatRequest& request,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+        }
+        if (calls_.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            callback(core::llm::StreamChunk::make_content("Writing the file."));
+            core::llm::ToolCall call;
+            call.id = "toolu_discarded";
+            call.function.name = "write_file";
+            call.function.arguments = R"({"file_path":"discarded.txt","content":"x"})";
+            callback(core::llm::StreamChunk::make_tools({call}));
+            callback(core::llm::StreamChunk::make_final(
+                "schema_enforcement_failed", false, core::llm::OpenTurn::Discarded));
+            return;
+        }
+        callback(core::llm::StreamChunk::make_content("the task is finished"));
+        callback(core::llm::StreamChunk::make_final("end_turn"));
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+    std::atomic<int> calls_{0};
+};
+
+} // namespace
+
+TEST_CASE("Agent sends a request again after the provider discards the reply",
+          "[agent][loop][schema]") {
+    auto provider = std::make_shared<SchemaDiscardingProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    agent->set_active_provider_name("claude");
+
+    std::mutex capture_mutex;
+    std::string streamed_text;
+    std::vector<std::string> status_logs;
+    int reset_count = 0;
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+
+    agent->send_message(
+        "write the file",
+        [&](const std::string& chunk) {
+            std::lock_guard lock(capture_mutex);
+            streamed_text += chunk;
+        },
+        [](const std::string&, const std::string&) {},
+        [&]() {
+            {
+                std::lock_guard lock(done_mutex);
+                done = true;
+            }
+            done_cv.notify_one();
+        },
+        core::agent::Agent::TurnCallbacks{
+            .on_status_log = [&](const std::string& status) {
+                std::lock_guard lock(capture_mutex);
+                status_logs.push_back(status);
+            },
+            .on_attempt_reset = [&]() {
+                std::lock_guard lock(capture_mutex);
+                ++reset_count;
+                streamed_text.clear();
+            },
+        });
+
+    {
+        std::unique_lock lock(done_mutex);
+        REQUIRE(done_cv.wait_for(lock, std::chrono::seconds(5), [&]() { return done; }));
+    }
+
+    {
+        std::lock_guard lock(capture_mutex);
+        // What was shown of the discarded reply was taken back.
+        CHECK(reset_count == 1);
+        CHECK(streamed_text == "the task is finished");
+        REQUIRE_FALSE(status_logs.empty());
+        CHECK_THAT(status_logs.front(),
+                   Catch::Matchers::ContainsSubstring("did not match the request's schema"));
+    }
+
+    // The same request went again, with nothing of the discarded reply.
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 2);
+    REQUIRE(requests[1].messages.size() == requests[0].messages.size());
+    CHECK(requests[1].messages.back().role == "user");
+    CHECK(requests[1].messages.back().content == requests[0].messages.back().content);
+
+    // Its tool call never ran, and only the answer stays.
+    const auto history = agent->get_history();
+    for (const auto& message : history) {
+        CHECK(message.role != "tool");
+        CHECK(message.tool_calls.empty());
+    }
+    REQUIRE_FALSE(history.empty());
+    CHECK(history.back().content == "the task is finished");
+    CHECK_FALSE(agent->last_turn_failed());
+}
+
 TEST_CASE("Agent ends a turn that stays open with a notice at the continuation limit",
           "[agent][loop][responses][continuation]") {
     // Each way of leaving a turn open has its own bound.

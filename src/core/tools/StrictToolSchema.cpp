@@ -29,6 +29,11 @@ struct DialectRules {
     bool rewrite_oneof_as_anyof = false;
     /// Maximum object nesting depth, 0 when the provider documents none.
     std::size_t max_object_depth = 0;
+    /// Emit only JSON Schema keywords, spelling OpenAPI's `nullable` as a null
+    /// type or a null branch. Anthropic's later models answer any other
+    /// keyword (`nullable`, `x-order`, `example`) with a 400 for the whole
+    /// request; earlier ones ignore them, so the rule holds for every model.
+    bool standard_keywords_only = false;
 };
 
 [[nodiscard]] constexpr DialectRules rules_for(StrictDialect dialect) noexcept {
@@ -40,7 +45,8 @@ struct DialectRules {
         case StrictDialect::Anthropic:
             return {.require_all_properties = false,
                     .rewrite_oneof_as_anyof = true,
-                    .max_object_depth = 0};
+                    .max_object_depth = 0,
+                    .standard_keywords_only = true};
     }
     return {};
 }
@@ -68,6 +74,26 @@ struct DialectRules {
         "unevaluatedProperties",
     });
     return std::ranges::find(kKeywords, key) != kKeywords.end();
+}
+
+/// The JSON Schema keywords a projection can still carry once the
+/// unenforceable ones are dropped and the untranslatable ones refused: the
+/// structure it rewrites plus annotations. Anything else is a vendor or
+/// library extension.
+[[nodiscard]] bool is_standard_keyword(std::string_view key) noexcept {
+    constexpr std::array kKeywords = std::to_array<std::string_view>({
+        "$comment", "$id", "$schema", "additionalProperties", "anyOf", "const",
+        "contentEncoding", "contentMediaType", "default", "deprecated",
+        "description", "enum", "examples", "format", "items", "oneOf", "pattern",
+        "properties", "readOnly", "required", "title", "type", "writeOnly",
+    });
+    return std::ranges::find(kKeywords, key) != kKeywords.end();
+}
+
+/// OpenAPI's `"nullable": true`.
+[[nodiscard]] bool declares_openapi_nullable(Object schema) noexcept {
+    bool nullable = false;
+    return schema["nullable"].get(nullable) == simdjson::SUCCESS && nullable;
 }
 
 [[nodiscard]] bool declares(Object schema, std::string_view key) noexcept {
@@ -108,6 +134,30 @@ public:
         for (const auto field : schema) {
             if (is_untranslatable_keyword(field.key)) return false;
         }
+        if (rules_.standard_keywords_only && declares_openapi_nullable(schema)) {
+            // A fixed set of values admits null only as a second branch.
+            if (declares(schema, "enum") || declares(schema, "const")) {
+                auto scope = writer.object();
+                writer.key("anyOf");
+                auto branches = writer.array();
+                if (!write_object(writer, schema, false, depth)) return false;
+                writer.comma();
+                auto null_branch = writer.object();
+                writer.kv_str("type", "null");
+                return true;
+            }
+            // A schema with no type and no union admits null already.
+            nullable = nullable || declares(schema, "type") || declares(schema, "anyOf")
+                || declares(schema, "oneOf");
+        }
+        return write_object(writer, schema, nullable, depth);
+    }
+
+private:
+    [[nodiscard]] bool write_object(core::utils::JsonWriter& writer,
+                                    Object schema,
+                                    bool nullable,
+                                    std::size_t depth) {
         // A fixed value cannot also admit null without changing its meaning.
         if (nullable && declares(schema, "const")) return false;
 
@@ -133,6 +183,7 @@ public:
         for (const auto field : schema) {
             const std::string_view key = field.key;
             if (is_unenforceable_keyword(key)) continue;
+            if (rules_.standard_keywords_only && !is_standard_keyword(key)) continue;
             // Re-emitted below from the projected property set.
             if (key == "required" && rules_.require_all_properties) continue;
 
@@ -190,7 +241,6 @@ public:
         return true;
     }
 
-private:
     void write_type(core::utils::JsonWriter& writer, Element type, bool nullable) {
         std::string_view single;
         if (type.get(single) == simdjson::SUCCESS) {

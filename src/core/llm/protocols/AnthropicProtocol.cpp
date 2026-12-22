@@ -579,6 +579,7 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
             std::string_view stop_reason;
             if (delta_obj["stop_reason"].get(stop_reason) == simdjson::SUCCESS) {
                 result.stop_reason = std::string(stop_reason);
+                schema_rejected_ = stop_reason == kSchemaEnforcementFailed;
                 // Classifier refusals are HTTP 200 with an empty content array.
                 // Surface the API's explanation so the turn is not a blank stop.
                 if (stop_reason == "refusal") {
@@ -792,6 +793,20 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
     }
 
     if (event_type == "message_stop") {
+        // The response did not match the request's schema and is discarded
+        // whole: no held call or reasoning is released, a strict call the
+        // schema cut is not a truncated one, and nothing is replayed.
+        if (std::exchange(schema_rejected_, false)) {
+            held_tool_error_ = false;
+            held_tools_.clear();
+            held_continuations_.clear();
+            current_tool_.reset();
+            current_continuation_.reset();
+            current_text_.reset();
+            replay_blocks_.clear();
+            result.done = true;
+            return result;
+        }
         if (held_tool_error_) {
             held_tool_error_ = false;
             held_tools_.clear();
@@ -973,6 +988,12 @@ ParseResult AnthropicProtocol::parse_event(std::string_view raw_event) {
         result.incomplete_tool_call = r.incomplete_tool_call;
         // A server tool (the advisor) is still running: the turn resumes.
         result.server_tool_pending = last_stop_reason_ == "pause_turn";
+        if (last_stop_reason_ == kSchemaEnforcementFailed) {
+            result.open_turn = OpenTurn::Discarded;
+            result.open_turn_error =
+                "\n[The response did not match the request's schema and was discarded "
+                "(schema_enforcement_failed)]";
+        }
     }
 
     return result;

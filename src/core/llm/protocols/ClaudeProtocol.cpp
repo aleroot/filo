@@ -616,14 +616,20 @@ namespace {
 
 class ClaudeSchemaBudget {
 public:
+    /// Models later than Claude 5.5 take 256 strict tools and lift the limits
+    /// on optional and union parameters; earlier ones allow 20, 24 and 16.
+    explicit ClaudeSchemaBudget(bool later_model) : later_model_(later_model) {}
     void reserve_output(std::string_view schema) { counts_ = count(schema); }
     bool admit_tool(std::string_view schema) {
-        const auto added = count(schema);
-        if (tools_ >= 20 || counts_.optional + added.optional > 24
-            || counts_.unions + added.unions > 16) return false;
+        if (tools_ >= (later_model_ ? 256 : 20)) return false;
+        if (!later_model_) {
+            const auto added = count(schema);
+            if (counts_.optional + added.optional > 24
+                || counts_.unions + added.unions > 16) return false;
+            counts_.optional += added.optional;
+            counts_.unions += added.unions;
+        }
         ++tools_;
-        counts_.optional += added.optional;
-        counts_.unions += added.unions;
         return true;
     }
 private:
@@ -664,6 +670,7 @@ private:
     }
     Counts counts_;
     int tools_ = 0;
+    bool later_model_;
 };
 
 
@@ -775,7 +782,7 @@ ClaudeSerializer::UnsignedBody ClaudeSerializer::serialize_unsigned(
     options.cache_control = req.cache_prefix;
     options.cache_ttl = cache_ttl;
     options.tool_schema_dialect = configured_strict_tool_dialect(ToolSchemaWire::Anthropic, req.model);
-    ClaudeSchemaBudget schema_budget;
+    ClaudeSchemaBudget schema_budget(claude::uses_later_structured_outputs(req.model));
     if (req.response_format.type == ResponseFormat::Type::JsonSchema) schema_budget.reserve_output(req.response_format.schema);
     options.admit_strict_tool = [&](std::string_view schema) { return schema_budget.admit_tool(schema); };
     options.omit_historical_thinking = effort_explicitly_disabled(req.effort)
@@ -982,8 +989,14 @@ void ClaudeProtocol::prepare_context(ChatRequest& request, std::string_view base
     request_server_fallback_ = request_first_party_
         && claude_wire_policy(request.model, request.catalog_reasoning ? &*request.catalog_reasoning : nullptr)
                .server_side_fallback;
-    // The declining model's tool calls must not run once the turn is handed over.
-    hold_reply_until_stop(request_server_fallback_);
+    // The declining model's tool calls must not run once the turn is handed
+    // over, and a schema can discard the whole reply
+    // (`schema_enforcement_failed`): either way calls wait for the stop reason.
+    const bool schema_can_discard = claude::uses_later_structured_outputs(request.model)
+        && (request.response_format.type == ResponseFormat::Type::JsonSchema
+            || (!request.tools.empty()
+                && configured_strict_tool_dialect(ToolSchemaWire::Anthropic, request.model)));
+    hold_reply_until_stop(request_server_fallback_ || schema_can_discard);
 }
 
 std::string ClaudeProtocol::serialize(const ChatRequest& req) const {

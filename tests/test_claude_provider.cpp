@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <tuple>
 #include <utility>
 
 using namespace core::llm;
@@ -270,6 +271,76 @@ TEST_CASE("Anthropic reports dropped reasoning without losing streamed usage",
     CHECK(result.model_binding_mismatches == 1);
     CHECK(result.input_tokens == 32);
     CHECK_FALSE(result.stream_error);
+}
+
+TEST_CASE("A response that did not match its schema is discarded whole",
+          "[claude][sse][schema]") {
+    AnthropicProtocol protocol;
+    const auto event = [&](std::string_view type, std::string_view data) {
+        return protocol.parse_event(std::format("event: {}\ndata: {}\n", type, data));
+    };
+    std::ignore = event("message_start", R"({"type":"message_start","message":{"usage":{"input_tokens":5}}})");
+    std::ignore = event("content_block_start",
+        R"({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})");
+    std::ignore = event("content_block_delta",
+        R"({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Editing."}})");
+    std::ignore = event("content_block_stop", R"({"type":"content_block_stop","index":0})");
+    // A strict call that matched streams out; the one after it never closes.
+    std::ignore = event("content_block_start",
+        R"({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}})");
+    std::ignore = event("content_block_delta",
+        R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}})");
+    std::ignore = event("content_block_stop", R"({"type":"content_block_stop","index":1})");
+    std::ignore = event("content_block_start",
+        R"({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_2","name":"edit","input":{}}})");
+    std::ignore = event("message_delta",
+        R"({"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed","stop_details":null},"usage":{"output_tokens":9}})");
+    const auto stop = event("message_stop", R"({"type":"message_stop"})");
+
+    REQUIRE(stop.done);
+    CHECK(stop.stop_reason == "schema_enforcement_failed");
+    CHECK(stop.open_turn == core::llm::OpenTurn::Discarded);
+    // The open call is the schema's cut, not an output limit's.
+    CHECK_FALSE(stop.incomplete_tool_call);
+    CHECK_THAT(stop.open_turn_error, Catch::Matchers::ContainsSubstring("schema_enforcement_failed"));
+    for (const auto& chunk : stop.chunks) {
+        CHECK(chunk.tools.empty());
+        // Nothing of it can be replayed as the assistant's turn.
+        for (const auto& item : chunk.continuation_items) CHECK(item.kind != "assistant_content");
+    }
+}
+
+TEST_CASE("A held reply that did not match its schema releases nothing", "[claude][sse][schema]") {
+    AnthropicSSEParser parser;
+    parser.hold_until_stop(true);
+    parser.process_event("content_block_start",
+        R"({"index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}})");
+    parser.process_event("content_block_delta",
+        R"({"index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}})");
+    // Malformed arguments would fail the stream, but the schema stop wins.
+    parser.process_event("content_block_stop", R"({"index":0})");
+    parser.process_event("message_delta", R"({"delta":{"stop_reason":"schema_enforcement_failed"}})");
+    const auto stop = parser.process_event("message_stop", "{}");
+    CHECK(stop.done);
+    CHECK_FALSE(stop.stream_error);
+    CHECK(stop.completed_tools.empty());
+    CHECK(stop.continuation_items.empty());
+    CHECK_FALSE(stop.incomplete_tool_call);
+}
+
+TEST_CASE("Later structured outputs start after Claude 5.5", "[claude][schema]") {
+    for (const auto* model : {"claude-opus-5-6", "claude-sonnet-5-6", "opus", "sonnet",
+                              "claude-opus-5-6[1m]", "CLAUDE-OPUS-5-6", "claude-opus-6"}) {
+        CAPTURE(model);
+        CHECK(claude::uses_later_structured_outputs(model));
+    }
+    for (const auto* model : {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+                              "claude-fable-5-2", "fable", "claude-mythos-preview",
+                              "claude-opus-5", "claude-opus-4-5-20251101",
+                              "claude-3-5-sonnet-20241022", "gpt-6.2", ""}) {
+        CAPTURE(model);
+        CHECK_FALSE(claude::uses_later_structured_outputs(model));
+    }
 }
 
 static core::tools::ToolParameter make_param(std::string name,

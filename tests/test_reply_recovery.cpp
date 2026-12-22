@@ -2,6 +2,7 @@
 
 #include "core/agent/ReplyRecovery.hpp"
 
+#include <format>
 #include <string>
 
 using namespace core::agent;
@@ -122,6 +123,40 @@ TEST_CASE("A turn the provider left open goes on with the provider's guidance", 
     REQUIRE(continued);
     CHECK(continued->attempt.number == 1);
     CHECK(continued->attempt.limit == 5);
+}
+
+TEST_CASE("A reply the provider discarded is sent again with nothing of it kept",
+          "[reply-recovery]") {
+    ReplyRecoveries recoveries;
+    // The schema cut the reply after a complete call: the call is not kept.
+    const ReplyEnd discarded{
+        .calls_streamed = true,
+        .text = "I'll edit the file.",
+        .stop_reason = "schema_enforcement_failed",
+        .open_turn = OpenTurn::Discarded,
+    };
+    CHECK_FALSE(discarded.keeps_calls());
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        const auto recovery = recoveries.plan(discarded);
+        REQUIRE(recovery);
+        CHECK(recovery->kind == ReplyRecoveryKind::OpenTurn);
+        CHECK(recovery->resumes);
+        // No guidance: the same request goes again.
+        CHECK(recovery->prompt.empty());
+        CHECK(recovery_notice(*recovery, discarded, "Claude")
+              == std::format("\n[Claude discarded a response that did not match the request's "
+                             "schema; sending the request again ({}/2).]\n",
+                             attempt));
+    }
+    const auto spent = recoveries.plan(discarded);
+    REQUIRE(spent);
+    CHECK_FALSE(spent->resumes);
+
+    // Its budget is its own.
+    const auto continued = recoveries.plan(ReplyEnd{.text = "part", .open_turn = OpenTurn::Unfinished});
+    REQUIRE(continued);
+    CHECK(continued->attempt.number == 1);
+    CHECK(open_turn_name(OpenTurn::Discarded) == "discarded");
 }
 
 TEST_CASE("An empty reply is asked again unless something says why it is empty", "[reply-recovery]") {

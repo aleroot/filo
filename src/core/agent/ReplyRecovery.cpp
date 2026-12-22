@@ -18,6 +18,11 @@ constexpr int kMaxTurnContinuationLimit = 5;
 /// How many times one turn may ask again after a content filter blocked the
 /// response, as Filo's other recoveries do.
 constexpr int kMaxContentFilterRetryLimit = 3;
+/// How many times one turn may send a request again after the provider
+/// discarded its response for not matching the request's schema. Anthropic
+/// advises a limited retry: sending it again rarely helps when the prompt and
+/// the schema disagree.
+constexpr int kMaxDiscardedReplyRetryLimit = 2;
 /// How many times one turn may resume a paused server-side advisor call.
 constexpr int kMaxAdvisorResumes = 3;
 /// How many times one turn may go on from before a loop in the reply.
@@ -71,6 +76,13 @@ struct OpenTurnRecovery {
             .what_happened = "blocked the response with a content filter",
             .next_action = "asking for a permitted alternative",
             .limit = kMaxContentFilterRetryLimit,
+        };
+    }
+    if (open_turn == core::llm::OpenTurn::Discarded) {
+        return {
+            .what_happened = "discarded a response that did not match the request's schema",
+            .next_action = "sending the request again",
+            .limit = kMaxDiscardedReplyRetryLimit,
         };
     }
     return {
@@ -167,6 +179,7 @@ std::optional<ReplyRecovery> ReplyRecoveries::plan(const ReplyEnd& end) {
     if (answer_only && end.open_turn != core::llm::OpenTurn::None) {
         const auto limit = open_turn_recovery(end.open_turn).limit;
         int& used = end.open_turn == core::llm::OpenTurn::ContentFiltered ? content_filter_
+                    : end.discarded()                                     ? discarded_
                                                                           : turn_continuation_;
         if (const auto attempt = take(used, limit)) {
             return resume(ReplyRecoveryKind::OpenTurn, *attempt, end.open_turn_guidance);
@@ -284,6 +297,7 @@ std::string_view open_turn_name(core::llm::OpenTurn open_turn) noexcept {
     case core::llm::OpenTurn::Unfinished: return "unfinished";
     case core::llm::OpenTurn::Interrupted: return "interrupted";
     case core::llm::OpenTurn::ContentFiltered: return "content_filtered";
+    case core::llm::OpenTurn::Discarded: return "discarded";
     case core::llm::OpenTurn::None: break;
     }
     return {};

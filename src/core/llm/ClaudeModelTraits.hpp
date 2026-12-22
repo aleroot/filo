@@ -242,6 +242,16 @@ struct GenerationVersion {
     return version;
 }
 
+/// The canonical id a bare family alias (`opus`, `claude-sonnet`, `fable`)
+/// stands for; any other id unchanged.
+[[nodiscard]] inline std::string_view resolve_family_alias(std::string_view normalized) {
+    if (normalized == "haiku" || normalized == "claude-haiku") return kDefaultHaiku;
+    if (normalized == "sonnet" || normalized == "claude-sonnet") return kDefaultSonnet;
+    if (normalized == "opus" || normalized == "claude-opus") return kDefaultOpus;
+    if (is_fable_alias(normalized)) return kDefaultFable;
+    return normalized;
+}
+
 } // namespace detail
 
 /// Policy for a normalized Claude id: the newest entry of the id's family
@@ -253,10 +263,7 @@ struct GenerationVersion {
 [[nodiscard]] inline const ModelPolicy* model_policy(
     std::string_view normalized) {
     if (normalized.empty()) return nullptr;
-    if (normalized == "haiku" || normalized == "claude-haiku") normalized = kDefaultHaiku;
-    if (normalized == "sonnet" || normalized == "claude-sonnet") normalized = kDefaultSonnet;
-    if (normalized == "opus" || normalized == "claude-opus") normalized = kDefaultOpus;
-    if (is_fable_alias(normalized)) normalized = kDefaultFable;
+    normalized = detail::resolve_family_alias(normalized);
     const ModelPolicy* best = nullptr;
     detail::GenerationVersion best_version;
     for (const auto& candidate : kModelPolicies) {
@@ -275,6 +282,23 @@ struct GenerationVersion {
         }
     }
     return best;
+}
+
+/// Whether @p model is what Anthropic calls a later model for structured
+/// outputs: one whose version is above 5.5 (Opus 5.6, Sonnet 5.6; not Fable
+/// 5.2 or an unversioned preview). Its JSON outputs and strict tools reject
+/// keywords outside JSON Schema, can stop with `schema_enforcement_failed`,
+/// and allow 256 strict tools with no limit on optional or union parameters
+/// (platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models).
+[[nodiscard]] inline bool uses_later_structured_outputs(std::string_view model) {
+    const auto normalized = normalized_claude_id(model);
+    const auto id = detail::resolve_family_alias(normalized);
+    constexpr detail::GenerationVersion kLastEarlier{.parts = {5, 5}, .size = 2};
+    for (const std::string_view family : {"opus", "sonnet", "haiku", "fable", "mythos"}) {
+        const auto version = detail::version_after(id, family);
+        if (version && version->size > 0) return kLastEarlier < *version;
+    }
+    return false;
 }
 
 } // namespace core::llm::claude
