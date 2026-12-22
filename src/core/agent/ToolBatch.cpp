@@ -118,6 +118,7 @@ std::string denial_trace(const ToolCallVerdict& verdict, std::string_view mode) 
             ? std::string("[blocked by PreToolUse hook]")
             : std::format("[blocked by PreToolUse hook: {}]", verdict.reason);
     case ToolDenial::DeniedByUser: return "[denied by user]";
+    case ToolDenial::TurnStopped: return "[not run: the turn was stopped]";
     case ToolDenial::InvalidArguments:
         return verdict.definition
             ? std::format("[invalid tool arguments: {}]", verdict.reason)
@@ -156,11 +157,29 @@ std::string denial_result(const ToolCallVerdict& verdict) {
     case ToolDenial::BlockedByHook:
         return std::format(R"({{"error":"Tool call blocked by PreToolUse hook: {}"}})",
                            core::utils::escape_json_string(verdict.reason));
+    case ToolDenial::TurnStopped:
+        return R"({"error":"Tool call not run: the user stopped the turn before it started."})";
     case ToolDenial::DeniedByUser:
     case ToolDenial::None:
         break;
     }
     return R"({"error":"Tool call denied by user."})";
+}
+
+void stop_unrun_calls(std::vector<ToolCallVerdict>& verdicts,
+                      std::span<core::llm::ToolCall> calls) {
+    for (auto& verdict : verdicts) {
+        if (verdict.approved()) verdict.denial = ToolDenial::TurnStopped;
+    }
+    for (std::size_t i = verdicts.size(); i < calls.size(); ++i) {
+        if (calls[i].id.empty()) calls[i].id = "call_" + core::utils::random_uuid_v4();
+        // Never judged: history replays its arguments only when they are an
+        // object, as for any call no schema classified.
+        verdicts.push_back(ToolCallVerdict{
+            .denial = ToolDenial::TurnStopped,
+            .replay_empty_arguments = !core::utils::json::is_object(calls[i].function.arguments),
+        });
+    }
 }
 
 bool is_withheld_when_read_only(std::string_view tool_name) noexcept {

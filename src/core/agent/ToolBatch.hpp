@@ -44,6 +44,8 @@ enum class ToolDenial : std::uint8_t {
     DeniedByUser,
     /// No tool has the name, or the arguments break the tool's contract.
     InvalidArguments,
+    /// The user stopped the turn before the call ran.
+    TurnStopped,
 };
 
 /// What the gates decided about one call of a batch.
@@ -109,6 +111,12 @@ struct ToolGates {
 /// Whether a read-only mode (PLAN, RESEARCH) withholds @p tool_name: it
 /// writes, or hands the turn to a model that would.
 [[nodiscard]] bool is_withheld_when_read_only(std::string_view tool_name) noexcept;
+
+/// Settles a batch the user stopped before any call ran: each approved or
+/// unjudged call becomes TurnStopped, and an unjudged call without an id gets
+/// one, so every call can be answered. @p verdicts holds the calls judged so
+/// far, in call order.
+void stop_unrun_calls(std::vector<ToolCallVerdict>& verdicts, std::span<core::llm::ToolCall> calls);
 
 /// Makes the assistant message that closes @p history carry @p calls as they
 /// ran: the ids given while judging, and `{}` for arguments that are not an

@@ -15,6 +15,7 @@
 #include "Agent.hpp"
 #include "ToolBatch.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -55,8 +56,18 @@ private:
         bool repeating = false;
     };
 
-    /// False when the turn stopped or moved on while the calls were judged.
-    [[nodiscard]] bool judge();
+    /// Whether the turn still stands once the calls are judged.
+    enum class Judged : std::uint8_t {
+        Ready,
+        /// The user stopped the turn: no call runs, each is answered.
+        Stopped,
+        /// The conversation was replaced: it no longer holds the calls.
+        Replaced,
+    };
+    [[nodiscard]] Judged judge();
+    /// Answers every call of a batch stopped while it was judged, so the
+    /// history pairs each call with a result, and ends the turn.
+    void answer_stopped_batch();
     /// The assistant message persisted with the calls takes the ids and the
     /// replay-safe arguments judging settled. False ends the turn.
     [[nodiscard]] bool reconcile_history();

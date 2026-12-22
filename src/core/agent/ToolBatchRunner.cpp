@@ -114,7 +114,12 @@ Agent::ToolBatchRunner::ToolBatchRunner(std::shared_ptr<Agent> agent, Batch batc
 
 void Agent::ToolBatchRunner::run() noexcept {
     try {
-        if (!judge() || !reconcile_history()) {
+        const auto judged = judge();
+        if (judged == Judged::Stopped) {
+            answer_stopped_batch();
+            return;
+        }
+        if (judged == Judged::Replaced || !reconcile_history()) {
             finish();
             return;
         }
@@ -142,7 +147,7 @@ void Agent::ToolBatchRunner::run() noexcept {
     }
 }
 
-bool Agent::ToolBatchRunner::judge() {
+Agent::ToolBatchRunner::Judged Agent::ToolBatchRunner::judge() {
     auto& agent = *agent_;
     auto& turn = *batch_.turn_state;
     const auto& callbacks = batch_.turn_callbacks;
@@ -188,20 +193,44 @@ bool Agent::ToolBatchRunner::judge() {
         },
     };
 
-    const auto turn_goes_on = [&] {
-        return !agent.is_stop_requested() && agent.is_turn_current(batch_.turn_state);
+    // A replaced conversation no longer holds the calls; a stopped turn does,
+    // and every call it holds is answered, run or not.
+    const auto standing = [&] {
+        if (!agent.is_turn_current(batch_.turn_state)) return Judged::Replaced;
+        return agent.is_stop_requested() ? Judged::Stopped : Judged::Ready;
     };
     verdicts_.reserve(batch_.calls.size());
     bool paused = false;
     for (auto& call : batch_.calls) {
-        if (!turn_goes_on()) return false;
+        if (const auto now = standing(); now != Judged::Ready) return now;
         const auto& verdict = verdicts_.emplace_back(judge_tool_call(call, gates, paused));
         if (!verdict.approved()) {
             batch_.tool_callback(call.function.name, denial_trace(verdict, mode));
         }
         paused = paused || verdict.pauses_turn();
     }
-    return turn_goes_on();
+    return standing();
+}
+
+void Agent::ToolBatchRunner::answer_stopped_batch() {
+    const auto announced = verdicts_.size();
+    stop_unrun_calls(verdicts_, batch_.calls);
+    if (!reconcile_history()) {
+        finish();
+        return;
+    }
+    std::vector<core::llm::Message> results;
+    results.reserve(batch_.calls.size());
+    for (std::size_t i = 0; i < batch_.calls.size(); ++i) {
+        const auto& call = batch_.calls[i];
+        auto& result = results.emplace_back(tool_message(call, denial_result(verdicts_[i])));
+        // Calls the transcript already shows settle there; the rest it never saw.
+        if (i < announced && batch_.turn_callbacks.on_tool_finish) {
+            batch_.turn_callbacks.on_tool_finish(call, result);
+        }
+    }
+    static_cast<void>(record(std::move(results)));
+    finish();
 }
 
 bool Agent::ToolBatchRunner::reconcile_history() {
@@ -409,12 +438,10 @@ core::llm::Message Agent::ToolBatchRunner::run_approved(const core::llm::ToolCal
                                                         std::string_view task) {
     auto& agent = *agent_;
     auto& turn = *batch_.turn_state;
-    if (batch_.turn_callbacks.on_tool_running) batch_.turn_callbacks.on_tool_running(call);
-    batch_.tool_callback(call.function.name, call.function.arguments);
 
-    // Registered for exactly as long as the call runs, so
-    // interrupt_running_tools() reaches it and nothing that has not started
-    // or already finished.
+    // Registered before the call is shown running and until it ends, so
+    // interrupt_running_tools() reaches every call the user sees running,
+    // and none that is still queued or already finished.
     struct Registration {
         Agent& agent;
         std::shared_ptr<RunningToolCall> call;
@@ -441,6 +468,8 @@ core::llm::Message Agent::ToolBatchRunner::run_approved(const core::llm::ToolCal
     std::string result;
     {
         const Registration registration(agent, running);
+        if (batch_.turn_callbacks.on_tool_running) batch_.turn_callbacks.on_tool_running(call);
+        batch_.tool_callback(call.function.name, call.function.arguments);
         result = agent.tool_dispatcher_.dispatch(call, call_scope);
     }
     if (running->interrupted.load(std::memory_order_acquire)) {

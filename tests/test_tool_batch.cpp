@@ -241,3 +241,23 @@ TEST_CASE("How a turn goes on after a batch", "[tool-batch]") {
     CHECK(after_tool_batch({.repeating = true}) == AfterToolBatch::AskForFinalAnswer);
     CHECK(after_tool_batch({.repeating = true, .final_answer_asked = true}) == AfterToolBatch::End);
 }
+
+TEST_CASE("A stopped batch answers every call that did not run", "[tool-batch]") {
+    std::vector<ToolCall> calls{call("read", R"({"path":"a"})", "call_a"),
+                                call("read", R"({"path":"b"})", "call_b"),
+                                call("read", "[1]", "")};
+    // The first was approved, the second denied; the third was never judged.
+    std::vector<ToolCallVerdict> verdicts{
+        ToolCallVerdict{},
+        ToolCallVerdict{.denial = ToolDenial::DeniedByUser},
+    };
+    stop_unrun_calls(verdicts, calls);
+    REQUIRE(verdicts.size() == 3);
+    CHECK(verdicts[0].denial == ToolDenial::TurnStopped);
+    CHECK(verdicts[1].denial == ToolDenial::DeniedByUser);
+    CHECK(verdicts[2].denial == ToolDenial::TurnStopped);
+    CHECK(verdicts[2].replay_empty_arguments);
+    CHECK(calls[2].id.starts_with("call_"));
+    CHECK(denial_trace(verdicts[0], "build") == "[not run: the turn was stopped]");
+    CHECK(denial_result(verdicts[0]).find("stopped the turn") != std::string::npos);
+}

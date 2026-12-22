@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <future>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/agent/Agent.hpp"
@@ -230,6 +231,40 @@ public:
 };
 
 } // namespace
+
+TEST_CASE("A turn stopped while its calls are judged answers every call",
+          "[agent][permission]") {
+    auto provider = std::make_shared<ToolCallThenTextProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    // The user presses Esc while the first call's prompt is open.
+    agent->set_permission_fn([&](std::string_view, std::string_view) {
+        agent->request_stop();
+        return true;
+    });
+
+    // Shared: a turn that outlives a failed wait still has a promise to set.
+    const auto done = std::make_shared<std::promise<void>>();
+    auto finished = done->get_future();
+    agent->send_message(
+        "Trigger two tool calls.",
+        [](const std::string&) {},
+        [](const std::string&, const std::string&) {},
+        [done]() { done->set_value(); });
+    REQUIRE(finished.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
+    CHECK(provider->call_count() == 1);
+    const auto history = visible_history(agent);
+    REQUIRE(history.size() == 4);
+    CHECK(history[1].tool_calls.size() == 2);
+    for (std::size_t i = 2; i < 4; ++i) {
+        CHECK(history[i].role == "tool");
+        CHECK(history[i].tool_call_id == history[1].tool_calls[i - 2].id);
+        CHECK_THAT(history[i].content, Catch::Matchers::ContainsSubstring("stopped the turn"));
+    }
+}
 
 TEST_CASE("Agent stops current loop after user denies a tool call", "[agent][permission]") {
     auto provider = std::make_shared<ToolCallThenTextProvider>();
