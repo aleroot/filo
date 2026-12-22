@@ -75,14 +75,13 @@ inline void parse_search_hit_object(SearchResponse& response,
 // Host form of a search-filter entry. OpenAI and xAI both want a bare domain;
 // models often pass a full URL.
 [[nodiscard]] inline std::string normalize_search_domain(std::string_view value) {
-    std::string domain = core::utils::str::trim_ascii_copy(value);
+    auto domain = core::utils::str::to_lower_ascii_copy(core::utils::str::trim_ascii_view(value));
     if (domain.empty()) return {};
-
-    const std::string lowered = core::utils::str::to_lower_ascii_copy(domain);
-    if (lowered.starts_with("http://")) {
-        domain.erase(0, std::string("http://").size());
-    } else if (lowered.starts_with("https://")) {
-        domain.erase(0, std::string("https://").size());
+    for (const std::string_view scheme : {"http://", "https://"}) {
+        if (domain.starts_with(scheme)) {
+            domain.erase(0, scheme.size());
+            break;
+        }
     }
 
     // The authority ends at the path: an `@` after it is not user info.
@@ -102,7 +101,7 @@ inline void parse_search_hit_object(SearchResponse& response,
     while (!domain.empty() && domain.back() == '.') {
         domain.pop_back();
     }
-    return core::utils::str::to_lower_ascii_copy(domain);
+    return domain;
 }
 
 /// The host form of each filter entry, empty entries dropped.
@@ -133,8 +132,8 @@ normalized_search_domains(const std::vector<std::string>& values) {
     // A hit with no host cannot be shown to pass any filter.
     if (host.empty()) return filters.allowed_domains.empty() && filters.blocked_domains.empty();
     const auto under = [&](const std::vector<std::string>& domains) {
-        return std::ranges::any_of(normalized_search_domains(domains), [&](const std::string& domain) {
-            return host_matches_domain(host, domain);
+        return std::ranges::any_of(domains, [&](const std::string& domain) {
+            return host_matches_domain(host, normalize_search_domain(domain));
         });
     };
     if (!filters.allowed_domains.empty() && !under(filters.allowed_domains)) return false;
@@ -192,7 +191,7 @@ public:
         // Ask for more than the limit: the filter checks every source the
         // answer may draw on, and the hits it drops leave room for others.
         auto sent = with_site_operators(request);
-        sent.limit = std::min(std::max(request.limit, kDefaultFilteredLimit) * 2, kMaxFilteredLimit);
+        sent.limit = 2 * std::clamp(request.limit, kDefaultFilteredLimit, kMaxFilteredLimit / 2);
         auto response = inner_->search(sent, context);
         if (!response) return response;
         filter_hits_by_domain(*response, request.domains);

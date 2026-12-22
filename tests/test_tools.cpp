@@ -51,6 +51,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <string>
@@ -2455,6 +2456,9 @@ TEST_CASE("A backend without domain filters gets them from the client-side wrapp
     CHECK(response->results.front().url == "https://github.com/a");
     CHECK(response->answer.empty());
     CHECK(backend.name() == "recording");
+    REQUIRE(backend.search({.query = "q", .limit = std::numeric_limits<int>::max(),
+                            .domains = {.allowed_domains = {"github.com"}}}, context));
+    CHECK(inner->limit == 20);
 }
 
 // ---------------------------------------------------------------------------
