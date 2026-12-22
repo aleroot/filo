@@ -669,7 +669,7 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Conversation Retention | `session_retention_days` | `0` (keep forever, default), `30`, `90`, `180`, `365`, or any number of days |
 | Revert History | `revert_history_days` | `1`, `7` (default), `30`, `0` (keep with the conversation), or any number of days |
 | Tools · Built-in | `builtin_tools` | `full` (default), `advanced`, `basic`, `minimal`, `none`, or a comma-separated list of tool names |
-| Tools · one MCP server | `mcp_tool_loading.<name>` | `auto` (withheld only past a tenth of the context window), `loaded` (every schema in each request), `on_demand` (loaded through `select_tools`); overrides the server's `deferred` |
+| Tools · one MCP server | `mcp_tool_loading.<name>` | `auto` (withheld only past a tenth of the context window, 20,000 tokens at most), `loaded` (every schema in each request), `on_demand` (loaded through `select_tools`); overrides the server's `deferred` |
 | Tools · MCP server's off tools | `mcp_tool_disabled.<name>` | a comma-separated list of that server's tools to withhold from every conversation |
 
 `--steering` on the command line overrides the saved `steering_mode` for that run only.
@@ -753,17 +753,22 @@ choice is saved per server as `mcp_tool_disabled` in `settings.json` (the
 workspace list replaces the user's); a tool the server no longer has is simply
 inert.
 
+`filo -p` connects the same MCP servers as the TUI and waits up to 10 seconds for
+them before its first request. A server that fails is reported on stderr and the
+run goes on without it. As with the shell, a run without `--trust-tools` calls
+their tools without asking.
+
 ### Deferred MCP tools
 
 An MCP server with many tools costs their full schemas on every request. By
 default (`auto`) Filo declares MCP tools while all of them together fit in a
-tenth of the model's context window; beyond that it withholds them. A withheld
-tool is named, with a one-line summary, in a `select_tools` tool instead: the
-model loads tools by exact name, or describes what it needs in `query` and gets
-the best matches (BM25 over each tool's name, description and parameters), then
-calls them from its next step. A loaded tool stays loaded for the conversation
-(until a compaction drops the call that loaded it). This works with every
-provider.
+tenth of the model's context window, up to 20,000 tokens; beyond that it
+withholds them. A withheld tool is named, with a one-line summary, in a
+`select_tools` tool instead: the model loads tools by exact name, or describes
+what it needs in `query` and gets the best matches (BM25 over each tool's name,
+description and parameters), then calls them from its next step. A loaded tool
+stays loaded for the conversation (until a compaction drops the call that loaded
+it). This works with every provider.
 
 Mark a server `"deferred": true` in `mcp_servers` (`config.json` or
 `./.filo/config.json`) to withhold its tools whatever their size:

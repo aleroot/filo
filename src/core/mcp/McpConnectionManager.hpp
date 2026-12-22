@@ -51,6 +51,9 @@ public:
 
     static constexpr std::chrono::milliseconds kDefaultShutdownGrace{1000};
 
+    /// How long a turn that cannot pick late tools up waits for its servers.
+    static constexpr std::chrono::milliseconds kTurnSettleWait{10'000};
+
     static McpConnectionManager& get_instance() noexcept {
         static McpConnectionManager instance;
         return instance;
@@ -85,6 +88,11 @@ public:
     // as the servers' own request timeouts allow.
     bool wait_until_settled(
         std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) const;
+
+    // The same wait, given up early once @p cancelled returns true. Returns
+    // whether every server settled.
+    bool wait_until_settled(std::chrono::milliseconds timeout,
+                            const std::function<bool()>& cancelled) const;
 
     // Called on a background thread after any server's status changed. Keep
     // it cheap and non-blocking, and do not call set_change_listener() from

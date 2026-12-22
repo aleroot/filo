@@ -45,8 +45,8 @@ constexpr std::array kServerLoadingScale{ToolLoading::loaded, ToolLoading::autom
     switch (loading) {
         case ToolLoading::loaded: return "Every schema is sent with each request.";
         case ToolLoading::automatic:
-            return "Schemas are sent while all such servers fit in a tenth of the context window; "
-                   "beyond that the model searches for the tools it needs.";
+            return "Schemas are sent while all such servers fit in a tenth of the context window, at most "
+                   "20,000 tokens; beyond that the model searches for the tools it needs.";
         case ToolLoading::on_demand: return "The model searches for the tools it needs and loads them.";
     }
     return {};

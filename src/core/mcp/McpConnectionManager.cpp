@@ -562,6 +562,16 @@ bool McpConnectionManager::wait_until_settled(std::chrono::milliseconds timeout)
     return state_->changed.wait_for(lock, timeout, settled);
 }
 
+bool McpConnectionManager::wait_until_settled(std::chrono::milliseconds timeout,
+                                              const std::function<bool()>& cancelled) const {
+    constexpr std::chrono::milliseconds kCancelPoll{100};
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!wait_until_settled(kCancelPoll)) {
+        if (cancelled() || std::chrono::steady_clock::now() >= deadline) return false;
+    }
+    return true;
+}
+
 void McpConnectionManager::set_change_listener(ChangeListener listener) {
     state_->set_listener(std::move(listener));
 }

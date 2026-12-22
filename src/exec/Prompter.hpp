@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/config/ConfigManager.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/context/SteeringLoader.hpp"
 #include <filesystem>
@@ -42,6 +43,8 @@ struct RuntimeContext {
     std::string provider_name;
     std::string model_name;
     std::string default_mode = "BUILD";
+    /// MCP servers whose tools the run is offered.
+    std::vector<core::config::McpServerConfig> mcp_servers;
 };
 
 struct StreamInput {

@@ -12,6 +12,7 @@
 #include "core/llm/ProviderManager.hpp"
 #include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/logging/Logger.hpp"
+#include "core/mcp/McpConnectionManager.hpp"
 #include "core/session/SessionData.hpp"
 #include "core/session/GoalManager.hpp"
 #include "core/session/SessionHandoff.hpp"
@@ -510,6 +511,35 @@ void register_default_tools(core::tools::ToolManager& tool_manager,
     return !text.empty() && (text.back() == '\n' || text.back() == '\r');
 }
 
+/// The run's MCP servers: connecting in the background from construction, and
+/// disconnected, their processes with them, when the run ends.
+class McpConnections {
+public:
+    McpConnections(const RuntimeContext& runtime, core::tools::ToolManager& tool_manager)
+        : active_(!runtime.mcp_servers.empty()) {
+        if (!active_) return;
+        core::config::AppConfig config;
+        config.mcp_servers = runtime.mcp_servers;
+        manager_.connect_all_async(config, tool_manager, runtime.provider, runtime.model_name);
+    }
+    ~McpConnections() {
+        if (active_) manager_.shutdown_all();
+    }
+    McpConnections(const McpConnections&) = delete;
+    McpConnections& operator=(const McpConnections&) = delete;
+
+    /// Wait for the servers, or until a Ctrl-C. False when some are not ready.
+    [[nodiscard]] bool wait() const {
+        return !active_
+            || manager_.wait_until_settled(core::mcp::McpConnectionManager::kTurnSettleWait,
+                                           &core::utils::InterruptSignal::interrupted);
+    }
+
+private:
+    core::mcp::McpConnectionManager& manager_ = core::mcp::McpConnectionManager::get_instance();
+    bool active_;
+};
+
 [[nodiscard]] RuntimeContext build_runtime_context(
     const RunOptions& options,
     std::string& error) {
@@ -524,6 +554,7 @@ void register_default_tools(core::tools::ToolManager& tool_manager,
     runtime.provider_name = loaded.provider_name;
     runtime.model_name = loaded.model_name;
     runtime.default_mode = loaded.default_mode;
+    runtime.mcp_servers = core::config::ConfigManager::get_instance().get_config().mcp_servers;
     return runtime;
 }
 
@@ -606,6 +637,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
                                  .get_config()
                                  .tool_recovery});
     register_default_tools(tool_manager, memory_system->semantic());
+    const McpConnections mcp_connections(runtime, tool_manager);
 
     auto agent_session_context = core::context::make_session_context(
         core::workspace::Workspace::get_instance().snapshot(),
@@ -796,6 +828,15 @@ RunDiagnostics run_for_test(const RunOptions& options,
             agent->set_session_id(session_id);
             session_stats_registry->reset(session_id);
         });
+
+    // The run has a single turn, so its first request has to offer the tools.
+    if (!mcp_connections.wait()) {
+        if (core::utils::InterruptSignal::interrupted()) {
+            diagnostics.exit_code = 130;
+            return diagnostics;
+        }
+        err << "Some MCP servers are still connecting; their tools may be missing from this run.\n";
+    }
 
     std::mutex emit_mutex;
     std::vector<std::string> buffered_events;

@@ -1,10 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "FakeMcpServer.hpp"
 #include "exec/Prompter.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/session/SessionData.hpp"
 #include "core/session/SessionStore.hpp"
+#include "core/tools/ToolManager.hpp"
 #include "core/tools/ToolNames.hpp"
 #include "core/workspace/Workspace.hpp"
 
@@ -302,6 +304,58 @@ TEST_CASE("prompter text mode streams response", "[prompter][text]") {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     CHECK(lifetime.expired());
+}
+
+TEST_CASE("prompter offers the configured MCP servers' tools from its first request",
+          "[prompter][mcp]") {
+    test_support::FakeMcpServer server("headless_mcp_tool", std::chrono::milliseconds(300));
+    auto provider = std::make_shared<MockProvider>();
+    auto runtime = make_runtime(provider);
+    runtime.mcp_servers = {test_support::http_server("fake", server)};
+
+    exec::prompter::RunOptions opts;
+    opts.prompt = "Say hi";
+    opts.prompt_was_provided = true;
+
+    std::ostringstream out;
+    std::ostringstream err;
+    TempDir tmp{"filo_prompter_mcp_test"};
+    const auto diag = exec::prompter::run_for_test(opts, runtime, {}, out, err, tmp.path);
+
+    REQUIRE(diag.exit_code == 0);
+    CHECK(err.str().empty());
+    const auto requests = provider->requests_snapshot();
+    REQUIRE_FALSE(requests.empty());
+    CHECK(std::ranges::any_of(requests.front().tools, [](const auto& tool) {
+        return tool.function.name == "headless_mcp_tool";
+    }));
+
+    // The run's connections end with it.
+    CHECK_FALSE(core::tools::ToolManager::get_instance().has_tool("headless_mcp_tool"));
+    CHECK(server.deletes() == 1);
+}
+
+TEST_CASE("prompter still answers when an MCP server cannot be reached", "[prompter][mcp]") {
+    auto provider = std::make_shared<MockProvider>();
+    auto runtime = make_runtime(provider);
+    core::config::McpServerConfig unreachable;
+    unreachable.name = "gone";
+    unreachable.transport = "http";
+    unreachable.url = "http://127.0.0.1:1/mcp";
+    unreachable.auth = "none";
+    runtime.mcp_servers = {unreachable};
+
+    exec::prompter::RunOptions opts;
+    opts.prompt = "Say hi";
+    opts.prompt_was_provided = true;
+
+    std::ostringstream out;
+    std::ostringstream err;
+    TempDir tmp{"filo_prompter_mcp_down_test"};
+    const auto diag = exec::prompter::run_for_test(opts, runtime, {}, out, err, tmp.path);
+
+    CHECK(diag.exit_code == 0);
+    CHECK(diag.final_text_response == "ok");
 }
 
 TEST_CASE("prompter reports the advisor's work on stderr", "[prompter][advisor]") {

@@ -186,9 +186,6 @@ void connect_mcp_servers(const std::vector<core::config::McpServerConfig>& extra
         model);
 }
 
-/// How long a prompt waits for MCP servers still connecting.
-constexpr auto kMcpSettleWait = std::chrono::seconds(10);
-
 /// The models a configured provider offers, from the registry family it maps
 /// to: a configured name such as "claude" is listed under "anthropic".
 [[nodiscard]] std::vector<core::llm::ModelInfo> provider_models(const std::string& provider_name) {
@@ -896,13 +893,9 @@ std::string AgentSession::prompt(const core::utils::JsonValue& blocks, ClientCha
     // Servers the editor passed when it opened the session are still
     // connecting on the first prompt; their tools belong in this turn.
     {
-        auto& mcp = core::mcp::McpConnectionManager::get_instance();
-        const auto deadline = std::chrono::steady_clock::now() + kMcpSettleWait;
-        bool settled = false;
-        while (!(settled = mcp.wait_until_settled(std::chrono::milliseconds(200)))
-               && std::chrono::steady_clock::now() < deadline
-               && !cancel_requested_.load(std::memory_order_acquire)) {
-        }
+        const bool settled = core::mcp::McpConnectionManager::get_instance().wait_until_settled(
+            core::mcp::McpConnectionManager::kTurnSettleWait,
+            [this] { return cancel_requested_.load(std::memory_order_acquire); });
         if (cancel_requested_.exchange(false, std::memory_order_acq_rel)) return "cancelled";
         if (!settled) {
             emit_status("[Some MCP servers are still connecting; their tools may be missing from this turn.]");

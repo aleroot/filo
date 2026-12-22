@@ -32,7 +32,8 @@
 namespace core::tools {
 
 /// Tokens the automatic tools may take before they are withheld: a tenth of
-/// @p context_window_tokens, or a fixed budget when the window is unknown (0).
+/// @p context_window_tokens up to a fixed cap, or a fixed budget when the
+/// window is unknown (0).
 [[nodiscard]] std::size_t automatic_tool_budget(std::size_t context_window_tokens) noexcept;
 
 /// The definition of `select_tools`, naming the @p loadable tools.

@@ -196,6 +196,13 @@ std::vector<std::string> SubagentOrchestrator::ExecutionPlan::allowed_tool_names
         names.push_back(std::string(SubagentOrchestrator::kTaskToolName));
     }
     names.push_back(std::string(core::tools::names::kReadToolResult));
+    // It loads only tools named above; without it, every request of the worker
+    // would declare them all with their schemas (offer_deferred_tools).
+    if (std::ranges::any_of(tools, [](const core::llm::Tool& tool) {
+            return tool.function.loading != core::tools::ToolLoading::loaded;
+        })) {
+        names.push_back(std::string(core::tools::names::kSelectTools));
+    }
     for (const auto& name : supplemental_tools) {
         if (std::ranges::find(names, name) == names.end()) {
             names.push_back(name);

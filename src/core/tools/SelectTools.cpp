@@ -22,6 +22,9 @@ constexpr std::size_t kSummaryBytes = 160;
 /// tokens: a tenth of the smallest window Filo commonly runs.
 constexpr std::size_t kUnknownWindowBudgetTokens = 12'800;
 constexpr std::size_t kContextShareDivisor = 10;
+/// The most the automatic tools may take on any window: a tenth of a 200k one.
+/// Every request pays for its declarations again, however much room is left.
+constexpr std::size_t kMaxAutomaticToolTokens = 20'000;
 /// Bytes per token of a JSON declaration, the estimate the context accounting
 /// uses for text it has not measured.
 constexpr std::size_t kBytesPerToken = 4;
@@ -105,7 +108,8 @@ struct Request {
 
 std::size_t automatic_tool_budget(std::size_t context_window_tokens) noexcept {
     return context_window_tokens == 0 ? kUnknownWindowBudgetTokens
-                                      : context_window_tokens / kContextShareDivisor;
+                                      : std::min(context_window_tokens / kContextShareDivisor,
+                                                 kMaxAutomaticToolTokens);
 }
 
 ToolDefinition select_tools_definition(std::span<const core::llm::Tool> loadable) {

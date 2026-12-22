@@ -903,6 +903,37 @@ TEST_CASE("SubagentOrchestrator explore profile enforces read-only tool filterin
         "BUILD"));
 }
 
+TEST_CASE("A worker loads withheld tools with select_tools instead of declaring them all",
+          "[agent][orchestration][select-tools]") {
+    auto provider = std::make_shared<RecordingProvider>();
+    core::tools::ToolManager tool_manager;
+    tool_manager.register_tool(std::make_shared<core::tools::ReadTool>());
+    tool_manager.register_tool(std::make_shared<core::tools::WriteFileTool>(),
+                               core::tools::ToolRegistration{.loading = core::tools::ToolLoading::on_demand});
+    core::agent::SubagentOrchestrator orchestrator(tool_manager);
+    const auto offered_to = [&](std::string_view profile) {
+        const auto result = orchestrator.execute_task(
+            std::format(R"({{"description":"t","prompt":"work","subagent_type":"{}"}})", profile),
+            provider,
+            {
+                .active_model = "gpt-4o",
+                .parent_mode = "BUILD",
+                .session_context = test_support::make_workspace_session_context(),
+                .permission_check = {},
+            });
+        REQUIRE_FALSE(result.contains("\"error\""));
+        return tool_names(provider->requests_snapshot().back());
+    };
+
+    const auto general = offered_to("general");
+    CHECK(general.contains("read"));
+    CHECK_FALSE(general.contains("write_file"));
+    CHECK(general.contains("select_tools"));
+
+    // Nothing this profile may use is withheld, so there is nothing to load.
+    CHECK_FALSE(offered_to("explore").contains("select_tools"));
+}
+
 TEST_CASE("SubagentOrchestrator does not spawn the internal reader profile", "[agent][orchestration][read]") {
     auto provider = std::make_shared<RecordingProvider>();
     auto& tool_manager = core::tools::ToolManager::get_instance();

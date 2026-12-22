@@ -2,12 +2,10 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "FakeMcpServer.hpp"
 #include "core/mcp/McpConnectionManager.hpp"
 #include "core/tools/GetTimeTool.hpp"
 #include "core/tools/ToolManager.hpp"
-#include "core/utils/JsonValue.hpp"
-
-#include <httplib.h>
 
 #include <atomic>
 #include <chrono>
@@ -23,105 +21,12 @@ using namespace std::chrono_literals;
 using Catch::Matchers::StartsWith;
 using core::mcp::McpConnectionManager;
 using core::mcp::McpServerState;
+using test_support::FakeMcpServer;
+using test_support::http_server;
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-/// A Streamable HTTP MCP server with one tool whose initialize answer is held
-/// back for up to `delay`, or until release().
-class FakeMcpServer {
-public:
-    FakeMcpServer(std::string tool, std::chrono::milliseconds delay)
-        : tool_(std::move(tool)), delay_(delay) {
-        server_.Post("/mcp", [this](const httplib::Request& request, httplib::Response& response) {
-            handle(request, response);
-        });
-        server_.Delete("/mcp", [this](const httplib::Request&, httplib::Response& response) {
-            ++deletes_;
-            response.status = 200;
-        });
-        port_ = server_.bind_to_any_port("127.0.0.1");
-        listener_ = std::jthread([this] { server_.listen_after_bind(); });
-    }
-
-    ~FakeMcpServer() {
-        release();
-        server_.stop();
-    }
-
-    void release() {
-        {
-            std::lock_guard lock(mutex_);
-            released_ = true;
-        }
-        gate_.notify_all();
-    }
-
-    /// Hold the next initialize answers back again, until release().
-    void hold() {
-        std::lock_guard lock(mutex_);
-        released_ = false;
-    }
-
-    /// Offer @p tool instead from the next tools/list on.
-    void set_tool(std::string tool) {
-        std::lock_guard lock(mutex_);
-        tool_ = std::move(tool);
-    }
-
-    [[nodiscard]] std::string url() const { return std::format("http://127.0.0.1:{}/mcp", port_); }
-    [[nodiscard]] int deletes() const { return deletes_.load(); }
-
-private:
-    void handle(const httplib::Request& request, httplib::Response& response) {
-        const auto body = core::utils::JsonValue::parse(request.body);
-        const auto* id = body ? body->find("id") : nullptr;
-        if (!id) {
-            response.status = 202;
-            return;
-        }
-        const auto* method_value = body->find("method");
-        const std::string method(method_value ? method_value->as_string() : "");
-        std::string result = "{}";
-        if (method == "initialize") {
-            {
-                std::unique_lock lock(mutex_);
-                gate_.wait_for(lock, delay_, [&] { return released_; });
-            }
-            result = R"({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},)"
-                     R"("serverInfo":{"name":"fake","version":"1"}})";
-            response.set_header("Mcp-Session-Id", "fake-session");
-        } else if (method == "tools/list") {
-            std::lock_guard lock(mutex_);
-            result = std::format(
-                R"({{"tools":[{{"name":"{}","description":"d","inputSchema":{{"type":"object"}}}}]}})",
-                tool_);
-        }
-        response.set_content(
-            std::format(R"({{"jsonrpc":"2.0","id":{},"result":{}}})", id->dump(), result),
-            "application/json");
-    }
-
-    std::string tool_;
-    std::chrono::milliseconds delay_;
-    std::mutex mutex_;
-    std::condition_variable gate_;
-    bool released_ = false;
-    std::atomic<int> deletes_{0};
-    httplib::Server server_;
-    int port_ = 0;
-    std::jthread listener_;  // declared last: joined after stop()
-};
-
-core::config::McpServerConfig http_server(std::string name, const FakeMcpServer& server) {
-    core::config::McpServerConfig config;
-    config.name = std::move(name);
-    config.transport = "http";
-    config.url = server.url();
-    config.auth = "none";
-    return config;
-}
 
 core::config::AppConfig config_of(std::vector<core::config::McpServerConfig> servers) {
     core::config::AppConfig config;
@@ -181,6 +86,22 @@ TEST_CASE("Connecting MCP servers returns before any handshake and registers too
     CHECK(connections.connected_count() == 1);
     CHECK(tools.get_tool_definition("slow_tool").has_value());
     CHECK(eventually([&] { return changes.load() >= 1; }));
+}
+
+TEST_CASE("Waiting for MCP servers ends when it is cancelled or times out", "[mcp][connections]") {
+    FakeMcpServer slow("slow_tool", 30s);
+    core::tools::ToolManager tools;
+    auto& connections = McpConnectionManager::get_instance();
+    const Disconnect disconnect;
+    connections.connect_all_async(config_of({http_server("slow", slow)}), tools);
+
+    CHECK_FALSE(connections.wait_until_settled(20s, [] { return true; }));
+    CHECK_FALSE(connections.wait_until_settled(1ms, [] { return false; }));
+    CHECK(state_of(connections, 0) == McpServerState::connecting);
+
+    slow.release();
+    CHECK(connections.wait_until_settled(20s, [] { return false; }));
+    CHECK(tools.has_tool("slow_tool"));
 }
 
 TEST_CASE("A slow MCP server never delays a fast one", "[mcp][connections]") {

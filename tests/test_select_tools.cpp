@@ -127,10 +127,11 @@ TEST_CASE("Automatic tools are withheld only while they exceed their share of th
         CHECK(offers(request.withheld_tools, "a"));
         CHECK(offers(request.tools, names::kSelectTools));
     }
-    SECTION("a larger window keeps the same tools declared") {
+    SECTION("a larger window does not raise the budget past its cap") {
+        CHECK(automatic_tool_budget(1'000'000) == automatic_tool_budget(200'000));
         auto request = request_with({sized_tool("a", 15'000), sized_tool("b", 15'000)});
         offer_deferred_tools(request, true, 1'000'000);
-        CHECK(request.withheld_tools.empty());
+        CHECK(request.withheld_tools.size() == 2);
     }
 }
 
