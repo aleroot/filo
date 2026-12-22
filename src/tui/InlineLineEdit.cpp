@@ -181,12 +181,14 @@ void place_inline_edit_cursor(InlineLineEdit& edit, int column, int width) {
     edit.cursor = at;
 }
 
-ftxui::Element render_inline_edit(const InlineLineEdit& edit, int width) {
+ftxui::Element render_inline_edit(const InlineLineEdit& edit,
+                                  int width,
+                                  const InlineEditStyle& style) {
     using namespace ftxui;
     const std::string_view text_view = edit.text;
     width = std::max(width, 1);
     if (edit.selected_all) {
-        return hbox({text(edit.text) | inverted}) | size(WIDTH, EQUAL, width);
+        return hbox({text(edit.text) | style.selection}) | size(WIDTH, EQUAL, width);
     }
     const std::size_t start = first_visible_byte(edit, width);
     const std::size_t cursor_end = next_boundary(text_view, edit.cursor);
@@ -195,7 +197,7 @@ ftxui::Element render_inline_edit(const InlineLineEdit& edit, int width) {
         : std::string(" ");
     return hbox({
         text(std::string(text_view.substr(start, edit.cursor - start))),
-        text(under_cursor) | inverted,
+        text(under_cursor) | style.cursor,
         // Only the text after the cursor gives way, so the cursor is drawn
         // where place_inline_edit_cursor expects it.
         text(std::string(text_view.substr(std::min(cursor_end, edit.text.size())))) | flex_shrink,

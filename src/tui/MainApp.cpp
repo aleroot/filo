@@ -11804,7 +11804,7 @@ RunResult run(RunOptions opts) {
                     // The field starts after the tab's leading space.
                     place_inline_edit_cursor(thread_tab_rename->edit,
                                              mouse.x - field->x_min - 1,
-                                             kThreadTabEditWidth);
+                                             thread_tab_edit_width(thread_tab_rename->edit));
                     wake_ui();
                 }
                 return true;
@@ -11991,7 +11991,9 @@ RunResult run(RunOptions opts) {
             }
             if (target) {
                 const std::string target_id = thread_tab_session_ids[*target];
-                switch (thread_tab_clicks.press(target_id, mouse, std::chrono::steady_clock::now())) {
+                const bool showing = current_runtime && current_runtime->session_id() == target_id;
+                switch (thread_tab_clicks.press(target_id, showing, mouse,
+                                                std::chrono::steady_clock::now())) {
                     case ThreadTabGesture::None:
                         break;
                     case ThreadTabGesture::Select:
@@ -14536,7 +14538,7 @@ RunResult run(RunOptions opts) {
         // The row above the tabs: the keys of a name being edited.
         std::string_view thread_tab_hint;
         if (thread_tab_rename) {
-            thread_tab_hint = "Enter save \xc2\xb7 Esc cancel \xc2\xb7 empty = automatic name";
+            thread_tab_hint = "Enter save \xc2\xb7 Esc cancel \xc2\xb7 Empty restores the automatic name";
         }
 
         Element banner_el = emptyElement();

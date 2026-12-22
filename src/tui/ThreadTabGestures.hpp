@@ -24,15 +24,18 @@ enum class ThreadTabGesture {
 };
 
 /// Terminals report presses, never double-clicks: two left presses on the
-/// same tab within kDoubleClickWindow make one. The first still selects the
-/// tab, so a double-click on a hidden tab shows it, then renames it.
+/// same cell of the same tab within kDoubleClickWindow make one. Only a tab
+/// that was already showing at the first press is renamed: clicking a hidden
+/// tab, then clicking it again because it seemed slow, just shows it.
 class ThreadTabClickTracker {
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr auto kDoubleClickWindow = std::chrono::milliseconds(400);
 
-    /// The gesture a press on the tab of @p session_id makes.
+    /// The gesture a press on the tab of @p session_id makes; @p active is
+    /// true when that tab is the one showing.
     [[nodiscard]] ThreadTabGesture press(std::string_view session_id,
+                                         bool active,
                                          const ftxui::Mouse& mouse,
                                          Clock::time_point now);
 
@@ -41,6 +44,8 @@ public:
 
 private:
     std::string last_session_id_;
+    int last_x_ = 0;
+    int last_y_ = 0;
     std::optional<Clock::time_point> last_press_;
 };
 

@@ -107,8 +107,11 @@ enum class TurnActivityState {
 };
 
 /// Columns of the name field a tab widens into while it is renamed in place
-/// (the tab adds a space on either side).
+/// (the tab adds a space on either side): the name and its cursor, at least
+/// as wide as a tab label and at most kThreadTabEditWidth.
+inline constexpr int kThreadTabEditMinWidth = 16;
 inline constexpr int kThreadTabEditWidth = 28;
+[[nodiscard]] int thread_tab_edit_width(const InlineLineEdit& edit);
 
 struct ThreadTab {
     std::string label;

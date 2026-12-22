@@ -45,9 +45,18 @@ enum class InlineEditResult {
 /// wide, dropping the selection: a click in the field.
 void place_inline_edit_cursor(InlineLineEdit& edit, int column, int width);
 
-/// The field @p width columns wide: the selection or the cursor cell drawn
-/// inverted, the text scrolled so the cursor stays visible. Colours come from
-/// the caller.
-[[nodiscard]] ftxui::Element render_inline_edit(const InlineLineEdit& edit, int width);
+/// How the selection and the cursor cell are marked. The default inverts
+/// them, which reads well only on the terminal's own background.
+struct InlineEditStyle {
+    ftxui::Decorator selection = ftxui::inverted;
+    ftxui::Decorator cursor = ftxui::inverted;
+};
+
+/// The field @p width columns wide: the selection or the cursor cell marked
+/// by @p style, the text scrolled so the cursor stays visible. The text's
+/// colours come from the caller.
+[[nodiscard]] ftxui::Element render_inline_edit(const InlineLineEdit& edit,
+                                                int width,
+                                                const InlineEditStyle& style = {});
 
 } // namespace tui

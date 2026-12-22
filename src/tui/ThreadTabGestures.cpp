@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <utility>
 
 namespace tui {
 
 ThreadTabGesture ThreadTabClickTracker::press(std::string_view session_id,
+                                              bool active,
                                               const ftxui::Mouse& mouse,
                                               Clock::time_point now) {
     using ftxui::Mouse;
@@ -23,12 +25,19 @@ ThreadTabGesture ThreadTabClickTracker::press(std::string_view session_id,
         last_press_.reset();
         return ThreadTabGesture::Rename;
     }
-    if (last_press_ && last_session_id_ == session_id
-        && now - *last_press_ <= kDoubleClickWindow) {
+    if (!active) {
+        // A press that switches tabs never starts a double-click.
+        last_press_.reset();
+        return ThreadTabGesture::Select;
+    }
+    if (last_press_ && last_session_id_ == session_id && now - *last_press_ <= kDoubleClickWindow
+        && std::abs(mouse.x - last_x_) <= 1 && mouse.y == last_y_) {
         last_press_.reset();
         return ThreadTabGesture::Rename;
     }
     last_session_id_ = std::string(session_id);
+    last_x_ = mouse.x;
+    last_y_ = mouse.y;
     last_press_ = now;
     return ThreadTabGesture::Select;
 }

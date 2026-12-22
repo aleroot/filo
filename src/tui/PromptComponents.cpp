@@ -623,14 +623,20 @@ Element single_cell(std::string_view glyph) {
 // the user must answer, live work (or a still circle while the turn only
 // waits for work it handed off), then a finished turn nobody has looked at
 // yet. The selected tab never asks for attention: its outcome is on screen.
+// A tab being renamed is a text field: bright text on a dark amber tint,
+// the selection and the cursor in the tab's yellow.
 Element render_thread_tab(const ThreadTab& tab, bool animate, std::size_t tick) {
     if (tab.rename) {
+        const InlineEditStyle style{
+            .selection = bgcolor(FillYellowDark) | color(Color::Black),
+            .cursor = bgcolor(FillYellowBright) | color(Color::Black),
+        };
         return hbox({
                    text(" "),
-                   render_inline_edit(*tab.rename, kThreadTabEditWidth),
+                   render_inline_edit(*tab.rename, thread_tab_edit_width(*tab.rename), style),
                    text(" "),
                })
-            | color(Color::Black) | bgcolor(FillYellowBright) | ftxui::bold;
+            | color(ColorText) | bgcolor(TintPromptNote) | ftxui::bold;
     }
     Color label_color = tab.active || tab.just_renamed
         ? Color::Black
@@ -1178,6 +1184,12 @@ Element render_turn_activity_indicator(TurnActivityState state,
     });
 }
 
+int thread_tab_edit_width(const InlineLineEdit& edit) {
+    // The name plus the cursor cell after it.
+    const int wanted = ftxui::string_width(edit.text) + 1;
+    return std::clamp(wanted, kThreadTabEditMinWidth, kThreadTabEditWidth);
+}
+
 Element render_startup_banner_panel(std::string_view provider_name,
                                     std::string_view model_name,
                                     int mcp_server_count,
@@ -1257,13 +1269,28 @@ Element render_startup_banner_panel(std::string_view provider_name,
         vbox(std::move(banner_right_column)),
     }));
 
-    // The row above the tabs explains the gesture under the pointer, or the
-    // keys of the name being edited.
+    // The row above the tabs: the keys of the name being edited, each key
+    // in the tab's yellow and what it does in readable grey.
     if (show_thread_tabs && !thread_tab_hint.empty()) {
-        rows.push_back(hbox({
-            filler(),
-            text(std::format("{} ", thread_tab_hint)) | color(ColorTextMuted),
-        }));
+        Elements hint{filler()};
+        std::string_view rest = thread_tab_hint;
+        constexpr std::string_view kSeparator = " \xc2\xb7 ";
+        while (!rest.empty()) {
+            const auto end = rest.find(kSeparator);
+            const std::string_view segment = rest.substr(0, end);
+            const auto space = segment.find(' ');
+            if (hint.size() > 1) hint.push_back(text("  \xc2\xb7  ") | color(ColorTextMuted));
+            hint.push_back(text(std::string(segment.substr(0, space)))
+                           | color(ColorYellowBright) | ftxui::bold);
+            if (space != std::string_view::npos) {
+                hint.push_back(text(std::string(segment.substr(space)))
+                               | color(ColorTextSecondary));
+            }
+            rest = end == std::string_view::npos ? std::string_view{}
+                                                 : rest.substr(end + kSeparator.size());
+        }
+        hint.push_back(text(" "));
+        rows.push_back(hbox(std::move(hint)));
     } else {
         rows.push_back(text(""));
     }

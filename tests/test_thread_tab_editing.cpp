@@ -164,18 +164,48 @@ TEST_CASE("Two presses on one tab within the window rename it", "[tui][thread_ta
     const auto t0 = std::chrono::steady_clock::time_point{} + 10s;
     using tui::ThreadTabGesture;
     using ftxui::Mouse;
-    CHECK(clicks.press("a", press(Mouse::Left), t0) == ThreadTabGesture::Select);
-    CHECK(clicks.press("a", press(Mouse::Left), t0 + 300ms) == ThreadTabGesture::Rename);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0 + 300ms) == ThreadTabGesture::Rename);
     // The pair is spent: a third press starts over.
-    CHECK(clicks.press("a", press(Mouse::Left), t0 + 500ms) == ThreadTabGesture::Select);
-    CHECK(clicks.press("a", press(Mouse::Left), t0 + 1s) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0 + 500ms) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0 + 1s) == ThreadTabGesture::Select);
     // Another tab, or the same one too late, is a plain click.
-    CHECK(clicks.press("b", press(Mouse::Left), t0 + 1100ms) == ThreadTabGesture::Select);
-    CHECK(clicks.press("b", press(Mouse::Left), t0 + 1600ms) == ThreadTabGesture::Select);
+    CHECK(clicks.press("b", true, press(Mouse::Left), t0 + 1100ms) == ThreadTabGesture::Select);
+    CHECK(clicks.press("b", true, press(Mouse::Left), t0 + 1600ms) == ThreadTabGesture::Select);
     // A press elsewhere in between breaks the pair.
-    CHECK(clicks.press("a", press(Mouse::Left), t0 + 3s) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0 + 3s) == ThreadTabGesture::Select);
     clicks.forget();
-    CHECK(clicks.press("a", press(Mouse::Left), t0 + 3100ms) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0 + 3100ms) == ThreadTabGesture::Select);
+}
+
+TEST_CASE("Clicking a hidden tab twice shows it and does not rename it",
+          "[tui][thread_tabs][regression]") {
+    tui::ThreadTabClickTracker clicks;
+    const auto t0 = std::chrono::steady_clock::time_point{} + 10s;
+    using tui::ThreadTabGesture;
+    using ftxui::Mouse;
+    // The first press switches to the tab; the second lands on it showing.
+    CHECK(clicks.press("a", false, press(Mouse::Left), t0) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, press(Mouse::Left), t0 + 200ms) == ThreadTabGesture::Select);
+}
+
+TEST_CASE("Two presses on different cells of a tab are two clicks",
+          "[tui][thread_tabs][regression]") {
+    tui::ThreadTabClickTracker clicks;
+    const auto t0 = std::chrono::steady_clock::time_point{} + 10s;
+    using tui::ThreadTabGesture;
+    using ftxui::Mouse;
+    auto first = press(Mouse::Left);
+    first.x = 10;
+    first.y = 3;
+    auto far = first;
+    far.x = 14;
+    CHECK(clicks.press("a", true, first, t0) == ThreadTabGesture::Select);
+    CHECK(clicks.press("a", true, far, t0 + 200ms) == ThreadTabGesture::Select);
+    // A one-cell wobble still counts.
+    auto near = far;
+    near.x = 15;
+    CHECK(clicks.press("a", true, near, t0 + 400ms) == ThreadTabGesture::Rename);
 }
 
 TEST_CASE("Modifier and right presses on a tab", "[tui][thread_tabs]") {
@@ -183,14 +213,14 @@ TEST_CASE("Modifier and right presses on a tab", "[tui][thread_tabs]") {
     const auto now = std::chrono::steady_clock::time_point{} + 10s;
     using tui::ThreadTabGesture;
     using ftxui::Mouse;
-    CHECK(clicks.press("a", press(Mouse::Left, /*meta=*/true), now) == ThreadTabGesture::Rename);
-    CHECK(clicks.press("a", press(Mouse::Right), now) == ThreadTabGesture::Menu);
-    CHECK(clicks.press("a", press(Mouse::Left, false, /*control=*/true), now)
+    CHECK(clicks.press("a", true, press(Mouse::Left, /*meta=*/true), now) == ThreadTabGesture::Rename);
+    CHECK(clicks.press("a", true, press(Mouse::Right), now) == ThreadTabGesture::Menu);
+    CHECK(clicks.press("a", true, press(Mouse::Left, false, /*control=*/true), now)
           == ThreadTabGesture::Menu);
-    CHECK(clicks.press("a", press(Mouse::Middle), now) == ThreadTabGesture::None);
+    CHECK(clicks.press("a", true, press(Mouse::Middle), now) == ThreadTabGesture::None);
     auto released = press(Mouse::Left);
     released.motion = Mouse::Released;
-    CHECK(clicks.press("a", released, now) == ThreadTabGesture::None);
+    CHECK(clicks.press("a", true, released, now) == ThreadTabGesture::None);
 }
 
 TEST_CASE("The tab menu picks by key, skips a disabled Close and closes on Esc",
@@ -254,4 +284,13 @@ TEST_CASE("A tab being renamed shows its field and the banner its keys",
     CHECK_THAT(shown, Catch::Matchers::ContainsSubstring("filo"));
     CHECK_THAT(shown, Catch::Matchers::ContainsSubstring("other"));
     CHECK_THAT(shown, Catch::Matchers::ContainsSubstring("Esc cancel"));
+}
+
+TEST_CASE("A tab's name field is as wide as the name, within bounds",
+          "[tui][thread_tabs][render]") {
+    CHECK(tui::thread_tab_edit_width(tui::begin_inline_edit("filo"))
+          == tui::kThreadTabEditMinWidth);
+    CHECK(tui::thread_tab_edit_width(tui::begin_inline_edit("a name of twenty chars")) == 23);
+    CHECK(tui::thread_tab_edit_width(tui::begin_inline_edit(std::string(60, 'x')))
+          == tui::kThreadTabEditWidth);
 }
