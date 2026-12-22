@@ -433,7 +433,8 @@ ftxui::Element render_settings_categories_panel(std::string_view scope_label,
                                                 std::string_view scope_path,
                                                 const std::vector<SettingsCategoryRow>& categories,
                                                 int selected_index,
-                                                std::string_view status_message);
+                                                std::string_view status_message,
+                                                int max_visible_rows = 0);
 
 ftxui::Element render_local_model_picker_panel(std::string_view current_dir,
                                                const std::vector<LocalModelEntry>& entries,

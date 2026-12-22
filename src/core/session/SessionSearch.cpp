@@ -3,6 +3,7 @@
 #include "ExecutionJournal.hpp"
 #include "SessionDigest.hpp"
 #include "SessionHistory.hpp"
+#include "../persistence/AmendedFile.hpp"
 #include "../utils/InterprocessFile.hpp"
 #include "../utils/StringUtils.hpp"
 #include "../utils/TextRelevance.hpp"
@@ -18,6 +19,7 @@
 #include <limits>
 #include <optional>
 #include <system_error>
+#include <unordered_set>
 #include <unistd.h>
 #include <utility>
 
@@ -53,22 +55,26 @@ struct IndexedEntry {
     std::string terms;
 };
 
-/// What the index of one conversation was built from: its file and both
-/// journal files, by size and modification time. Any append changes it.
+/// Fingerprint the snapshot, legacy amendments and both journal files by
+/// size and modification time. Any append changes the signature.
 [[nodiscard]] std::string source_signature(const fs::path& session_file,
                                            const ExecutionJournal& journal,
                                            std::string_view id) {
     std::string signature;
-    for (const auto& path : {session_file, journal.legacy_path_for(id), journal.path_for(id)}) {
+    const auto append = [&](const fs::path& path) {
         std::error_code ec;
         const auto size = fs::file_size(path, ec);
         if (ec) {
             signature += "-;";
-            continue;
+            return;
         }
         const auto modified = fs::last_write_time(path, ec);
         signature += std::format("{}@{};", size, ec ? 0 : modified.time_since_epoch().count());
-    }
+    };
+    append(session_file);
+    if (session_file.extension() == ".json") append(core::persistence::AmendedFile::log_path(session_file));
+    append(journal.legacy_path_for(id));
+    append(journal.path_for(id));
     return signature;
 }
 
@@ -380,6 +386,74 @@ std::vector<SessionListing> SessionSearch::list(const SessionListRequest& reques
         if (listing.prompts > 0 || listing.current) listings.push_back(std::move(listing));
     }
     return listings;
+}
+
+std::vector<fs::path> SessionSearch::recent_files(std::size_t limit) const {
+    // At most two snapshots (legacy JSON and a bundle) can represent a
+    // session. Resolve ties and duplicates only for the final shortlist.
+    if (!limit || !fs::exists(store_.sessions_dir())) return {};
+    using File = std::pair<fs::file_time_type, fs::path>;
+    std::vector<File> newest;
+    const auto newest_first = std::greater<File>{};
+    for (const auto& entry : fs::directory_iterator(store_.sessions_dir())) {
+        const auto& path = entry.path();
+        const auto name = path.filename().string();
+        if (!name.starts_with("session-") || !SessionStore::session_id_from_filename(name)) continue;
+        std::error_code ec;
+        const auto written = name.ends_with(".json")
+            ? core::persistence::AmendedFile::last_written(path)
+            : std::optional{entry.last_write_time(ec)};
+        if (ec || !written) continue;
+        if (newest.size() / 2 >= limit) {
+            const auto& [oldest_time, oldest_path] = newest.front();
+            if (*written < oldest_time || (*written == oldest_time && path <= oldest_path)) continue;
+            std::ranges::pop_heap(newest, newest_first);
+            newest.pop_back();
+        }
+        newest.emplace_back(*written, path);
+        std::ranges::push_heap(newest, newest_first);
+    }
+    std::ranges::sort_heap(newest, newest_first);
+    std::unordered_set<std::string> seen;
+    std::vector<fs::path> files;
+    for (const auto& [time, path] : newest) {
+        const auto name = path.filename().string();
+        const auto id = *SessionStore::session_id_from_filename(name);
+        if (SessionStore::search_index_path(".", id).empty() || !seen.emplace(id).second) continue;
+        if (auto current = SessionStore::current_file(path)) files.push_back(*current);
+        if (files.size() == limit) break;
+    }
+    return files;
+}
+
+ConversationSignals SessionSearch::preference_signals(
+    const fs::path& file, const fs::path& memory_store) const {
+    const auto name = file.filename().string();
+    auto id = SessionStore::session_id_from_filename(name);
+    if (!id) return {};
+    ConversationSignals result{std::string(*id), {}};
+    auto saved = store_.read_by_path(file);
+    if (!saved || saved->session_id != *id || saved->forks.origin
+        || !saved->memory || !saved->memory->policy.generate_memories
+        || !saved->memory->policy.use_memories || saved->memory->store.empty()
+        || saved->memory->store == kSessionMemoryOff || saved->memory->store != memory_store)
+        return result;
+
+    // Use the snapshot we checked. A lookup by id here walks the directory
+    // again for each miss, and could read a different session after a save.
+    const ExecutionJournal journal{ExecutionJournal::root_in(store_.sessions_dir())};
+    const auto observe = [&](std::string_view text, std::size_t number) {
+        if (text.starts_with(kUserPrefix))
+            observe_preferences(result, text.substr(kUserPrefix.size()), number);
+    };
+    const auto index = SessionStore::search_index_path(store_.sessions_dir(), *id);
+    if (auto entries = read_index(index, source_signature(file, journal, *id))) {
+        for (const auto& entry : *entries) observe(entry.text, entry.number);
+    } else {
+        const auto history = with_recorded_history(std::move(*saved), journal);
+        for (const auto& entry : render_transcript_entries(history)) observe(entry_body(entry), entry.number);
+    }
+    return result;
 }
 
 } // namespace core::session

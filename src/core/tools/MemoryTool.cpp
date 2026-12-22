@@ -100,10 +100,30 @@ void append_capacity(core::utils::JsonWriter& writer,
     return std::move(writer).take();
 }
 
+constexpr int kInsightRequests = 30;
+
+[[nodiscard]] std::string insights_json(const std::vector<core::session::RecurringPrompt>& requests) {
+    core::utils::JsonWriter writer(128 + requests.size() * 256);
+    {
+        auto _ = writer.object();
+        writer.kv_bool("ok", true).comma().key("recurring_requests");
+        auto list = writer.array();
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            if (i > 0) writer.comma();
+            auto item = writer.object();
+            writer.kv_str("id", requests[i].id).comma().kv_str("text", requests[i].text).comma()
+                  .kv_num("conversations", requests[i].conversations).comma()
+                  .kv_str("session_id", requests[i].session_id).comma()
+                  .kv_num("message", requests[i].message);
+        }
+    }
+    return std::move(writer).take();
+}
+
 } // namespace
 
-MemoryTool::MemoryTool(core::memory::MemoryStore store)
-    : store_(std::move(store)) {}
+MemoryTool::MemoryTool(core::memory::MemoryStore store, core::session::SessionStore sessions)
+    : store_(std::move(store)), insights_(std::move(sessions), store_.path()) {}
 
 bool MemoryTool::is_mutating_action(std::string_view action) noexcept {
     return action == "remember" || action == "update" || action == "merge"
@@ -127,13 +147,13 @@ ToolDefinition MemoryTool::get_definition() const {
         .name = std::string(names::kMemory),
         .title = "Memory",
         .description =
-            "Project memory (default scope: project), <=1200 UTF-8 bytes/fact. "
-            "project: path in the fact's project. "
-            "list: query/id/scope, limit=24, offset, include_archived. "
+            "Memory (default scope: project), <=1200 UTF-8 bytes/fact. "
+            "project: path in its project. "
+            "list: query/id/scope, limit=24. "
             "update: id+exact expected_content. merge: entries[{id,expected_content}], overlapping same-scope facts. "
-            "Originals archived. Do not forget a fact to make room.",
+            "Originals archived. Never forget one to make room. insights: inferred preferences.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["remember","update","merge","list","forget","clean","status"]},"content":{"type":"string"},"id":{"type":"string"},"expected_content":{"type":"string"},"entries":{"type":"array","minItems":2,"items":{"type":"object","properties":{"id":{"type":"string"},"expected_content":{"type":"string"}},"required":["id","expected_content"],"additionalProperties":false}},"scope":{"type":"string","enum":["project","session"]},"project":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"include_archived":{"type":"boolean"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"required":["action"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["remember","update","merge","list","forget","clean","status","insights"]},"content":{"type":"string"},"id":{"type":"string"},"expected_content":{"type":"string"},"entries":{"type":"array","minItems":2,"items":{"type":"object","properties":{"id":{"type":"string"},"expected_content":{"type":"string"}},"required":["id","expected_content"],"additionalProperties":false}},"scope":{"type":"string","enum":["project","session"]},"project":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"include_archived":{"type":"boolean"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"required":["action"],"additionalProperties":false})",
         .annotations = {
             .read_only_hint = false,
             .destructive_hint = true,
@@ -182,6 +202,7 @@ std::string MemoryTool::execute(const std::string& json_args,
             auto _ = writer.object();
             writer.kv_bool("ok", true).comma().kv_bool("enabled", state.settings.enabled).comma()
                   .kv_bool("auto_capture", state.settings.auto_capture).comma()
+                  .kv_bool("insights", state.settings.insights).comma()
                   .kv_str("path", store_.path().string()).comma()
                   .kv_num("max_auto_memory_bytes", core::memory::kMaxAutoMemoryBytes).comma()
                   .key("scopes");
@@ -196,6 +217,20 @@ std::string MemoryTool::execute(const std::string& json_args,
 
     if (!settings.enabled) {
         return R"({"error":"Filo memory is disabled. Ask the user to run /memory auto on to enable saving memories, or /memory on for recall only."})";
+    }
+
+    if (action == "insights") {
+        if (!context.memory_policy.use_memories) {
+            return R"({"error":"Thread memory use is disabled."})";
+        }
+        if (!settings.insights) {
+            return R"({"error":"Insights are off. The user can turn them on with /memory insights on."})";
+        }
+        const auto limit = std::clamp(
+            core::utils::json::int_field(object, "limit", kInsightRequests), 1, 50);
+        auto requests = insights_.requests(settings.hidden_insights);
+        if (requests.size() > static_cast<std::size_t>(limit)) requests.resize(limit);
+        return insights_json(requests);
     }
 
     if (action == "list") {
@@ -278,7 +313,7 @@ std::string MemoryTool::execute(const std::string& json_args,
             json_tags(object),
             "agent"));
     }
-    return R"({"error":"Unknown memory action. Use remember, update, merge, list, forget, clean, or status."})";
+    return R"({"error":"Unknown memory action. Use remember, update, merge, list, forget, clean, status, or insights."})";
 }
 
 } // namespace core::tools

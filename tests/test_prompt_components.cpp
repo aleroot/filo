@@ -42,6 +42,9 @@ TEST_CASE("Memory menu exposes current settings and project actions", "[memory][
         [](const auto& row) { return row.value == "page:settings"; }));
     const auto settings = build_memory_menu(MemoryMenuPage::Settings, state, {}, "/work/project");
     CHECK(settings.options[1].value == "/memory auto off");
+    CHECK(std::ranges::any_of(settings.options, [](const auto& row) {
+        return row.value == "/memory insights on" && row.label == "Insights: Off";
+    }));
     state.settings.auto_capture = false;
     CHECK(build_memory_menu(MemoryMenuPage::Settings, state, {}, "/work/project")
               .options[1].value == "/memory auto on");
@@ -837,6 +840,19 @@ TEST_CASE("render_settings_categories_panel — overview lists categories with c
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("4 settings · 1 set in this scope"));
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("[2] UI"));
     REQUIRE_THAT(output, Catch::Matchers::ContainsSubstring("Enter opens a category"));
+}
+
+TEST_CASE("Settings keeps Memory visible on a short terminal", "[tui][picker][settings][insights]") {
+    std::vector<SettingsCategoryRow> categories(10, {.name = "Earlier category"});
+    categories.push_back({.name = "Memory", .summary = "Shared across projects",
+                          .description = "Insights and maintenance"});
+    auto panel = render_settings_categories_panel("User", "/settings.json", categories, 10, {}, 3);
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(80), ftxui::Dimension::Fixed(15));
+    ftxui::Render(screen, panel);
+    const auto output = strip_ansi(screen.ToString());
+    CHECK(output.contains("[11] Memory"));
+    CHECK(output.contains("Insights and maintenance"));
+    CHECK(output.contains("8 more above"));
 }
 
 TEST_CASE("render_model_provider_picker_panel — renders providers and active marker",

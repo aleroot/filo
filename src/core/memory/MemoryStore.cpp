@@ -575,7 +575,7 @@ MemoryState MemoryStore::load_for_prompt(const PromptProjection& projection,
 
     const auto selected = select_memories(
         candidates, projection.relevance_query,
-        projection.max_entries, projection.max_block_chars);
+        projection.max_entries, projection.max_block_chars, state.settings.insights);
     prompt_state.unselected_entries = candidates.size() - selected.size();
     prompt_state.entries.reserve(selected.size());
     for (const std::size_t index : selected) {
@@ -688,6 +688,14 @@ MemoryState MemoryStore::load_unlocked(
         state.settings.background_review = core::utils::json::bool_field(settings, "background_review");
         state.settings.consolidation = core::utils::json::bool_field(settings, "consolidation");
         state.settings.skill_curation = core::utils::json::bool_field(settings, "skill_curation");
+        state.settings.insights = core::utils::json::bool_field(settings, "insights");
+        simdjson::dom::array hidden;
+        if (settings["hidden_insights"].get(hidden) == simdjson::SUCCESS) {
+            for (auto item : hidden) {
+                std::string_view id;
+                if (item.get(id) == simdjson::SUCCESS) state.settings.hidden_insights.emplace_back(id);
+            }
+        }
         state.settings.maintenance = core::utils::json::bool_field(settings, "maintenance", state.settings.maintenance);
         state.settings.min_rate_limit_remaining_percent =
             std::clamp(core::utils::json::int_field(settings, "min_rate_limit_remaining_percent", 15), 0, 100);
@@ -700,6 +708,7 @@ MemoryState MemoryStore::load_unlocked(
         state.settings.background_review = core::utils::json::bool_field(root, "background_review");
         state.settings.consolidation = core::utils::json::bool_field(root, "consolidation");
         state.settings.skill_curation = core::utils::json::bool_field(root, "skill_curation");
+        state.settings.insights = core::utils::json::bool_field(root, "insights");
         state.settings.maintenance = core::utils::json::bool_field(root, "maintenance", state.settings.maintenance);
         state.settings.min_rate_limit_remaining_percent =
             std::clamp(core::utils::json::int_field(root, "min_rate_limit_remaining_percent", 15), 0, 100);
@@ -759,7 +768,16 @@ bool MemoryStore::save_unlocked(const MemoryState& state, std::string* error) co
                   .kv_bool("background_review", state.settings.background_review).comma()
                   .kv_bool("consolidation", state.settings.consolidation).comma()
                   .kv_bool("skill_curation", state.settings.skill_curation).comma()
-                  .kv_bool("maintenance", state.settings.maintenance).comma()
+                  .kv_bool("insights", state.settings.insights).comma()
+                  .key("hidden_insights");
+            {
+                auto hidden = writer.array();
+                for (std::size_t i = 0; i < state.settings.hidden_insights.size(); ++i) {
+                    if (i) writer.comma();
+                    writer.str(state.settings.hidden_insights[i]);
+                }
+            }
+            writer.comma().kv_bool("maintenance", state.settings.maintenance).comma()
                   .kv_num("min_rate_limit_remaining_percent",
                           state.settings.min_rate_limit_remaining_percent).comma()
                   .kv_num("max_active_entries", state.settings.max_active_entries);
@@ -1391,7 +1409,9 @@ std::string build_memory_prompt_block(const MemoryState& state,
         if (tools.conversation) out += "Earlier conversations in this project stay searchable with the `conversation` tool: when the user refers to past work, a decision or a result, search them (or list them by date when the user names a time, such as the last session or yesterday) and read the matching messages before answering from memory or code.\n";
         const std::size_t count = std::min(max_entries, active.size());
         for (std::size_t i = 0; i < count; ++i) {
-            out += "- {" + memory_label(*active[i], name_of(active[i]->project_root)) + "} ";
+            out += state.settings.insights && is_user_preference(*active[i])
+                ? "- User preference {" : "- {";
+            out += memory_label(*active[i], name_of(active[i]->project_root)) + "} ";
             out += active[i]->content;
             out += "\n";
         }
@@ -1409,6 +1429,9 @@ std::string build_memory_prompt_block(const MemoryState& state,
     if (state.settings.auto_capture && allow_auto_capture && tools.memory) {
         out += "\n\n[Memory Capture]\n";
         out += "Filo memory is enabled. When the conversation reveals a stable preference, reusable workflow, durable project fact, or correction that should affect future sessions, call the `memory` tool with action `remember` and default project scope. Save only facts supported by this project or explicit user statements; never generalize project facts to other checkouts. Keep entries concise, factual, and non-sensitive, and one durable fact per entry: an entry is recalled whole or not at all, so a mixed one either drags unrelated text into the prompt or costs the relevant part its place. Record what you observed as observation and label anything you infer as inference; state a general rule only when at least two independent cases agree, and treat missing evidence as missing data rather than as a conclusion. Do not store secrets, credentials, session transcripts, scratchpad notes, rejected approaches, conversation summaries, transient task details, or guesses.";
+        if (state.settings.insights) {
+            out += " For an explicit, lasting user preference, include the tag user-preference and keep it within 320 UTF-8 bytes. State when it applies. Never save an inferred working preference as a fact.";
+        }
         if (tools.conversation) {
             out += " Earlier conversations stay searchable with the `conversation` tool, so save the durable conclusion rather than the story of how it was reached.";
         }

@@ -65,7 +65,12 @@ namespace core::memory {
     std::span<const MemoryEntry> candidates,
     std::string_view query,
     std::size_t max_entries,
-    std::size_t max_block_chars);
+    std::size_t max_block_chars,
+    bool prioritize_preference = false);
+
+/// Short explicit preferences captured by the normal memory tool, in any
+/// language. These remain subject to the same project and session boundaries.
+[[nodiscard]] bool is_user_preference(const MemoryEntry& entry);
 
 /**
  * The text one conversation's memories are ranked against: the prompt that

@@ -4,6 +4,7 @@
 #include "MemoryRelevance.hpp"
 #include "MemoryStore.hpp"
 #include "ToolRecoveryMemory.hpp"
+#include "UserInsights.hpp"
 
 #include <memory>
 #include <span>
@@ -25,6 +26,7 @@ struct MemoryConfig {
 struct SemanticPromptProjection {
     std::string block;
     std::vector<std::string> recalled_entry_ids;
+    bool awaiting_insights = false;
 };
 
 /**
@@ -35,6 +37,8 @@ struct SemanticPromptProjection {
  * consumers:
  *
  *   semantic()      — MemoryStore: facts, preferences, user-authored notes
+ *   insights       — UserInsights: what the user keeps asking for, derived
+ *                    from their conversations (prompt projection only)
  *   tool_recovery() — ToolRecoveryMemory: fail→success lessons about tools
  *   background()    — MemoryBackgroundService: consolidation / review
  *
@@ -57,8 +61,10 @@ public:
 
     /// Full construction. A null `tool_recovery` becomes NullToolRecoveryMemory
     /// so callers never need a null check on the port.
+    /// Null `insights` leaves the [Insights] header out of the prompt.
     MemorySystem(MemoryStore store,
-                 std::shared_ptr<ToolRecoveryMemory> tool_recovery);
+                 std::shared_ptr<ToolRecoveryMemory> tool_recovery,
+                 std::shared_ptr<const UserInsights> insights = nullptr);
 
     MemorySystem(const MemorySystem&) = delete;
     MemorySystem& operator=(const MemorySystem&) = delete;
@@ -81,6 +87,13 @@ public:
 
     [[nodiscard]] ToolRecoveryMemory& tool_recovery() noexcept {
         return *tool_recovery_;
+    }
+
+    [[nodiscard]] bool insights_ready() const { return insights_ && insights_->ready(); }
+
+    [[nodiscard]] std::string audit_insights(const MemorySettings& settings) const {
+        return insights_ ? insights_->audit(settings.hidden_insights)
+                         : "Insights are unavailable in this session.";
     }
 
     /// Prompt projection of semantic memories. ContextBuilder (and any other
@@ -119,6 +132,7 @@ private:
     MemoryStore store_;
     MemoryBackgroundService background_;
     std::shared_ptr<ToolRecoveryMemory> tool_recovery_;
+    std::shared_ptr<const UserInsights> insights_;
 };
 
 /// Execution-root factory. Semantic memory uses the store this process chose

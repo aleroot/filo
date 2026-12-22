@@ -1,5 +1,6 @@
 #pragma once
 
+#include "RecurringPrompts.hpp"
 #include "SessionStore.hpp"
 
 #include <cstddef>
@@ -102,6 +103,15 @@ public:
     /// Most recently active first. What a search cannot reach: "the last
     /// session" or "yesterday" names a time, not a word in the transcript.
     [[nodiscard]] std::vector<SessionListing> list(const SessionListRequest& request) const;
+
+    /// Most recently written session files, newest first. Reads directory
+    /// metadata only, without materializing the full searchable catalogue.
+    [[nodiscard]] std::vector<std::filesystem::path> recent_files(std::size_t limit) const;
+
+    /// Only visible prompts of a non-fork session explicitly saved with
+    /// generation enabled in this memory store may supply preference evidence.
+    [[nodiscard]] ConversationSignals preference_signals(
+        const std::filesystem::path& file, const std::filesystem::path& memory_store) const;
 
 private:
     SessionStore store_;

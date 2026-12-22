@@ -2,12 +2,16 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/context/SessionContext.hpp"
+#include "core/memory/MemorySystem.hpp"
+#include "core/memory/UserInsights.hpp"
 #include "core/session/ExecutionJournal.hpp"
 #include "core/session/SessionHistory.hpp"
 #include "core/session/SessionSearch.hpp"
 #include "core/session/SessionStore.hpp"
 #include "core/session/SessionTranscriptReader.hpp"
 #include "core/tools/ConversationTool.hpp"
+#include "core/tools/MemoryTool.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/TextRelevance.hpp"
 #include "core/workspace/Workspace.hpp"
 
@@ -487,4 +491,243 @@ TEST_CASE("Search can recover ranked snippets without a writable index", "[sessi
     CHECK(hits[0].message == 2);
     CHECK_THAT(hits[0].snippet, ContainsSubstring("quartz quartz"));
     CHECK(hits[2].session_id == "bbbbbbbb");
+}
+
+TEST_CASE("Insight discovery reads the newest distinct files without a catalogue", "[insights]") {
+    History history;
+    const auto dir = history.store.sessions_dir();
+    const core::session::SessionSearch search(history.store);
+    CHECK(search.recent_files(10).empty());
+    fs::create_directories(dir);
+    const auto now = fs::file_time_type::clock::now();
+    for (int i = 0; i < 300; ++i) {
+        const auto path = dir / std::format("session-20260901-090000-{:08x}.filo", i);
+        std::ofstream(path) << "metadata only";
+        fs::last_write_time(path, now - std::chrono::seconds(i));
+    }
+    const auto legacy = dir / "session-20260901-090000-00000000.json";
+    std::ofstream(legacy) << "{}";
+    fs::last_write_time(legacy, now - std::chrono::hours(1));
+    std::ofstream(legacy.string() + ".log") << "later amendment";
+    fs::last_write_time(legacy.string() + ".log", now + std::chrono::seconds(1));
+    CHECK(search.recent_files(0).empty());
+    const auto recent = search.recent_files(256);
+    REQUIRE(recent.size() == 256);
+    CHECK(recent.front() == legacy);
+    CHECK(recent.back().filename() == "session-20260901-090000-000000ff.filo");
+    CHECK_FALSE(fs::exists(dir / ".catalog-cache"));
+}
+
+TEST_CASE("A separate prohibition doesn't cancel positive evidence", "[insights]") {
+    using namespace core::session;
+    ConversationSignals conversation{"aaaaaaaa", {}};
+    observe_preferences(conversation, "Do not add tests.", 1);
+    observe_preferences(conversation, "Add tests and don't commit. Keep it simple, but do not push.", 2);
+    REQUIRE(conversation.signals.size() == 2);
+    for (const auto& signal : conversation.signals) {
+        CHECK_FALSE(signal.opposed);
+        CHECK(signal.message == 2);
+    }
+    observe_preferences(conversation, "Add tests but do not add tests.", 3);
+    CHECK(conversation.signals.front().opposed);
+}
+
+TEST_CASE("A regression check and a later commit style are independent observations", "[insights]") {
+    core::session::ConversationSignals conversation{"aaaaaaaa", {}};
+    core::session::observe_preferences(conversation,
+        "Verify we did not regress anything then single line commit message and push.", 1);
+    REQUIRE(conversation.signals.size() == 2);
+    CHECK(conversation.signals[0].id == "regressions");
+    CHECK_FALSE(conversation.signals[0].opposed);
+    CHECK(conversation.signals[1].id == "commit-style");
+    CHECK_FALSE(conversation.signals[1].opposed);
+    core::session::observe_preferences(conversation,
+        "Do not add tests then use a single line commit message.", 2);
+    REQUIRE(conversation.signals.size() == 3);
+    CHECK(conversation.signals[2].opposed);
+    CHECK_FALSE(conversation.signals[1].opposed);
+}
+
+TEST_CASE("Insights count independent evidence and never quote arbitrary input", "[insights]") {
+    using namespace core::session;
+    std::vector<ConversationSignals> history;
+    for (const auto* id : {"a", "b", "c"}) {
+        auto& conversation = history.emplace_back(ConversationSignals{id, {}});
+        observe_preferences(conversation, "Keep in mind SOLID and DRY principles then commit and push.", 1);
+        observe_preferences(conversation, "Use SOLID and DRY for private@example.org.", 2);
+        observe_preferences(conversation, "Ok, commit and push.", 3);
+        observe_preferences(conversation, "Imagine you are an expert.", 4);
+        observe_preferences(conversation, "[Fork assignment]\nAdd tests.", 5);
+        observe_preferences(conversation, "Make sure we do not regress anything!", 6);
+        observe_preferences(conversation, "Do a single-line commit then push.", 7);
+    }
+    const auto items = recurring_preferences(history);
+    REQUIRE(items.size() == 3);
+    CHECK(items[0].id == "design");
+    CHECK(items[0].message == 1);
+    CHECK(items[1].id == "regressions");
+    CHECK(items[2].id == "commit-style");
+    for (const auto& item : items) {
+        CHECK(item.conversations == 3);
+        CHECK_FALSE(item.text.contains("push"));
+        CHECK_FALSE(item.text.contains("private"));
+    }
+    observe_preferences(history.front(), "Do not use SOLID and DRY here.", 8);
+    CHECK(recurring_preferences(history).size() == 2);
+    history.pop_back();
+    CHECK(recurring_preferences(history).empty());
+}
+
+TEST_CASE("New evidence can replace a retired preference", "[insights]") {
+    using namespace core::session;
+    std::vector<ConversationSignals> history;
+    for (const auto* prompt : {"Add tests please.", "Please write unit tests.", "Add a test.",
+                               "No need to add tests.", "Add tests.", "Add tests.", "Add tests."}) {
+        auto& conversation = history.emplace_back(ConversationSignals{std::to_string(history.size()), {}});
+        observe_preferences(conversation, prompt, 1);
+    }
+    const auto requests = recurring_preferences(history);
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().id == "tests");
+    CHECK(requests.front().conversations == 3);
+    CHECK(recurring_preferences(std::span(history).subspan(1)).empty());
+}
+
+TEST_CASE("Only eligible conversations in this store count, and deletion withdraws evidence",
+          "[memory][insights]") {
+    History history;
+    const auto store = history.dir.path / "memory.json";
+    const auto other = history.dir.path / "other.json";
+    for (const auto* id : {"aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee",
+                           "ffffffff", "11111111", "22222222", "33333333"}) {
+        auto data = history.session(id, history.dir.path, "2026-09-01T10:00:00Z");
+        data.memory.emplace().store = store.string();
+        switch (id[0]) {
+        case 'd': data.memory->store = other.string(); break;
+        case 'e': data.memory->policy.generate_memories = false; break;
+        case 'f': data.memory->store = "off"; break;
+        case '1': data.memory.reset(); break;
+        case '2': data.memory->policy.use_memories = false; break;
+        case '3': data.forks.origin.emplace().parent_id = "aaaaaaaa"; break;
+        }
+        history.conversation(data, {message("user", "Please add unit tests.")});
+    }
+    core::memory::UserInsights insights(history.store, store);
+    insights.refresh();
+    auto requests = insights.requests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().conversations == 3);
+    CHECK_THAT(insights.audit({}), ContainsSubstring("3 conversations"));
+    core::memory::UserInsights isolated(history.store, other);
+    isolated.refresh();
+    CHECK(isolated.requests().empty());
+    for (const auto& session : history.store.list()) {
+        if (session.session_id == "aaaaaaaa") REQUIRE(fs::remove(session.path));
+    }
+    CHECK(insights.requests().empty());
+}
+
+TEST_CASE("Every prompt opens with insights derived from the conversations",
+          "[memory][insights]") {
+    History history;
+    const auto project = history.dir.path / "payments";
+    fs::create_directories(project);
+    std::vector<core::llm::Message> opening;
+    for (const auto* id : {"aaaaaaaa", "bbbbbbbb", "cccccccc"}) {
+        opening.push_back(message("assistant", "Hello."));  // said at another place each time
+        auto messages = opening;
+        messages.push_back(message("user", "Make sure this is production ready."));
+        messages.push_back(message("assistant", "Checked."));
+        auto data = history.session(id, project, "2026-09-01T10:00:00Z");
+        data.memory.emplace().store = (history.dir.path / "memory.json").string();
+        history.conversation(data, messages);
+    }
+    const core::memory::MemoryStore store{history.dir.path / "memory.json"};
+    const auto context = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = history.dir.path / "billing"},
+        core::context::SessionTransport::cli, "11111111");
+
+    const auto insights = std::make_shared<const core::memory::UserInsights>(history.store, store.path());
+    const core::memory::MemorySystem system{store, nullptr, insights};
+    core::tools::MemoryTool tool{store, history.store};
+    insights->refresh();
+    // Off until the user turns them on, which the store remembers.
+    CHECK(system.semantic_prompt_block(context).find("[Insights]") == std::string::npos);
+    CHECK_THAT(tool.execute(R"({"action":"insights"})", context), ContainsSubstring("Insights are off"));
+    core::memory::MemorySettings settings;
+    settings.insights = true;
+    REQUIRE(store.save_settings(settings));
+    const auto block = system.semantic_prompt_block(context);
+    CHECK(block.starts_with("\n\n[Insights]\n"));
+    CHECK_THAT(block, ContainsSubstring("For production code"));
+    CHECK_THAT(block, ContainsSubstring("authorize nothing"));
+
+    auto scoped = store.for_context(context);
+    REQUIRE(scoped.remember("For invoices use the existing PDF template.", "project",
+                            {"user-preference"}, "agent").ok);
+    REQUIRE(scoped.remember("Project detail about quartz.", "project", {}, "agent").ok);
+    REQUIRE(scoped.remember("Quartz parser implementation details.", "project", {}, "agent").ok);
+    const auto projection = system.semantic_prompt_projection(context,
+        core::memory::PromptProjection{.max_entries = 2, .relevance_query = "quartz"});
+    REQUIRE(projection.recalled_entry_ids.size() == 2);
+    CHECK(projection.recalled_entry_ids.back() == "m1");
+    CHECK_THAT(projection.block, ContainsSubstring("User preference {m1"));
+    CHECK_THAT(projection.block, ContainsSubstring("For invoices use the existing PDF template."));
+    CHECK_THAT(projection.block, ContainsSubstring("tag user-preference"));
+    const auto elsewhere = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = project},
+        core::context::SessionTransport::cli, "33333333");
+    CHECK_FALSE(system.semantic_prompt_block(elsewhere).contains("PDF template"));
+    const auto card = insights->prompt_block({}, 640);
+    REQUIRE_FALSE(card.empty());
+    const auto constrained = system.semantic_prompt_projection(context,
+        core::memory::PromptProjection{.max_block_chars = card.size() + 40, .relevance_query = "quartz"});
+    CHECK(constrained.block.starts_with(card));
+    CHECK(constrained.recalled_entry_ids.size() == 1);
+
+    auto private_thread = context;
+    private_thread.memory_policy.use_memories = false;
+    CHECK(system.semantic_prompt_block(private_thread).empty());
+    CHECK(core::memory::MemorySystem(store, nullptr).semantic_prompt_block(context)
+              .find("[Insights]") == std::string::npos);
+
+    // The same requests can be looked up, with where each was last said.
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(tool.execute(R"({"action":"insights"})", context)).get(doc)
+            == simdjson::SUCCESS);
+    CHECK(int64_t(doc["recurring_requests"].at(0)["conversations"]) == 3);
+    CHECK_THAT(tool.execute(R"({"action":"insights"})", private_thread), ContainsSubstring("disabled"));
+
+    settings.hidden_insights = {"readiness"};
+    REQUIRE(store.save_settings(settings));
+    CHECK(system.semantic_prompt_block(context).find("[Insights]") == std::string::npos);
+    CHECK_THAT(tool.execute(R"({"action":"insights"})", context), ContainsSubstring("[]"));
+    settings.hidden_insights.clear();
+    REQUIRE(store.save_settings(settings));
+    CHECK(system.semantic_prompt_block(context, {.max_block_chars = 32}).find("[Insights]") == std::string::npos);
+    CHECK(system.semantic_prompt_block(context, {.max_entries = 0}).find("[Insights]") == std::string::npos);
+}
+
+TEST_CASE("Insights refresh by themselves in the background", "[memory][insights]") {
+    History history;
+    const auto store = history.dir.path / "memory.json";
+    fs::create_directories(history.store.sessions_dir());
+    const core::memory::UserInsights insights{history.store, store};
+    CHECK(insights.requests().empty());
+    REQUIRE(core::utils::DetachedWorkTracker::instance().wait_for_idle(std::chrono::seconds(10)));
+    fs::path cache;
+    for (const auto& file : fs::directory_iterator(history.store.sessions_dir())) {
+        if (file.path().extension() == ".idx") cache = file.path();
+    }
+    REQUIRE_FALSE(cache.empty());
+    for (const auto* id : {"aaaaaaaa", "bbbbbbbb", "cccccccc"}) {
+        auto data = history.session(id, history.dir.path, "2026-09-01T10:00:00Z");
+        data.memory.emplace().store = store.string();
+        history.conversation(data, {message("user", "Please add unit tests.")});
+    }
+    fs::last_write_time(cache, fs::file_time_type::clock::now() - std::chrono::hours(24));
+    CHECK(insights.requests().empty());
+    REQUIRE(core::utils::DetachedWorkTracker::instance().wait_for_idle(std::chrono::seconds(10)));
+    CHECK(insights.requests().size() == 1);
 }

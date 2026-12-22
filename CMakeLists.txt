@@ -567,6 +567,7 @@ set(FILO_CORE_SOURCES
     src/core/memory/MemoryRelevance.cpp
     src/core/utils/TextRelevance.cpp
     src/core/memory/MemorySystem.cpp
+    src/core/memory/UserInsights.cpp
     src/core/memory/ToolRecoveryMemory.cpp
     src/core/notes/Answers.cpp
     src/core/notes/NoteReference.cpp
@@ -762,6 +763,7 @@ set(FILO_CORE_SOURCES
     src/core/session/SessionDigest.cpp
     src/core/session/SessionHistory.cpp
     src/core/session/SessionSearch.cpp
+    src/core/session/RecurringPrompts.cpp
     src/core/session/SessionTranscriptReader.cpp
     src/core/session/SessionReference.cpp
     src/core/session/SessionReferenceCatalogue.cpp

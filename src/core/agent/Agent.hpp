@@ -1361,6 +1361,8 @@ private:
     std::string stable_prompt_prefix_;
     std::vector<std::string> stable_memory_entry_ids_;
     bool stable_prompt_prefix_dirty_ = true;
+    /// Rebuild once at a turn boundary when a cold Insights scan finishes.
+    bool awaiting_insights_ = false;
     /// Guarded by history_mutex_.
     core::tools::ToolSelection tool_selection_;
     /// How the stable prompt is written for the current model and mode

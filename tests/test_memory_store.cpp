@@ -950,6 +950,7 @@ TEST_CASE("MemoryStore defaults missing settings to on and preserves explicit op
     CHECK_FALSE(state.settings.background_review);
     CHECK_FALSE(state.settings.consolidation);
     CHECK_FALSE(state.settings.skill_curation);
+    CHECK_FALSE(state.settings.insights);
     CHECK_THAT(core::memory::build_memory_prompt_block(state),
                Catch::Matchers::ContainsSubstring("[Memory Capture]"));
 }

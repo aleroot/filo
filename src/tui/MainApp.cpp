@@ -223,6 +223,7 @@ constexpr auto kExitConfirmWindow = std::chrono::milliseconds(3000);
 
 /// The /settings category that also shows what saved conversations occupy.
 constexpr std::string_view kStorageSettingsCategory = "Storage";
+constexpr std::string_view kMemorySettingsCategory = "Memory";
 
 /// What saved conversations occupy, largest kind first.
 std::string describe_storage_usage(const core::session::StorageUsage& usage) {
@@ -1488,6 +1489,7 @@ RunResult run(RunOptions opts) {
         std::function<std::string(std::string_view)> on_select = {};
         bool prefill_input = false;
         bool return_to_files = false;
+        bool return_to_settings = false;
     };
     CommandOptionPickerState command_option_picker_state;
 
@@ -2042,11 +2044,12 @@ RunResult run(RunOptions opts) {
             settings_categories.push_back(definition.category);
         }
     }
-    // Not rows of managed settings: their pages are EffortSettingsPage and
-    // SubagentSettingsPage.
+    // These categories own their own pages. Memory uses the same store-wide
+    // picker as /memory, independent of the selected config overlay.
     settings_categories.emplace_back(kEffortSettingsCategory);
     settings_categories.emplace_back(kAgentsSettingsCategory);
     settings_categories.emplace_back(kToolsSettingsCategory);
+    settings_categories.emplace_back(kMemorySettingsCategory);
     const auto is_effort_category = [&](std::size_t category) {
         return settings_categories[category] == kEffortSettingsCategory;
     };
@@ -2065,6 +2068,8 @@ RunResult run(RunOptions opts) {
             {"Routing", "The router policy new Router/Auto sessions start from."},
             {"UI", "What the interface shows: banner, footer, badges and disclosures."},
             {"Session", "How conversation context is summarised and compacted."},
+            {std::string(kMemorySettingsCategory),
+             "Recall, automatic capture, Insights and maintenance across projects in this memory store."},
             {std::string(kStorageSettingsCategory),
              "What saved conversations occupy on disk, and how long they and their revert "
              "history are kept."},
@@ -7332,7 +7337,7 @@ RunResult run(RunOptions opts) {
     };
 
     std::function<bool()> open_steering_picker;
-    std::function<bool(tui::MemoryMenuPage, std::string_view)> open_memory_picker;
+    std::function<bool(tui::MemoryMenuPage, std::string_view, bool)> open_memory_picker;
 
     // The values of the commands that take one of a closed set. The option
     // picker lists them, and an inline command accepts exactly these values.
@@ -7443,7 +7448,7 @@ RunResult run(RunOptions opts) {
             next = std::move(*menu);
             next.active = true;
         } else if (command_name == "/memory") {
-            return open_memory_picker && open_memory_picker(tui::MemoryMenuPage::Overview, {});
+            return open_memory_picker && open_memory_picker(tui::MemoryMenuPage::Overview, {}, false);
         } else if (command_name == "/advisor") {
             return false;
         } else if (command_name == "/workspace" || command_name == "/dir" || command_name == "/dirs") {
@@ -7630,9 +7635,11 @@ RunResult run(RunOptions opts) {
         const auto found = std::ranges::find_if(settings_categories, [&](const std::string& category) {
             return core::utils::str::to_lower_ascii_copy(category) == wanted;
         });
-        if (found == settings_categories.end() || !open_settings_picker()) {
-            return false;
+        if (found == settings_categories.end()) return false;
+        if (*found == kMemorySettingsCategory) {
+            return open_memory_picker(tui::MemoryMenuPage::Settings, {}, false);
         }
+        if (!open_settings_picker()) return false;
         const auto category = static_cast<std::size_t>(found - settings_categories.begin());
         if (is_agents_category(category)) {
             subagent_settings_page.open();
@@ -9123,6 +9130,9 @@ RunResult run(RunOptions opts) {
 
     auto bind_memory_commands = [&](core::commands::CommandContext& ctx) {
         ctx.memory_state_fn = memory_state;
+        ctx.audit_insights_fn = [memory_system](const core::memory::MemorySettings& settings) {
+            return memory_system->audit_insights(settings);
+        };
         ctx.set_memory_settings_fn = set_memory_settings;
         ctx.memory_thread_policy_fn = memory_thread_policy;
         ctx.set_memory_thread_policy_fn = set_memory_thread_policy;
@@ -9147,7 +9157,8 @@ RunResult run(RunOptions opts) {
         cmd_executor.try_execute(ctx.text, ctx);
     };
 
-    open_memory_picker = [&](tui::MemoryMenuPage page, std::string_view entry_id) -> bool {
+    open_memory_picker = [&](tui::MemoryMenuPage page, std::string_view entry_id,
+                             bool from_settings) -> bool {
         const auto context = agent->session_context_snapshot();
         std::string error;
         const auto state = memory_system->semantic(context).load(&error);
@@ -9166,12 +9177,13 @@ RunResult run(RunOptions opts) {
             .options = std::move(menu.options),
             .on_select = {},
         };
-        next.on_select = [&, page](std::string_view value) -> std::string {
-            if (value == "page:overview") open_memory_picker(tui::MemoryMenuPage::Overview, {});
-            else if (value == "page:entries") open_memory_picker(tui::MemoryMenuPage::Entries, {});
-            else if (value == "page:settings") open_memory_picker(tui::MemoryMenuPage::Settings, {});
-            else if (value == "page:session") open_memory_picker(tui::MemoryMenuPage::Session, {});
-            else if (value.starts_with("entry:")) open_memory_picker(tui::MemoryMenuPage::Entry, value.substr(6));
+        next.return_to_settings = from_settings;
+        next.on_select = [&, page, from_settings](std::string_view value) -> std::string {
+            if (value == "page:overview") open_memory_picker(tui::MemoryMenuPage::Overview, {}, false);
+            else if (value == "page:entries") open_memory_picker(tui::MemoryMenuPage::Entries, {}, false);
+            else if (value == "page:settings") open_memory_picker(tui::MemoryMenuPage::Settings, {}, false);
+            else if (value == "page:session") open_memory_picker(tui::MemoryMenuPage::Session, {}, false);
+            else if (value.starts_with("entry:")) open_memory_picker(tui::MemoryMenuPage::Entry, value.substr(6), false);
             else if (value.starts_with("input:")) {
                 std::lock_guard lock(ui_mutex);
                 input_text = std::string(value.substr(6));
@@ -9185,13 +9197,13 @@ RunResult run(RunOptions opts) {
                     .extensions = {".md", ".markdown"},
                 }, [&](const std::filesystem::path& path, std::string_view) {
                     execute_memory_command("/memory load " + path.string());
-                    open_memory_picker(tui::MemoryMenuPage::Entries, {});
+                    open_memory_picker(tui::MemoryMenuPage::Entries, {}, false);
                 });
             } else if (value.starts_with("/memory ")) {
                 execute_memory_command(std::string(value));
-                if (value != "/memory status") {
+                if (value != "/memory status" && value != "/memory insights") {
                     open_memory_picker(page == tui::MemoryMenuPage::Entry
-                        ? tui::MemoryMenuPage::Entries : page, {});
+                        ? tui::MemoryMenuPage::Entries : page, {}, from_settings);
                 }
             }
             return {};
@@ -12703,6 +12715,7 @@ RunResult run(RunOptions opts) {
         }
 
         bool settings_panel_was_active = false;
+        bool open_memory_settings = false;
         std::optional<int> settings_cycle_direction;
         std::optional<int> settings_selected_index;
         std::optional<core::config::SettingsScope> settings_scope;
@@ -12732,8 +12745,13 @@ RunResult run(RunOptions opts) {
                     }
                 };
                 const auto drill_into = [&](int row) {
-                    settings_panel_state.open_category = static_cast<std::size_t>(row);
                     settings_panel_state.category_selected = row;
+                    if (settings_categories[static_cast<std::size_t>(row)] == kMemorySettingsCategory) {
+                        settings_panel_state.active = false;
+                        open_memory_settings = true;
+                        return;
+                    }
+                    settings_panel_state.open_category = static_cast<std::size_t>(row);
                     settings_panel_state.selected = 0;
                     if (is_agents_category(static_cast<std::size_t>(row))) {
                         subagent_settings_page.open();
@@ -12840,6 +12858,11 @@ RunResult run(RunOptions opts) {
             }
         }
         if (settings_panel_was_active) {
+            if (open_memory_settings) {
+                // Opening a picker takes ui_mutex, so do it after releasing the panel lock.
+                open_memory_picker(tui::MemoryMenuPage::Settings, {}, true);
+                return true;
+            }
             if (agents_action) {
                 apply_subagent_settings_action(std::move(*agents_action));
                 return true;
@@ -12943,6 +12966,8 @@ RunResult run(RunOptions opts) {
                     command_option_picker_state.active = false;
                     if (command_option_picker_state.return_to_files) {
                         file_picker_state.active = true;
+                    } else if (command_option_picker_state.return_to_settings) {
+                        settings_panel_state.active = true;
                     }
                 } else {
                     for (int n = 1; n <= std::min(option_count, 9); ++n) {
@@ -14757,6 +14782,9 @@ RunResult run(RunOptions opts) {
                     if (is_tools_category(category)) {
                         summary = tool_settings_page.overview(settings_panel_scope);
                     }
+                    if (settings_categories[category] == kMemorySettingsCategory) {
+                        summary = "Shared across projects";
+                    }
                     if (settings_categories[category] == kStorageSettingsCategory) {
                         const auto usage = storage_usage_snapshot();
                         summary += usage ? std::format(" · {}{} on disk",
@@ -14777,7 +14805,8 @@ RunResult run(RunOptions opts) {
                     scope_path,
                     category_rows,
                     settings_panel_selected,
-                    settings_panel_status);
+                    settings_panel_status,
+                    scrolling_page_rows);
             }
         } else if (question_dialog_active) {
             bottom_el = thread_modals.render_question(session_id);

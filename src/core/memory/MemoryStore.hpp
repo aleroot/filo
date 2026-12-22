@@ -25,6 +25,10 @@ struct MemorySettings {
     bool background_review = false;
     bool consolidation = false;
     bool skill_curation = false;
+    /// The [Insights] header and lookup: what the user keeps asking for,
+    /// derived from their conversations (UserInsights).
+    bool insights = false;
+    std::vector<std::string> hidden_insights = {};
     /// Background maintenance: a model checks memories against the project's
     /// code and history and corrects the ones no longer true
     /// (core::agent::run_memory_maintenance). Opt-in: audited, its corrections

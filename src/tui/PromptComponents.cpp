@@ -2101,22 +2101,21 @@ Element render_settings_categories_panel(std::string_view scope_label,
                                          std::string_view scope_path,
                                          const std::vector<SettingsCategoryRow>& categories,
                                          int selected_index,
-                                         std::string_view status_message) {
+                                         std::string_view status_message,
+                                         int max_visible_rows) {
+    const auto total = static_cast<int>(categories.size());
+    const auto [first, last] = picker_visible_range(
+        total, selected_index, max_visible_rows > 0 ? max_visible_rows : total);
     Elements rendered_rows;
-    rendered_rows.reserve(categories.size());
-
-    for (std::size_t i = 0; i < categories.size(); ++i) {
-        const auto& category = categories[i];
-        std::string label = std::format(" [{}] {}", i + 1, category.name);
-        if (!category.summary.empty()) {
-            label += "  ·  " + category.summary;
-        }
-        rendered_rows.push_back(
-            make_selection_row(label,
-                               category.description,
-                               selected_index == static_cast<int>(i),
-                               FillYellowDark));
+    if (first > 0) rendered_rows.push_back(text(std::format("↑ {} more above", first)) | dim);
+    for (int index = first; index < last; ++index) {
+        const auto& category = categories[static_cast<std::size_t>(index)];
+        auto label = std::format(" [{}] {}", index + 1, category.name);
+        if (!category.summary.empty()) label += "  ·  " + category.summary;
+        rendered_rows.push_back(make_selection_row(
+            label, category.description, selected_index == index, FillYellowDark));
     }
+    if (last < total) rendered_rows.push_back(text(std::format("↓ {} more below", total - last)) | dim);
 
     return make_settings_frame(
         scope_label,
@@ -2126,7 +2125,7 @@ Element render_settings_categories_panel(std::string_view scope_label,
         "Enter opens a category. Tab switches scope. Esc closes.",
         status_message,
         std::move(rendered_rows),
-        std::max(10, static_cast<int>(categories.size()) * 2 + 6));
+        std::max(10, (last - first) * 2 + 6));
 }
 
 Element render_local_model_picker_panel(std::string_view current_dir,

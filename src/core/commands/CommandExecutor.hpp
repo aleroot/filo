@@ -171,6 +171,7 @@ struct CommandContext {
     /// Persists the current goal-graph snapshot into the session file.
     std::function<void()> save_goal_graph_fn = {};
     std::function<core::memory::MemoryState()> memory_state_fn = {};
+    std::function<std::string(const core::memory::MemorySettings&)> audit_insights_fn = {};
     std::function<CommandOperationResult(core::memory::MemorySettings)> set_memory_settings_fn = {};
     std::function<core::memory::MemoryThreadPolicy()> memory_thread_policy_fn = {};
     std::function<CommandOperationResult(core::memory::MemoryThreadPolicy)> set_memory_thread_policy_fn = {};

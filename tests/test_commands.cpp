@@ -411,6 +411,42 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         CHECK(memory_state->settings.maintenance);
     }
 
+    SECTION("/memory switches each optional feature on its own") {
+        using core::memory::MemorySettings;
+        const std::pair<std::string_view, bool MemorySettings::*> features[] = {
+            {"background", &MemorySettings::background_review},
+            {"consolidate", &MemorySettings::consolidation},
+            {"skills", &MemorySettings::skill_curation},
+            {"insights", &MemorySettings::insights},
+        };
+        for (const auto& [name, setting] : features) {
+            memory_state->settings = {};
+            ctx.text = std::format("/memory {} on", name);
+            REQUIRE(executor.try_execute(ctx.text, ctx));
+            for (const auto& [other, value] : features) {
+                CHECK(memory_state->settings.*value == (value == setting));
+            }
+            ctx.text = std::format("/memory {} off", name);
+            REQUIRE(executor.try_execute(ctx.text, ctx));
+            CHECK_FALSE(memory_state->settings.*setting);
+        }
+    }
+
+    SECTION("/memory insights audits and corrects by stable id") {
+        memory_state->settings.insights = true;
+        ctx.audit_insights_fn = [](const core::memory::MemorySettings& settings) {
+            return settings.hidden_insights.empty() ? "visible" : "hidden";
+        };
+        for (auto action : {"", " hide design", " hide design", " restore design"}) {
+            *mock_history = "";
+            ctx.text = std::string("/memory insights") + action;
+            REQUIRE(executor.try_execute(ctx.text, ctx));
+            const bool hidden = ctx.text.ends_with("hide design");
+            CHECK(memory_state->settings.hidden_insights.size() == (hidden ? 1 : 0));
+            CHECK(*mock_history == (hidden ? "hidden" : "visible"));
+        }
+    }
+
     SECTION("/memory pause and resume switch this session only") {
         auto policy = std::make_shared<core::memory::MemoryThreadPolicy>();
         ctx.memory_thread_policy_fn = [policy]() { return *policy; };

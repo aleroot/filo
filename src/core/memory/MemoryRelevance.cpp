@@ -60,15 +60,30 @@ std::vector<std::size_t> rank_memories(std::span<const MemoryEntry> candidates,
     return order;
 }
 
+bool is_user_preference(const MemoryEntry& entry) {
+    return entry.content.size() <= 320 && std::ranges::contains(entry.tags, std::string_view{"user-preference"});
+}
+
 std::vector<std::size_t> select_memories(std::span<const MemoryEntry> candidates,
                                          std::string_view query,
                                          std::size_t max_entries,
-                                         std::size_t max_block_chars) {
+                                         std::size_t max_block_chars,
+                                         bool prioritize_preference) {
     if (max_entries == 0) return {};
     std::vector<std::size_t> chosen;
     chosen.reserve(std::min(max_entries, candidates.size()));
     std::size_t used = 0;
-    for (const std::size_t index : rank_memories(candidates, query)) {
+    auto order = rank_memories(candidates, query);
+    // Keep the strongest task match. Give one short, explicit preference
+    // the next available slot, even in a project with thousands of facts.
+    if (prioritize_preference && order.size() > 1) {
+        const auto best = std::ranges::find_if(order, [&](auto i) {
+            return is_user_preference(candidates[i]);
+        });
+        if (best != order.begin() && best != order.end())
+            std::rotate(order.begin() + 1, best, best + 1);
+    }
+    for (const std::size_t index : order) {
         if (chosen.size() == max_entries) break;
         const std::size_t size = candidates[index].content.size();
         if (max_block_chars != 0 && !chosen.empty() && used + size > max_block_chars) {

@@ -1,4 +1,6 @@
 #include "CommandExecutor.hpp"
+#include "../session/RecurringPrompts.hpp"
+#include "../memory/MemoryRelevance.hpp"
 #include "../context/SteeringLoader.hpp"
 #include <format>
 #include <thread>
@@ -595,6 +597,7 @@ std::string format_memory_state(const core::memory::MemoryState& state) {
     out << "  Background review: " << (state.settings.background_review ? "on" : "off") << '\n';
     out << "  Duplicate cleanup: " << (state.settings.consolidation ? "on" : "off") << '\n';
     out << "  Skill curation: " << (state.settings.skill_curation ? "on" : "off") << '\n';
+    out << "  Insights: " << (state.settings.insights ? "on" : "off") << '\n';
     out << "  Maintenance: " << (state.settings.maintenance ? "on" : "off")
         << " (model: /settings → Agents → memory)" << '\n';
     out << "  Rate-limit reserve: " << state.settings.min_rate_limit_remaining_percent << "%\n";
@@ -3490,7 +3493,7 @@ public:
         };
         auto usage = [&]() {
             ctx.append_history_fn(
-                "\nℹ  Usage: /memory [status|on|off|auto on|auto off|background on|background off|consolidate on|consolidate off|skills on|skills off|maintenance on|maintenance off|maintain|pause|resume|thread status|thread use on|thread generate off|review|add <text>|forget <id>|clean|clear|save [file.md]|load <file.md>]\n");
+                "\nℹ  Usage: /memory [status|on|off|auto on|auto off|background on|background off|consolidate on|consolidate off|skills on|skills off|insights [on|off|hide <id>|restore <id>]|maintenance on|maintenance off|maintain|pause|resume|thread status|thread use on|thread generate off|review|add <text>|forget <id>|clean|clear|save [file.md]|load <file.md>]\n");
         };
         auto parse_switch = [&](std::string_view text, std::optional<bool>& out) {
             const auto parts = split_ascii_whitespace(text);
@@ -3522,6 +3525,51 @@ public:
             static_cast<std::size_t>(tokens.front().data() - args.data()) + tokens.front().size();
         const std::string remainder = trim_copy(
             remainder_offset >= args.size() ? std::string_view{} : std::string_view(args).substr(remainder_offset));
+
+        if (action == "insights" && (tokens.size() == 1 || tokens.size() == 3)) {
+            auto state = ctx.memory_state_fn();
+            auto& settings = state.settings;
+            if (state.location.is_off()) {
+                ctx.append_history_fn("\n" + core::memory::memory_off_notice(state.location) + "\n");
+                return;
+            }
+            if (!settings.enabled || !settings.insights) {
+                ctx.append_history_fn("\nInsights are off. Use /memory insights on to learn across projects in this store.\n");
+                return;
+            }
+            if (ctx.memory_thread_policy_fn && !ctx.memory_thread_policy_fn().use_memories) {
+                ctx.append_history_fn("\nThread memory use is disabled.\n");
+                return;
+            }
+            if (tokens.size() == 3) {
+                const auto operation = to_lower_ascii(tokens[1]);
+                const auto id = to_lower_ascii(tokens[2]);
+                if (!ctx.set_memory_settings_fn || !core::session::known_preference(id)
+                    || (operation != "hide" && operation != "restore")) {
+                    usage();
+                    return;
+                }
+                std::erase(settings.hidden_insights, id);
+                if (operation == "hide") settings.hidden_insights.push_back(id);
+                const auto saved = ctx.set_memory_settings_fn(settings);
+                if (!saved.ok) {
+                    ctx.append_history_fn("\n✗  " + saved.message + "\n");
+                    return;
+                }
+                refresh_agent_prompt();
+            }
+            auto audit = ctx.audit_insights_fn ? ctx.audit_insights_fn(settings)
+                                              : "\nInsights audit unavailable.\n";
+            bool first = true;
+            for (const auto& entry : state.entries) {
+                if (entry.archived || !core::memory::is_user_preference(entry)) continue;
+                if (first) audit += "\nExplicit preferences in this workspace (managed via /memory)\n";
+                first = false;
+                audit += std::format("  {} · {} · {}\n", entry.id, entry.project_root, entry.content);
+            }
+            ctx.append_history_fn(audit);
+            return;
+        }
 
         CommandOperationResult result;
         bool changed_prompt = false;
@@ -3590,7 +3638,8 @@ public:
             }
             result = ctx.set_memory_settings_fn(state.settings);
             changed_prompt = result.ok;
-        } else if (action == "background") {
+        } else if (action == "background" || action == "consolidate" || action == "consolidation"
+                   || action == "skills" || action == "skill" || action == "insights") {
             if (!ctx.set_memory_settings_fn) {
                 ctx.append_history_fn("\n✗  Memory settings are unavailable.\n");
                 return;
@@ -3601,39 +3650,25 @@ public:
                 return;
             }
             auto state = ctx.memory_state_fn();
-            state.settings.background_review = *value;
+            if (action == "background") state.settings.background_review = *value;
+            else if (action == "insights") state.settings.insights = *value;
+            else if (action == "skill" || action == "skills") state.settings.skill_curation = *value;
+            else state.settings.consolidation = *value;
             if (*value) state.settings.enabled = true;
             result = ctx.set_memory_settings_fn(state.settings);
-            changed_prompt = result.ok;
-        } else if (action == "consolidate" || action == "consolidation") {
-            if (!ctx.set_memory_settings_fn) {
-                ctx.append_history_fn("\n✗  Memory settings are unavailable.\n");
+            if (result.ok && action == "insights") {
+                refresh_agent_prompt();
+                if (!*value) {
+                    ctx.append_history_fn("\n✓  Insights off.\n");
+                } else if (ctx.memory_thread_policy_fn && !ctx.memory_thread_policy_fn().use_memories) {
+                    ctx.append_history_fn("\n✓  Insights on. Memory use is disabled for this session.\n");
+                } else {
+                    ctx.append_history_fn(
+                        "\n✓  Insights on across projects in this memory store. The first scan runs in the "
+                        "background. Use /memory insights to check the results.\n");
+                }
                 return;
             }
-            std::optional<bool> value;
-            if (!parse_switch(remainder, value)) {
-                usage();
-                return;
-            }
-            auto state = ctx.memory_state_fn();
-            state.settings.consolidation = *value;
-            if (*value) state.settings.enabled = true;
-            result = ctx.set_memory_settings_fn(state.settings);
-            changed_prompt = result.ok;
-        } else if (action == "skills" || action == "skill") {
-            if (!ctx.set_memory_settings_fn) {
-                ctx.append_history_fn("\n✗  Memory settings are unavailable.\n");
-                return;
-            }
-            std::optional<bool> value;
-            if (!parse_switch(remainder, value)) {
-                usage();
-                return;
-            }
-            auto state = ctx.memory_state_fn();
-            state.settings.skill_curation = *value;
-            if (*value) state.settings.enabled = true;
-            result = ctx.set_memory_settings_fn(state.settings);
             changed_prompt = result.ok;
         } else if (action == "thread") {
             if (!ctx.memory_thread_policy_fn || !ctx.set_memory_thread_policy_fn) {

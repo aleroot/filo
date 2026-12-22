@@ -1701,6 +1701,7 @@ void Agent::adopt_prompt_seed(PromptSeed seed) {
     prompt_task_state_ = std::move(seed.task_state);
     announced_task_state_ = std::move(seed.announced_task_state);
     stable_prompt_prefix_dirty_ = false;
+    awaiting_insights_ = false;
     ensure_system_prompt();
     refresh_context_window_snapshot_unlocked();
 }
@@ -1910,6 +1911,7 @@ void Agent::refresh_stable_prompt_prefix_unlocked() {
                 .conversation = tool_selection_.offers(core::tools::names::kConversation),
             },
         });
+    awaiting_insights_ = memory_projection.awaiting_insights;
     stable_prompt_plan_ =
         core::context::ContextBuilder(session_context_)
             .with_mode(to_string(current_mode_))
@@ -3612,7 +3614,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
         // After the prompt joins history: the memory block in the stable prefix
         // is ranked against the conversation, and this prompt is the one that
         // opens it. Everything above reads history as it stood before the turn.
-        if (opens_conversation) {
+        if (opens_conversation || (awaiting_insights_ && memory_system_->insights_ready())) {
             mark_stable_prompt_prefix_dirty();
         }
         ensure_system_prompt();

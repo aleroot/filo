@@ -9,6 +9,8 @@
 #include "core/agent/RepositoryContextMessage.hpp"
 #include "core/scm/GitWorkspaceCoordinator.hpp"
 #include "core/context/SessionContext.hpp"
+#include "core/commands/CommandExecutor.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
 #include "core/llm/protocols/AnthropicProtocol.hpp"
@@ -4858,6 +4860,70 @@ TEST_CASE("Recalled memories are ranked against the prompt that opened the conve
     REQUIRE(later_editor != std::string::npos);
     REQUIRE(later_revert != std::string::npos);
     CHECK(later_editor < later_revert);
+}
+
+TEST_CASE("Insights settings reach provider requests and corrections replace the cached prefix",
+          "[agent][memory][insights]") {
+    TempDir temp(std::filesystem::temp_directory_path() /
+        std::format("filo_insights_{}", core::session::SessionStore::generate_id()));
+    ScopedCurrentPath cwd(temp.path());
+    const auto context = test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+        .primary = temp.path(), .enforce = true, .version = 1});
+    core::memory::MemoryStore store{temp.path() / "memory.json"};
+    core::session::SessionStore sessions{temp.path() / "sessions"};
+    for (const auto* id : {"aaaaaaaa", "bbbbbbbb", "cccccccc"}) {
+        core::session::SessionData data;
+        data.session_id = id;
+        data.created_at = data.last_active_at = "2026-09-01T10:00:00Z";
+        data.memory.emplace().store = store.path().string();
+        data.messages.push_back({.role = "user", .content = "Please add unit tests, then push."});
+        REQUIRE(sessions.save(data));
+    }
+    auto memory = std::make_shared<core::memory::MemorySystem>(
+        store, nullptr, std::make_shared<core::memory::UserInsights>(sessions, store.path()));
+    auto provider = std::make_shared<CapturingProvider>();
+    core::tools::ToolManager tools;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, context, temp.path() / "results", nullptr, nullptr, nullptr, memory);
+    core::commands::CommandExecutor executor;
+    std::string report;
+    core::commands::CommandContext cmd{
+        .clear_input_fn = [] {},
+        .append_history_fn = [&](const std::string& text) { report += text; },
+        .agent = agent,
+        .memory_state_fn = [&] { return store.for_context(context).load(); },
+        .audit_insights_fn = [&](const auto& settings) { return memory->audit_insights(settings); },
+        .set_memory_settings_fn = [&](auto settings) {
+            return core::commands::CommandOperationResult{.ok = store.save_settings(settings)};
+        },
+    };
+    const auto run = [&](std::string text) {
+        report.clear();
+        cmd.text = std::move(text);
+        REQUIRE(executor.try_execute(cmd.text, cmd));
+    };
+    const auto request = [&] {
+        send_and_wait(agent, "Review this change.");
+        return provider->requests_snapshot().back().prompt_plan.render();
+    };
+    // Enable mid-conversation, after the agent has already frozen its prefix.
+    CHECK_FALSE(request().contains("[Insights]"));
+    run("/memory insights on");
+    REQUIRE(store.settings().insights);
+    REQUIRE(core::utils::DetachedWorkTracker::instance().wait_for_idle(std::chrono::seconds(10)));
+    auto first = request();
+    run("/memory insights");
+    CHECK(report.contains("3 conversations"));
+    REQUIRE(first.contains("[Insights]"));
+    CHECK(first.contains("focused automated tests"));
+    CHECK_FALSE(first.contains("then push"));
+    run("/memory insights hide tests");
+    CHECK_FALSE(request().contains("[Insights]"));
+    run("/memory insights restore tests");
+    CHECK(request().contains("[Insights]"));
+    run("/memory insights off");
+    CHECK_FALSE(request().contains("[Insights]"));
+    CHECK_FALSE(store.settings().insights);
 }
 
 TEST_CASE("A memory the agent saves leaves the cached prompt prefix untouched",
