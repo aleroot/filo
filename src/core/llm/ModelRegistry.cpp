@@ -1099,6 +1099,19 @@ std::vector<ModelInfo> build_kimi_catalog() {
             .constraints = kStandardConstraints,
         },
         {
+            .canonical_id = "k3.2-flash",
+            .aliases = {},
+            .display_name = "Kimi K3.2 Flash (Kimi Code)",
+            .provider = "kimi",
+            .context_window = K3_WINDOW,
+            .max_output_tokens = K3_WINDOW,
+            .max_reasoning_tokens = K3_WINDOW,
+            .capabilities = CAP_KIMI_MULTIMODAL
+                | static_cast<uint32_t>(ModelCapability::Reasoning),
+            .tier = ModelTier::Fast,
+            .constraints = kStandardConstraints,
+        },
+        {
             .canonical_id = "kimi-k2.7-code",
             .aliases = {"k2.7-code"},
             .display_name = "Kimi K2.7 Code",

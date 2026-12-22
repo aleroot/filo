@@ -1041,7 +1041,8 @@ TEST_CASE("KimiModelCatalogProvider parses Moonshot enriched models response", "
     CHECK(thinking.display_name == "Kimi K2.7 Thinking Turbo");
     CHECK(thinking.provider == "kimi");
     CHECK(thinking.context_window == 262144);
-    CHECK(thinking.max_output_tokens == 8192);
+    // An id Filo has never met still gets the window it is served with.
+    CHECK(thinking.max_output_tokens == 262144);
     CHECK(thinking.tier == ModelTier::Reasoning);
     CHECK(thinking.supports(ModelCapability::FunctionCalling));
     CHECK(thinking.supports(ModelCapability::JsonMode));

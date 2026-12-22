@@ -15,22 +15,24 @@ namespace {
 /// Model ids as the managed Kimi Code endpoint (the subscription service)
 /// spells them. A public-API id (`kimi-*`) is not a code id and vice versa:
 /// the two services name the same models differently.
-constexpr std::array<std::string_view, 6> kCodeModelIds{{
+constexpr std::array<std::string_view, 7> kCodeModelIds{{
     "k3",
     "k3-256k",
     "k3.1-pro",
     "k3.1-pro-highspeed",
+    "k3.2-flash",
     "kimi-for-coding",
     "kimi-for-coding-highspeed",
 }};
 
 /// The K3 series as the managed endpoint spells it. `k3-256k` is the 256K
 /// window variant; the rest of the series is a 1M window.
-constexpr std::array<std::string_view, 4> kManagedK3ModelIds{{
+constexpr std::array<std::string_view, 5> kManagedK3ModelIds{{
     "k3",
     "k3-256k",
     "k3.1-pro",
     "k3.1-pro-highspeed",
+    "k3.2-flash",
 }};
 
 /// Public-API K3 series. Matched exactly, never by `kimi-k3` prefix: that
@@ -220,17 +222,6 @@ int32_t kimi_model_context_window(std::string_view model_id) noexcept {
         return 1'048'576;
     }
     return 0;
-}
-
-int32_t kimi_model_max_output_tokens(std::string_view model_id) noexcept {
-    // Moonshot publishes no separate completion ceiling: `max_completion_tokens`
-    // may be set up to the context window and the API lowers it automatically
-    // when prompt + completion would overflow. kimi-code therefore sends the
-    // window itself and lets the server fit the request, so the registry card
-    // must not invent a smaller one — a tiny cap on an always-thinking model
-    // can burn the whole budget on reasoning and return empty content.
-    const int32_t context_window = kimi_model_context_window(model_id);
-    return context_window > 0 ? context_window : 8'192;
 }
 
 bool is_kimi_code_endpoint_path(std::string_view base_url) noexcept {

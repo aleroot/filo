@@ -24,10 +24,6 @@ namespace {
     return 128'000;
 }
 
-[[nodiscard]] int32_t infer_max_output_tokens(std::string_view model_id) {
-    return kimi_model_max_output_tokens(model_id);
-}
-
 /// Reasoning as either Kimi catalog dialect publishes it, normalized.
 ///
 /// The managed Kimi Code catalog nests everything under one `reasoning` object:
@@ -343,9 +339,12 @@ ModelCatalogResult KimiModelCatalogProvider::parse_models_response(
         info.context_window = kimi_catalog_context_window(
             model,
             info.canonical_id);
+        // Moonshot publishes no separate completion ceiling, so the served
+        // window is the ceiling (kimi-code's fillKimiMaxOutputTokens). A guess
+        // from the model id would cut the replies of a model Filo has not met.
         info.max_output_tokens = model.first_integer(
             {"max_output_tokens", "max_tokens"},
-            infer_max_output_tokens(info.canonical_id));
+            info.context_window);
         if (info.context_window > 0
             && info.max_output_tokens > info.context_window) {
             info.max_output_tokens = info.context_window;

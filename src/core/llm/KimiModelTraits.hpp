@@ -51,8 +51,6 @@ struct KimiRegionResolution {
     std::string_view model_id) noexcept;
 [[nodiscard]] int32_t kimi_model_context_window(
     std::string_view model_id) noexcept;
-[[nodiscard]] int32_t kimi_model_max_output_tokens(
-    std::string_view model_id) noexcept;
 
 [[nodiscard]] bool is_kimi_code_endpoint_path(
     std::string_view base_url) noexcept;

@@ -681,7 +681,7 @@ the level set for all providers; otherwise at the model's default. `/settings` â
 one row for all providers and one per provider you can use, each showing the
 level in effect and where it comes from. A change applies to every open
 conversation from its next turn. Some providers ship with a level of their own
-(Grok `high`, Kimi `max`); they keep it until you change their row.
+(such as Grok, `high`); they keep it until you change their row.
 `/effort status` lists all four and marks the one in use. The same keys work in
 `config.json`.
 

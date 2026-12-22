@@ -979,7 +979,9 @@ TEST_CASE("ConfigManager writes Grok-first defaults for a fresh install", "[conf
     REQUIRE(config.providers.at("mistral").reasoning_effort == "high");
     REQUIRE(config.providers.contains("kimi"));
     REQUIRE(config.providers.at("kimi").model == "kimi-k3");
-    REQUIRE(config.providers.at("kimi").reasoning_effort == "max");
+    // A Kimi Code login shares this provider: a pinned level would override
+    // the default the subscription's catalog recommends.
+    REQUIRE(config.providers.at("kimi").reasoning_effort.empty());
     REQUIRE(config.providers.contains("kimi-code"));
     REQUIRE(config.providers.at("kimi-code").model == "k3.1-pro");
     REQUIRE(config.providers.at("kimi-code").reasoning_effort.empty());

@@ -947,6 +947,7 @@ struct KimiParseResult {
     std::string content;
     std::string reasoning_content;
     std::vector<ToolCall> tools;
+    std::string finish_reason;
     ParseResult usage;
 };
 
@@ -982,6 +983,11 @@ struct KimiParseResult {
                 && read_usage_object(choice_usage, result.usage)) {
                 has_usage = true;
             }
+        }
+
+        std::string_view reason;
+        if (choice["finish_reason"].get(reason) == simdjson::SUCCESS && !reason.empty()) {
+            result.finish_reason = std::string(reason);
         }
 
         simdjson::dom::object delta;
@@ -1502,8 +1508,12 @@ ParseResult KimiProtocol::parse_event(std::string_view raw_event) {
     const std::string_view json_sv = parsed.data;
 
     if (parsed.is_done) {
+        // Kimi names the reason on the chunk before `[DONE]`, but the turn is
+        // closed by this one: without it a reply cut at the output limit
+        // reads as finished.
         ParseResult r;
         r.done = true;
+        r.stop_reason = std::exchange(stop_reason_, {});
         return r;
     }
     if (auto failure = json_stream_error(json_sv)) return std::move(*failure);
@@ -1516,7 +1526,9 @@ ParseResult KimiProtocol::parse_event(std::string_view raw_event) {
     result.cache_creation_prompt_tokens =
         kimi_result.usage.cache_creation_prompt_tokens;
     result.reasoning_tokens = kimi_result.usage.reasoning_tokens;
-    
+    result.stop_reason = map_openai_finish_reason(kimi_result.finish_reason);
+    if (!result.stop_reason.empty()) stop_reason_ = result.stop_reason;
+
     // Create chunk with content, reasoning_content, and tools
     // Kimi can send both reasoning_content and content/tool_calls in the same or different deltas
     if (!kimi_result.content.empty() || 

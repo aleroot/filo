@@ -230,8 +230,10 @@ TEST_CASE("The effort for all providers reaches every provider that sets none",
     // A provider's own level wins, the built-in ones included.
     CHECK(fx.provider("claude").reasoning_effort == "max");
     CHECK(fx.provider("claude").reasoning_effort_origin == EffortOrigin::Provider);
-    CHECK(fx.provider("kimi").reasoning_effort == "max");
-    CHECK(fx.provider("kimi").reasoning_effort_origin == EffortOrigin::Provider);
+    CHECK(fx.provider("grok").reasoning_effort == "high");
+    CHECK(fx.provider("grok").reasoning_effort_origin == EffortOrigin::Provider);
+    CHECK(fx.provider("kimi").reasoning_effort == "medium");
+    CHECK(fx.provider("kimi").reasoning_effort_origin == EffortOrigin::AllProviders);
     // `auto` pins the model's default against the shared level.
     CHECK(fx.provider("gemini").reasoning_effort == "auto");
     CHECK(fx.provider("gemini").reasoning_effort_origin == EffortOrigin::Provider);

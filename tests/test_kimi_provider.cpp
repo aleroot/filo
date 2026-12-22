@@ -1293,6 +1293,34 @@ TEST_CASE("KimiProtocol parse_event - extracts choice-level usage chunk", "[kimi
     REQUIRE(result.chunks.empty());
 }
 
+TEST_CASE("KimiProtocol parse_event - reports why the reply stopped", "[kimi][parser]") {
+    KimiProtocol protocol;
+    for (const auto& [reason, expected] :
+         std::array<std::pair<std::string_view, std::string_view>, 4>{{
+             {"length", "max_tokens"},
+             {"tool_calls", "tool_use"},
+             {"content_filter", "refusal"},
+             {"stop", "stop"},
+         }}) {
+        CAPTURE(reason);
+        const std::string event = R"(data: {"choices":[{"index":0,"delta":{},"finish_reason":")"
+            + std::string(reason) + R"("}]})";
+        CHECK(protocol.parse_event(event).stop_reason == expected);
+        // The usage-only chunk in between must not lose it: the turn is
+        // closed by `[DONE]`.
+        CHECK(protocol.parse_event(
+            R"(data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}})")
+                  .stop_reason.empty());
+        const auto done = protocol.parse_event("data: [DONE]");
+        CHECK(done.done);
+        CHECK(done.stop_reason == expected);
+        CHECK(protocol.parse_event("data: [DONE]").stop_reason.empty());
+    }
+    CHECK(protocol.parse_event(
+        R"(data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]})")
+              .stop_reason.empty());
+}
+
 TEST_CASE("KimiProtocol parse_event - extracts the cache read/write breakdown",
           "[kimi][parser][usage]") {
     // Moonshot reports the cache split in `prompt_tokens_details`; the
@@ -1819,27 +1847,23 @@ TEST_CASE("Kimi traits - K3 series ids are matched exactly, never by prefix",
     CHECK_FALSE(is_kimi_public_k3_model("kimi-k3-turbo"));
 
     for (const auto model : {"k3", "k3-256k", "k3.1-pro", "k3.1-pro-highspeed",
-                             "kimi-for-coding", "kimi-for-coding-highspeed"}) {
+                             "k3.2-flash", "kimi-for-coding", "kimi-for-coding-highspeed"}) {
         CAPTURE(model);
         CHECK(is_kimi_code_model(model));
     }
     // The managed K3.1 ids are K3-series reasoning models, but they speak the
     // managed `thinking` dialect, not the public `reasoning_effort` one.
-    for (const auto model : {"k3.1-pro", "k3.1-pro-highspeed"}) {
+    for (const auto model : {"k3.1-pro", "k3.1-pro-highspeed", "k3.2-flash"}) {
         CAPTURE(model);
         CHECK(is_kimi_k3_model(model));
         CHECK_FALSE(is_kimi_public_k3_model(model));
         CHECK(kimi_model_context_window(model) == 1'048'576);
-        CHECK(kimi_model_max_output_tokens(model) == 1'048'576);
     }
-    // The whole K2 series is a 262,144-token window, and the completion
-    // ceiling follows it because the API accepts max_completion_tokens up to
-    // the window and lowers it itself on overflow.
+    // The whole K2 series is a 262,144-token window.
     for (const auto model : {"kimi-k2.7-code", "kimi-k2.7-code-highspeed",
                              "kimi-k2.6", "kimi-for-coding"}) {
         CAPTURE(model);
         CHECK(kimi_model_context_window(model) == 262'144);
-        CHECK(kimi_model_max_output_tokens(model) == 262'144);
     }
 }
 
@@ -1894,7 +1918,7 @@ TEST_CASE("KimiOAuthFlow - common headers match managed Kimi Code platform",
     const auto headers = core::auth::KimiOAuthFlow::getCommonHeaders(session.device_id());
 
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
-    REQUIRE(headers.at("X-Msh-Version") == "2.10.1");
+    REQUIRE(headers.at("X-Msh-Version") == "2.10.2");
     REQUIRE_FALSE(headers.at("X-Msh-Device-Name").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Device-Model").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Os-Version").empty());
@@ -1935,7 +1959,7 @@ TEST_CASE("KimiProtocol - headers identify Kimi CLI and preserve OAuth device id
 
     const auto headers = protocol.build_headers(auth);
 
-    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.10.1");
+    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.10.2");
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
     REQUIRE(headers.at("X-Msh-Device-Id") == "device-from-jwt");
     REQUIRE(headers.at("Authorization") == "Bearer token");

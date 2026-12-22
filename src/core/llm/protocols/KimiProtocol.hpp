@@ -150,6 +150,8 @@ public:
         return std::make_unique<KimiProtocol>(cache_ttl_, usage_);
     }
 
+    void reset_attempt_state() override { stop_reason_.clear(); }
+
     /**
      * @brief Size the completion budget the way kimi-code does.
      *
@@ -271,6 +273,8 @@ protected:
 
 private:
     RateLimitInfo last_rate_limit_;
+    /// Why the reply in progress stopped, held until its `[DONE]`.
+    std::string stop_reason_;
     PromptCacheTtl cache_ttl_ = PromptCacheTtl::Standard;
     std::shared_ptr<IKimiUsageSource> usage_;
     std::future<std::optional<RateLimitInfo>> usage_prefetch_;
