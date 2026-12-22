@@ -21,6 +21,7 @@ WebAccess make_default_web_access() {
         },
         {
             make_zai_web_fetch_backend(),
+            make_kimi_web_fetch_backend(make_direct_web_fetch_backend()),
             make_direct_web_fetch_backend(),
         });
 }

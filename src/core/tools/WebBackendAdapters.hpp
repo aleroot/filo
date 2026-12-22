@@ -13,6 +13,16 @@
 namespace core::tools::web {
 
 [[nodiscard]] std::shared_ptr<IWebSearchBackend> make_kimi_web_search_backend();
+/// Keeps `request.limit` hits, and their page text only when it was asked for.
+[[nodiscard]] std::expected<SearchResponse, std::string> parse_kimi_web_search_response(
+    std::string_view body, const SearchRequest& request);
+/// Returns a page's main text as Markdown.
+using KimiPageReader = std::function<std::expected<std::string, std::string>(
+    std::string_view url, const ToolInvocationContext& context)>;
+/// @p direct fetches first; @p reader, by default the Kimi Code subscription's
+/// `/fetch` service, then supplies the readable text of a web page or PDF.
+[[nodiscard]] std::shared_ptr<IWebFetchBackend> make_kimi_web_fetch_backend(
+    std::shared_ptr<IWebFetchBackend> direct, KimiPageReader reader = {});
 [[nodiscard]] std::shared_ptr<IWebSearchBackend> make_anthropic_web_search_backend();
 [[nodiscard]] std::shared_ptr<IWebSearchBackend> make_openai_web_search_backend();
 [[nodiscard]] std::string openai_web_search_request_json(

@@ -224,4 +224,23 @@ inline void append_percent_encoded(std::string& out, unsigned char ch) {
     return host.has_value() && is_loopback_host(*host);
 }
 
+/// Whether a URL names its host the way a public site does. False for every IP
+/// literal, single-label names and the suffixes reserved for private networks,
+/// so an internal address is not handed to a third party.
+[[nodiscard]] inline bool is_public_http_url(std::string_view url) noexcept {
+    const auto extracted = extract_http_host(url);
+    if (!extracted.has_value()) return false;
+    std::string_view host = *extracted;
+    if (host.ends_with('.')) host.remove_suffix(1);
+    const auto dot = host.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 == host.size()) return false;
+    // No top-level domain starts with a digit; every dotted IPv4 form ends so.
+    if (host.front() == '[' || (host[dot + 1] >= '0' && host[dot + 1] <= '9')) return false;
+    for (const std::string_view suffix :
+         {".local", ".localhost", ".internal", ".intranet", ".lan", ".home", ".corp", ".home.arpa"}) {
+        if (ascii::iends_with(host, suffix)) return false;
+    }
+    return true;
+}
+
 } // namespace core::utils::uri

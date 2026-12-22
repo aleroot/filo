@@ -491,7 +491,9 @@ TEST_CASE("KimiProtocol - prompt cache profile documents Moonshot's cache",
     CHECK(unpriced.write_cost_percent == 0);
 
     CHECK(standard.keyed_by_effort);
-    CHECK_FALSE(unpriced.keyed_by_effort);
+    // K2.8 takes an effort too; the K2.7 models have a single level.
+    CHECK(unpriced.keyed_by_effort);
+    CHECK_FALSE(KimiProtocol{}.prompt_cache_profile("kimi-for-coding-highspeed").keyed_by_effort);
 }
 
 TEST_CASE("parse_kimi_cache_lifetimes reads the estimated_cache_duration document",

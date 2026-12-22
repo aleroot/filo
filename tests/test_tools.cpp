@@ -2381,6 +2381,105 @@ TEST_CASE("Z.ai web backends support GLM API endpoints only",
     REQUIRE_FALSE(fetch_backend->supports(no_credentials_context));
 }
 
+TEST_CASE("Kimi search keeps the hits asked for and not their page text",
+          "[tools][web][kimi]") {
+    using namespace core::tools::web;
+    // The service ignores the limit and repeats each snippet in `content`.
+    const std::string body = R"({"search_results":[
+        {"title":"A","url":"https://a.example/","snippet":"first","content":"first, with the page"},
+        {"title":"B","url":"https://b.example/","snippet":"","content":"only content"},
+        {"title":"C","url":"https://c.example/","snippet":"third","content":"third"}]})";
+
+    const auto hits = parse_kimi_web_search_response(body, {.query = "q", .limit = 2});
+    REQUIRE(hits.has_value());
+    REQUIRE(hits->results.size() == 2);
+    CHECK(hits->results[0].snippet == "first");
+    CHECK(hits->results[0].content.empty());
+    CHECK(hits->results[1].content == "only content");
+
+    const auto pages = parse_kimi_web_search_response(
+        body, {.query = "q", .limit = 5, .include_page_content = true});
+    REQUIRE(pages.has_value());
+    REQUIRE(pages->results.size() == 3);
+    CHECK(pages->results[0].content == "first, with the page");
+
+    CHECK_FALSE(parse_kimi_web_search_response("not json", {.query = "q"}).has_value());
+}
+
+TEST_CASE("Kimi fetch reads web pages through the subscription and keeps the rest direct",
+          "[tools][web][kimi]") {
+    using namespace core::tools::web;
+    struct DirectBackend final : IWebFetchBackend {
+        std::expected<FetchResponse, std::string> page;
+        [[nodiscard]] std::string_view name() const noexcept override { return "direct"; }
+        [[nodiscard]] bool supports(const core::tools::ToolInvocationContext&) const override {
+            return true;
+        }
+        [[nodiscard]] std::expected<FetchResponse, std::string> fetch(
+            const FetchRequest&, const core::tools::ToolInvocationContext&) const override {
+            return page;
+        }
+    };
+    auto direct = std::make_shared<DirectBackend>();
+    std::vector<std::string> read;
+    std::expected<std::string, std::string> article = "# Article";
+    const auto backend = make_kimi_web_fetch_backend(
+        direct, [&](std::string_view url, const core::tools::ToolInvocationContext&) {
+            read.emplace_back(url);
+            return article;
+        });
+    const auto context = [](std::string base_url) {
+        return core::tools::ToolInvocationContext{
+            .session_context = make_tool_test_context("kimi-web-fetch"),
+            .provider = make_metadata_provider(core::config::ApiType::Kimi, std::move(base_url)),
+        };
+    };
+    const auto kimi_code = context("https://api.kimi.ai/coding/v1");
+    CHECK(backend->supports(kimi_code));
+    CHECK_FALSE(backend->supports(context("https://api.moonshot.ai/v1")));
+
+    const auto serve = [&](std::string url, std::string content_type) {
+        direct->page = FetchResponse{.final_url = std::move(url),
+                                     .content_type = std::move(content_type),
+                                     .title = "Title",
+                                     .text = "Menu Sign in Article",
+                                     .status_code = 200};
+        return backend->fetch({.url = "https://example.com/a"}, kimi_code);
+    };
+
+    SECTION("a page is read where the redirects led") {
+        const auto page = serve("https://www.example.com/a", "text/html; charset=utf-8");
+        REQUIRE(page.has_value());
+        CHECK(page->text == "# Article");
+        CHECK(page->content_type == "text/markdown");
+        CHECK(page->title == "Title");
+        CHECK(read == std::vector<std::string>{"https://www.example.com/a"});
+        CHECK(serve("https://example.com/a.pdf", "application/pdf")->text == "# Article");
+    }
+    SECTION("exact text and local pages are not sent") {
+        CHECK(serve("https://example.com/a.json", "application/json")->text == "Menu Sign in Article");
+        CHECK(serve("https://example.com/a.md", "text/markdown")->text == "Menu Sign in Article");
+        for (const auto* url : {"http://127.0.0.1:8080/", "http://192.168.1.10/", "http://0x7f.1/",
+                                "http://[fd00::1]/", "http://intranet/", "https://wiki.corp/",
+                                "http://nas.local:5000/", "http://nas.LAN./"}) {
+            CAPTURE(url);
+            CHECK(serve(url, "text/html")->text == "Menu Sign in Article");
+        }
+        CHECK(read.empty());
+    }
+    SECTION("the direct result stands when the reader has nothing") {
+        article = std::unexpected("HTTP 500");
+        CHECK(serve("https://example.com/a", "text/html")->text == "Menu Sign in Article");
+        article = "\n ";
+        CHECK(serve("https://example.com/a", "text/html")->text == "Menu Sign in Article");
+    }
+    SECTION("a refused fetch is not retried through the service") {
+        direct->page = std::unexpected("Tool policy blocked URL: no");
+        CHECK_FALSE(backend->fetch({.url = "https://example.com/a"}, kimi_code).has_value());
+        CHECK(read.empty());
+    }
+}
+
 TEST_CASE("Search backends without domain filters steer the query and enforce them on hits",
           "[tools][web][domains]") {
     namespace detail = core::tools::web::detail;

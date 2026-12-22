@@ -1257,9 +1257,11 @@ PromptCacheProfile KimiProtocol::prompt_cache_profile(
     // dynamically_loaded_tools), on models whose catalog sets
     // `supports_dynamic_tools`.
     profile.tool_changes_in_conversation = true;
-    // Observed on Kimi Code (k3.1-pro, 2026-12-22): resuming at another effort
-    // read only the shared system prompt; the first effort's cache stayed warm.
-    profile.keyed_by_effort = is_kimi_k3_model(model);
+    // Observed on Kimi Code (k3.1-pro and kimi-for-coding, 2026-12-22): another
+    // effort read only the shared system prompt and tools; the first effort's
+    // cache stayed warm.
+    profile.keyed_by_effort = is_kimi_k3_model(model)
+        || core::utils::ascii::iequals(model, "kimi-for-coding");
     // A Kimi Code endpoint publishes its own estimate, which is longer.
     if (const auto lifetime = cache_lifetimes_->find(model)) {
         profile.ttl = *lifetime;

@@ -700,7 +700,7 @@ set(FILO_CORE_SOURCES
     src/core/tools/GeminiWebSearchBackend.cpp
     src/core/tools/DashScopeWebSearchBackend.cpp
     src/core/tools/DirectWebFetchBackend.cpp
-    src/core/tools/KimiWebSearchBackend.cpp
+    src/core/tools/KimiWebBackend.cpp
     src/core/tools/MiniMaxWebSearchBackend.cpp
     src/core/tools/MimoWebSearchBackend.cpp
     src/core/tools/McpHttpToolCall.cpp
