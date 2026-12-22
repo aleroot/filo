@@ -123,6 +123,8 @@ constexpr std::string_view kTransportCutRecoveryPrompt =
     "what you already wrote.";
 /// How many times one turn may go on from before a loop in the reply.
 constexpr int kMaxReplyLoopRecoveryLimit = 2;
+/// The stop reason of a reply the provider cut for repeating itself.
+constexpr std::string_view kRepetitionStopReason = "repetition_truncation";
 /// After a reply cut for looping (oh-my-pi thinking-loop-continuation.md).
 constexpr std::string_view kReplyLoopRecoveryPrompt =
     "Your previous response was cut off because it began repeating near-identical content "
@@ -408,6 +410,10 @@ void keep_prefix(std::string& text, std::size_t bytes) {
     }
     if (stop_reason == "max_tokens") {
         return std::format("\n\n[{} stopped because the response reached max_tokens; this answer may be incomplete.]",
+                           subject);
+    }
+    if (stop_reason == kRepetitionStopReason) {
+        return std::format("\n\n[{} stopped because the reply kept repeating itself; this answer may be incomplete.]",
                            subject);
     }
     if (stop_reason == "model_context_window_exceeded") {
@@ -4812,6 +4818,22 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             return;
         }
 
+        // The provider itself saw the reply repeat and cut it, before the
+        // local loop guard did.
+        if (!chunk.is_error
+            && chunk.stop_reason == kRepetitionStopReason
+            && asst_msg.tool_calls.empty()
+            && turn_state->reply_loop_recovery_count < kMaxReplyLoopRecoveryLimit
+            && !self->is_stop_requested()) {
+            ++turn_state->reply_loop_recovery_count;
+            resume_after_cut(
+                std::format("\n[{} cut its reply for repeating itself; continuing ({}/{}).]\n",
+                            provider_notice_subject(provider_name_snapshot),
+                            turn_state->reply_loop_recovery_count, kMaxReplyLoopRecoveryLimit),
+                kReplyLoopRecoveryPrompt);
+            return;
+        }
+
         // The stream was lost after the answer had started. What arrived is a
         // prefix of what the model was writing, so the turn is continued from
         // it: the partial answer stays on screen and the model is asked to
@@ -4901,6 +4923,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             && asst_msg.tool_calls.empty()
             && core::utils::str::trim_ascii_view(asst_msg.content).empty()
             && !should_recover_truncated_turn(chunk.stop_reason, chunk.incomplete_tool_call)
+            && chunk.stop_reason != kRepetitionStopReason
             && chunk.stop_reason != "refusal"
             && !chunk.server_tool_pending
             && chunk.open_turn == core::llm::OpenTurn::None

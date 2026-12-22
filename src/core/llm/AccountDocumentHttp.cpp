@@ -1,4 +1,4 @@
-#include "KimiAccountHttp.hpp"
+#include "AccountDocumentHttp.hpp"
 
 #include <cpr/cpr.h>
 
@@ -9,9 +9,9 @@ namespace {
 constexpr std::size_t kMaxBodyBytes = 256 * 1024;
 } // namespace
 
-std::string read_kimi_account_document(std::string_view base_url, std::string_view path,
-                                       const cpr::Header& request_headers,
-                                       std::optional<std::string_view> json_body) {
+std::string read_account_document(std::string_view base_url, std::string_view path,
+                                  const cpr::Header& request_headers,
+                                  std::optional<std::string_view> json_body) {
     while (base_url.ends_with('/')) base_url.remove_suffix(1);
     cpr::Header headers = request_headers;
     headers["Accept"] = "application/json";

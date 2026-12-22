@@ -3,7 +3,6 @@
 #include "OpenAIUsage.hpp"
 #include "SseUtils.hpp"
 #include "../KimiModelTraits.hpp"
-#include "core/utils/DetachedWorkTracker.hpp"
 #include "../ModelRegistry.hpp"
 #include "../../auth/KimiOAuthFlow.hpp"
 #include "../../auth/KimiSessionStore.hpp"
@@ -27,13 +26,11 @@
 #include <format>
 #include <fstream>
 #include <functional>
-#include <future>
 #include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -1467,27 +1464,12 @@ void KimiProtocol::on_response(const HttpResponse& response) {
 void KimiProtocol::prepare_headers(cpr::Header& headers,
                                    const ChatRequest&,
                                    std::string_view base_url) {
-    // The quota is shown after the reply, and an expired reading costs a
-    // round trip. Taken while the model generates, it never delays the turn.
-    // Every attempt starts its own reading so it describes the reply it
-    // accompanies; the worker is detached and reports through a promise, so a
-    // cancelled or failed request never waits for the usage endpoint.
-    usage_prefetch_ = {};
+    usage_prefetch_.drop();
     if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return;
     cache_lifetimes_->refresh_in_background(base_url, headers);
-    try {
-        auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
-        auto future = reading->get_future();
-        std::thread(core::utils::DetachedWorkTracker::track(
-            [reading, usage = usage_, base = std::string(base_url), headers] {
-            try {
-                reading->set_value(usage->read(base, headers));
-            } catch (...) {
-                reading->set_exception(std::current_exception());
-            }
-        })).detach();
-        usage_prefetch_ = std::move(future);
-    } catch (...) { /* enrich_rate_limit reads it instead. */ }
+    usage_prefetch_.start([usage = usage_, base = std::string(base_url), headers] {
+        return usage->read(base, headers);
+    });
 }
 
 void KimiProtocol::enrich_rate_limit(std::string_view base_url,
@@ -1496,11 +1478,8 @@ void KimiProtocol::enrich_rate_limit(std::string_view base_url,
     // Kimi Code answers with no rate-limit headers; `/usages` is the only
     // quota source (kimi-code reads it for /usage and its status line).
     if (!usage_ || !is_kimi_code_endpoint_path(base_url)) return;
-    try {
-        auto usage = usage_prefetch_.valid() ? usage_prefetch_.get()
-                                             : usage_->read(base_url, request_headers);
-        if (usage) merge_kimi_usage(last_rate_limit_, std::move(*usage));
-    } catch (...) { /* Usage is best-effort and must not fail generation. */ }
+    auto usage = usage_prefetch_.take([&] { return usage_->read(base_url, request_headers); });
+    if (usage) merge_kimi_usage(last_rate_limit_, std::move(*usage));
 }
 
 QuotaReading KimiProtocol::refresh_rate_limit(std::string_view base_url,

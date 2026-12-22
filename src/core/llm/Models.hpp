@@ -1140,6 +1140,7 @@ struct Serializer {
         // carries none (the default), are sent as the note saying why.
         AudioInputPolicy audio;
         AudioPartShape audio_shape = AudioPartShape::Base64AndFormat;
+        std::uintmax_t max_inline_video_bytes = kMaxInlineVideoBytes;
     };
 
     /// One tool in the Chat Completions `tools` shape, without a cache anchor.

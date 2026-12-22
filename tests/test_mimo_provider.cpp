@@ -2,6 +2,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "core/auth/ApiKeyCredentialSource.hpp"
 #include "core/auth/AuthenticationManager.hpp"
 #include "core/auth/ICredentialSource.hpp"
 #include "core/auth/MimoAuthenticationStrategy.hpp"
@@ -9,7 +10,9 @@
 #include "core/budget/BudgetTracker.hpp"
 #include "core/budget/TokenAccounting.hpp"
 #include "core/config/ConfigManager.hpp"
+#include "core/llm/HttpLLMProvider.hpp"
 #include "core/llm/MimoModelTraits.hpp"
+#include "core/llm/MimoUsageClient.hpp"
 #include "core/llm/ModelRegistry.hpp"
 #include "core/llm/Models.hpp"
 #include "core/llm/ProviderCatalogGrouping.hpp"
@@ -29,6 +32,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -752,4 +759,130 @@ TEST_CASE("MiMo rejects malformed sealed grants", "[mimo][auth]") {
     CHECK_FALSE(flow.decrypt_grant(core::utils::Base64::encode_url(
                                        std::vector<std::uint8_t>(32, 0x01)))
                     .has_value());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Account quota
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+constexpr std::string_view kTokenPlanBody = R"({"object":"token_plan","plan_code":"lite",
+    "period":{"start_at":"2026-12-01 00:00:00","end_at":"2026-12-31 23:59:59"},
+    "quota":{"total_credits":4100000000,"used_credits":1025000000,"remaining_credits":3075000000},
+    "auto_renew":true,"claw_enabled":false})";
+}
+
+TEST_CASE("MiMo Token Plan credits become the monthly window", "[mimo][usage]") {
+    const auto info = parse_mimo_token_plan(kTokenPlanBody);
+    REQUIRE(info);
+    REQUIRE(info->usage_windows.size() == 1);
+    CHECK(info->usage_windows[0].label == "30d");
+    CHECK(info->usage_windows[0].utilization == Catch::Approx(0.25f));
+    CHECK(info->usage_windows[0].resets_at == 1798761599);  // 2026-12-31T23:59:59Z
+    CHECK(info->subscription_ends_at == 1798761599);
+    CHECK_FALSE(info->is_rate_limited);
+    CHECK(info->subscription.tier_label == "MiMo Token Plan (lite)");
+    CHECK(info->subscription.notice == "3.08B of 4.10B credits left");
+
+    const auto spent = parse_mimo_token_plan(
+        R"({"quota":{"total_credits":100,"used_credits":120,"remaining_credits":0}})");
+    REQUIRE(spent);
+    CHECK(spent->is_rate_limited);
+    CHECK(spent->subscription.notice == "0 of 100 credits left");
+
+    CHECK_FALSE(parse_mimo_token_plan(""));
+    CHECK_FALSE(parse_mimo_token_plan(R"({"error":{"code":"invalid_api_key"}})"));
+    CHECK_FALSE(parse_mimo_token_plan(R"({"quota":{"total_credits":0,"used_credits":0}})"));
+}
+
+TEST_CASE("MiMo pay-as-you-go balance is a notice, not a quota window", "[mimo][usage]") {
+    const auto info = parse_mimo_balance(
+        R"({"object":"balance","is_available":true,"balance_infos":[
+            {"currency":"USD","cash_balance":"10.00","total_available":"12.50"}]})");
+    REQUIRE(info);
+    CHECK(info->usage_windows.empty());
+    CHECK(info->subscription.notice == "Balance: 12.50 USD");
+    CHECK_FALSE(parse_mimo_balance(R"({"balance_infos":[]})"));
+    CHECK_FALSE(parse_mimo_balance("not json"));
+}
+
+TEST_CASE("MiMo reads the account only where MiMo serves it", "[mimo][usage]") {
+    int reads = 0;
+    const auto usage = make_mimo_usage_source([&](std::string_view, const cpr::Header&) {
+        ++reads;
+        return parse_mimo_token_plan(kTokenPlanBody);
+    });
+    constexpr std::string_view kPlan = "https://token-plan-ams.xiaomimimo.com/v1";
+    // The header the built-in MiMo providers authenticate with.
+    const cpr::Header key{{"api-key", "tp-test"}};
+
+    MimoProtocol protocol(usage);
+    CHECK(protocol.refresh_rate_limit(kPlan, key, {}) == QuotaReading::Read);
+    CHECK(protocol.last_rate_limit().usage_windows.size() == 1);
+    // A clone shares the source, so the account is not read again.
+    const auto clone = protocol.clone();
+    CHECK(clone->last_rate_limit().usage_windows.empty());
+    CHECK(clone->refresh_rate_limit(kPlan, key, {}) == QuotaReading::Read);
+    CHECK(reads == 1);
+
+    // Team keys and foreign hosts have no such document.
+    CHECK(protocol.refresh_rate_limit(kPlan, {{"api-key", "ttp-team"}}, {})
+          == QuotaReading::Unavailable);
+    CHECK(protocol.refresh_rate_limit(kPlan, {{"Authorization", "Bearer ttp-team"}}, {})
+          == QuotaReading::Unavailable);
+    CHECK(protocol.refresh_rate_limit("https://relay.example/v1", key, {})
+          == QuotaReading::Unavailable);
+    CHECK(reads == 1);
+
+    // The reading survives beside a 429's own state.
+    protocol.on_response(HttpResponse{429, "{}", {{"retry-after", "7"}}});
+    protocol.enrich_rate_limit(kPlan, key, HttpResponse{429, "{}", {}});
+    CHECK(protocol.last_rate_limit().is_rate_limited);
+    CHECK(protocol.last_rate_limit().retry_after == 7);
+    CHECK(protocol.last_rate_limit().usage_windows.size() == 1);
+
+    MimoProtocol failing(make_mimo_usage_source(
+        [](std::string_view, const cpr::Header&) { return std::nullopt; }));
+    CHECK(failing.refresh_rate_limit(kPlan, key, {}) == QuotaReading::Failed);
+}
+
+TEST_CASE("MiMo names the session to the gateway", "[mimo][headers]") {
+    MimoProtocol protocol;
+    ChatRequest request;
+    cpr::Header headers;
+    protocol.prepare_headers(headers, request, "http://127.0.0.1:1/v1");
+    CHECK_FALSE(headers.contains("x-session-affinity"));
+    request.session_id = "session-1";
+    protocol.prepare_headers(headers, request, "http://127.0.0.1:1/v1");
+    CHECK(headers["x-session-affinity"] == "session-1");
+}
+
+TEST_CASE("MiMo inlines videos up to its own 50 MB of base64", "[mimo][video]") {
+    const auto video = std::filesystem::temp_directory_path()
+        / ("filo_mimo_inline_video_" + std::to_string(std::random_device{}()) + ".mp4");
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{video};
+    std::ofstream(video, std::ios::binary | std::ios::trunc).close();
+    const HttpLLMProvider provider("https://example.invalid/v1",
+        core::auth::ApiKeyCredentialSource::as_bearer("test-key"),
+        "mimo-v2.6-pro", std::make_unique<MimoProtocol>());
+    ChatRequest request;
+    request.model = "mimo-v2.6-pro";
+    request.messages.push_back(Message{
+        .role = "user", .content_parts = {ContentPart::make_video(video.string(), "video/mp4")}});
+
+    std::filesystem::resize_file(video, kMaxInlineVideoBytes + 1);
+    CHECK(provider.validate_request(request).empty());
+    CHECK_THAT(MimoProtocol().serialize(request),
+               Catch::Matchers::ContainsSubstring("data:video/mp4;base64,"));
+
+    std::filesystem::resize_file(video, MimoProtocol().max_inline_video_bytes() + 1);
+    const auto errors = provider.validate_request(request);
+    REQUIRE(errors.size() == 1);
+    CHECK_THAT(errors.front(), Catch::Matchers::ContainsSubstring("up to 37 MB"));
 }

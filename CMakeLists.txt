@@ -433,7 +433,8 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/MiniMaxPromptCache.cpp
     src/core/llm/MiniMaxModelTraits.cpp
     src/core/llm/MiniMaxUsageClient.cpp
-    src/core/llm/KimiAccountHttp.cpp
+    src/core/llm/AccountDocumentHttp.cpp
+    src/core/llm/MimoUsageClient.cpp
     src/core/llm/KimiUsageClient.cpp
     src/core/llm/KimiCacheLifetimes.cpp
     src/core/llm/protocols/GeminiProtocol.cpp

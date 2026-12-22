@@ -1,11 +1,11 @@
 #pragma once
 #include "AnthropicProtocol.hpp"
 #include "../MiniMaxUsageClient.hpp"
+#include "../UsagePrefetch.hpp"
 #include "../MiniMaxModelTraits.hpp"
 #include "../transport/StreamResilience.hpp"
 
 #include <chrono>
-#include <future>
 
 namespace core::llm::protocols {
 /// MiniMax business code from any MiniMax JSON body (`error.code`,
@@ -77,10 +77,7 @@ private:
     /// Model of the request in flight; M Plan quota windows depend on it.
     /// Request input, not stream state, so reset_state() keeps it.
     std::string quota_model_;
-    /// The quota reading started with the request, so that it overlaps
-    /// generation instead of following it. Fed by a detached worker, so
-    /// dropping it never blocks.
-    std::future<std::optional<RateLimitInfo>> quota_prefetch_;
+    UsagePrefetch quota_prefetch_;
     /// Set once this stream's `message_start` arrives. A later `message_stop`
     /// with no `stop_reason` is a truncated reply, not a success.
     bool saw_message_start_ = false;

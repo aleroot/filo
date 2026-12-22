@@ -284,7 +284,7 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
                         audio_part(part, options.audio_shape, audio_refusals));
                     continue;
                 }
-                if (const auto encoded = encode_media_part(part);
+                if (const auto encoded = encode_media_part(part, options.max_inline_video_bytes);
                     encoded.has_value()) {
                     std::string serialized_part;
                     const std::string_view kind = media_kind(encoded->type);

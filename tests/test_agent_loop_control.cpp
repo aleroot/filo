@@ -704,6 +704,44 @@ private:
     std::atomic<int> calls_{0};
 };
 
+/// A provider that cuts its own reply for repeating itself, @p cuts times.
+class RepetitionCutProvider final : public core::llm::LLMProvider {
+public:
+    explicit RepetitionCutProvider(int cuts, std::string partial_content = "so far")
+        : cuts_(cuts), partial_content_(std::move(partial_content)) {}
+
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        int call = 0;
+        {
+            std::lock_guard lock(mutex_);
+            requests_.push_back(request);
+            call = static_cast<int>(requests_.size());
+        }
+        if (call <= cuts_) {
+            if (!partial_content_.empty()) {
+                callback(core::llm::StreamChunk::make_content(partial_content_));
+            }
+            callback(core::llm::StreamChunk::make_final("repetition_truncation"));
+            return;
+        }
+        callback(core::llm::StreamChunk::make_content("the whole answer"));
+        callback(core::llm::StreamChunk::make_final("stop"));
+    }
+
+    [[nodiscard]] std::vector<core::llm::ChatRequest> requests_snapshot() const {
+        std::lock_guard lock(mutex_);
+        return requests_;
+    }
+
+private:
+    int cuts_;
+    std::string partial_content_;
+    mutable std::mutex mutex_;
+    std::vector<core::llm::ChatRequest> requests_;
+};
+
 /// A provider whose first attempt loses the stream after the answer has
 /// started, the way a gateway that caps SSE connection lifetime does.
 class CutStreamProvider final : public core::llm::LLMProvider {
@@ -2692,6 +2730,42 @@ TEST_CASE("Agent continues an answer the transport cut", "[agent][loop][qwen]") 
         CHECK(message.content.find("stream ended before the terminal event") == std::string::npos);
     }
     CHECK(found_recovery_prompt);
+}
+
+TEST_CASE("Agent goes on from a reply the provider cut for repetition", "[agent][loop][mimo]") {
+    const auto [cuts, partial_content, expected_requests, expected_text] =
+        GENERATE(table<int, std::string, std::size_t, std::string>({
+            {1, "so far", 2, "the whole answer"},
+            {100, "so far", 3, "kept repeating itself; this answer may be incomplete"},
+            {100, "", 3, "stop_reason=repetition_truncation"},
+        }));
+    CAPTURE(cuts, partial_content);
+    auto provider = std::make_shared<RepetitionCutProvider>(cuts, partial_content);
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    agent->set_active_provider_name("mimo");
+
+    std::mutex capture_mutex;
+    std::string streamed_text;
+    std::promise<void> done;
+    agent->send_message(
+        "explain",
+        [&](const std::string& chunk) {
+            std::lock_guard lock(capture_mutex);
+            streamed_text += chunk;
+        },
+        [](const std::string&, const std::string&) {},
+        [&]() { done.set_value(); });
+    REQUIRE(done.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == expected_requests);
+    CHECK_THAT(requests[1].messages.back().content,
+               Catch::Matchers::ContainsSubstring("repeating near-identical content"));
+    std::lock_guard lock(capture_mutex);
+    CHECK_THAT(streamed_text, Catch::Matchers::ContainsSubstring(expected_text));
 }
 
 TEST_CASE("Agent automatically recovers from truncated Claude turns",

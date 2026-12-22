@@ -160,7 +160,9 @@ std::vector<std::string> HttpLLMProvider::validate_request(const ChatRequest& re
     // An unknown model cannot be checked, which is not an error: it may be
     // newer than the registry.
     if (!card) return {};
-    return validate_request_against(request, *card, protocol_ && protocol_->supports_video_upload());
+    if (!protocol_) return validate_request_against(request, *card, false);
+    return validate_request_against(request, *card, protocol_->supports_video_upload(),
+                                    protocol_->max_inline_video_bytes());
 }
 
 bool HttpLLMProvider::supports(ModelCapability cap) const {

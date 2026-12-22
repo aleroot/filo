@@ -9,16 +9,13 @@
 #include "../providers/MiniMaxRequestBudget.hpp"
 #include "core/auth/MiniMaxClientIdentity.hpp"
 #include "core/logging/Logger.hpp"
-#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/JsonUtils.hpp"
 #include "core/utils/StringUtils.hpp"
 #include <simdjson.h>
 #include <algorithm>
 #include <stdexcept>
 #include <charconv>
-#include <future>
 #include <memory>
-#include <thread>
 #include <limits>
 
 namespace core::llm::protocols {
@@ -322,29 +319,9 @@ void MiniMaxProtocol::prepare_headers(cpr::Header& headers, const ChatRequest& r
     if (!request.session_id.empty()) {
         headers[std::string(core::auth::minimax_code::kSessionIdHeader)] = request.session_id;
     }
-    // The quota reading is shown after the reply, and an expired one costs a
-    // 0.6-1 s round trip. Taken while the model generates, it no longer
-    // delays the turn's tool calls.
-    // Every attempt starts its own reading: a retry may come after up to 30 s
-    // of backoff, and the reading must describe the reply it accompanies. The
-    // worker is detached and reports through a promise, so a request that is
-    // cancelled or fails never waits for the quota endpoint.
     if (subscription_ && usage_) {
-        quota_prefetch_ = {};
-        try {
-            auto reading = std::make_shared<std::promise<std::optional<RateLimitInfo>>>();
-            auto future = reading->get_future();
-            std::thread(core::utils::DetachedWorkTracker::track(
-                [reading, usage = usage_, base = std::string(base_url), headers,
-                 model = quota_model_] {
-                try {
-                    reading->set_value(usage->read(base, headers, model));
-                } catch (...) {
-                    reading->set_exception(std::current_exception());
-                }
-            })).detach();
-            quota_prefetch_ = std::move(future);
-        } catch (...) { /* enrich_rate_limit reads it instead. */ }
+        quota_prefetch_.start([usage = usage_, base = std::string(base_url), headers,
+                               model = quota_model_] { return usage->read(base, headers, model); });
     }
 }
 
@@ -436,12 +413,12 @@ void MiniMaxProtocol::on_response(const HttpResponse& response) {
 void MiniMaxProtocol::enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                                       const HttpResponse&) {
     if (subscription_ && usage_) {
-        try { if (auto snapshot = quota_prefetch_.valid() ? quota_prefetch_.get()
-                                                          : usage_->read(base_url, headers, quota_model_)) {
+        if (auto snapshot = quota_prefetch_.take(
+                [&] { return usage_->read(base_url, headers, quota_model_); })) {
             snapshot->is_rate_limited |= rate_limit_.is_rate_limited;
             snapshot->retry_after = rate_limit_.retry_after;
             rate_limit_ = std::move(*snapshot);
-        } } catch (...) {}
+        }
     }
 }
 QuotaReading MiniMaxProtocol::refresh_rate_limit(std::string_view base_url, const cpr::Header& headers,

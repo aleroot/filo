@@ -1,5 +1,5 @@
 #include "KimiUsageClient.hpp"
-#include "KimiAccountHttp.hpp"
+#include "AccountDocumentHttp.hpp"
 #include "UsageSnapshotCache.hpp"
 #include "transport/HttpHeaderUtils.hpp"
 #include "core/utils/Crypto.hpp"
@@ -112,7 +112,7 @@ UsageSnapshotCache<std::string>& plan_cache() {
 
 std::optional<RateLimitInfo> fetch_usage(std::string_view base_url, const cpr::Header& request_headers) {
     const std::string base = trimmed_base(base_url);
-    auto info = parse_kimi_usages(read_kimi_account_document(base, "/usages", request_headers));
+    auto info = parse_kimi_usages(read_account_document(base, "/usages", request_headers));
     if (!info) return std::nullopt;
     // Keyed by credential: a device id outlives a re-login and is shared by
     // every API key, so it cannot name the account. An OAuth token rotates
@@ -120,7 +120,7 @@ std::optional<RateLimitInfo> fetch_usage(std::string_view base_url, const cpr::H
     const auto auth = transport::find_header(request_headers, "Authorization");
     const std::string identity = base + "|" + core::utils::crypto::sha256_hex(auth.value_or(""));
     if (auto plan = plan_cache().get(identity, [&]() -> std::optional<std::string> {
-            auto label = parse_kimi_plan_label(read_kimi_account_document(base, "/me", request_headers));
+            auto label = parse_kimi_plan_label(read_account_document(base, "/me", request_headers));
             if (label.empty()) return std::nullopt;
             return label;
         })) {

@@ -682,6 +682,12 @@ public:
         return false;
     }
 
+    /// Largest local video the protocol sends inside the request, in file
+    /// bytes. Its serializer must encode at least up to this size.
+    [[nodiscard]] virtual std::uintmax_t max_inline_video_bytes() const noexcept {
+        return kMaxInlineVideoBytes;
+    }
+
     /**
      * @brief The recordings this wire format carries as audio input.
      *

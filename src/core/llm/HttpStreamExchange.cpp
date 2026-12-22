@@ -869,6 +869,10 @@ void Exchange::forward_http_result(protocols::ParseResult result, HttpAttempt& a
     }
     if (result.done) {
         attempt.done_signalled = true;
+        // Chat Completions names the reason on the chunk before `[DONE]`, but
+        // the turn is closed by this one: without it a reply cut at the output
+        // limit reads as finished.
+        if (result.stop_reason.empty()) result.stop_reason = attempt.finish_reason;
         callback_(final_chunk_of(result));
     }
 }
@@ -1108,7 +1112,7 @@ void Exchange::report_http_outcome(const HttpAttempt& attempt,
         failure.context_overflow = protocol_->is_context_overflow(response);
         callback_(std::move(failure));
     } else if (!attempt.done_signalled) {
-        callback_(StreamChunk::make_final());
+        callback_(StreamChunk::make_final(attempt.finish_reason));
     }
 }
 

@@ -289,6 +289,7 @@ Serializer::Options OpenAIProtocol::serializer_options() const {
     Serializer::Options options;
     options.audio = audio_input();
     options.audio_shape = audio_part_shape();
+    options.max_inline_video_bytes = max_inline_video_bytes();
     return options;
 }
 

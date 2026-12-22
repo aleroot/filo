@@ -1,5 +1,5 @@
 #include "KimiCacheLifetimes.hpp"
-#include "KimiAccountHttp.hpp"
+#include "AccountDocumentHttp.hpp"
 #include "core/utils/DetachedWorkTracker.hpp"
 
 #include <simdjson.h>
@@ -16,7 +16,7 @@ constexpr std::chrono::seconds kLongestLifetime = std::chrono::hours{24};
 
 std::optional<KimiCacheLifetimeTable> fetch_table(std::string_view base_url,
                                                   const cpr::Header& request_headers) {
-    return parse_kimi_cache_lifetimes(read_kimi_account_document(
+    return parse_kimi_cache_lifetimes(read_account_document(
         base_url, "/client_configs", request_headers,
         R"({"name":"estimated_cache_duration"})"));
 }

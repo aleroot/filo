@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <httplib.h>
@@ -348,6 +349,45 @@ TEST_CASE("MiMo Token Plan completes a streamed HTTP tool round trip",
         R"("reasoning_content":"Inspect the file.")"));
     CHECK_THAT(received.back().body, Catch::Matchers::ContainsSubstring(
         R"("tool_call_id":"call_read")"));
+}
+
+TEST_CASE("A Chat Completions finish reason reaches the final chunk",
+          "[integration][http][mimo][regression]") {
+    // The reason comes on the chunk before [DONE]; the agent acts on the final one.
+    const auto [wire_reason, expected, terminal] = GENERATE(table<std::string, std::string, std::string>({
+        {"length", "max_tokens", "data: [DONE]\n\n"},
+        {"repetition_truncation", "repetition_truncation", "data: [DONE]\n\n"},
+        {"length", "max_tokens", ""},
+    }));
+    CAPTURE(wire_reason, terminal);
+    httplib::Server server;
+    server.Post("/v1/chat/completions", [&](const httplib::Request&, httplib::Response& response) {
+        response.set_content(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":null}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"" + wire_reason + "\"}]}\n\n"
+                + terminal,
+            "text/event-stream");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) SKIP("Local socket bind/listen is unavailable in this environment.");
+    std::jthread server_thread([&] { server.listen_after_bind(); });
+    ScopedServerStop stop(server);
+
+    core::config::ProviderConfig config;
+    config.base_url = std::format("http://127.0.0.1:{}/v1", port);
+    config.api_key = "test-mimo-plan-key";
+    config.model = "mimo-v2.6-pro";
+    const auto provider = ProviderFactory::create_provider("mimo-token-plan", config);
+    REQUIRE(provider);
+    ChatRequest request;
+    request.model = config.model;
+    request.stream = true;
+    request.messages.push_back(Message{.role = "user", .content = "go"});
+    std::vector<std::string> final_reasons;
+    provider->stream_response(request, [&](const StreamChunk& chunk) {
+        if (chunk.is_final) final_reasons.push_back(chunk.stop_reason);
+    });
+    CHECK(final_reasons == std::vector<std::string>{expected});
 }
 
 TEST_CASE("Kimi Code subscription sends the completion budget the window leaves",

@@ -60,8 +60,8 @@
 #include "OpenAIProtocol.hpp"
 #include "../KimiCacheLifetimes.hpp"
 #include "../KimiUsageClient.hpp"
+#include "../UsagePrefetch.hpp"
 #include <chrono>
-#include <future>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -288,7 +288,7 @@ private:
     PromptCacheTtl cache_ttl_ = PromptCacheTtl::Standard;
     std::shared_ptr<IKimiUsageSource> usage_;
     std::shared_ptr<KimiCacheLifetimes> cache_lifetimes_;
-    std::future<std::optional<RateLimitInfo>> usage_prefetch_;
+    UsagePrefetch usage_prefetch_;
 };
 
 } // namespace core::llm::protocols

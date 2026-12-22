@@ -17,6 +17,7 @@ namespace {
 }
 
 void validate_videos(const ChatRequest& request, bool can_upload_video,
+                     std::uintmax_t max_inline_video_bytes,
                      std::vector<std::string>& errors) {
     for (const auto& msg : request.messages) {
         for (const auto& part : msg.content_parts) {
@@ -36,12 +37,12 @@ void validate_videos(const ChatRequest& request, bool can_upload_video,
                     part.path,
                     *size,
                     kMaxLocalVideoBytes / (1024ULL * 1024ULL)));
-            } else if (!can_upload_video && *size > kMaxInlineVideoBytes) {
+            } else if (!can_upload_video && *size > max_inline_video_bytes) {
                 errors.push_back(std::format(
                     "video input file '{}' is {} bytes; this provider can only inline videos up to {} MB",
                     part.path,
                     *size,
-                    kMaxInlineVideoBytes / (1024ULL * 1024ULL)));
+                    max_inline_video_bytes / (1024ULL * 1024ULL)));
             }
         }
     }
@@ -50,7 +51,8 @@ void validate_videos(const ChatRequest& request, bool can_upload_video,
 } // namespace
 
 std::vector<std::string> validate_request_against(
-    const ChatRequest& request, const ModelInfo& card, bool can_upload_video) {
+    const ChatRequest& request, const ModelInfo& card, bool can_upload_video,
+    std::uintmax_t max_inline_video_bytes) {
     std::vector<std::string> errors;
 
     // Absence is evidence of non-support only for an exhaustive capability
@@ -96,7 +98,7 @@ std::vector<std::string> validate_request_against(
         }
     }
 
-    validate_videos(request, can_upload_video, errors);
+    validate_videos(request, can_upload_video, max_inline_video_bytes, errors);
     return errors;
 }
 
