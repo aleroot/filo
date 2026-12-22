@@ -247,7 +247,7 @@ A subagent can also list `alternatives`: up to three more models, tried in order
 }
 ```
 
-Each alternative takes `provider`, `model` and `reasoning_effort`. Fields it leaves out work as they do for the profile itself, and an alternative without its own effort uses the profile's. The same keys apply to `explore`, `general` and your own profiles. A delegated task moves to the next model only when its worker failed before using any tool. A review moves only the files its reviewer could not review, and the report says who reviewed what. `memory` uses the first model of its list that can run. `reader` takes only its own `provider` and `model`.
+Each alternative takes `provider`, `model` and `reasoning_effort`. Fields it leaves out work as they do for the profile itself, and an alternative without its own effort uses the profile's. The same keys apply to `explore`, `general` and your own profiles. Every list ends with the conversation's own model, so the work still runs when no configured model can. A delegated task (`task` or `delegate_task`) moves to the next model when its worker failed before using any tool, and is carried on from where it stopped when it ran out of quota partway; the result says which model ran it and why the ones before did not. A review moves only the files its reviewer could not review, and names the models that actually reviewed. `memory` moves to the next model when its provider fails it. `reader` takes only its own `provider` and `model`.
 
 A provider that reports a rate limit (an exhausted plan quota included) is passed over by every subagent's list until the reset it reported, so a new review or task does not spend a failed request finding out again. The conversation's own model is never passed over.
 

@@ -79,10 +79,10 @@ struct ReviewResult {
     std::vector<ReviewFindingRow> blocking;
     std::vector<ReviewFindingRow> follow_ups;
     std::vector<UnreviewedUnit>   unreviewed;
-    /// The reviewing model, set only when it was not the conversation's own.
+    /// The models that reviewed; empty when only the conversation's own did.
     std::string                   reviewer;
-    /// Files the configured reviewer could not take, reviewed by the
-    /// conversation's model instead (`fallback_reviewer`), and why.
+    /// Files the configured reviewer could not take, reviewed by the next
+    /// models of its chain instead (`fallback_reviewer`), and why.
     std::int64_t                  fallback_files = 0;
     std::string                   fallback_reviewer;
     std::string                   fallback_reason;

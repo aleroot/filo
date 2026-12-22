@@ -8,6 +8,7 @@
 #include "../agent/Agent.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../llm/routing/ModelChainHealth.hpp"
+#include "../llm/routing/ModelChainWalk.hpp"
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
@@ -98,37 +99,36 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
 
 // The files of every unit @p campaign failed at the provider, timed out on,
 // or never reached; `reason` gets its first real failure.
-[[nodiscard]] std::vector<std::string> files_to_rerun(const CampaignResult& campaign,
-                                                      std::string_view reviewer,
-                                                      std::string& reason) {
+[[nodiscard]] std::vector<std::string> files_to_rerun(const CampaignResult& campaign, std::string& reason) {
     std::vector<std::string> paths;
     for (const auto* groups : {&campaign.report.failed_groups, &campaign.unreached}) {
         for (const auto& group : *groups) {
             if (!retry_elsewhere(group)) continue;
-            if (reason.empty() && group.kind != UnitFailure::NotReached) {
-                reason = std::format("{}: {}", reviewer, group.reason);
-            }
+            if (reason.empty() && group.kind != UnitFailure::NotReached) reason = group.reason;
             paths.insert(paths.end(), group.paths.begin(), group.paths.end());
         }
     }
     return paths;
 }
 
-[[nodiscard]] bool cancelled(const ReviewRunOptions& options) {
-    return options.cancellation_requested && options.cancellation_requested();
-}
-
-// Whether a candidate that can take over now follows @p index: a reviewer
-// with none after it keeps going past a provider failure, since nobody
-// could take over.
-[[nodiscard]] bool has_successor(const core::config::ModelChain& chain, std::size_t index) {
-    return std::ranges::any_of(chain.candidates | std::views::drop(static_cast<std::ptrdiff_t>(index) + 1),
-                               [](const core::config::ModelCandidate& candidate) {
-                                   return core::llm::routing::model_chain_skip_reason(candidate).empty();
-                               });
-}
-
 } // namespace
+
+std::string ReviewRuns::reviewed_by() const {
+    if (!taken_over() && files_taken_over() == 0) return reviewer;
+    std::vector<std::string> names;
+    const auto add = [&names](const std::string& name) {
+        if (!name.empty() && std::ranges::find(names, name) == names.end()) names.push_back(name);
+    };
+    for (const auto& campaign : campaigns) {
+        if (campaign.result.files_reviewed > campaign.result.hedged_files) add(campaign.reviewer);
+        if (campaign.result.hedged_files > 0) add(conversation);
+    }
+    // Nobody finished a file: name who tried.
+    if (names.empty()) std::ranges::for_each(campaigns, add, &ReviewCampaign::reviewer);
+    std::string text;
+    for (const auto& name : names) core::utils::str::append_separated(text, name, " + ");
+    return text;
+}
 
 ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_agent,
                              const std::filesystem::path& root,
@@ -140,90 +140,79 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
         return runs;
     }
     const auto [session_provider, session_model] = reviewed_conversation(*session_agent);
-    const auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
-                                      session_provider, session_model,
-                                      core::llm::routing::model_chain_cooldowns());
+    auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
+                                session_provider, session_model,
+                                core::llm::routing::model_chain_cooldowns());
     if (!chain.candidates.empty() && chain.candidates.front().usable()) {
         runs.reviewer = reviewer_label(selection_of(chain.candidates.front()),
                                        session_provider, session_model);
     }
+    runs.conversation = conversation_label(*session_agent);
 
+    // Each reviewer of the chain reviews what the one before left: every
+    // unit at first, then the files of the units it failed at the provider,
+    // timed out on or never reached.
     CampaignInput remaining = input;
     std::size_t remaining_files = 0;  // 0 = every file of the input
-    std::string reason;               // why the reviewer before gave up
-    for (std::size_t index = 0; index < chain.candidates.size(); ++index) {
-        const auto& candidate = chain.candidates[index];
-        // Asked again for every reviewer: the one before may just have run
-        // its provider out of quota, which the chain resolved before it ran
-        // could not know.
-        if (const auto skip = core::llm::routing::model_chain_skip_reason(candidate); !skip.empty()) {
-            core::utils::str::append_separated(reason, skip, "; ");
-            continue;
-        }
-        if (cancelled(options)) {
-            // Stopped before the rerun: what the reviewer left is unreviewed
-            // because of the stop, which callers report as an interruption.
-            if (runs.campaigns.empty()) {
-                runs.error = "review was interrupted";
-            } else {
-                runs.campaigns.back().result.interrupted = true;
-            }
-            return runs;
-        }
+    const auto review_on = [&](const core::llm::routing::ChainTurn& turn) {
+        using core::llm::routing::ChainAttempt;
+        const auto& candidate = turn.candidate;
         auto reviewer = acquire_reviewer(*session_agent, candidate);
-        if (!reviewer) {
-            core::utils::str::append_separated(reason, reviewer.error(), "; ");
-            continue;
-        }
+        if (!reviewer) return ChainAttempt::unavailable(reviewer.error());
         auto agent = pointed_at(make_review_agent(*session_agent, *reviewer), root);
-        if (!agent) {
-            core::utils::str::append_separated(
-                reason, std::format("{} has no provider", candidate.label()), "; ");
-            continue;
+        if (!agent) return ChainAttempt::unavailable("it has no provider");
+        if (turn.falling_back && options.on_fallback) {
+            options.on_fallback(FallbackNotice{
+                .files = remaining_files,
+                .reviewer = runs.campaigns.empty() ? runs.reviewer : runs.campaigns.back().reviewer,
+                .fallback_reviewer = candidate.label(),
+                .reason = turn.why,
+            });
         }
-        if (index > 0) {
-            core::utils::str::append_separated(runs.fallback_reason, reason, "; ");
-            if (options.on_fallback) {
-                options.on_fallback(FallbackNotice{
-                    .files = remaining_files,
-                    .reviewer = runs.campaigns.empty() ? runs.reviewer : runs.campaigns.back().reviewer,
-                    .fallback_reviewer = candidate.label(),
-                    .reason = reason,
-                });
-            }
-        }
-        reason.clear();
         // Units a reviewer goes quiet on are raced on the conversation's
-        // model, which is then named for them.
+        // model, which is then named for them. A reviewer with nobody after
+        // it keeps going past a provider failure, since nobody could take
+        // over. Each turn reports its own rate limit as it ends (observing),
+        // so later units of this campaign already see the cooldown.
         runs.campaigns.push_back(ReviewCampaign{
             .reviewer = candidate.label(),
-            .first_choice = index == 0,
-            .result = run_campaign(agent, remaining, has_successor(chain, index), options,
+            .first_choice = !turn.falling_back,
+            .result = run_campaign(agent, remaining, turn.has_successor, options,
                                    hedge_factory(session_agent, root), reviewer->selection.effort,
                                    candidate.conversation ? std::string() : candidate.label(),
                                    observing(candidate.provider)),
         });
-        const auto& ran = runs.campaigns.back();
-        if (ran.result.interrupted) break;
-        auto paths = files_to_rerun(ran.result, ran.reviewer, reason);
-        if (paths.empty()) break;
+        const auto& ran = runs.campaigns.back().result;
+        if (ran.interrupted) return ChainAttempt::done();
+        std::string reason;
+        auto paths = files_to_rerun(ran, reason);
+        if (paths.empty()) return ChainAttempt::done();
         remaining_files = paths.size();
         // Worktree-relative, as git reported them, and exact files: the
         // rerun must not pick up anything another unit covered.
         remaining.scope_paths = std::move(paths);
         remaining.scope_exact_files = true;
-    }
+        return ChainAttempt::hand_off(std::move(reason));
+    };
+    const auto walk = core::llm::routing::walk_model_chain(std::move(chain), review_on,
+                                                           options.cancellation_requested);
 
     if (runs.campaigns.empty()) {
-        runs.error = reason.empty() ? std::string("review requires an active provider") : reason;
+        runs.error = walk.interrupted ? std::string("review was interrupted")
+            : walk.passed_over().empty() ? std::string("review requires an active provider")
+            : walk.passed_over();
         return runs;
     }
+    // Stopped before the rerun: what the reviewer left is unreviewed because
+    // of the stop, which callers report as an interruption.
+    if (walk.interrupted) runs.campaigns.back().result.interrupted = true;
+    runs.fallback_reason = walk.passed_over();
     for (const auto& campaign : runs.campaigns) {
         if (campaign.first_choice) continue;
         core::utils::str::append_separated(runs.fallback_reviewer, campaign.reviewer, ", then ");
     }
     if (runs.fallback_reviewer.empty() && runs.campaigns.front().result.hedged_files > 0) {
-        runs.fallback_reviewer = conversation_label(*session_agent);
+        runs.fallback_reviewer = runs.conversation;
     }
     return runs;
 }

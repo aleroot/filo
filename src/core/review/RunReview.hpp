@@ -38,11 +38,12 @@ struct WorkspaceReview {
     std::string repository;
     /// The commits reviewed, for the `commits` target.
     std::optional<CommittedRange> range;
-    /// The reviewing model when it is not the conversation's own; empty otherwise.
+    /// The models that reviewed (ReviewRuns::reviewed_by); empty when only
+    /// the conversation's own model did, as configured.
     std::string reviewer;
     /// Changed files the configured reviewer could not review (it failed at
     /// the provider, timed out or could not be reached) that were handed to
-    /// the conversation's own model instead; zero when no fallback ran.
+    /// the next models of its chain instead; zero when no fallback ran.
     int fallback_files = 0;
     std::string fallback_reviewer;
     std::string fallback_reason;

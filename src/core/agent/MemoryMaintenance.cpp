@@ -2,9 +2,11 @@
 
 #include "AgentMode.hpp"
 #include "DelegatedAgentRunner.hpp"
+#include "WorkerChain.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
 #include "../llm/routing/ModelChainHealth.hpp"
+#include "../llm/routing/ModelChainWalk.hpp"
 #include "../memory/MemorySystem.hpp"
 #include "../session/SessionStore.hpp"
 #include "../tools/ToolManager.hpp"
@@ -531,18 +533,17 @@ MaintenanceOutcome apply_maintenance_verdicts(
     return outcome;
 }
 
-MaintainerSelection resolve_memory_maintainer(const core::config::AppConfig& config,
-                                              std::string_view conversation_provider,
-                                              std::string_view conversation_model,
-                                              const core::config::CandidateCheck& unavailable) {
-    const auto chain = core::config::resolve_model_chain(
+core::config::ModelChain memory_maintainer_chain(const core::config::AppConfig& config,
+                                                 std::string_view conversation_provider,
+                                                 std::string_view conversation_model,
+                                                 const core::config::CandidateCheck& unavailable) {
+    return core::config::resolve_model_chain(
         config, kMemoryMaintainerProfile, core::config::model_preference(config, kMemoryMaintainerProfile),
         {.provider = conversation_provider, .model = conversation_model}, unavailable);
-    // A background run that fails is simply retried at the next interval,
-    // so only the first model that can run is taken.
-    const auto* first = chain.first_usable();
-    if (first == nullptr) return {std::string(conversation_provider), std::string(conversation_model)};
-    return {first->provider, first->model, first->reasoning_effort.value_or("")};
+}
+
+MaintainerSelection maintainer_selection(const core::config::ModelCandidate& candidate) {
+    return {candidate.provider, candidate.model, candidate.reasoning_effort.value_or("")};
 }
 
 std::optional<MaintenanceLease> MaintenanceLease::acquire() {
@@ -608,14 +609,6 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
         }
 
         const auto& config = core::config::ConfigManager::get_instance().get_config();
-        const auto selection = resolve_memory_maintainer(
-            config, request.conversation_provider_name, request.conversation_model,
-            core::llm::routing::model_chain_cooldowns());
-        auto provider = acquire_provider(config, selection, request);
-        if (!provider) {
-            return {.skipped = std::format("provider '{}' is unavailable", selection.provider)};
-        }
-
         const auto project = request.session_context.workspace_view().primary().string();
         const auto task_id = "memory_" + core::session::SessionStore::generate_id();
         auto worker_context = request.session_context;
@@ -628,48 +621,68 @@ MaintenanceOutcome run_memory_maintenance(MaintenanceRequest request) {
         std::vector<MaintenanceVerdict> verdicts;
         std::string failure;
         std::size_t tool_calls = 0;
-        // A model sometimes answers with an empty or malformed array straight
-        // away; one more attempt usually gets a real answer.
-        for (int attempt = 0; attempt < 2 && verdicts.empty(); ++attempt) {
-            auto attempt_provider = attempt == 0 ? provider : acquire_provider(config, selection, request);
-            if (!attempt_provider) break;
-            if (request.cancellation_requested && request.cancellation_requested()) break;
-            // A first attempt that ran out of quota is not repeated into it.
-            if (const auto cooling = core::llm::routing::model_chain_cooldown(selection.provider);
-                attempt > 0 && !cooling.empty()) {
-                failure = cooling;
-                break;
+        MaintainerSelection selection;
+        // Each model of the chain checks the batch until one answers; a model
+        // whose provider fails it (signed out, out of quota) hands the batch
+        // to the next, as a task worker would.
+        const auto check_on = [&](const core::llm::routing::ChainTurn& turn) {
+            using core::llm::routing::ChainAttempt;
+            selection = maintainer_selection(turn.candidate);
+            ChainAttempt ending = ChainAttempt::unavailable("its provider is unavailable");
+            // A model sometimes answers with an empty or malformed array
+            // straight away; one more attempt usually gets a real answer.
+            for (int attempt = 0; attempt < 2 && verdicts.empty(); ++attempt) {
+                auto provider = acquire_provider(config, selection, request);
+                if (!provider) break;
+                if (request.cancellation_requested && request.cancellation_requested()) break;
+                const auto result = DelegatedAgentRunner::run({
+                    .provider = std::move(provider),
+                    .provider_name = selection.provider,
+                    .tool_manager = request.tool_manager,
+                    .session_context = worker_context,
+                    .mode = std::string(to_string(AgentMode::Research)),
+                    .model = selection.model,
+                    .allowed_tools = allowed,
+                    .max_steps = kMaintainerSteps,
+                    .prompt = prompt,
+                    .worker_name = std::string(kMemoryMaintainerProfile),
+                    .worker_description = "Keeps the project's memories true.",
+                    .task_id = task_id,
+                    .task_description = "Memory maintenance",
+                    .memory_system = request.memory_system,
+                    .timeout = std::chrono::minutes(15),
+                    .cancellation_requested = request.cancellation_requested,
+                    // Every tool it holds is read-only; the shell is gated.
+                    .permission_check = [](std::string_view, std::string_view) { return true; },
+                    .effort = selection.effort,
+                    .isolated_context = true,
+                });
+                tool_calls += static_cast<std::size_t>(result.tool_calls_total);
+                // A worker cut short still answers in its final step; a
+                // cancelled or failed one may not have.
+                const auto& answer = result.final_text.empty() ? result.streamed_text : result.final_text;
+                verdicts = parse_maintenance_verdicts(answer);
+                if (verdicts.empty()) failure = std::format("{}: {}", result.reason(), clipped(answer, 300));
+                ending = verdicts.empty() ? worker_hand_off::attempt(result, kMaintainerSteps)
+                                          : ChainAttempt::done(result.rate_limit);
+                // A run that failed, or heard its provider's limit, is not
+                // repeated into the same provider.
+                if (result.stop_reason == DelegatedAgentRunner::Result::StopReason::Failed
+                    || !core::llm::routing::model_chain_run_limit(selection.provider, result.rate_limit).empty()) {
+                    break;
+                }
             }
-            const auto result = DelegatedAgentRunner::run({
-                .provider = std::move(attempt_provider),
-                .provider_name = selection.provider,
-                .tool_manager = request.tool_manager,
-                .session_context = worker_context,
-                .mode = std::string(to_string(AgentMode::Research)),
-                .model = selection.model,
-                .allowed_tools = allowed,
-                .max_steps = kMaintainerSteps,
-                .prompt = prompt,
-                .worker_name = std::string(kMemoryMaintainerProfile),
-                .worker_description = "Keeps the project's memories true.",
-                .task_id = task_id,
-                .task_description = "Memory maintenance",
-                .memory_system = request.memory_system,
-                .timeout = std::chrono::minutes(15),
-                .cancellation_requested = request.cancellation_requested,
-                // Every tool it holds is read-only; the shell is gated.
-                .permission_check = [](std::string_view, std::string_view) { return true; },
-                .effort = selection.effort,
-                .isolated_context = true,
-            });
-            core::llm::routing::observe_model_chain_provider(selection.provider, result.rate_limit);
-            tool_calls += static_cast<std::size_t>(result.tool_calls_total);
-            // A worker cut short still answers in its final step; a cancelled
-            // or failed one may not have.
-            const auto& answer = result.final_text.empty() ? result.streamed_text : result.final_text;
-            verdicts = parse_maintenance_verdicts(answer);
-            if (verdicts.empty()) failure = std::format("{}: {}", result.reason(), clipped(answer, 300));
+            return ending;
+        };
+        const auto walk = core::llm::routing::walk_model_chain(
+            memory_maintainer_chain(config, request.conversation_provider_name, request.conversation_model,
+                                    core::llm::routing::model_chain_cooldowns()),
+            check_on, request.cancellation_requested);
+        if (walk.worker() == nullptr && !walk.interrupted) {
+            return {.skipped = walk.passed_over().empty() ? std::string("no model can run maintenance")
+                                                          : walk.passed_over()};
         }
+
         request.tool_manager.shell_sessions()->clear(worker_context.shell_session_id);
         // A run cancelled meanwhile (Filo closing) changes nothing.
         if (request.cancellation_requested()) return {.skipped = "cancelled"};

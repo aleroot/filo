@@ -450,6 +450,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/routing/PolicyConfig.cpp
     src/core/llm/routing/ProviderHealth.cpp
     src/core/llm/routing/ModelChainHealth.cpp
+    src/core/llm/routing/ModelChainWalk.cpp
     src/core/llm/routing/PolicyLoader.cpp
     src/core/llm/routing/RouterEngine.cpp
     src/core/llm/routing/CacheAffinity.cpp
@@ -514,6 +515,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/DelegatedAgentRunner.cpp
     src/core/agent/StepBudget.cpp
     src/core/agent/WorkerCompletion.cpp
+    src/core/agent/WorkerChain.cpp
     src/core/agent/MemoryMaintenance.cpp
     src/core/agent/CompactionFiles.cpp
     src/core/agent/HistoryCompactor.cpp

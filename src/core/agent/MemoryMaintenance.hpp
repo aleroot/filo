@@ -142,13 +142,15 @@ struct MaintainerSelection {
     /// subagents.memory.reasoning_effort; empty = the provider's configured effort.
     std::string effort = {};
 };
-/// The first model of `subagents.memory`'s chain that can run; a provider
-/// @p unavailable names is passed over.
-[[nodiscard]] MaintainerSelection resolve_memory_maintainer(
+/// The models that run maintenance, in order: `subagents.memory`'s chain,
+/// which ends with the conversation's own. A provider @p unavailable names
+/// is passed over.
+[[nodiscard]] core::config::ModelChain memory_maintainer_chain(
     const core::config::AppConfig& config,
     std::string_view conversation_provider,
     std::string_view conversation_model,
     const core::config::CandidateCheck& unavailable = {});
+[[nodiscard]] MaintainerSelection maintainer_selection(const core::config::ModelCandidate& candidate);
 
 struct MaintenanceRequest {
     core::tools::ToolManager& tool_manager;

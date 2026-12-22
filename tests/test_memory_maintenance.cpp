@@ -305,7 +305,12 @@ TEST_CASE("The maintenance prompt carries what Filo checked about named files",
 TEST_CASE("The maintenance model is chosen like a subagent's", "[memory][maintenance][settings]") {
     core::config::AppConfig config;
     config.providers["claude"].model = "claude-haiku-5-5";
-    using core::agent::resolve_memory_maintainer;
+    const auto resolve_memory_maintainer = [](const core::config::AppConfig& from, std::string_view provider,
+                                              std::string_view model) {
+        const auto chain = core::agent::memory_maintainer_chain(from, provider, model);
+        REQUIRE(chain.first_usable() != nullptr);
+        return core::agent::maintainer_selection(*chain.first_usable());
+    };
     auto selection = resolve_memory_maintainer(config, "openai", "gpt-6.1-terra");
     CHECK(selection.provider == "openai");
     CHECK(selection.model == "gpt-6.1-terra");

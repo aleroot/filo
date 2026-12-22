@@ -365,7 +365,7 @@ WorkspaceReview review_workspace(
         // would be a serial model turn whose answer is thrown away.
         .summarize = false,
     });
-    review.reviewer = runs.reviewer;
+    review.reviewer = runs.reviewed_by();
     if (runs.campaigns.empty()) {
         review.error = runs.error.empty() ? std::string("review was interrupted") : runs.error;
         return review;

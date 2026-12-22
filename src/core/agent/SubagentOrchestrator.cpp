@@ -6,6 +6,7 @@
 #include "DelegatedAgentRunner.hpp"
 #include "DelegationBudget.hpp"
 #include "WorkerCompletion.hpp"
+#include "WorkerChain.hpp"
 #include "../config/BuiltinSubagents.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../fork/ConversationFork.hpp"
@@ -76,40 +77,6 @@ private:
     std::shared_ptr<std::counting_semaphore<SubagentOrchestrator::kMaxParallelSubagents>> slots_;
     bool acquired_ = false;
 };
-
-/// Whether the worker stopped on an error before calling any tool: its
-/// provider could not serve it (signed out, out of quota, unreachable).
-// Where a task's worker starts: what it resumes, and what it is asked.
-struct WorkerStart {
-    std::optional<DelegatedAgentRunner::ResumeState> resume;
-    std::string prompt;
-    /// resume holds the spawning agent's conversation, not this task's.
-    bool forked_context = false;
-};
-
-// What the runs of a task did before another model carried the task on.
-struct WorkDone {
-    int steps = 0;
-    int tool_calls = 0;
-    int failed_tool_calls = 0;
-
-    void add(const DelegatedAgentRunner::Result& result) noexcept {
-        steps += result.steps;
-        tool_calls += result.tool_calls_total;
-        failed_tool_calls += result.tool_calls_total - result.tool_calls_success;
-    }
-};
-
-// The follow-up a model gets when it carries on a task another model
-// stopped partway, with that model's work as the conversation above.
-[[nodiscard]] std::string carry_on_prompt(const SubagentOrchestrator::ExecutionPlan& stopped,
-                                          std::string_view why) {
-    return std::format(
-        "{} · {}, the model working on this task, stopped partway ({}). The conversation above "
-        "is its work so far. Carry the task on from where it stopped: do not redo what it "
-        "finished, then answer as the task asks.",
-        stopped.provider_name, stopped.model_name, why.empty() ? std::string_view("failed") : why);
-}
 
 [[nodiscard]] bool is_write_destructive_tool(std::string_view tool_name) {
     return core::tools::names::is_write_destructive_tool(tool_name);
@@ -375,45 +342,11 @@ std::string SubagentOrchestrator::execute_task(
         .max_steps_override = *max_steps,
         .workspace_roots = context.session_context.workspace_view().ordered_roots(),
     };
-    // The models this worker may run on, in order. Without a usable one (an
-    // unknown worker, or a conversation whose provider has no name), the
-    // worker resolves its own.
-    const auto chain = worker_model_chain(
+    // The models this worker may run on, in order.
+    WorkerChain worker_chain(*this, base_request, worker_model_chain(
         subagent_type, base_request.workspace_roots,
-        {.provider = context.active_provider_name, .model = context.active_model});
-    std::size_t next_candidate = 0;
-    // The plan for the next candidate that can run; why each one before it
-    // could not goes to @p skipped.
-    const auto next_plan = [&](std::string& skipped) -> std::optional<ExecutionPlan> {
-        while (next_candidate < chain.candidates.size()) {
-            const auto& candidate = chain.candidates[next_candidate++];
-            // Asked again for every model: the worker before may just have
-            // run its provider out of quota.
-            if (const auto skip = core::llm::routing::model_chain_skip_reason(candidate); !skip.empty()) {
-                core::utils::str::append_separated(skipped, skip, "; ");
-                continue;
-            }
-            ExecutionRequest request = base_request;
-            request.provider_override = candidate.provider;
-            request.model_override = candidate.model;
-            request.effort_override = candidate.reasoning_effort;
-            auto plan = build_execution_plan(request);
-            if (plan) return std::move(*plan);
-            core::utils::str::append_separated(
-                skipped, std::format("{}: {}", candidate.label(), plan.error()), "; ");
-        }
-        return std::nullopt;
-    };
-
-    std::string skipped;
-    auto plan = chain.first_usable() == nullptr
-        ? build_execution_plan(base_request)
-        : [&]() -> std::expected<ExecutionPlan, std::string> {
-              if (auto first = next_plan(skipped)) return std::move(*first);
-              return std::unexpected(skipped.empty()
-                  ? std::string("No provider is available for delegated task execution.")
-                  : skipped);
-          }();
+        {.provider = context.active_provider_name, .model = context.active_model}));
+    auto plan = worker_chain.first_plan();
     if (!plan) {
         return render_error_json(plan.error());
     }
@@ -552,90 +485,37 @@ std::string SubagentOrchestrator::execute_task(
             .completion_check = true,
         });
         if (serial_provider_lock.owns_lock()) pending_serial_run_ = result.settled;
-        core::llm::routing::observe_model_chain_provider(run.provider_name, result.rate_limit);
         return result;
     };
 
-    // Where the next model starts: the task as given, until a model carries
-    // it on from another's work.
-    WorkerStart start{.resume = resume_state, .prompt = prompt, .forked_context = forked_context};
-    auto ran = run_plan(*plan, start);
-    if (!ran) return render_error_json(ran.error());
-    std::string fallback_note = skipped.empty()
-        ? std::string()
-        : std::format("[{}; this task ran on {} · {} instead.]\n",
-                      skipped, plan->provider_name, plan->model_name);
-
-    // A worker that failed before doing anything (signed out, out of quota,
-    // unreachable) runs on the next model of its chain instead, as reviews
-    // do, rather than leaving the work undone. One that ran its provider out
-    // of quota partway is carried on by the next model from where it
-    // stopped, so the work it did is not thrown away; any other failure
-    // partway stops the task. The slot and the task's session lock stay
-    // held across the runs: each has settled by then.
-    const auto cancelled = [&] {
-        return context.cancellation_requested && context.cancellation_requested();
-    };
+    // A run that hands the task on is followed by the next model of its
+    // chain (WorkerChain). The slot and the task's session lock stay held
+    // across the runs: each has settled by then.
     const int budget = plan->max_steps;
-    WorkDone earlier;  // by the runs a later model carried on from
-    while (!cancelled() && ran->stop_reason == DelegatedAgentRunner::Result::StopReason::Failed
-           && ran->has_settled()) {
-        const bool before_work = ran->tool_calls_total == 0;
-        const std::string limit = before_work
-            ? std::string()
-            : core::llm::routing::model_chain_run_limit(plan->provider_name, ran->rate_limit);
-        if (!before_work && limit.empty()) break;
-        const int remaining = budget - earlier.steps - (before_work ? 0 : ran->steps);
-        if (remaining <= 0) break;
-        std::string unavailable;
-        auto fallback = next_plan(unavailable);
-        if (!fallback) break;
-        fallback->max_steps = remaining;
-        const std::string why = core::utils::str::trim_ascii_copy(ran->final_text);
-        auto next_start = before_work
-            ? start
-            : WorkerStart{
-                  .resume = DelegatedAgentRunner::ResumeState{
-                      .messages = ran->history,
-                      .context_summary = ran->context_summary,
-                      .mode = delegated_mode_name(context.parent_mode, fallback->read_only),
-                  },
-                  .prompt = carry_on_prompt(*plan, why),
-              };
-        auto next = run_plan(*fallback, next_start);
-        if (!next) break;
-        fallback_note += before_work
-            ? std::format("[{} · {} failed before doing any work ({}){}; this task ran on {} · {} instead.]\n",
-                          plan->provider_name, plan->model_name, why,
-                          unavailable.empty() ? std::string() : "; " + unavailable,
-                          fallback->provider_name, fallback->model_name)
-            : std::format("[{} · {} stopped partway ({}){}; {} · {} carried this task on.]\n",
-                          plan->provider_name, plan->model_name, limit,
-                          unavailable.empty() ? std::string() : "; " + unavailable,
-                          fallback->provider_name, fallback->model_name);
-        if (!before_work) {
-            earlier.add(*ran);
-            start = std::move(next_start);
-        }
-        ran = std::move(next);
-        *plan = std::move(*fallback);
-    }
-
-    auto& result = *ran;
+    auto outcome = worker_chain.run(
+        std::move(*plan),
+        WorkerStart{.resume = resume_state, .prompt = prompt, .forked_context = forked_context},
+        run_plan,
+        [&](const ExecutionPlan& next) { return delegated_mode_name(context.parent_mode, next.read_only); },
+        context.cancellation_requested);
+    if (!outcome) return render_error_json(outcome.error());
+    auto& result = outcome->result;
+    const auto& earlier = outcome->earlier;
+    const auto& fallback_note = outcome->note;
 
     session->pending_run = result.settled;
     session->max_steps = budget;
 
     {
         std::lock_guard session_lock(session->mutex);
-        session->model = plan->model_name;
+        session->model = outcome->plan.model_name;
         session->history = std::move(result.history);
         session->context_summary = std::move(result.context_summary);
     }
 
     return render_success_json(
         *session,
-        *plan,
+        outcome->plan,
         fallback_note.empty() ? result.final_text : fallback_note + result.final_text,
         result.status(),
         result.reason(),

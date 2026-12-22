@@ -817,7 +817,8 @@ TEST_CASE("A reviewer that cannot work hands its units to the conversation's mod
 
     CHECK(review.ok);
     CHECK(review.error.empty());
-    CHECK(review.reviewer == "review-tool-test-broken · broken-model");
+    // The model that did the review, not the one configured first.
+    CHECK(review.reviewer == "conversation-test · conversation-model");
     // One provider failure is enough: the rest is not sent to a dead account.
     CHECK(broken->calls.load() >= 1);
     CHECK(review.fallback_files == 2);
@@ -835,6 +836,39 @@ TEST_CASE("A reviewer that cannot work hands its units to the conversation's mod
     const auto json = render_review_json(review);
     CHECK_THAT(json, ContainsSubstring(R"("path":"alpha.cpp")"));
     CHECK_THAT(json, ContainsSubstring(R"("fallback":{"files":2,)"));
+}
+
+TEST_CASE("A review names the models whose reviews it holds", "[review][fallback][model-chain]") {
+    using core::review::ReviewCampaign;
+    using core::review::ReviewRuns;
+    const auto campaign = [](std::string reviewer, bool first, int reviewed, int hedged = 0) {
+        ReviewCampaign run{.reviewer = std::move(reviewer), .first_choice = first};
+        run.result.files_in_scope = 2;
+        run.result.files_reviewed = reviewed;
+        run.result.hedged_files = hedged;
+        return run;
+    };
+    ReviewRuns runs{.reviewer = "minimax · M4", .conversation = "openai · gpt"};
+
+    // As configured: the configured reviewer.
+    runs.campaigns = {campaign("minimax · M4", true, 2)};
+    CHECK(runs.reviewed_by() == "minimax · M4");
+
+    // Out of quota before it reviewed anything: only the model that took over.
+    runs.campaigns = {campaign("minimax · M4", true, 0), campaign("claude · sonnet", false, 2)};
+    CHECK(runs.reviewed_by() == "claude · sonnet");
+
+    // Out of quota partway: both, in order.
+    runs.campaigns = {campaign("minimax · M4", true, 1), campaign("claude · sonnet", false, 1)};
+    CHECK(runs.reviewed_by() == "minimax · M4 + claude · sonnet");
+
+    // Units it went quiet on were answered by the conversation's model.
+    runs.campaigns = {campaign("minimax · M4", true, 2, 1)};
+    CHECK(runs.reviewed_by() == "minimax · M4 + openai · gpt");
+
+    // Nobody finished a file: who tried.
+    runs.campaigns = {campaign("minimax · M4", true, 0), campaign("claude · sonnet", false, 0)};
+    CHECK(runs.reviewed_by() == "minimax · M4 + claude · sonnet");
 }
 
 TEST_CASE("A reviewer's units go through its alternatives before the conversation's model",
@@ -855,7 +889,7 @@ TEST_CASE("A reviewer's units go through its alternatives before the conversatio
     const auto review = review_workspace(agent, repo.root(), "uncommitted");
 
     CHECK(review.ok);
-    CHECK(review.reviewer == "review-chain-test-first · broken-model");
+    CHECK(review.reviewer == "conversation-test · conversation-model");
     // Each reviewer of the chain was tried in order; the one that is not
     // configured at all is passed over with its reason.
     CHECK(first->calls.load() >= 1);
@@ -971,7 +1005,7 @@ TEST_CASE("avoid_conversation reviews an OpenAI conversation with another provid
     const auto review = review_workspace(agent, repo.root(), "uncommitted");
 
     CHECK(review.ok);
-    CHECK(review.reviewer == "review-avoid-test-other · other-model");
+    CHECK(review.reviewer == "conversation-test · conversation-model");
     CHECK(other->calls.load() >= 1);
     CHECK(review.fallback_reviewer == "conversation-test · conversation-model");
     CHECK(review.files_reviewed == 2);

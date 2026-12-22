@@ -1527,12 +1527,14 @@ TEST_CASE("A worker that fails before any work walks its alternatives, then the 
     REQUIRE(requests.size() == 1);
     CHECK(requests.front().model == "claude-opus-5-5");
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"completed")"));
+    // One note: why each model before was passed over, in chain order, then
+    // the model that ran the task.
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring(
-        "this task ran on test-chain-second-provider · second-model instead"));
-    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("test-chain-unconfigured-provider · m: "));
-    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("Usage limit reached."));
+        "[test-chain-first-provider · first-model: failed before doing any work (Authentication required.); "
+        "test-chain-unconfigured-provider · m: "));
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring(
-        "this task ran on test-parent-provider · claude-opus-5-5 instead"));
+        "test-chain-second-provider · second-model: failed before doing any work (Usage limit reached.); "
+        "this task ran on test-parent-provider · claude-opus-5-5 instead.]"));
 }
 
 TEST_CASE("A worker that avoids the conversation's provider starts on its alternative",

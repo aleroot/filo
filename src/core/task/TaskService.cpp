@@ -3,8 +3,8 @@
 #include "../agent/DelegatedAgentRunner.hpp"
 #include "../agent/DelegationBudget.hpp"
 #include "../agent/SubagentOrchestrator.hpp"
+#include "../agent/WorkerChain.hpp"
 #include "../config/ConfigManager.hpp"
-#include "../llm/routing/ModelChainHealth.hpp"
 #include "../session/SessionHandoff.hpp"
 #include "../session/SessionStore.hpp"
 #include "../tools/PatchTargets.hpp"
@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <future>
@@ -508,27 +509,19 @@ std::string TaskService::execute(std::string_view json_args,
             : item.max_steps > 0 ? std::optional<int>{item.max_steps} : std::nullopt,
         .workspace_roots = worker_context->workspace_view().ordered_roots(),
     };
-    // Work nobody pinned to a model starts on the first its worker's chain
-    // offers (alternatives, avoid_conversation), and keeps it once saved.
-    const auto chain = plan_request.provider_override.empty() && plan_request.model_override.empty()
+    // Work nobody pinned to a model runs along its worker's chain
+    // (alternatives, avoid_conversation, then the conversation's model), and
+    // keeps the model it ended on once saved.
+    auto chain = plan_request.provider_override.empty() && plan_request.model_override.empty()
             && conversation.provider
         ? orchestrator.worker_model_chain(plan_request.worker, plan_request.workspace_roots,
                                           {.provider = conversation.provider_name, .model = conversation.model})
         : core::config::ModelChain{};
-    if (const auto* first = chain.first_usable()) {
-        plan_request.provider_override = first->provider;
-        plan_request.model_override = first->model;
-        plan_request.effort_override = first->reasoning_effort;
+    core::agent::WorkerChain worker_chain(orchestrator, plan_request, std::move(chain));
+    auto first_plan = worker_chain.first_plan();
+    if (!first_plan) {
+        return error_json(first_plan.error());
     }
-    const auto plan = orchestrator.build_execution_plan(plan_request);
-    if (!plan) {
-        return error_json(plan.error());
-    }
-
-    item.worker = plan->worker_name;
-    item.provider = plan->provider_name;
-    item.model = plan->model_name;
-    item.max_steps = plan->max_steps;
 
     const std::string prompt = request->action == "resume"
         ? (core::utils::str::trim_ascii_copy(request->instructions).empty()
@@ -536,48 +529,72 @@ std::string TaskService::execute(std::string_view json_args,
             : request->instructions)
         : request->instructions;
 
-    const auto run_result = core::agent::DelegatedAgentRunner::run({
-        .provider = plan->provider,
-        .provider_name = plan->provider_name,
-        .tool_manager = tool_manager,
-        .session_context = *worker_context,
-        .mode = item.mode,
-        .model = plan->model_name,
-        .response_format = plan->response_format,
-        .allowed_tools = plan->allowed_tool_names(),
-        .max_steps = plan->max_steps,
-        .prompt = prompt,
-        .worker_name = plan->worker_name,
-        .worker_description = plan->worker_description,
-        .worker_prompt = plan->worker_prompt,
-        .task_id = item.work_id,
-        .task_description = item.title,
-        .resume_state = existing_session.has_value()
-            ? std::optional<core::agent::DelegatedAgentRunner::ResumeState>{{
-                  .messages = existing_session->messages,
-                  .context_summary = existing_session->context_summary,
-                  .mode = existing_session->mode,
-              }}
-            : std::nullopt,
-        .timeout = std::chrono::minutes(30),
-        .on_agent_ready = control
-            ? std::function<void(const std::shared_ptr<core::agent::Agent>&)>{
-                  [control](const std::shared_ptr<core::agent::Agent>& agent) {
-                      control->attach_agent(agent);
+    const auto cancelled = control
+        ? std::function<bool()>{[control]() { return control->cancel_requested(); }}
+        : std::function<bool()>{};
+    const auto run_plan = [&](const core::agent::WorkerChain::Plan& plan, core::agent::WorkerStart start)
+        -> std::expected<core::agent::DelegatedAgentRunner::Result, std::string> {
+        auto result = core::agent::DelegatedAgentRunner::run({
+            .provider = plan.provider,
+            .provider_name = plan.provider_name,
+            .tool_manager = tool_manager,
+            .session_context = *worker_context,
+            .mode = item.mode,
+            .model = plan.model_name,
+            .response_format = plan.response_format,
+            .allowed_tools = plan.allowed_tool_names(),
+            .max_steps = plan.max_steps,
+            .prompt = std::move(start.prompt),
+            .worker_name = plan.worker_name,
+            .worker_description = plan.worker_description,
+            .worker_prompt = plan.worker_prompt,
+            .task_id = item.work_id,
+            .task_description = item.title,
+            .resume_state = std::move(start.resume),
+            .timeout = std::chrono::minutes(30),
+            .on_agent_ready = control
+                ? std::function<void(const std::shared_ptr<core::agent::Agent>&)>{
+                      [control](const std::shared_ptr<core::agent::Agent>& agent) {
+                          control->attach_agent(agent);
+                      }}
+                : std::function<void(const std::shared_ptr<core::agent::Agent>&)>{},
+            .cancellation_requested = cancelled,
+            // The profile's or the chosen alternative's; unset = the model's default.
+            .effort = plan.effort.value_or(""),
+            .execution_journal = std::make_shared<core::session::ExecutionJournal>(),
+            .execution_lease = gate,
+            .isolated_context = plan.isolated,
+            .completion_check = true,
+        });
+        gate->pending_run = result.settled;
+        return result;
+    };
+    const int budget = first_plan->max_steps;
+    auto outcome = worker_chain.run(
+        std::move(*first_plan),
+        core::agent::WorkerStart{
+            .resume = existing_session.has_value()
+                ? std::optional<core::agent::DelegatedAgentRunner::ResumeState>{{
+                      .messages = existing_session->messages,
+                      .context_summary = existing_session->context_summary,
+                      .mode = existing_session->mode,
                   }}
-            : std::function<void(const std::shared_ptr<core::agent::Agent>&)>{},
-        .cancellation_requested = control
-            ? std::function<bool()>{[control]() { return control->cancel_requested(); }}
-            : std::function<bool()>{},
-        // The profile's or the chosen alternative's; unset = the model's default.
-        .effort = plan->effort.value_or(""),
-        .execution_journal = std::make_shared<core::session::ExecutionJournal>(),
-        .execution_lease = gate,
-        .isolated_context = plan->isolated,
-        .completion_check = true,
-    });
-    gate->pending_run = run_result.settled;
-    core::llm::routing::observe_model_chain_provider(plan->provider_name, run_result.rate_limit);
+                : std::nullopt,
+            .prompt = prompt,
+        },
+        run_plan,
+        [&](const core::agent::WorkerChain::Plan&) { return item.mode; },
+        cancelled);
+    if (!outcome) {
+        return error_json(outcome.error());
+    }
+    const auto& plan = outcome->plan;
+    const auto& run_result = outcome->result;
+    item.worker = plan.worker_name;
+    item.provider = plan.provider_name;
+    item.model = plan.model_name;
+    item.max_steps = budget;
+
     const auto evidence = collect_run_evidence(run_result.history, *worker_context);
 
     core::session::SessionData session_data;
@@ -587,19 +604,21 @@ std::string TaskService::execute(std::string_view json_args,
         : item.created_at;
     session_data.last_active_at = core::session::SessionStore::now_iso8601();
     session_data.working_dir = item.working_dir;
-    session_data.provider = plan->provider_name;
-    session_data.model = plan->model_name;
+    session_data.provider = plan.provider_name;
+    session_data.model = plan.model_name;
     session_data.mode = item.mode;
     session_data.context_summary = run_result.context_summary;
     session_data.messages = run_result.history;
-    session_data.stats.turn_count = run_result.steps;
-    session_data.stats.tool_calls_total = run_result.tool_calls_total;
-    session_data.stats.tool_calls_success = run_result.tool_calls_success;
+    const auto& earlier = outcome->earlier;
+    session_data.stats.turn_count = earlier.steps + run_result.steps;
+    session_data.stats.tool_calls_total = earlier.tool_calls + run_result.tool_calls_total;
+    session_data.stats.tool_calls_success = earlier.tool_calls - earlier.failed_tool_calls
+        + run_result.tool_calls_success;
     session_data.handoff_summary = core::session::build_handoff_summary(session_data);
 
     item.updated_at = session_data.last_active_at;
     item.summary = summary_from_text(run_result.final_text);
-    item.result = run_result.final_text;
+    item.result = outcome->note + run_result.final_text;
     item.handoff_summary = session_data.handoff_summary;
     item.steps = session_data.stats.turn_count;
     item.tool_calls = session_data.stats.tool_calls_total;

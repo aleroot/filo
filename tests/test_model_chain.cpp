@@ -5,6 +5,7 @@
 #include "core/config/ModelChain.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/routing/ModelChainHealth.hpp"
+#include "core/llm/routing/ModelChainWalk.hpp"
 
 #include <string>
 #include <vector>
@@ -201,4 +202,153 @@ TEST_CASE("A provider that reported a rate limit is skipped until it resets", "[
     // A normal answer ends the cooldown.
     observe_model_chain_provider(kProvider, core::llm::protocols::RateLimitInfo{});
     CHECK(cooldowns(candidate).empty());
+}
+
+// ── ModelChainWalk ──────────────────────────────────────────────────────────
+
+namespace {
+
+using core::llm::routing::ChainAttempt;
+using core::llm::routing::ChainRecord;
+using core::llm::routing::ChainStep;
+using core::llm::routing::ChainTurn;
+using core::llm::routing::walk_model_chain;
+
+[[nodiscard]] ModelChain chain_of(std::initializer_list<ModelCandidate> candidates) {
+    return ModelChain{.candidates = std::vector<ModelCandidate>(candidates)};
+}
+
+struct ClearCooldown {
+    std::string provider;
+    ~ClearCooldown() { core::llm::routing::model_chain_health().observe_success(provider, {}); }
+};
+
+} // namespace
+
+TEST_CASE("A walk runs the work down the chain until a model finishes it", "[model-chain][walk]") {
+    std::vector<std::string> tried;
+    std::vector<std::string> whys;
+    const auto record = walk_model_chain(
+        chain_of({{.provider = "walk-a", .model = "a1"},
+                  {.provider = "walk-missing", .model = "", .problem = "Provider 'walk-missing' has no model."},
+                  {.provider = "walk-b", .model = "b1"},
+                  {.provider = "walk-c", .model = "c1"},
+                  {.provider = "walk-d", .model = "d1"}}),
+        [&](const ChainTurn& turn) {
+            tried.push_back(turn.candidate.label());
+            whys.push_back(turn.why);
+            if (turn.candidate.provider == "walk-a") return ChainAttempt::unavailable("signed out");
+            if (turn.candidate.provider == "walk-b") return ChainAttempt::hand_off("2 files failed");
+            return ChainAttempt::done();
+        });
+
+    // The model that finished is the last one tried; the one after it never ran.
+    CHECK(tried == std::vector<std::string>{"walk-a · a1", "walk-b · b1", "walk-c · c1"});
+    // Each model is told why the work reached it.
+    CHECK(whys.front().empty());
+    CHECK(whys[1] == "walk-a · a1: signed out; Provider 'walk-missing' has no model.");
+    CHECK(whys[2] == "walk-b · b1: 2 files failed");
+
+    REQUIRE(record.worker() != nullptr);
+    CHECK(record.worker()->model == "walk-c · c1");
+    CHECK(record.fell_back());
+    CHECK_FALSE(record.interrupted);
+    CHECK(record.passed_over()
+          == "walk-a · a1: signed out; Provider 'walk-missing' has no model.; walk-b · b1: 2 files failed");
+    REQUIRE(record.steps.size() == 4);
+    CHECK(record.steps[0].kind == ChainStep::Kind::Unavailable);
+    CHECK(record.steps[1].kind == ChainStep::Kind::Skipped);
+    CHECK(record.steps[2].kind == ChainStep::Kind::Ran);
+    CHECK(record.steps[2].handed_off);
+    CHECK_FALSE(record.steps[3].handed_off);
+}
+
+TEST_CASE("A walk whose first model finishes reports no fallback", "[model-chain][walk]") {
+    const auto record = walk_model_chain(chain_of({{.provider = "walk-first", .model = "m"},
+                                                   {.provider = "walk-second", .model = "m"}}),
+                                         [](const ChainTurn& turn) {
+                                             CHECK_FALSE(turn.falling_back);
+                                             CHECK(turn.has_successor);
+                                             return ChainAttempt::done();
+                                         });
+    REQUIRE(record.worker() != nullptr);
+    CHECK(record.worker()->model == "walk-first · m");
+    CHECK_FALSE(record.fell_back());
+    CHECK(record.passed_over().empty());
+}
+
+TEST_CASE("A run out of quota takes its provider's later models with it", "[model-chain][walk][rate-limit]") {
+    const ClearCooldown clear{"walk-plan"};
+    std::vector<std::string> tried;
+    const auto record = walk_model_chain(
+        chain_of({{.provider = "walk-plan", .model = "big"},
+                  {.provider = "walk-plan", .model = "flash"},
+                  {.provider = "walk-conversation", .model = "m", .conversation = true}}),
+        [&](const ChainTurn& turn) {
+            tried.push_back(turn.candidate.label());
+            if (turn.candidate.provider == "walk-plan") {
+                // The walk records the run's own report: the provider cools down.
+                return ChainAttempt::hand_off("out of quota",
+                                              core::llm::protocols::RateLimitInfo{.retry_after = 3600,
+                                                                                  .is_rate_limited = true});
+            }
+            CHECK_FALSE(turn.has_successor);
+            return ChainAttempt::done();
+        });
+
+    CHECK(tried == std::vector<std::string>{"walk-plan · big", "walk-conversation · m"});
+    CHECK_THAT(record.passed_over(), ContainsSubstring("walk-plan · flash: walk-plan is rate limited"));
+    CHECK_FALSE(core::llm::routing::model_chain_cooldown("walk-plan").empty());
+}
+
+TEST_CASE("Work handed on only at a limit stays with a model that heard none", "[model-chain][walk][rate-limit]") {
+    const ClearCooldown clear{"walk-limited"};
+    const auto run = [](std::optional<core::llm::protocols::RateLimitInfo> heard) {
+        int runs = 0;
+        auto record = walk_model_chain(
+            chain_of({{.provider = "walk-limited", .model = "m"}, {.provider = "walk-next", .model = "m"}}),
+            [&](const ChainTurn& turn) {
+                ++runs;
+                if (turn.candidate.provider == "walk-next") return ChainAttempt::done();
+                return ChainAttempt::hand_off_if_limited("stopped partway", heard);
+            });
+        return std::pair{runs, std::move(record)};
+    };
+
+    // A failure that is not a limit is the work's outcome.
+    const auto [plain_runs, plain] = run(core::llm::protocols::RateLimitInfo{});
+    CHECK(plain_runs == 1);
+    CHECK_FALSE(plain.fell_back());
+
+    const auto [limited_runs, limited] = run(core::llm::protocols::RateLimitInfo{.is_rate_limited = true});
+    CHECK(limited_runs == 2);
+    CHECK(limited.fell_back());
+    CHECK_THAT(limited.passed_over(),
+               ContainsSubstring("walk-limited · m: stopped partway (walk-limited is rate limited"));
+}
+
+TEST_CASE("A walk stopped before the next model runs nothing more", "[model-chain][walk]") {
+    bool stop = false;
+    int runs = 0;
+    const auto record = walk_model_chain(
+        chain_of({{.provider = "walk-stop-a", .model = "m"}, {.provider = "walk-stop-b", .model = "m"}}),
+        [&](const ChainTurn&) {
+            ++runs;
+            stop = true;
+            return ChainAttempt::hand_off("failed");
+        },
+        [&] { return stop; });
+    CHECK(runs == 1);
+    CHECK(record.interrupted);
+    REQUIRE(record.worker() != nullptr);
+    CHECK(record.worker()->model == "walk-stop-a · m");
+}
+
+TEST_CASE("A walk nobody could take names every reason", "[model-chain][walk]") {
+    const auto record = walk_model_chain(
+        chain_of({{.provider = "walk-none-a", .model = "m"}, {.provider = "walk-none-b", .model = "m"}}),
+        [](const ChainTurn&) { return ChainAttempt::unavailable("not signed in"); });
+    CHECK(record.worker() == nullptr);
+    CHECK_FALSE(record.fell_back());
+    CHECK(record.passed_over() == "walk-none-a · m: not signed in; walk-none-b · m: not signed in");
 }

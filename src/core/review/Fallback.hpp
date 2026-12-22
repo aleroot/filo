@@ -34,6 +34,9 @@ struct ReviewRuns {
     std::vector<ReviewCampaign> campaigns;
     /// The chain's first model when it is not the conversation's own.
     std::string reviewer;
+    /// The conversation's own model, "provider · model": it answers for the
+    /// units a reviewer goes quiet on.
+    std::string conversation;
     /// The models that took over, in order; or the conversation's model when
     /// it only answered for units the first reviewer went quiet on.
     std::string fallback_reviewer;
@@ -41,6 +44,11 @@ struct ReviewRuns {
     std::string fallback_reason;
     /// Why no campaign could run at all.
     std::string error;
+
+    /// The models whose reviews the result holds, " + "-joined: what a
+    /// review names as its reviewer. While nobody took over, the configured
+    /// reviewer (`reviewer`, empty when it is the conversation's own).
+    [[nodiscard]] std::string reviewed_by() const;
 
     /// True when any campaign was stopped before it finished.
     [[nodiscard]] bool interrupted() const noexcept {
