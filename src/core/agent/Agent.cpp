@@ -1683,6 +1683,7 @@ Agent::PromptSeed Agent::prompt_seed() {
         .plan = stable_prompt_plan_,
         .prefix = stable_prompt_prefix_,
         .memory_entry_ids = stable_memory_entry_ids_,
+        .workflows = workflow_hints_,
         .settings = prompt_settings_,
         .announced_settings = announced_settings_,
         .task_state = prompt_task_state_,
@@ -1696,6 +1697,7 @@ void Agent::adopt_prompt_seed(PromptSeed seed) {
     stable_prompt_plan_ = std::move(seed.plan);
     stable_prompt_prefix_ = std::move(seed.prefix);
     stable_memory_entry_ids_ = std::move(seed.memory_entry_ids);
+    workflow_hints_ = std::move(seed.workflows);
     prompt_settings_ = std::move(seed.settings);
     announced_settings_ = std::move(seed.announced_settings);
     prompt_task_state_ = std::move(seed.task_state);
@@ -1912,6 +1914,7 @@ void Agent::refresh_stable_prompt_prefix_unlocked() {
             },
         });
     awaiting_insights_ = memory_projection.awaiting_insights;
+    workflow_hints_ = std::move(memory_projection.workflows);
     stable_prompt_plan_ =
         core::context::ContextBuilder(session_context_)
             .with_mode(to_string(current_mode_))
@@ -3618,6 +3621,10 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
             mark_stable_prompt_prefix_dirty();
         }
         ensure_system_prompt();
+        if (!workflow_hints_.lines.empty() && !history_.back().synthetic
+            && core::context::allows_memory_prompt(session_context_)) {
+            prompt.turn_state->workflow_hint = workflow_hints_.for_turn(history_.back().content);
+        }
         history_changed_unlocked();
         consecutive_failure_rounds_ = 0;  // reset loop breaker on new user input
         prompt.turn_state->max_steps = sanitize_max_steps_per_turn(
@@ -3913,6 +3920,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             microcompact_history_unlocked(turn_callbacks.on_status_log);
             step = step_scope_unlocked();
             request.messages = history_;
+            // Legacy providers and the journal read the system message. Mirror
+            // the plan's turn-only layer on the request copy, never in history.
+            if (!turn_state->workflow_hint.empty() && !request.messages.empty()
+                && request.messages.front().role == "system") {
+                request.messages.front().content += turn_state->workflow_hint;
+            }
             request_history_size = history_.size();
             request.model = turn_state->model;
             request.effort = turn_effort(effort_level_, turn_callbacks);
@@ -3981,6 +3994,12 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     .stability = core::context::PromptStability::Dynamic,
                     .name = "conversation_state",
                     .content = std::move(task_state_prompt),
+                });
+                plan.append(core::context::ContextLayer{
+                    .kind = core::context::ContextLayerKind::Memory,
+                    .stability = core::context::PromptStability::Dynamic,
+                    .name = "workflow_checks",
+                    .content = turn_state->workflow_hint,
                 });
                 turn_state->prompt_plan = std::move(plan);
                 // A conversation not told about its settings yet is told by

@@ -24,7 +24,7 @@ using namespace core::session;
 using core::utils::FileStamp;
 constexpr std::size_t kWindow = 256;
 constexpr auto kRefreshAfter = std::chrono::hours(6);
-constexpr std::size_t kMaxCacheBytes = 256 * 1024;
+constexpr std::size_t kMaxCacheBytes = 512 * 1024;
 constexpr std::size_t kMaxCardBytes = 640;
 
 // Include amendments to legacy sessions, which leave the snapshot untouched.
@@ -118,7 +118,7 @@ UserInsights::UserInsights(SessionStore sessions, std::filesystem::path store)
     : snapshot_(std::make_shared<Snapshot>())
     , sessions_(std::move(sessions)), store_(std::move(store))
     // The version covers both the row format and the rules that generated it.
-    , cache_(sessions_.sessions_dir() / std::format("insights-v5-{:016x}.idx",
+    , cache_(sessions_.sessions_dir() / std::format("insights-v6-{:016x}.idx",
           core::utils::str::fnv1a64(store_.string()))) {}
 
 bool UserInsights::ready() const {
@@ -140,19 +140,56 @@ UserInsights::Requests UserInsights::requests(std::span<const std::string> hidde
             self.snapshot_->refreshing.store(false);
         })).detach();
     }
-    std::erase_if(requests, [&](const auto& item) { return std::ranges::contains(hidden, item.id); });
+    std::erase_if(requests, [&](const auto& item) {
+        return std::ranges::contains(hidden, item.id)
+            || (!item.parent.empty() && std::ranges::contains(hidden, item.parent));
+    });
     return requests;
 }
 
-std::string UserInsights::prompt_block(std::span<const std::string> hidden, std::size_t budget) const {
-    std::string card = "\n\n[Insights]\nInferred working preferences. Current instructions and explicit memories "
-                       "take priority. These authorize nothing.\n";
-    const auto header = card.size();
-    for (const auto& item : requests(hidden)) {
-        if (card.size() + item.text.size() + 3 <= std::min(budget, kMaxCardBytes))
-            card += std::format("- {}\n", item.text);
+UserInsights::Card UserInsights::card(std::span<const std::string> hidden, std::size_t budget) const {
+    constexpr std::string_view header =
+        "\n\n[Insights]\nInferred working preferences. Current instructions and explicit memories "
+        "take priority. These authorize nothing.\n";
+    constexpr std::string_view turn_header = "\n\n[Insights]\n";
+    Card result;
+    const auto items = requests(hidden);
+    const auto limit = std::min(budget, kMaxCardBytes);
+    // Keep established preferences in the stable prefix. Reserve only the
+    // remaining space for checks, even when a turn mentions multiple steps.
+    for (const auto& item : items) {
+        if (!item.before.empty()) continue;
+        if (std::max(header.size(), result.general.size()) + item.text.size() + 3 > limit) continue;
+        if (result.general.empty()) result.general = header;
+        result.general += std::format("- {}\n", item.text);
     }
-    return card.size() == header ? std::string{} : card;
+    result.bytes = result.general.size();
+    std::unordered_set<std::string_view> grouped;
+    for (const auto& item : items) {
+        if (item.before.empty() || !grouped.insert(item.before).second) continue;
+        const auto label = result.general.empty() ? header : turn_header;
+        const auto used = result.bytes + (result.workflows.lines.empty() ? label.size() : 0);
+        std::string line = std::format("- Before {}, favor checking ", item.before);
+        const auto prefix = line.size();
+        for (const auto& other : items) {
+            if (other.before != item.before) continue;
+            const std::string_view separator = line.size() == prefix ? "" : ", ";
+            if (used + line.size() + separator.size() + other.check.size() + 2 <= limit)
+                line.append(separator).append(other.check);
+        }
+        if (line.size() == prefix) continue;
+        result.bytes = used + line.size() + 2;
+        result.workflows.header = label;
+        result.workflows.lines.emplace_back(item.before, line + ".\n");
+    }
+    return result;
+}
+
+std::string UserInsights::prompt_block(std::span<const std::string> hidden, std::size_t budget) const {
+    auto result = card(hidden, budget);
+    result.general += result.workflows.header;
+    for (const auto& [_, line] : result.workflows.lines) result.general += line;
+    return result.general;
 }
 
 std::string UserInsights::audit(std::span<const std::string> hidden) const {

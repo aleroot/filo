@@ -4876,7 +4876,7 @@ TEST_CASE("Insights settings reach provider requests and corrections replace the
         data.session_id = id;
         data.created_at = data.last_active_at = "2026-09-01T10:00:00Z";
         data.memory.emplace().store = store.path().string();
-        data.messages.push_back({.role = "user", .content = "Please add unit tests, then push."});
+        data.messages.push_back({.role = "user", .content = "Please add unit tests. Run benchmarks then commit. Check compatibility then push."});
         REQUIRE(sessions.save(data));
     }
     auto memory = std::make_shared<core::memory::MemorySystem>(
@@ -4917,12 +4917,33 @@ TEST_CASE("Insights settings reach provider requests and corrections replace the
     REQUIRE(first.contains("[Insights]"));
     CHECK(first.contains("focused automated tests"));
     CHECK_FALSE(first.contains("then push"));
+    const auto turn = [&](std::string prompt) {
+        send_and_wait(agent, std::move(prompt));
+        return provider->requests_snapshot().back().prompt_plan;
+    };
+    const auto commit = turn("Commit the changes, but don't push.");
+    CHECK(provider->requests_snapshot().back().messages.front().content.contains("performance against baseline"));
+    const auto push = turn("Now push.");
+    CHECK_FALSE(provider->requests_snapshot().back().messages.front().content.contains("performance against baseline"));
+    CHECK_FALSE(first.contains("performance against baseline"));
+    CHECK(commit.render().contains("performance against baseline"));
+    CHECK_FALSE(commit.render().contains("backward compatibility"));
+    CHECK(push.render().contains("backward compatibility"));
+    CHECK_FALSE(push.render().contains("performance against baseline"));
+    CHECK(commit.render_through(core::context::PromptStability::Session)
+          == push.render_through(core::context::PromptStability::Session));
+    CHECK_FALSE(request().contains("Before a requested push"));
+    run("/memory insights hide before-commit-benchmark");
+    CHECK_FALSE(turn("Commit.").render().contains("performance against baseline"));
+    run("/memory insights restore before-commit-benchmark");
+    CHECK(turn("Commit.").render().contains("performance against baseline"));
     run("/memory insights hide tests");
     CHECK_FALSE(request().contains("[Insights]"));
     run("/memory insights restore tests");
     CHECK(request().contains("[Insights]"));
     run("/memory insights off");
     CHECK_FALSE(request().contains("[Insights]"));
+    CHECK_FALSE(turn("Commit and push.").render().contains("[Insights]"));
     CHECK_FALSE(store.settings().insights);
 }
 

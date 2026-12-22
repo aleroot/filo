@@ -143,6 +143,10 @@ ContextBuilder& ContextBuilder::with_tool_selection(core::tools::ToolSelection t
     return *this;
 }
 
+bool allows_memory_prompt(const SessionContext& context) {
+    return context.memory_policy.use_memories && !core::landrun::LandrunSettings::instance().enabled();
+}
+
 ContextBuilder& ContextBuilder::with_memory_prompt(std::string prompt) {
     memory_prompt_ = std::move(prompt);
     return *this;
@@ -183,8 +187,7 @@ std::vector<ContextLayer> ContextBuilder::build_layers() const
         framing_->workspace(session_context_));
 
     if (!include_project_context_) {
-        if (session_context_.memory_policy.use_memories
-            && !core::landrun::LandrunSettings::instance().enabled()) {
+        if (allows_memory_prompt(session_context_)) {
             append_layer(layers, ContextLayerKind::Memory, PromptStability::Session,
                          "memory", memory_prompt_);
         }
@@ -232,8 +235,7 @@ std::vector<ContextLayer> ContextBuilder::build_layers() const
         // Context discovery must not prevent agent startup.
     }
 
-    if (session_context_.memory_policy.use_memories
-        && !core::landrun::LandrunSettings::instance().enabled()) {
+    if (allows_memory_prompt(session_context_)) {
         append_layer(layers, ContextLayerKind::Memory, PromptStability::Session,
                      "memory", memory_prompt_);
     }

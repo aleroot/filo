@@ -563,6 +563,72 @@ TEST_CASE("Ambiguous double negatives do not retire an established preference", 
     CHECK(conversation.signals.front().opposed);
 }
 
+TEST_CASE("Insights learn ordered checks, not mere co-occurrence", "[insights]") {
+    using namespace core::session;
+    std::vector<ConversationSignals> history;
+    for (auto text : {"Run the tests, then push.", "Before pushing, run unit tests.",
+                      "Please run the test suite before you push."}) {
+        auto& conversation = history.emplace_back(ConversationSignals{std::to_string(history.size()), {}});
+        observe_preferences(conversation, text, 1);
+        observe_preferences(conversation, text, 2);
+    }
+    const auto items = recurring_preferences(history);
+    REQUIRE(items.size() == 1);
+    CHECK(items.front().id == "before-push-test-run");
+    CHECK(items.front().conversations == 3);
+    CHECK(items.front().message == 2);
+    CHECK(known_preference(items.front().id));
+    CHECK_FALSE(known_preference("before-push-arbitrary"));
+    CHECK(recurring_preferences(std::span(history).first(2)).empty());
+
+    observe_preferences(history.front(), "Skip the tests before committing.", 3);
+    REQUIRE(recurring_preferences(history).size() == 1);
+    observe_preferences(history.front(), "Do not run tests before pushing.", 4);
+    CHECK(recurring_preferences(history).empty());
+    observe_preferences(history.front(), "Before pushing run tests.", 5);
+    CHECK(recurring_preferences(history).size() == 1);
+
+    for (auto text : {"Commit then run tests.", "Run tests. Then commit.", "Run tests then don't commit.",
+                      "If I run tests then commit the code.", "Run tests then commit message.",
+                      "Example: run tests then commit.", "Run tests then commit to private@example.org.",
+                      "He wrote “run tests then commit”.", "Don't skip the tests before committing.",
+                      "Run tests after committing.", "Run tests before deploying."}) {
+        CAPTURE(text);
+        ConversationSignals conversation{"aaaaaaaa", {}};
+        observe_preferences(conversation, text, 1);
+        CHECK(conversation.signals.empty());
+    }
+}
+
+TEST_CASE("Workflow checks share one bounded line but can be hidden individually", "[memory][insights]") {
+    History history;
+    const auto store = history.dir.path / "memory.json";
+    for (const auto* id : {"aaaaaaaa", "bbbbbbbb", "cccccccc"}) {
+        auto data = history.session(id, history.dir.path, "2026-09-01T10:00:00Z");
+        data.memory.emplace().store = store.string();
+        history.conversation(data, {message("user", "Review the diff and run tests then commit.")});
+    }
+    core::memory::UserInsights insights(history.store, store);
+    insights.refresh();
+    const auto card = insights.prompt_block({}, 640);
+    CHECK_THAT(card, ContainsSubstring("Before a requested commit, favor checking the diff for defects, test results."));
+    const std::vector<std::string> hidden{"before-commit-review"};
+    const auto projection = insights.card({}, 640);
+    CHECK(projection.general.empty());
+    CHECK(projection.bytes == card.size());
+    CHECK(projection.workflows.for_turn("Please commit.") == card);
+    CHECK(projection.workflows.for_turn("Explain the commit history.").empty());
+    CHECK(projection.workflows.for_turn("Do not commit.").empty());
+    CHECK(projection.workflows.for_turn("Push the branch.").empty());
+    const auto shorter = insights.prompt_block(hidden, 640);
+    CHECK_THAT(shorter, ContainsSubstring("Before a requested commit, favor checking test results."));
+    CHECK_FALSE(shorter.contains("defects"));
+    CHECK(insights.prompt_block({}, shorter.size()) == shorter);
+    CHECK(insights.prompt_block({}, shorter.size() - 1).empty());
+    CHECK_THAT(insights.audit(hidden), ContainsSubstring("before-commit-review · hidden"));
+    CHECK_THAT(insights.audit(hidden), ContainsSubstring("before-commit-test-run · 3 conversations"));
+}
+
 TEST_CASE("Insights count independent evidence and never quote arbitrary input", "[insights]") {
     using namespace core::session;
     std::vector<ConversationSignals> history;
@@ -577,7 +643,8 @@ TEST_CASE("Insights count independent evidence and never quote arbitrary input",
         observe_preferences(conversation, "Do a single-line commit then push.", 7);
     }
     const auto items = recurring_preferences(history);
-    REQUIRE(items.size() == 3);
+    REQUIRE(items.size() == 4);
+    CHECK(items[3].id == "before-commit-design");
     CHECK(items[0].id == "design");
     CHECK(items[0].message == 1);
     CHECK(items[1].id == "regressions");

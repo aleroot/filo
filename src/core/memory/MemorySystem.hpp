@@ -27,6 +27,7 @@ struct SemanticPromptProjection {
     std::string block;
     std::vector<std::string> recalled_entry_ids;
     bool awaiting_insights = false;
+    core::session::WorkflowHints workflows;
 };
 
 /**

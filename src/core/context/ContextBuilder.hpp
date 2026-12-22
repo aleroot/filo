@@ -34,6 +34,8 @@ struct ProjectFactsSnapshot {
     const ProjectFactsSnapshot& previous,
     const ProjectFactsSnapshot& current);
 
+[[nodiscard]] bool allows_memory_prompt(const SessionContext& context);
+
 class ContextBuilder {
 public:
     explicit ContextBuilder(const SessionContext& session_context);

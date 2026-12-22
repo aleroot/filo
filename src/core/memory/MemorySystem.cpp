@@ -39,10 +39,12 @@ SemanticPromptProjection MemorySystem::semantic_prompt_projection(
         // Observe availability before the read can start a background scan.
         // If it completes during the read, the card may already be present.
         const bool cold = !insights_->ready();
-        result.block = insights_->prompt_block(state.settings.hidden_insights, available);
-        result.awaiting_insights = cold && result.block.empty();
-        if (limit && !result.block.empty()) {
-            auto remaining = limit - result.block.size();
+        auto card = insights_->card(state.settings.hidden_insights, available);
+        result.block = std::move(card.general);
+        result.workflows = std::move(card.workflows);
+        result.awaiting_insights = cold && !card.bytes;
+        if (limit && card.bytes) {
+            auto remaining = limit - card.bytes;
             state.unselected_entries += std::erase_if(state.entries, [&](const MemoryEntry& entry) {
                 if (entry.content.size() > remaining) return true;
                 remaining -= entry.content.size();

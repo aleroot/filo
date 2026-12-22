@@ -4,6 +4,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace core::session {
@@ -27,6 +28,18 @@ struct RecurringPrompt {
     std::size_t conversations = 0;
     std::string session_id;
     std::size_t message = 0;
+    // A single card line can combine several independently auditable checks.
+    std::string_view before = {};
+    std::string_view check = {};
+    std::string_view parent = {};
+};
+
+/// Bounded, trusted lines frozen with the rest of the memory projection.
+/// Match the current turn without reopening the store or rewriting the stable prefix.
+struct WorkflowHints {
+    std::string header;
+    std::vector<std::pair<std::string_view, std::string>> lines;
+    [[nodiscard]] std::string for_turn(std::string_view prompt) const;
 };
 
 /// Add a visible user message in transcript order.

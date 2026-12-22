@@ -15,6 +15,7 @@
 #include "../power/SleepInhibitor.hpp"
 #include "../power/WakeHold.hpp"
 #include "../session/GoalManager.hpp"
+#include "../session/RecurringPrompts.hpp"
 #include "../session/SessionData.hpp"
 #include "../session/ExecutionJournal.hpp"
 #include "../session/SessionEfficiencyController.hpp"
@@ -328,6 +329,7 @@ public:
         core::context::PromptPlan plan;
         std::string prefix;
         std::vector<std::string> memory_entry_ids;
+        core::session::WorkflowHints workflows;
         SessionSettings settings;
         std::optional<SessionSettings> announced_settings;
         std::optional<std::string> task_state;
@@ -788,6 +790,7 @@ private:
         // IDs match the frozen prompt plan for this turn, even if memory is
         // refreshed while tool calls are in flight.
         std::vector<std::string> memory_entry_ids;
+        std::string workflow_hint;
         // Destructive history replacement invalidates callbacks from every
         // older turn. Ordinary appends and in-turn compaction keep this stable.
         std::uint64_t conversation_generation = 0;
@@ -1363,6 +1366,7 @@ private:
     bool stable_prompt_prefix_dirty_ = true;
     /// Rebuild once at a turn boundary when a cold Insights scan finishes.
     bool awaiting_insights_ = false;
+    core::session::WorkflowHints workflow_hints_;
     /// Guarded by history_mutex_.
     core::tools::ToolSelection tool_selection_;
     /// How the stable prompt is written for the current model and mode

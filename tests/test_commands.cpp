@@ -437,11 +437,12 @@ TEST_CASE("CommandExecutor - Basic Routing", "[commands]") {
         ctx.audit_insights_fn = [](const core::memory::MemorySettings& settings) {
             return settings.hidden_insights.empty() ? "visible" : "hidden";
         };
-        for (auto action : {"", " hide design", " hide design", " restore design"}) {
+        for (auto action : {"", " hide design", " hide design", " restore design",
+                            " hide before-commit-review", " restore before-commit-review"}) {
             *mock_history = "";
             ctx.text = std::string("/memory insights") + action;
             REQUIRE(executor.try_execute(ctx.text, ctx));
-            const bool hidden = ctx.text.ends_with("hide design");
+            const bool hidden = ctx.text.contains(" hide ");
             CHECK(memory_state->settings.hidden_insights.size() == (hidden ? 1 : 0));
             CHECK(*mock_history == (hidden ? "hidden" : "visible"));
         }
