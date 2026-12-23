@@ -9,6 +9,8 @@
 
 #include <simdjson.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <format>
@@ -51,6 +53,15 @@ constexpr std::int64_t kMaxPromptIndex = 1'000'000;
         return std::unexpected(std::format("'{}' requires '{}'.", action, key));
     }
     return value;
+}
+
+/// Whether @p verification only holds the place of an answer.
+[[nodiscard]] bool is_placeholder(std::string_view verification) {
+    constexpr std::array<std::string_view, 9> kPlaceholders{
+        "tbd", "todo", "pending", "n/a", "na", "none", "-", "unverified", "not verified"};
+    auto text = core::utils::str::to_lower_ascii_copy(verification);
+    while (text.ends_with('.')) text.pop_back();
+    return std::ranges::contains(kPlaceholders, text);
 }
 
 [[nodiscard]] std::expected<bool, std::string> flag_argument(simdjson::dom::object args,
@@ -329,6 +340,38 @@ void write_forks(core::utils::JsonWriter& w, const std::vector<fork::ForkView>& 
     return std::move(w).take();
 }
 
+[[nodiscard]] std::string render_told(const fork::Told& told) {
+    core::utils::JsonWriter w(512);
+    {
+        auto _ = w.object();
+        w.kv_str("action", "tell").comma().key("forks");
+        bool halted = false;
+        {
+            auto _forks = w.array();
+            for (std::size_t i = 0; i < told.forks.size(); ++i) {
+                if (i > 0) w.comma();
+                const auto& entry = told.forks[i];
+                auto _fork = w.object();
+                w.kv_str("fork_id", entry.fork_id)
+                    .comma().kv_str("title", entry.title)
+                    .comma().kv_bool("told", entry.told);
+                if (entry.told) {
+                    w.comma().kv_bool("running", entry.running);
+                    halted = halted || !entry.running;
+                } else {
+                    w.comma().kv_str("error", entry.error);
+                }
+            }
+        }
+        if (halted) {
+            w.comma().kv_str("note",
+                "A fork that is not running has the message, but reads it only once it "
+                "continues: resume it, or, if it asks the user something, once they answer.");
+        }
+    }
+    return std::move(w).take();
+}
+
 [[nodiscard]] std::expected<fork::StartOrder, std::string> parse_start(simdjson::dom::object args) {
     fork::StartOrder order;
     auto title = required_text(args, "title", "start");
@@ -476,7 +519,23 @@ struct Selection {
     auto verification = text_argument(args, "verification");
     if (!verification) return std::unexpected(verification.error());
     order.verification = std::move(*verification);
+    if (order.outcome == fork::Outcome::done
+        && (order.verification.empty() || is_placeholder(order.verification))) {
+        return std::unexpected(
+            "'deliver' with outcome done requires 'verification': what you ran or read to check "
+            "the work, and the result. If you could not check it, say so and why.");
+    }
     return order;
+}
+
+[[nodiscard]] std::expected<fork::TellOrder, std::string> parse_tell(simdjson::dom::object args) {
+    auto message = required_text(args, "message", "tell");
+    if (!message) return std::unexpected(message.error());
+    auto selection = parse_selection(args, "Tell");
+    if (!selection) return std::unexpected(selection.error());
+    return fork::TellOrder{.message = std::move(*message),
+                           .group = std::move(selection->group),
+                           .forks = std::move(selection->forks)};
 }
 
 [[nodiscard]] std::expected<fork::ResumeOrder, std::string> parse_resume(simdjson::dom::object args) {
@@ -526,9 +585,13 @@ ToolDefinition ForkTool::get_definition() const {
             "`timeout_seconds` (600 by default), and returns their "
             "report. Wait only when you cannot continue without the result: a fork that "
             "delivers later reaches this conversation anyway.\n"
+            "- tell: hands `message` to a `group`, the listed `forks`, or every working fork, "
+            "which read it before their next step. Use it when you learn something that "
+            "changes their work. It does not reach a fork that already delivered.\n"
             "- deliver (inside a fork only): hand your assignment back with `outcome` (done "
             "or blocked), `summary`, `artifacts` (branch, commits, pull request) and "
-            "`verification`.\n"
+            "`verification` (required for done: how you checked the work, or why you could "
+            "not).\n"
             "- resume: continue forks that stopped without delivering (a `group`, the listed "
             "`forks`, or every halted fork). A fork whose provider failed or whose turn ended "
             "is restarted from where it stopped; a closed thread is reopened. Use it once the "
@@ -546,7 +609,7 @@ ToolDefinition ForkTool::get_definition() const {
             "checkout.\n"
             "At most 4 forks work at once, and a fork cannot fork.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","deliver","resume","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"at":{"type":"integer","description":"start: the last of the user's prompts whose turn the fork keeps: 1 the first, -1 the latest."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, resume, land: the group to act on."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, resume, land: fork ids to act on."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work."}},"required":["action"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["start","status","wait","tell","deliver","resume","land"]},"title":{"type":"string","description":"start: short label for the fork's thread."},"task":{"type":"string","description":"start: what the fork must achieve and when it is done."},"context":{"type":"string","enum":["full","answers","none"],"description":"start: how much of this conversation the fork inherits."},"at":{"type":"integer","description":"start: the last of the user's prompts whose turn the fork keeps: 1 the first, -1 the latest."},"cwd":{"type":"string","description":"start: the fork's working directory, inside the workspace."},"isolation":{"type":"string","enum":["auto","shared","worktree"],"description":"start: where the fork writes."},"base":{"type":"string","description":"start: the branch, tag or commit the fork's new branch starts from, in its own worktree."},"group":{"type":"string","description":"start: forks of one group report together. wait, tell, resume, land: the group to act on."},"then":{"type":"string","description":"start: what this conversation does once the group joins."},"open":{"type":"boolean","description":"start: show the fork to the user now."},"forks":{"type":"array","items":{"type":"string"},"description":"wait, tell, resume, land: fork ids to act on."},"land_as":{"type":"string","enum":["changes","merge"],"description":"land: uncommitted changes (default) or a merge of the fork's branch."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":3600,"description":"wait: longest wait."},"message":{"type":"string","description":"tell: what the forks should know."},"outcome":{"type":"string","enum":["done","blocked"],"description":"deliver: how the assignment ended."},"summary":{"type":"string","description":"deliver: what you did and found."},"artifacts":{"type":"string","description":"deliver: branch, commits, pull request."},"verification":{"type":"string","description":"deliver: how you checked the work, or why you could not. Required for done."}},"required":["action"],"additionalProperties":false})",
         // No hint: only `start` and `land` ask the user (needs_permission),
         // and the fork's own tools ask for themselves in its thread.
         .annotations = {},
@@ -582,7 +645,7 @@ std::string ForkTool::run(const std::string& json_args,
     if (auto invalid = detail::validate_object_arguments(
             doc, names::kFork,
             {"action", "title", "task", "context", "at", "cwd", "isolation", "base", "group", "then",
-             "open", "forks", "timeout_seconds", "outcome", "summary", "artifacts",
+             "open", "forks", "timeout_seconds", "message", "outcome", "summary", "artifacts",
              "verification", "land_as"})) {
         return *invalid;
     }
@@ -593,7 +656,7 @@ std::string ForkTool::run(const std::string& json_args,
     // may start or land a fork.
     std::string_view action;
     if (args["action"].get(action) != simdjson::SUCCESS) {
-        return error_json("'action' must be start, status, wait, deliver, resume or land.");
+        return error_json("'action' must be start, status, wait, tell, deliver, resume or land.");
     }
 
     std::shared_ptr<core::fork::ForkHost> host;
@@ -623,6 +686,12 @@ std::string ForkTool::run(const std::string& json_args,
         auto result = host->wait(session_id, *order, cancelled);
         return result ? render_wait(*result) : error_json(result.error());
     }
+    if (action == "tell") {
+        auto order = parse_tell(args);
+        if (!order) return error_json(order.error());
+        auto told = host->tell(session_id, *order);
+        return told ? render_told(*told) : error_json(told.error());
+    }
     if (action == "deliver") {
         auto order = parse_deliver(args);
         if (!order) return error_json(order.error());
@@ -641,7 +710,7 @@ std::string ForkTool::run(const std::string& json_args,
         auto landed = host->land(session_id, *order);
         return landed ? render_landed(*landed) : error_json(landed.error());
     }
-    return error_json("'action' must be start, status, wait, deliver, resume or land.");
+    return error_json("'action' must be start, status, wait, tell, deliver, resume or land.");
 }
 
 } // namespace core::tools

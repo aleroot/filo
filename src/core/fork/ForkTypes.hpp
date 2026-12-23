@@ -144,6 +144,9 @@ struct Child {
     bool landed = false;
     /// StartOrder::key; empty for forks the model started.
     std::string key = {};
+    /// The start of its task on one line, for the forks that work beside it;
+    /// empty for forks started before it was recorded.
+    std::string task = {};
 };
 
 /// Forks the parent joins together: it hears from them once all delivered.

@@ -82,6 +82,7 @@ public:
     std::optional<forks::DeliverOrder> delivered;
     std::optional<forks::LandOrder> landed;
     std::optional<forks::ResumeOrder> resumed_order;
+    std::optional<forks::TellOrder> told;
     /// What status reports; the liveness tests fill it.
     forks::StatusReport status_report;
     /// When set, wait returns this instead of a completed join.
@@ -130,6 +131,15 @@ public:
                       forks::ResumedFork{.fork_id = "b", .title = "b", .running = true},
                       forks::ResumedFork{.fork_id = "c", .title = "c", .delivered = true},
                       forks::ResumedFork{.fork_id = "d", .title = "d", .error = "its thread is not open"}},
+        };
+    }
+    std::expected<forks::Told, std::string> tell(std::string_view,
+                                                 const forks::TellOrder& order) override {
+        told = order;
+        return forks::Told{
+            .forks = {forks::ToldFork{.fork_id = "a", .title = "a", .told = true, .running = true},
+                      forks::ToldFork{.fork_id = "b", .title = "b", .told = true},
+                      forks::ToldFork{.fork_id = "c", .title = "c", .error = "it already delivered"}},
         };
     }
     std::expected<forks::LandReport, std::string> land(std::string_view,
@@ -327,7 +337,8 @@ TEST_CASE("A session keeps its lineage across save and load", "[fork][session]")
     data.forks.children.push_back(forks::Child{
         .session_id = "child001", .title = "frontend", .group = "invites",
         .working_dir = "/w/frontend", .branch = "filo/fork-x", .created_at = "t",
-        .announced = true, .announced_revision = 2, .key = "note:week"});
+        .announced = true, .announced_revision = 2, .key = "note:week",
+        .task = "Build the dialog."});
     data.forks.groups.push_back(forks::Group{.name = "invites", .then = "e2e", .joined = true});
 
     data.created_at = "2026-12-10T10:00:00Z";
@@ -351,6 +362,7 @@ TEST_CASE("A session keeps its lineage across save and load", "[fork][session]")
     CHECK(forks.children[0].announced);
     CHECK(forks.children[0].announced_revision == 2);
     CHECK(forks.children[0].key == "note:week");
+    CHECK(forks.children[0].task == "Build the dialog.");
     REQUIRE(forks.groups.size() == 1);
     CHECK(forks.groups[0].joined);
     CHECK(forks.groups[0].then == "e2e");
@@ -772,6 +784,26 @@ TEST_CASE("A fork's assignment tells it where it works and how to report", "[for
                                         "under /data/wt/mlx-1"));
 }
 
+TEST_CASE("Forks read what works beside them and what their parent tells them", "[fork][messages]") {
+    const forks::Child api{.session_id = "b1", .title = "api", .working_dir = "/w/api",
+                           .branch = "filo/fork-api", .task = forks::task_opening("Add\n  POST /invites.")};
+    const auto beside = forks::assignment_text(forks::Assignment{
+        .parent_id = "p", .parent_label = "app", .title = "t", .task = "x", .working_dir = "/w",
+        .siblings = {api}});
+    const std::string line = "- \"api\", on branch `filo/fork-api`, in /w/api: Add POST /invites.\n";
+    CHECK_THAT(beside, ContainsSubstring("have not delivered yet:\n" + line));
+    CHECK_THAT(forks::sibling_text(api), ContainsSubstring(line));
+    CHECK_THAT(forks::sibling_text(api), ContainsSubstring("not from the user"));
+
+    const auto alone = forks::assignment_text(forks::Assignment{
+        .parent_id = "p", .parent_label = "app", .title = "t", .task = "x", .working_dir = "/w"});
+    CHECK_THAT(alone, !ContainsSubstring("Other forks"));
+
+    CHECK(forks::task_opening(std::string(5000, 'x')).size() < 400);
+    const std::string message(256, 'm');
+    CHECK_THAT(forks::tell_text("app", message), ContainsSubstring("\n\n" + message + "\n"));
+}
+
 TEST_CASE("Fork messages preserve fields at libc++'s 256-byte buffer boundaries",
           "[fork][messages]") {
     for (const auto size : {255, 256, 257, 512, 768}) {
@@ -928,11 +960,11 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK_THAT(tool.execute(R"({"action":"deliver","outcome":"abandoned","summary":"s"})", context),
                ContainsSubstring("done or blocked"));
     CHECK_THAT(tool.execute(R"({"action":"merge"})", context),
-               ContainsSubstring("start, status, wait, deliver, resume or land"));
+               ContainsSubstring("start, status, wait, tell, deliver, resume or land"));
     // Only the exact spelling the permission gate asks about starts a fork.
     host->started.reset();
     CHECK_THAT(tool.execute(R"({"action":"start ","title":"t","task":"x"})", context),
-               ContainsSubstring("start, status, wait, deliver, resume or land"));
+               ContainsSubstring("start, status, wait, tell, deliver, resume or land"));
     CHECK_FALSE(host->started.has_value());
     CHECK_THAT(tool.execute(R"({"action":"start","title":"t","task":"x","model":"m"})", context),
                ContainsSubstring("Unknown argument"));
@@ -977,6 +1009,49 @@ TEST_CASE("fork reads the model's arguments and refuses bad ones", "[fork][tool]
     CHECK(host->delivered->outcome == forks::Outcome::blocked);
     CHECK(host->delivered->artifacts == "branch x");
     CHECK_THAT(delivered, ContainsSubstring(R"("delivered":true)"));
+}
+
+TEST_CASE("A finished fork says how it checked its work", "[fork][tool]") {
+    auto host = std::make_shared<RecordingHost>();
+    core::tools::ForkTool tool;
+    tool.set_host(host);
+    const auto context = test_support::make_session_context(
+        {.primary = fs::temp_directory_path()}, core::context::SessionTransport::cli, "f1");
+    const auto deliver = [&](std::string_view verification) {
+        return tool.execute(std::format(
+            R"({{"action":"deliver","outcome":"done","summary":"s","verification":{}}})", verification),
+            context);
+    };
+    for (const auto* missing : {"null", "\"\"", "\" TBD \"", "\"n/a\"", "\"Not verified.\""}) {
+        CAPTURE(missing);
+        CHECK_THAT(deliver(missing), ContainsSubstring("requires 'verification'"));
+        CHECK_FALSE(host->delivered.has_value());
+    }
+    std::ignore = deliver("\"Not verified: no device here.\"");
+    REQUIRE(host->delivered.has_value());
+    CHECK(host->delivered->verification == "Not verified: no device here.");
+}
+
+TEST_CASE("fork tell hands forks a message and says who has it", "[fork][tool][tell]") {
+    auto host = std::make_shared<RecordingHost>();
+    core::tools::ForkTool tool;
+    tool.set_host(host);
+    const auto context = test_support::make_session_context(
+        {.primary = fs::temp_directory_path()}, core::context::SessionTransport::cli, "parent01");
+
+    const auto out = tool.execute(
+        R"({"action":"tell","message":"The API is v2.","forks":["a","b","c"]})", context);
+    REQUIRE(host->told.has_value());
+    CHECK(host->told->message == "The API is v2.");
+    CHECK(host->told->forks == std::vector<std::string>{"a", "b", "c"});
+    CHECK_THAT(out, ContainsSubstring(R"("fork_id":"a","title":"a","told":true,"running":true)"));
+    CHECK_THAT(out, ContainsSubstring(R"("told":false,"error":"it already delivered")"));
+    CHECK_THAT(out, ContainsSubstring("resume it"));
+
+    CHECK_THAT(tool.execute(R"({"action":"tell"})", context),
+               ContainsSubstring("'tell' requires 'message'"));
+    CHECK_THAT(tool.execute(R"({"action":"tell","message":"m","group":"g","forks":["a"]})", context),
+               ContainsSubstring("not both"));
 }
 
 TEST_CASE("fork resume continues halted forks and reports each", "[fork][tool][resume]") {
@@ -1080,6 +1155,7 @@ TEST_CASE("Starting or landing a fork asks the user", "[fork][tool][permissions]
         CHECK(needs_permission(fork, profile, R"({"action":"land"})"));
         CHECK_FALSE(needs_permission(fork, profile, R"({"action":"status"})"));
         CHECK_FALSE(needs_permission(fork, profile, R"({"action":"wait"})"));
+        CHECK_FALSE(needs_permission(fork, profile, R"({"action":"tell","message":"m"})"));
         CHECK_FALSE(needs_permission(fork, profile, R"({"action":"deliver","outcome":"done"})"));
     }
     CHECK_FALSE(needs_permission(fork, PermissionProfile::Autonomous, R"({"action":"start"})"));

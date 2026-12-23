@@ -685,6 +685,83 @@ TEST_CASE("A parent can resume a fork that stopped without delivering", "[fork][
                ContainsSubstring("not a fork"));
 }
 
+TEST_CASE("Forks working side by side know of each other", "[fork][forker][siblings]") {
+    World world;
+    world.accepts_mid_turn = true;
+    world.parent();
+    REQUIRE(world.forker->start("parent01", order("api")));
+    CHECK_THAT(world.prompts_of("fork0001").at(0), !ContainsSubstring("Other forks"));
+    REQUIRE(world.forker->start("parent01", order("dialog")));
+    CHECK_THAT(world.prompts_of("fork0002").at(0), ContainsSubstring("- \"api\""));
+    CHECK_THAT(world.prompts_of("fork0002").at(0), !ContainsSubstring("- \"dialog\""));
+    REQUIRE(world.told_to("fork0001").size() == 1);
+    CHECK_THAT(world.told_to("fork0001")[0].content, ContainsSubstring("- \"dialog\""));
+    CHECK(world.told_to("fork0001")[0].synthetic);
+    CHECK(world.told_to("fork0002").empty());
+
+    // One that delivered works no more: neither side hears of the other.
+    REQUIRE(world.forker->deliver("fork0001", done("ok")));
+    REQUIRE(world.forker->start("parent01", order("docs")));
+    CHECK_THAT(world.prompts_of("fork0003").at(0), !ContainsSubstring("- \"api\""));
+    CHECK(world.told_to("fork0001").size() == 1);
+    CHECK(world.told_to("fork0002").size() == 1);
+}
+
+TEST_CASE("A parent tells its forks what changes their work", "[fork][forker][tell]") {
+    World world;
+    const auto parent = world.parent();
+    CHECK_THAT(world.forker->tell("parent01", {.message = "m"}).error(),
+               ContainsSubstring("No fork"));
+    REQUIRE(world.forker->start("parent01", order("one", {}, "g")));
+    REQUIRE(world.forker->start("parent01", order("two", {}, "g")));
+    world.accepts_mid_turn = true;
+
+    // A running fork reads it in its turn.
+    const auto named = world.forker->tell(
+        "parent01", {.message = "The API is v2.", .forks = {"fork0001"}});
+    REQUIRE(named.has_value());
+    REQUIRE(named->forks.size() == 1);
+    CHECK(named->forks[0].told);
+    CHECK(named->forks[0].running);
+    REQUIRE(world.told_to("fork0001").size() == 1);
+    CHECK_THAT(world.told_to("fork0001")[0].content, ContainsSubstring("The API is v2."));
+    CHECK(world.told_to("fork0002").empty());
+
+    // A turn that takes no message now runs it next.
+    world.accepts_mid_turn = false;
+    REQUIRE(world.forker->tell("parent01", {.message = "Later.", .forks = {"fork0001"}}));
+    CHECK_THAT(world.prompts_of("fork0001").back(), ContainsSubstring("Later."));
+
+    // A halted one keeps it without starting a turn.
+    const auto two = world.threads.find("fork0002");
+    static_cast<void>(two->finish_turn(false));
+    const auto halted = world.forker->tell("parent01", {.message = "Kept.", .forks = {"fork0002"}});
+    REQUIRE(halted.has_value());
+    CHECK(halted->forks[0].told);
+    CHECK_FALSE(halted->forks[0].running);
+    CHECK_FALSE(two->turn_active());
+    CHECK_THAT(world.told_to("fork0002").back().content, ContainsSubstring("Kept."));
+
+    // A delivered one is refused in its group, and left out of a broadcast.
+    world.accepts_mid_turn = true;
+    REQUIRE(world.forker->deliver("fork0001", done("ok")));
+    const auto group = world.forker->tell("parent01", {.message = "All.", .group = "g"});
+    REQUIRE(group.has_value());
+    REQUIRE(group->forks.size() == 2);
+    CHECK_FALSE(group->forks[0].told);
+    CHECK_THAT(group->forks[0].error, ContainsSubstring("already delivered"));
+    CHECK(group->forks[1].told);
+    const auto working = world.forker->tell("parent01", {.message = "All."});
+    REQUIRE(working.has_value());
+    REQUIRE(working->forks.size() == 1);
+    CHECK(working->forks[0].fork_id == "fork0002");
+
+    CHECK_THAT(world.forker->tell("parent01", {.message = "m", .forks = {"stranger"}}).error(),
+               ContainsSubstring("not a fork"));
+    CHECK_THAT(world.forker->tell("parent01", {.message = "m", .group = "nope"}).error(),
+               ContainsSubstring("no group"));
+}
+
 TEST_CASE("A resume reopens a closed fork from its saved session", "[fork][forker][resume]") {
     World world;
     world.parent();

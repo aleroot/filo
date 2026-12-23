@@ -182,12 +182,16 @@ the checkout's uncommitted changes and with no upstream set: work meant for a pu
 leaves alone a checkout another root builds against.
 
 When a fork is done it delivers a report: the outcome, a summary, artifacts such as a branch or pull
-request, and how it checked the work. Forks started with the same `group` report together once all
+request, and how it checked the work, or why it could not. Forks started with the same `group` report together once all
 of them delivered; a `then` set for the group makes the parent continue with that follow-up on its
 own, but only when every fork finished. The parent also hears from forks that deliver while it is
 closed, the next time it is opened. Starting a fork asks for approval unless YOLO is on; at most
 four forks of one thread work at once, and a fork cannot fork again. `/fork` still copies the
 conversation by hand.
+
+While forks work, the parent can send them a message with the `tell` action when it learns something
+that changes their work. Each fork also knows which other forks of its parent are still working, and
+on what, so they stay out of each other's way.
 
 The work of a fork in a worktree comes back with the `fork` tool's `land` action, which also asks
 for approval unless YOLO is on. By default what the fork changed, committed or not, becomes

@@ -47,6 +47,7 @@ void write_child(core::utils::JsonWriter& w, const Child& child) {
         .comma().kv_str("checkout", child.checkout)
         .comma().kv_bool("landed", child.landed);
     if (!child.key.empty()) w.comma().kv_str("key", child.key);
+    if (!child.task.empty()) w.comma().kv_str("task", child.task);
 }
 
 void write_group(core::utils::JsonWriter& w, const Group& group) {
@@ -154,6 +155,7 @@ Lineage parse_lineage_json(simdjson::dom::object object) {
                 .checkout = text(child_object, "checkout"),
                 .landed = flag(child_object, "landed"),
                 .key = text(child_object, "key"),
+                .task = text(child_object, "task"),
             };
             if (!child.session_id.empty()) lineage.children.push_back(std::move(child));
         }

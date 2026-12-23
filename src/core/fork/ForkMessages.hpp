@@ -37,10 +37,21 @@ struct Assignment {
     /// What the branch started from; empty when it continues the checkout's
     /// HEAD and uncommitted changes.
     std::string base = {};
+    /// The parent's other forks that have not delivered.
+    std::vector<Child> siblings = {};
 };
 
 /// The first message of a fork's own conversation.
 [[nodiscard]] std::string assignment_text(const Assignment& assignment);
+
+/// What Child::task keeps of a fork's task.
+[[nodiscard]] std::string task_opening(std::string_view task);
+
+/// What a working fork hears when its parent starts @p newcomer beside it.
+[[nodiscard]] std::string sibling_text(const Child& newcomer);
+
+/// What a fork hears when the thread that started it tells it @p message.
+[[nodiscard]] std::string tell_text(std::string_view parent_label, std::string_view message);
 
 /// The files a fork's turns changed, by its session id.
 using ChangedFiles = std::function<RecordedChanges(std::string_view session_id)>;

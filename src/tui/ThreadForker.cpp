@@ -202,20 +202,24 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
     if (cache_shared && port_.share_prompt) port_.share_prompt(parent, runtime);
     saved_.erase(fork_id);
 
+    std::vector<fork::Child> siblings;
+    for (const auto& member : fork::ForkLedger(metadata.forks).members({}, deliveries)) {
+        if (!member.delivery) siblings.push_back(member.child);
+    }
+    const fork::Child record{
+        .session_id = fork_id,
+        .title = order.title,
+        .group = group,
+        .working_dir = fork_dir.string(),
+        .branch = branch,
+        .created_at = child.created_at,
+        .start_tree = start_tree,
+        .checkout = replaced.string(),
+        .key = order.key,
+        .task = fork::task_opening(order.task),
+    };
     parent->mutate_metadata([&](ThreadRuntimeMetadata& live) {
-        fork::ForkLedger(live.forks).record(
-            fork::Child{
-                .session_id = fork_id,
-                .title = order.title,
-                .group = group,
-                .working_dir = fork_dir.string(),
-                .branch = branch,
-                .created_at = child.created_at,
-                .start_tree = start_tree,
-                .checkout = replaced.string(),
-                .key = order.key,
-            },
-            order.then);
+        fork::ForkLedger(live.forks).record(record, order.then);
     });
     port_.save(parent);
 
@@ -233,7 +237,9 @@ std::expected<fork::Started, std::string> ThreadForker::start(std::string_view c
         .replaced_checkout = replaced.string(),
         .worktree_root = worktree_root.string(),
         .base = order.base,
+        .siblings = siblings,
     }));
+    introduce(record, siblings);
     if (order.open) port_.show(runtime);
 
     return fork::Started{
@@ -508,6 +514,59 @@ std::expected<fork::Resumed, std::string> ThreadForker::resume(std::string_view 
     return report;
 }
 
+std::expected<fork::Told, std::string> ThreadForker::tell(std::string_view caller,
+                                                         const fork::TellOrder& order) {
+    std::lock_guard lock(mutex_);
+    if (closed_) return std::unexpected("Filo is closing; tell the forks when it is open.");
+    const auto parent = threads_.find(caller);
+    if (!parent) return std::unexpected("Only a conversation open as a thread has forks.");
+    auto metadata = parent->metadata();
+    fork::ForkLedger ledger(metadata.forks);
+    if (!order.group.empty() && ledger.group(order.group) == nullptr) {
+        return std::unexpected(std::format("This conversation has no group '{}'.", order.group));
+    }
+    for (const auto& id : order.forks) {
+        if (!std::ranges::contains(metadata.forks.children, id, &fork::Child::session_id)) {
+            return std::unexpected(std::format("'{}' is not a fork of this conversation.", id));
+        }
+    }
+
+    const auto text = fork::tell_text(label_of(parent), order.message);
+    fork::Told report;
+    for (const auto& member : ledger.members(order.group, lookup())) {
+        const auto& child = member.child;
+        const bool named = std::ranges::contains(order.forks, child.session_id);
+        if (!order.forks.empty() && !named) continue;
+        // Without a selection the message is for the forks still working.
+        if (member.delivery && order.group.empty() && !named) continue;
+        fork::ToldFork entry{.fork_id = child.session_id, .title = child.title};
+        const auto runtime = threads_.find(child.session_id);
+        if (member.delivery) {
+            entry.error = "it already delivered";
+        } else if (!runtime) {
+            entry.error = "its thread is not open; resume it first";
+        } else {
+            if (port_.tell(runtime, core::llm::Message{
+                    .role = "user",
+                    .content = text,
+                    .synthetic = true,
+                })) {
+                entry.running = view_of(member).running;
+                port_.notify(runtime, transcript_line(
+                    "\xe2\x91\x82  From \"" + label_of(parent) + "\": " + order.message));
+            } else {
+                // Its turn is starting or ending: the message runs after it.
+                port_.submit(runtime, text);
+                entry.running = true;
+            }
+            entry.told = true;
+        }
+        report.forks.push_back(std::move(entry));
+    }
+    if (report.forks.empty()) return std::unexpected("No fork of this conversation is working.");
+    return report;
+}
+
 std::expected<fork::LandReport, std::string> ThreadForker::land(std::string_view caller,
                                                                const fork::LandOrder& order) {
     std::lock_guard lock(mutex_);
@@ -641,6 +700,24 @@ void ThreadForker::rekeyed(std::string_view old_id, std::string_view new_id) {
             }
         });
         port_.save(runtime);
+    }
+}
+
+void ThreadForker::introduce(const fork::Child& newcomer,
+                             const std::vector<fork::Child>& siblings) {
+    for (const auto& sibling : siblings) {
+        const auto runtime = threads_.find(sibling.session_id);
+        if (!runtime) continue;
+        // A turn that is starting or ending takes no message. The notice is
+        // not worth a turn of its own: the newcomer knows about this fork.
+        if (port_.tell(runtime, core::llm::Message{
+                .role = "user",
+                .content = fork::sibling_text(newcomer),
+                .synthetic = true,
+            })) {
+            port_.notify(runtime, transcript_line(
+                std::format("\xe2\x91\x82  Another fork started: {}", newcomer.title)));
+        }
     }
 }
 

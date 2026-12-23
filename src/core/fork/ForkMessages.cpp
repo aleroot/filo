@@ -1,5 +1,7 @@
 #include "ForkMessages.hpp"
 
+#include "../utils/StringUtils.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <format>
@@ -10,6 +12,9 @@ namespace {
 
 /// Files named in a report before the rest are counted.
 constexpr std::size_t kListedFiles = 12;
+
+/// How much of a fork's task the forks beside it read.
+constexpr std::size_t kTaskOpening = 300;
 
 /// Closes every report of work that reached the parent's files.
 constexpr std::string_view kReadAgain =
@@ -95,7 +100,49 @@ void append_member(std::string& out, std::size_t index, const Member& member,
     append_files(out, changed_files ? changed_files(child.session_id) : RecordedChanges{});
 }
 
+void append_sibling(std::string& out, const Child& sibling) {
+    out += "- \"";
+    out += sibling.title;
+    out += '"';
+    if (!sibling.branch.empty()) {
+        out += ", on branch `";
+        out += sibling.branch;
+        out += '`';
+    }
+    if (!sibling.working_dir.empty()) {
+        out += ", in ";
+        out += sibling.working_dir;
+    }
+    if (!sibling.task.empty()) {
+        out += ": ";
+        out += sibling.task;
+    }
+    out += '\n';
+}
+
 } // namespace
+
+std::string task_opening(std::string_view task) {
+    return core::utils::str::one_line(task, kTaskOpening);
+}
+
+std::string sibling_text(const Child& newcomer) {
+    std::string out = "[Fork notice]\nThe thread that forked you started another fork beside you:\n";
+    append_sibling(out, newcomer);
+    out += "Leave that work to it and carry on with your assignment. This comes from Filo, not "
+           "from the user, and needs no reply.\n";
+    return out;
+}
+
+std::string tell_text(std::string_view parent_label, std::string_view message) {
+    std::string out = "[Fork message]\nFrom the thread that forked you, \"";
+    out += parent_label;
+    out += "\", not from the user. Take it into account in your assignment; it needs no reply "
+           "beyond your delivery.\n\n";
+    out += message;
+    out += '\n';
+    return out;
+}
 
 std::string assignment_text(const Assignment& a) {
     std::string out = "[Fork assignment]\n";
@@ -143,10 +190,17 @@ std::string assignment_text(const Assignment& a) {
         out += "You share this checkout with the thread that forked you; change only what "
                "your assignment needs.\n";
     }
+    if (!a.siblings.empty()) {
+        out += "\nOther forks of that thread have not delivered yet:\n";
+        for (const auto& sibling : a.siblings) append_sibling(out, sibling);
+        out += "Leave their work to them. If yours overlaps it, do only what your assignment "
+               "needs and say so when you deliver.\n";
+    }
     out += "\nWhen the assignment is done, or you cannot finish it, call `fork` with action "
            "\"deliver\": outcome \"done\" or \"blocked\", a summary of what you did and found, "
            "the artifacts the parent needs (branch, commits, pull request), and how you "
-           "verified the work.";
+           "verified the work (outcome \"done\" needs it; when you could not check, say "
+           "why).";
     if (!a.group.empty()) {
         out += std::format(
             " The parent hears from the forks of group \"{}\" together, once all of them "

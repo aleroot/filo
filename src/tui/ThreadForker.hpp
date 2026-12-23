@@ -100,6 +100,8 @@ public:
         std::string_view caller, const core::fork::DeliverOrder& order) override;
     [[nodiscard]] std::expected<core::fork::Resumed, std::string> resume(
         std::string_view caller, const core::fork::ResumeOrder& order) override;
+    [[nodiscard]] std::expected<core::fork::Told, std::string> tell(
+        std::string_view caller, const core::fork::TellOrder& order) override;
     [[nodiscard]] std::expected<core::fork::LandReport, std::string> land(
         std::string_view caller, const core::fork::LandOrder& order) override;
 
@@ -157,6 +159,9 @@ private:
     [[nodiscard]] ThreadRuntime::Ptr parent_of(const ThreadRuntime::Ptr& fork,
                                                const core::fork::Origin& origin) const;
     void reconcile_locked(const ThreadRuntime::Ptr& parent);
+    /// Tells the open forks among @p siblings that @p newcomer works beside them.
+    void introduce(const core::fork::Child& newcomer,
+                   const std::vector<core::fork::Child>& siblings);
     /// Lands @p child's worktree in the checkout it stands in for, records it
     /// on @p parent and tells the threads concerned.
     [[nodiscard]] core::fork::LandedFork land_one(const ThreadRuntime::Ptr& parent,

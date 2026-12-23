@@ -149,6 +149,32 @@ struct Resumed {
     std::vector<ResumedFork> forks;
 };
 
+/// `fork tell`: a message for a group, some forks, or (both empty) every
+/// fork still working.
+struct TellOrder {
+    std::string message;
+    std::string group = {};
+    std::vector<std::string> forks = {};
+};
+
+/// One fork a message was meant for, and what became of it.
+struct ToldFork {
+    std::string fork_id;
+    std::string title;
+    /// Its conversation has the message.
+    bool told = false;
+    /// It reads the message now, or when the turn it runs ends. False for a
+    /// halted fork, which reads it once something continues it.
+    bool running = false;
+    /// Why the message did not reach it; empty when it did.
+    std::string error = {};
+};
+
+struct Told {
+    /// In start order.
+    std::vector<ToldFork> forks;
+};
+
 /// `fork deliver`, validated.
 struct DeliverOrder {
     Outcome outcome = Outcome::done;
@@ -228,6 +254,14 @@ public:
     [[nodiscard]] virtual std::expected<Resumed, std::string> resume(
         std::string_view /*caller*/, const ResumeOrder& /*order*/) {
         return std::unexpected("Resuming forks needs Filo's interactive threads, which this "
+                               "session does not have.");
+    }
+
+    /// Hands a message to forks of @p caller that have not delivered. Only an
+    /// interactive host with threads can; the default refuses.
+    [[nodiscard]] virtual std::expected<Told, std::string> tell(
+        std::string_view /*caller*/, const TellOrder& /*order*/) {
+        return std::unexpected("Telling forks needs Filo's interactive threads, which this "
                                "session does not have.");
     }
 
