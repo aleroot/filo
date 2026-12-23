@@ -1986,7 +1986,7 @@ TEST_CASE("KimiOAuthFlow - common headers match managed Kimi Code platform",
     const auto headers = core::auth::KimiOAuthFlow::getCommonHeaders(session.device_id());
 
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
-    REQUIRE(headers.at("X-Msh-Version") == "2.10.2");
+    REQUIRE(headers.at("X-Msh-Version") == "2.11.0");
     REQUIRE_FALSE(headers.at("X-Msh-Device-Name").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Device-Model").empty());
     REQUIRE_FALSE(headers.at("X-Msh-Os-Version").empty());
@@ -2027,7 +2027,7 @@ TEST_CASE("KimiProtocol - headers identify Kimi CLI and preserve OAuth device id
 
     const auto headers = protocol.build_headers(auth);
 
-    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.10.2");
+    REQUIRE(headers.at("User-Agent") == "kimi-code-cli/2.11.0");
     REQUIRE(headers.at("X-Msh-Platform") == "kimi_code_cli");
     REQUIRE(headers.at("X-Msh-Device-Id") == "device-from-jwt");
     REQUIRE(headers.at("Authorization") == "Bearer token");
@@ -2542,6 +2542,14 @@ TEST_CASE("KimiProtocol - tool schemas satisfy Moonshot's MFJS validator",
             R"({"type":["object","null"],"properties":{"a":{"type":"string"}}})");
         CHECK(schema == R"({"properties":{"a":{"type":"string"}},"type":"object"})");
     }
+    SECTION("boolean property schemas") {
+        // Rust schemars emits `true` for any-value fields (kimi-code #6858).
+        CHECK(kimi_tool_parameters(
+                  R"({"type":"object","properties":{"a":true,"b":false,"c":{"type":"string"}}})")
+              == R"({"properties":{"a":{},"b":{"not":{}},"c":{"type":"string"}},"type":"object"})");
+        CHECK(kimi_tool_parameters(R"({"type":"object","properties":{"b":false,"a":true}})")
+              == R"({"properties":{"b":{"not":{}},"a":{}},"type":"object"})");
+    }
 }
 
 TEST_CASE("KimiProtocol - quota 429 names the exhausted plan and the trace id",
@@ -2560,6 +2568,16 @@ TEST_CASE("KimiProtocol - quota 429 names the exhausted plan and the trace id",
     const HttpResponse busy{429, R"({"error":{"type":"rate_limit_reached_error","message":"slow down"}})", {}};
     CHECK_THAT(protocol.format_error_message(busy), Catch::Matchers::ContainsSubstring("Rate limit exceeded"));
     CHECK(protocol.is_retryable(busy));
+
+    // A used-up plan can also arrive as a 403 (kimi-code #6838).
+    const HttpResponse plan_403{
+        403, R"({"error":{"message":"You’ve reached your Kimi (Pro) usage limit for this period."}})", {}};
+    CHECK_THAT(protocol.format_error_message(plan_403),
+               Catch::Matchers::ContainsSubstring("Error 403: Plan quota exhausted"));
+    CHECK_FALSE(protocol.is_retryable(plan_403));
+    const HttpResponse denied{403, R"({"error":{"message":"model not allowed"}})", {}};
+    CHECK_THAT(protocol.format_error_message(denied),
+               Catch::Matchers::ContainsSubstring("Permission denied"));
 }
 
 TEST_CASE("KimiProtocol - retry budget matches kimi-code", "[kimi][retry]") {

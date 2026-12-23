@@ -443,7 +443,12 @@ OAuthToken KimiOAuthFlow::exchangeRefreshToken(std::string_view refresh_token) {
         std::this_thread::sleep_for(std::chrono::seconds(1 << attempt));
     }
     
-    if (r.status_code == 401 || r.status_code == 403) {
+    // A 403 without invalid_grant or a revoked business membership is a
+    // gateway refusal, not a dead session: keep the refresh token and fail
+    // this attempt only (kimi-code #6876).
+    if (r.status_code == 401
+        || (r.status_code == 403
+            && r.text.find("REASON_BUSINESS_MEMBER_") != std::string::npos)) {
         throw OAuthRefreshRejected::by_provider("Kimi");
     }
     

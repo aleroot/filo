@@ -3,6 +3,7 @@
 #include "OpenAIUsage.hpp"
 #include "SseUtils.hpp"
 #include "../KimiModelTraits.hpp"
+#include "../KimiUsageResets.hpp"
 #include "../ModelRegistry.hpp"
 #include "../../auth/KimiOAuthFlow.hpp"
 #include "../../auth/KimiSessionStore.hpp"
@@ -710,10 +711,18 @@ void write_kimi_schema(core::utils::JsonWriter& writer,
             auto members = writer.object();
             bool first_member = true;
             for (const auto member : map) {
+                // MFJS rejects a boolean property schema (probed live
+                // 2026-12-23) but accepts the object forms: `true` is `{}`,
+                // `false` is `{"not":{}}` (dropping it would allow it).
+                const bool boolean_property = key == "properties" && member.value.is_bool();
                 if (!first_member) writer.comma();
                 first_member = false;
                 writer.key(member.key);
-                write_kimi_schema(writer, member.value, true);
+                if (boolean_property) {
+                    writer.raw(is_false(member.value) ? R"({"not":{}})" : "{}");
+                } else {
+                    write_kimi_schema(writer, member.value, true);
+                }
             }
         } else if (std::ranges::find(kKimiSchemaListKeys, key) != kKimiSchemaListKeys.end()
                    && field.value.get(list) == simdjson::SUCCESS) {
@@ -1340,6 +1349,16 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
     const std::string trace = trace_id && !trace_id->empty()
         ? std::format(" (trace id {})", *trace_id) : std::string{};
 
+    // The structured code sits in error.type, not in the message.
+    if (kimi_quota_exhausted(response)) {
+        return "[Kimi API Error " + std::to_string(code) + ": Plan quota exhausted. "
+               "This is not a transient rate limit — wait for the "
+               "5-hour, weekly or monthly window to reset (the status "
+               "line shows each), or upgrade the Kimi Code plan. "
+               + (kimi_message.empty() ? std::string{} : kimi_message)
+               + "]" + trace;
+    }
+
     switch (code) {
         case 400:
             return "[Kimi API Error 400: Bad request. " +
@@ -1371,20 +1390,10 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
                    "is correct. Public API models include kimi-k3 and kimi-k2.7-code; "
                    "the Kimi Code subscription endpoint uses k3.]";
         
-        case 429: {
-            // The structured code sits in error.type, not in the message.
-            if (kimi_quota_exhausted(response)) {
-                return "[Kimi API Error 429: Plan quota exhausted. "
-                       "This is not a transient rate limit — wait for the "
-                       "5-hour, weekly or monthly window to reset (the status "
-                       "line shows each), or upgrade the Kimi Code plan. "
-                       + (kimi_message.empty() ? std::string{} : kimi_message)
-                       + "]" + trace;
-            }
+        case 429:
             return "[Kimi API Error 429: Rate limit exceeded. Please reduce request frequency. "
                    + (kimi_message.empty() ? std::string{} : kimi_message)
                    + "]" + trace;
-        }
         
         case 500:
             return "[Kimi API Error 500: Internal server error. This is a temporary issue on "
@@ -1416,7 +1425,7 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
 }
 
 [[nodiscard]] bool kimi_quota_exhausted(const HttpResponse& response) noexcept {
-    if (response.status_code != 429) return false;
+    if (response.status_code != 429 && response.status_code != 403) return false;
     const std::string_view body = response.body;
     if (body.empty()) return false;
     // Structured Moonshot code plus billing wording from kimi-code's
@@ -1428,6 +1437,12 @@ std::string KimiProtocol::format_error_message(const HttpResponse& response) con
     lower.reserve(body.size());
     for (const unsigned char c : body) {
         lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    // A used-up plan can also arrive as a 403 "You've reached your ... usage
+    // limit" (kimi-code #6838). The apostrophe varies, so it is not matched.
+    if (response.status_code == 403) {
+        return lower.find("reached") != std::string::npos
+            && lower.find("usage limit") != std::string::npos;
     }
     return lower.find("exceeded your current") != std::string::npos
         || lower.find("check your account balance") != std::string::npos
@@ -1491,6 +1506,11 @@ QuotaReading KimiProtocol::refresh_rate_limit(std::string_view base_url,
     if (!usage) return QuotaReading::Failed;
     merge_kimi_usage(last_rate_limit_, std::move(*usage));
     return QuotaReading::Read;
+}
+
+std::shared_ptr<IUsageResets> KimiProtocol::usage_resets(
+    std::string_view base_url, UsageResetCredentialSource credentials) const {
+    return kimi::make_usage_resets(base_url, std::move(credentials));
 }
 
 ParseResult KimiProtocol::parse_event(std::string_view raw_event) {

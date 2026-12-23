@@ -231,18 +231,11 @@ namespace {
 
 namespace wire = usage_reset_wire;
 
-/// The error code of a refusal: `detail.code`, `error.code` or `code`.
+/// The error code of a refusal body.
 std::string refusal_code(std::string_view body) {
     simdjson::dom::parser parser;
     const auto doc = wire::parse_object(parser, body);
-    if (!doc) return {};
-    for (const auto key : {"detail", "error"}) {
-        simdjson::dom::element nested;
-        if ((*doc)[key].get(nested) == simdjson::SUCCESS && nested.is_object()) {
-            if (const auto code = text(nested, "code"); !code.empty()) return std::string(code);
-        }
-    }
-    return std::string(text(*doc, "code"));
+    return doc ? std::string(wire::error_code(*doc)) : std::string{};
 }
 
 class ResetCredits final : public IUsageResets {

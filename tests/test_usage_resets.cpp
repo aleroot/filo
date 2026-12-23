@@ -1,5 +1,6 @@
 #include "core/llm/ClaudeUsageResets.hpp"
 #include "core/llm/CodexUsageClient.hpp"
+#include "core/llm/KimiUsageResets.hpp"
 #include "core/llm/UsageResets.hpp"
 #include "core/llm/ZaiUsageResets.hpp"
 #include "core/utils/TimeUtils.hpp"
@@ -794,4 +795,150 @@ TEST_CASE("Z.ai reset cards go only to Z.ai's hosts, with the plan key alone",
     forged.claim_id = "11,\"x\":1";
     CHECK(resets->redeem(forged, "req-2").result == UsageResetResult::Failed);
     CHECK(transport.requests.size() == 2);
+}
+
+namespace {
+
+constexpr std::string_view kKimiCards = R"json({
+    "available_cards": [
+        {"id": "card-late", "card_name": "50% reset card", "status": "available",
+         "expired_at": "2099-03-01T00:00:00Z"},
+        {"id": "card-early", "card_name": "100% reset card", "status": "available",
+         "expired_at": "2099-02-01T00:00:00Z"},
+        {"id": "card-gone", "card_name": "Old card", "status": "available",
+         "expired_at": "2020-01-01T00:00:00Z"},
+        {"id": "card/../x", "card_name": "Forged", "status": "available",
+         "expired_at": "2099-01-01T00:00:00Z"},
+        {"id": "card-used", "card_name": "Spent", "status": "used",
+         "expired_at": "2099-01-01T00:00:00Z"}
+    ],
+    "history_cards": [
+        {"id": "card-h", "card_name": "Spent", "status": "used", "expired_at": "2099-01-01T00:00:00Z"}
+    ]
+})json";
+
+} // namespace
+
+TEST_CASE("Kimi reset cards: one offer per live card, the first to expire first",
+          "[usage_resets][kimi]") {
+    using core::llm::kimi::parse_reset_cards;
+    const auto offers = parse_reset_cards(kKimiCards);
+    // Expired, used and ids unfit for a URL path drop out.
+    REQUIRE(offers.size() == 2);
+    CHECK(offers[0].claim_id == "card-early");
+    CHECK(offers[0].label == "100% reset card");
+    CHECK(offers[0].expires_at
+          == core::utils::time::parse_timestamp_or_duration("2099-02-01T00:00:00Z"));
+    CHECK(offers[0].clears == "5h, a share of the monthly quota");
+    CHECK(offers[1].claim_id == "card-late");
+    for (const auto& offer : offers) {
+        CHECK(offer.count == 1);
+        CHECK(offer.claimable);
+    }
+    CHECK(parse_reset_cards(R"({"available_cards":[],"history_cards":[]})").empty());
+    CHECK(parse_reset_cards("not json").empty());
+}
+
+TEST_CASE("Kimi eligibility and use answers map to outcomes", "[usage_resets][kimi]") {
+    using namespace core::llm::kimi;
+    CHECK_FALSE(parse_card_eligibility(200, R"({"usable":true,"reason":"none"})").has_value());
+    CHECK(parse_card_eligibility(200, R"({"usable":false,"reason":"not_paid_member"})")->result
+          == UsageResetResult::Ineligible);
+    CHECK(parse_card_eligibility(200, R"({"usable":false,"reason":"no_quota_used"})")->result
+          == UsageResetResult::NothingToReset);
+    CHECK(parse_card_eligibility(200, R"({"usable":false,"reason":"card_used"})")->result
+          == UsageResetResult::Refused);
+    CHECK(parse_card_eligibility(200, R"({"usable":false,"reason":"processing"})")->result
+          == UsageResetResult::Failed);
+    CHECK(parse_card_eligibility(200, "<html>")->result == UsageResetResult::Failed);
+    const auto business = parse_card_eligibility(
+        400, R"({"error":{"code":"REASON_QUOTA_RESET_NOT_PAID_MEMBER","message":"Upgrade first"}})");
+    CHECK(business->result == UsageResetResult::Ineligible);
+    CHECK(business->detail == "Upgrade first");
+    CHECK(parse_card_eligibility(502, "")->result == UsageResetResult::Failed);
+
+    CHECK(parse_card_clears(R"({"usable":true,"reset_code_5h":true,"reset_code_7d":true})")
+          == "5h, 7d, a share of the monthly quota");
+    CHECK(parse_card_clears(R"({"usable":true})").empty());
+
+    CHECK(parse_card_use(200, R"({"card":{"id":"c"},"quota_refreshed":false})").result
+          == UsageResetResult::Reset);
+    CHECK(parse_card_use(200, R"({"card":{"id":"c"},"quota_refreshed":true})").result
+          == UsageResetResult::NothingToReset);
+    // A 200 without the card leaves the claim open.
+    CHECK(parse_card_use(200, "{}").result == UsageResetResult::Failed);
+    const auto expired =
+        parse_card_use(409, R"({"code":"REASON_QUOTA_RESET_CARD_EXPIRED","message":"Card expired"})");
+    CHECK(expired.result == UsageResetResult::Refused);
+    CHECK(expired.detail == "Card expired");
+    CHECK(parse_card_use(503, "").result == UsageResetResult::Failed);
+}
+
+TEST_CASE("Kimi reset cards go only to Kimi Code, checked before every spend",
+          "[usage_resets][kimi]") {
+    FakeTransport transport;
+    const cpr::Header auth{{"Authorization", "Bearer kimi-oauth"},
+                           {"X-Msh-Platform", "kimi_code_cli"},
+                           {"Content-Type", "application/json"}};
+    using core::llm::kimi::make_usage_resets;
+    CHECK(make_usage_resets("https://api.moonshot.ai/v1", credentials(auth), transport.bind())
+          == nullptr);
+    CHECK(make_usage_resets("https://api.kimi.ai.evil.example/coding/v1", credentials(auth),
+                            transport.bind())
+          == nullptr);
+    CHECK(make_usage_resets("https://api.kimi.ai/coding/v1", credentials({{"x-api-key", "k"}}),
+                            transport.bind())
+              ->read()
+              .empty());
+    CHECK(transport.requests.empty()); // No bearer token, no request.
+
+    auto resets = make_usage_resets("https://api.kimi.com/coding/v1/", credentials(auth),
+                                    transport.bind());
+    REQUIRE(resets);
+    transport.answers = {
+        {.status = 200, .body = std::string(kKimiCards)},
+        {.status = 200, .body = R"({"usable":true,"reason":"none","reset_code_5h":true})"}};
+    const auto offers = resets->read();
+    REQUIRE(offers.size() == 2);
+    CHECK(offers[0].clears == "5h, a share of the monthly quota");
+    REQUIRE(transport.requests.size() == 2);
+    CHECK(transport.requests[0].url == "https://api.kimi.com/coding/v1/quota-reset-cards");
+    CHECK(transport.requests[1].url
+          == "https://api.kimi.com/coding/v1/quota-reset-cards/card-early/eligibility");
+    CHECK(header(transport.requests[0].headers, "Authorization") == "Bearer kimi-oauth");
+    CHECK(header(transport.requests[0].headers, "X-Msh-Platform") == "kimi_code_cli");
+    CHECK(header(transport.requests[0].headers, "Content-Type").empty());
+
+    // Spending checks the card first, then posts `use` with no body.
+    transport.answers = {{.status = 200, .body = R"({"usable":true})"},
+                         {.status = 200, .body = R"({"card":{"id":"card-early","status":"used"}})"}};
+    CHECK(resets->redeem(offers[0], "req-1").result == UsageResetResult::Reset);
+    REQUIRE(transport.requests.size() == 4);
+    CHECK(transport.requests[3].method == "POST");
+    CHECK(transport.requests[3].url
+          == "https://api.kimi.com/coding/v1/quota-reset-cards/card-early/use");
+    CHECK(transport.requests[3].body.empty());
+
+    // A card an earlier attempt spent is not spent again.
+    transport.answers = {{.status = 200, .body = R"({"usable":false,"reason":"card_used"})"}};
+    CHECK(resets->redeem(offers[0], "req-1").result == UsageResetResult::Refused);
+    CHECK(transport.requests.size() == 5);
+
+    // A plan that cannot use cards lists them, but offers none.
+    transport.answers = {
+        {.status = 200, .body = std::string(kKimiCards)},
+        {.status = 200, .body = R"({"usable":false,"reason":"not_paid_member"})"}};
+    const auto locked = resets->read();
+    REQUIRE(locked.size() == 2);
+    for (const auto& offer : locked) {
+        CHECK_FALSE(offer.claimable);
+        CHECK(offer.note == "the current plan cannot use reset cards");
+    }
+
+    // A card the server could not have named is never sent.
+    auto forged = offers[0];
+    forged.claim_id = "../usages";
+    const auto before = transport.requests.size();
+    CHECK(resets->redeem(forged, "req-2").result == UsageResetResult::Failed);
+    CHECK(transport.requests.size() == before);
 }

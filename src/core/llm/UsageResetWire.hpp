@@ -25,6 +25,8 @@ inline constexpr std::chrono::milliseconds kClaimTimeout = std::chrono::seconds(
 [[nodiscard]] std::optional<simdjson::dom::element> parse_object(simdjson::dom::parser& parser,
                                                                  std::string_view body);
 [[nodiscard]] std::string_view text(simdjson::dom::element node, std::string_view key);
+/// The error code of a refusal: `detail.code`, `error.code` or `code`.
+[[nodiscard]] std::string_view error_code(simdjson::dom::element doc);
 [[nodiscard]] bool flag(simdjson::dom::element node, std::string_view key);
 /// A non-negative count, clamped to kMaxResets; 0 when absent.
 [[nodiscard]] int count(simdjson::dom::element node, std::string_view key);

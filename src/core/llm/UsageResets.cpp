@@ -54,6 +54,16 @@ std::string_view text(simdjson::dom::element node, std::string_view key) {
     return node[key].get(value) == simdjson::SUCCESS ? value : std::string_view{};
 }
 
+std::string_view error_code(simdjson::dom::element doc) {
+    for (const auto key : {"detail", "error"}) {
+        simdjson::dom::element nested;
+        if (doc[key].get(nested) == simdjson::SUCCESS && nested.is_object()) {
+            if (const auto code = text(nested, "code"); !code.empty()) return code;
+        }
+    }
+    return text(doc, "code");
+}
+
 bool flag(simdjson::dom::element node, std::string_view key) {
     bool value = false;
     return node[key].get(value) == simdjson::SUCCESS && value;

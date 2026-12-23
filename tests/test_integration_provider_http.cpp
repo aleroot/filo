@@ -447,7 +447,7 @@ TEST_CASE("Kimi Code subscription sends the completion budget the window leaves"
     REQUIRE(received.size() == 1);
     const auto& wire = received.front();
     CHECK(wire.get_header_value("X-Msh-Platform") == "kimi_code_cli");
-    CHECK(wire.get_header_value("X-Msh-Version") == "2.10.2");
+    CHECK(wire.get_header_value("X-Msh-Version") == "2.11.0");
 
     simdjson::dom::parser parser;
     const auto body = parser.parse(wire.body);

@@ -346,6 +346,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/CodexUsageClient.cpp
     src/core/llm/ClaudeUsageResets.cpp
     src/core/llm/ZaiUsageResets.cpp
+    src/core/llm/KimiUsageResets.cpp
     src/core/llm/UsageResets.cpp
     src/core/llm/QwenModelTraits.cpp
     src/core/llm/QwenSubscription.cpp
