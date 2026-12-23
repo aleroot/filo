@@ -37,6 +37,11 @@ HistoryComponent::HistoryComponent(
       get_options_(std::move(get_options)) {}
 
 ftxui::Element HistoryComponent::OnRender() {
+    if (scroll_anchor_->follow_bottom && scroll_intent_ == ScrollIntent::UserHeld) {
+        // The last frame reached the bottom after a disclosure closed.
+        SetScrollIntent(ScrollIntent::FollowBottom);
+    }
+
     const auto snapshot = get_messages_();
     auto options = get_options_();
     options.system_disclosure_expanded = &disclosure_expanded_;
@@ -49,7 +54,7 @@ ftxui::Element HistoryComponent::OnRender() {
         // The transcript was cleared or replaced; any prior user-held scroll
         // position belongs to the old content. A card asked to be revealed
         // in the new one keeps its request.
-        if (scroll_anchor_->reveal_message_id.empty()) ResetToBottom();
+        if (!scroll_anchor_->placement) ResetToBottom();
     } else if (sync.current_count > sync.previous_count) {
         // A new message card was added (user turn, tool card, assistant card, …).
         if (scroll_intent_ == ScrollIntent::FollowBottom) {
@@ -97,6 +102,7 @@ bool HistoryComponent::Focusable() const {
 
 bool HistoryComponent::OnEvent(ftxui::Event event) {
     if (event.is_mouse()) {
+        transcript_viewport_.TrackSelection(event.mouse());
         // What is drawn over this cell answers for it, not the transcript.
         if (pointer_covered_ && pointer_covered_(event.mouse().x, event.mouse().y)) {
             return false;
@@ -180,7 +186,7 @@ void HistoryComponent::JumpToMessage(std::size_t message_index, std::size_t mess
 
 void HistoryComponent::RevealMessage(std::string message_id) {
     SetScrollIntent(ScrollIntent::UserHeld);
-    scroll_anchor_->reveal_message_id = std::move(message_id);
+    scroll_anchor_->placement = {.message_id = std::move(message_id)};
 }
 
 void HistoryComponent::ResetToBottom() {
@@ -223,8 +229,9 @@ std::size_t HistoryComponent::CardBuildCount() const noexcept {
 void HistoryComponent::SetScrollIntent(ScrollIntent intent) {
     scroll_intent_ = intent;
     scroll_anchor_->follow_bottom = intent == ScrollIntent::FollowBottom;
-    // Any scroll replaces a card still waiting to be revealed.
-    scroll_anchor_->reveal_message_id.clear();
+    // Any scroll replaces a card still waiting to be put in its place.
+    scroll_anchor_->placement.reset();
+    scroll_anchor_->follow_if_at_bottom = false;
     // Returning to FollowBottom clears the indicator badge — the user
     // has scrolled back down and will see the new content naturally.
     if (intent == ScrollIntent::FollowBottom) {
@@ -355,6 +362,12 @@ bool HistoryComponent::OnMouseEvent(ftxui::Event event) {
             const bool current = explicit_state != disclosure_expanded_.end()
                 ? explicit_state->second
                 : default_disclosure_expanded(disclosure_id);
+            // Hold the header under the pointer. Following the bottom would
+            // push it off the top as its rows open, and slide it away as a
+            // reply streams below it.
+            SetScrollIntent(ScrollIntent::UserHeld);
+            scroll_anchor_->placement = transcript_viewport_.PlacementAt(box.y_min, !current);
+            scroll_anchor_->follow_if_at_bottom = current;
             disclosure_expanded_[disclosure_id] = !current;
             return true;
         }

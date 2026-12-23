@@ -4,9 +4,11 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
+#include <ftxui/component/mouse.hpp>
 #include <ftxui/dom/elements.hpp>
 #include <ftxui/screen/box.hpp>
 
@@ -50,6 +52,19 @@ public:
         ConversationRenderOptions options,
         std::shared_ptr<ConversationScrollAnchor> scroll_anchor,
         std::unordered_map<std::string, ftxui::Box>* disclosure_hitboxes);
+
+    /// Pins the ends of a left-button drag to the text drawn under the pointer.
+    ///
+    /// FTXUI remembers a selection as screen cells and applies them to every
+    /// later frame, so without this the highlight stays in place while a
+    /// streaming reply scrolls the text away from under it. Feed it every
+    /// mouse event, before FTXUI handles it, in screen coordinates.
+    void TrackSelection(const ftxui::Mouse& mouse);
+
+    /// The placement that keeps the card drawn at screen row @p y where it is.
+    /// With @p opening, that row is the header of a disclosure about to open.
+    [[nodiscard]] std::optional<ConversationCardPlacement> PlacementAt(
+        int y, bool opening) const;
 
     [[nodiscard]] std::size_t CacheBuildCount() const noexcept;
     [[nodiscard]] std::size_t ViewportBuildCount() const noexcept;

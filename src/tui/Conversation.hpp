@@ -304,13 +304,31 @@ private:
 // with FTXUI's real, post-markdown layout height. Keeping the held focus line
 // in this coordinate space prevents streamed content below the viewport from
 // moving what the user is reading.
+/// Where the next frame that shows a card has to put it on the screen.
+struct ConversationCardPlacement {
+    /// The view waits while no card has this id (its transcript is not shown
+    /// yet).
+    std::string message_id;
+    /// The card's row to draw at the top of the screen, negative when the card
+    /// starts below it.
+    int top_row = 0;
+    /// Set when a disclosure of the card opens: the view then scrolls on, as
+    /// far as its header allows, to show the rows that opened under it.
+    struct Opening {
+        int header_row = 0;
+        int closed_height = 0;  // of the whole card, before it opened
+    };
+    std::optional<Opening> opening = {};
+};
+
 struct ConversationScrollAnchor {
     int content_height = 1;
     int focus_y = 1;
     bool follow_bottom = true;
-    // The id of a card to scroll to the top of the screen, cleared once it is
-    // there. Waits while no card has that id (its transcript is not shown yet).
-    std::string reveal_message_id = {};
+    // Cleared once the card is in its place.
+    std::optional<ConversationCardPlacement> placement = {};
+    // Follow the bottom again if the next frame reaches it.
+    bool follow_if_at_bottom = false;
 };
 
 struct ConversationRenderOptions {

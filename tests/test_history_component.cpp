@@ -551,6 +551,121 @@ TEST_CASE("HistoryComponent toggles a tool result by mouse click",
     REQUIRE_THAT(expanded, Catch::Matchers::ContainsSubstring("hidden source line"));
 }
 
+TEST_CASE("An opened disclosure stays under the reader's eyes",
+          "[tui][history_component][disclosure][regression]") {
+    constexpr int kWidth = 80;
+    constexpr int kHeight = 40;
+    std::atomic<size_t> tick{0};
+    int diff_lines = 25;  // enough to start out closed
+    const auto transcript = [&diff_lines](int streamed_lines) {
+        std::vector<tui::UiMessage> messages;
+        for (int turn = 0; turn < 30; ++turn) {
+            // Wrapped prose, whose height is only known once it is laid out.
+            std::string prose;
+            for (int word = 0; word < 20 * (turn % 5); ++word) prose += "- word\n";
+            auto answer = tui::make_assistant_message(std::move(prose), "", false);
+            answer.id = std::format("answer-{}", turn);
+            std::string content;
+            for (int i = 0; i < diff_lines; ++i) content += std::format("row {} of {}\\n", i, turn);
+            auto tool = tui::make_tool_activity(
+                std::format("tool-{}", turn), "write_file",
+                std::format(R"({{"path":"FILE_{}.txt","content":"{}"}})", turn, content),
+                std::format("FILE_{}.txt", turn));
+            tui::apply_tool_result(tool, R"({"result":"Done"})");
+            answer.tools.push_back(std::move(tool));
+            messages.push_back(std::move(answer));
+        }
+        if (streamed_lines > 0) {
+            std::string reply;
+            for (int i = 0; i < streamed_lines; ++i) reply += std::format("streamed {}\n\n", i);
+            messages.push_back(tui::make_assistant_message(std::move(reply), "", true));
+            messages.back().id = "reply";
+        }
+        return std::make_shared<const std::vector<tui::UiMessage>>(std::move(messages));
+    };
+    auto messages = transcript(0);
+    tui::HistoryComponent history(
+        std::function<tui::HistoryComponent::MessageSnapshot()>{
+            [&messages]() { return messages; }
+        },
+        tick,
+        mock_options);
+    const auto draw = [&] { return render_history_viewport(history, kWidth, kHeight); };
+    const auto click = [&](const RenderedCell& header) {
+        ftxui::Mouse mouse;
+        mouse.button = ftxui::Mouse::Left;
+        mouse.motion = ftxui::Mouse::Pressed;
+        mouse.x = 5;  // the chevron
+        mouse.y = header.row;
+        REQUIRE(history.OnEvent(ftxui::Event::Mouse("", mouse)));
+    };
+
+    SECTION("while the reply streams below it") {
+        messages = transcript(3);
+        const auto header = rendered_cell_of(draw(), "FILE_29.txt");
+        REQUIRE(header.row >= 0);
+        click(header);
+        const int opened_row = rendered_cell_of(draw(), "FILE_29.txt").row;
+        CHECK(opened_row >= 0);
+        CHECK(opened_row <= header.row);
+        for (int streamed = 4; streamed < 40; streamed += 5) {
+            messages = transcript(streamed);
+            ++tick;
+            const auto frame = draw();
+            CHECK(rendered_cell_of(frame, "FILE_29.txt").row == opened_row);
+            CHECK_THAT(frame, Catch::Matchers::ContainsSubstring("row 24 of 29"));
+        }
+    }
+
+    SECTION("at the bottom of the screen, which scrolls only to show it") {
+        const auto closed = draw();
+        const auto header = rendered_cell_of(closed, "FILE_29.txt");
+        REQUIRE(header.row > kHeight - 8);
+        click(header);
+        const auto opened = draw();
+        CHECK_THAT(opened, Catch::Matchers::ContainsSubstring("row 0 of 29"));
+        CHECK_THAT(opened, Catch::Matchers::ContainsSubstring("row 24 of 29"));
+        CHECK_FALSE(history.IsAutoScrollFollowing());
+
+        // Closing it brings the end back, and the view follows it again.
+        click(rendered_cell_of(opened, "FILE_29.txt"));
+        CHECK(draw() == closed);
+        CHECK(draw() == closed);
+        CHECK(history.IsAutoScrollFollowing());
+    }
+
+    SECTION("when it is taller than the screen, from its header on") {
+        diff_lines = 60;
+        messages = transcript(0);
+        click(rendered_cell_of(draw(), "FILE_29.txt"));
+        const auto opened = draw();
+        CHECK(rendered_cell_of(opened, "FILE_29.txt").row == 0);
+        CHECK_THAT(opened, Catch::Matchers::ContainsSubstring("row 0 of 29"));
+    }
+
+    SECTION("in a part of the transcript scrolled back to") {
+        static_cast<void>(draw());
+        ftxui::Mouse wheel;
+        wheel.button = ftxui::Mouse::WheelUp;
+        const auto wheel_up = ftxui::Event::Mouse("", wheel);
+        RenderedCell header;
+        for (int step = 0; step < 200; ++step) {
+            history.OnEvent(wheel_up);
+            header = rendered_cell_of(draw(), "FILE_24.txt");
+            if (header.row > 0) break;
+        }
+        REQUIRE(header.row > 0);
+        REQUIRE(header.row < kHeight / 4);
+        click(header);
+        const auto opened = draw();
+        CHECK(rendered_cell_of(opened, "FILE_24.txt").row == header.row);
+        CHECK_THAT(opened, Catch::Matchers::ContainsSubstring("row 24 of 24"));
+        click(header);
+        CHECK(rendered_cell_of(draw(), "FILE_24.txt").row == header.row);
+        CHECK_FALSE(history.IsAutoScrollFollowing());
+    }
+}
+
 TEST_CASE("HistoryComponent reveals a long diff only after the user expands it",
           "[tui][history_component][diff][regression]") {
     // The diff used to be truncated when the ToolActivity was built, so the
@@ -597,12 +712,14 @@ TEST_CASE("HistoryComponent reveals a long diff only after the user expands it",
     mouse.y = chevron.row;
     REQUIRE(history.OnEvent(ftxui::Event::Mouse("", mouse)));
 
-    // The viewport follows the bottom of the transcript, so the tail of the
-    // now-visible diff is the proof that expanding reached past the old budget.
-    // (The header itself has scrolled off the top by now — the diff is taller
-    // than the viewport, which is precisely the point.)
+    // The diff is taller than the viewport: it is read from its header, which
+    // stays on screen, and its tail (the proof that expanding reached past the
+    // old budget) is at the end of the transcript.
     const auto expanded = render_history_text(history);
-    CHECK_THAT(expanded, Catch::Matchers::ContainsSubstring("payload line 39"));
+    CHECK(rendered_cell_of(expanded, "▼ ").row == chevron.row);
+    CHECK_THAT(expanded, Catch::Matchers::ContainsSubstring("payload line 0"));
+    history.ResetToBottom();
+    CHECK_THAT(render_history_text(history), Catch::Matchers::ContainsSubstring("payload line 39"));
 }
 
 TEST_CASE("HistoryComponent toggles nested raw edit JSON independently",
@@ -1679,6 +1796,126 @@ TEST_CASE("transcript selection keeps native visible-card semantics",
     const auto selected = select_history_viewport(
         history, 60, 6, ftxui::Selection(0, 0, 58, 5));
     REQUIRE_THAT(selected, Catch::Matchers::ContainsSubstring("SELECT_THIS_EXACT_TEXT"));
+}
+
+TEST_CASE("A selection stays on its text while the reply streams",
+          "[tui][history_component][selection][regression]") {
+    constexpr int kWidth = 60;
+    constexpr int kHeight = 14;
+    std::atomic<size_t> tick{0};
+    const auto reply = [](int lines) {
+        std::string text;
+        for (int line = 0; line < lines; ++line) {
+            text += std::format("STREAMED_LINE_{:02}\n\n", line);
+        }
+        auto message = tui::make_assistant_message(std::move(text), "", true);
+        message.id = "reply";
+        return std::make_shared<const std::vector<tui::UiMessage>>(
+            std::vector<tui::UiMessage>{tui::make_user_message("question", ""),
+                                        std::move(message)});
+    };
+    auto messages = reply(12);
+    tui::HistoryComponent history(
+        std::function<tui::HistoryComponent::MessageSnapshot()>{
+            [&messages]() { return messages; }
+        },
+        tick,
+        mock_options);
+
+    // What App does with a drag: the component sees each event first, and the
+    // frame gets the pointer's screen cells, whatever has scrolled since.
+    int press_x = 0, press_y = 0, last_x = 0, last_y = 0;
+    const auto mouse = [&](ftxui::Mouse::Motion motion, int x, int y) {
+        ftxui::Mouse event;
+        event.button = ftxui::Mouse::Left;
+        event.motion = motion;
+        event.x = last_x = x;
+        event.y = last_y = y;
+        if (motion == ftxui::Mouse::Pressed) {
+            press_x = x;
+            press_y = y;
+        }
+        CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", event)));
+    };
+    struct Drawn {
+        std::string copied;
+        std::string highlighted;
+        std::string text;
+    };
+    const auto draw = [&](int width = kWidth) {
+        auto panel = ftxui::vbox({ftxui::text("BANNER"), history.OnRender() | ftxui::flex});
+        ftxui::Screen screen(width, kHeight);
+        screen.SetSelectionStyle([](ftxui::Cell& cell) { cell.blink = true; });
+        ftxui::Selection selection(press_x, press_y, last_x, last_y);
+        ftxui::Render(screen, panel.get(), selection);
+        Drawn drawn{.copied = selection.GetParts(), .text = strip_ansi(screen.ToString())};
+        for (int y = 0; y < screen.dimy(); ++y) {
+            for (int x = 0; x < screen.dimx(); ++x) {
+                if (screen.CellAt(x, y).blink) drawn.highlighted += screen.CellAt(x, y).character;
+            }
+        }
+        return drawn;
+    };
+
+    const auto line = rendered_cell_of(draw().text, "STREAMED_LINE_10");
+    REQUIRE(line.row > 1);
+
+    SECTION("a finished selection follows its text and leaves the screen with it") {
+        const bool backwards = GENERATE(false, true);
+        const int from = line.column + (backwards ? 15 : 0);
+        const int to = line.column + (backwards ? 0 : 15);
+        mouse(ftxui::Mouse::Pressed, from, line.row);
+        mouse(ftxui::Mouse::Moved, to, line.row);
+        mouse(ftxui::Mouse::Released, to, line.row);
+        CHECK(draw().highlighted == "STREAMED_LINE_10");
+
+        messages = reply(14);
+        const auto later = draw();
+        CHECK(rendered_cell_of(later.text, "STREAMED_LINE_10").row == line.row - 4);
+        CHECK(later.highlighted == "STREAMED_LINE_10");
+        CHECK(later.copied == "STREAMED_LINE_10");
+
+        messages = reply(30);
+        const auto gone = draw();
+        CHECK(gone.highlighted.empty());
+        CHECK(rendered_cell_of(gone.text, "STREAMED_LINE_29").row > 0);
+
+        history.ScrollUp(0.5f);
+        // The rows it covered are laid out anew at another width.
+        CHECK(draw(kWidth - 10).highlighted.empty());
+    }
+
+    SECTION("a drag keeps the text it started on, also once that is off the screen") {
+        mouse(ftxui::Mouse::Pressed, line.column, line.row);
+        messages = reply(20);
+        const auto end = rendered_cell_of(draw().text, "STREAMED_LINE_19");
+        REQUIRE(end.row > 0);
+        mouse(ftxui::Mouse::Moved, end.column + 15, end.row);
+        const auto dragged = draw();
+        CHECK(dragged.copied.starts_with("STREAMED_LINE_10"));
+        CHECK(dragged.copied.ends_with("STREAMED_LINE_19"));
+        CHECK(dragged.highlighted.ends_with("STREAMED_LINE_19"));
+
+        // Releasing without moving selects nothing new.
+        messages = reply(22);
+        static_cast<void>(draw());
+        mouse(ftxui::Mouse::Released, end.column + 15, end.row);
+        CHECK(draw().copied == dragged.copied);
+    }
+
+    SECTION("a drag that ends below the transcript does not grow with the reply") {
+        mouse(ftxui::Mouse::Pressed, line.column, line.row);
+        mouse(ftxui::Mouse::Released, 3, kHeight + 2);
+        REQUIRE_THAT(draw().copied, Catch::Matchers::ContainsSubstring("STREAMED_LINE_11"));
+        messages = reply(16);
+        CHECK_THAT(draw().copied, !Catch::Matchers::ContainsSubstring("STREAMED_LINE_13"));
+    }
+
+    SECTION("a drag outside the transcript selects none of it") {
+        mouse(ftxui::Mouse::Pressed, 0, 0);
+        mouse(ftxui::Mouse::Released, 5, 0);
+        CHECK(draw().copied == "BANNER");
+    }
 }
 
 TEST_CASE("transcript selection cannot paint outside its viewport",

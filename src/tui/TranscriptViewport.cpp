@@ -260,6 +260,37 @@ struct TranscriptViewport::State {
         std::vector<std::size_t> visible_entries;
     };
 
+    /// A cell of the transcript itself, wherever it is scrolled to.
+    struct ContentPoint {
+        std::string entry_id;
+        int row = 0;  // from the card's top
+        int x = 0;    // from the transcript's left edge
+    };
+
+    /// The last left-button drag: the cells FTXUI knows it by, and the text
+    /// that was drawn there when the pointer passed.
+    struct PointerSelection {
+        int press_x = 0;
+        int press_y = 0;
+        int last_x = 0;
+        int last_y = 0;
+        bool button_down = true;
+        bool over_transcript = false;
+        int width = 0;  // rows and columns only mean something at this width
+        std::optional<ContentPoint> start;
+        std::optional<ContentPoint> end;
+    };
+
+    /// A PointerSelection where its text is drawn in the current frame.
+    struct PlacedSelection {
+        std::size_t first_entry = 0;
+        std::size_t last_entry = 0;
+        int start_x = 0;
+        int start_y = 0;
+        int end_x = 0;
+        int end_y = 0;
+    };
+
     MessageSnapshot snapshot = std::make_shared<const std::vector<UiMessage>>();
     std::vector<Entry> entries;
     std::size_t structural_key = 0;
@@ -274,6 +305,82 @@ struct TranscriptViewport::State {
     int viewport_rows = 0;
     bool measurements_dirty = true;
     Frame frame;
+    ftxui::Box screen_box;  // where the viewport is on the screen
+    std::optional<PointerSelection> pointer_selection;
+
+    /// The transcript cell drawn at a screen cell. Above the viewport is its
+    /// first cell, below it (or below the last card) its last one.
+    [[nodiscard]] std::optional<ContentPoint> content_point(int x, int y) const {
+        if (entries.empty() || frame.width == 0) return std::nullopt;
+        int column = std::clamp(x - screen_box.x_min, 0, frame.width - 1);
+        int row = frame.scroll_top + std::clamp(y - screen_box.y_min, 0, frame.height - 1);
+        if (y < screen_box.y_min) {
+            column = 0;
+        } else if (y > screen_box.y_max || row >= total_height) {
+            column = frame.width - 1;
+        }
+        row = std::min(row, total_height - 1);
+        const auto at_row = visible_entries(row, 1);
+        if (at_row.empty()) return std::nullopt;
+        const auto& entry = entries[at_row.front()];
+        return ContentPoint{.entry_id = entry.id, .row = row - entry.offset, .x = column};
+    }
+
+    void track_selection(const ftxui::Mouse& mouse) {
+        if (mouse.button != ftxui::Mouse::Left) return;
+        if (mouse.motion == ftxui::Mouse::Pressed) {
+            const auto point = content_point(mouse.x, mouse.y);
+            pointer_selection = PointerSelection{
+                .press_x = mouse.x,
+                .press_y = mouse.y,
+                .last_x = mouse.x,
+                .last_y = mouse.y,
+                .over_transcript = screen_box.Contain(mouse.x, mouse.y),
+                .width = frame.width,
+                .start = point,
+                .end = point,
+            };
+            return;
+        }
+        if (!pointer_selection || !pointer_selection->button_down) return;
+        auto& drag = *pointer_selection;
+        drag.button_down = mouse.motion != ftxui::Mouse::Released;
+        // A pointer that did not move selects nothing new, even if the text
+        // under it did: FTXUI reports no change then, so what was copied is
+        // still what the last move reached.
+        if (mouse.x == drag.last_x && mouse.y == drag.last_y) return;
+        drag.last_x = mouse.x;
+        drag.last_y = mouse.y;
+        drag.end = content_point(mouse.x, mouse.y);
+        const ftxui::Box covered{
+            std::min(drag.press_x, mouse.x), std::max(drag.press_x, mouse.x),
+            std::min(drag.press_y, mouse.y), std::max(drag.press_y, mouse.y)};
+        drag.over_transcript = !ftxui::Box::Intersection(covered, screen_box).IsEmpty();
+    }
+
+    /// Where the tracked selection's text is now; nothing when the text is
+    /// gone or was laid out anew at another width.
+    [[nodiscard]] std::optional<PlacedSelection> place_selection() const {
+        const auto& drag = *pointer_selection;
+        if (!drag.over_transcript || !drag.start || !drag.end || drag.width != frame.width) {
+            return std::nullopt;
+        }
+        const auto start = std::ranges::find(entries, drag.start->entry_id, &Entry::id);
+        const auto end = std::ranges::find(entries, drag.end->entry_id, &Entry::id);
+        if (start == entries.end() || end == entries.end()) return std::nullopt;
+        const auto screen_y = [&](const Entry& entry, int row) {
+            return screen_box.y_min + entry.offset - frame.scroll_top
+                + std::min(row, std::max(entry.height - 1, 0));
+        };
+        return PlacedSelection{
+            .first_entry = static_cast<std::size_t>(std::min(start, end) - entries.begin()),
+            .last_entry = static_cast<std::size_t>(std::max(start, end) - entries.begin()),
+            .start_x = screen_box.x_min + drag.start->x,
+            .start_y = screen_y(*start, drag.start->row),
+            .end_x = screen_box.x_min + drag.end->x,
+            .end_y = screen_y(*end, drag.end->row),
+        };
+    }
 
     void invalidate_frame() {
         // The raster's memory is kept for the next frame of the same size.
@@ -427,11 +534,13 @@ struct TranscriptViewport::State {
 
         // Each pass measures at least one new card, so this terminates; the
         // bound only guards against pathological estimate oscillation.
-        const auto reveal = reveal_target(anchor);
+        const auto placed = placement_target(anchor);
         for (std::size_t pass = 0; pass < entries.size(); ++pass) {
-            // A card asked to be revealed is placed at the top of the screen,
-            // again on every pass: measuring the cards around it moves it.
-            if (reveal) anchor.focus_y = entries[*reveal].offset + (viewport_height - 1) / 2;
+            // A card with a place on the screen is put there again on every
+            // pass: measuring the cards around it moves it.
+            if (placed) {
+                anchor.focus_y = placement_focus(entries[*placed], *anchor.placement, viewport_height);
+            }
             anchor.focus_y = std::clamp(anchor.focus_y, 0, total_height);
             const int scroll_top = std::clamp(
                 anchor.focus_y - (viewport_height - 1) / 2,
@@ -460,20 +569,35 @@ struct TranscriptViewport::State {
             layout_offsets(width);
             anchor.focus_y += focus_shift;
         }
-        if (reveal) {
-            anchor.focus_y = std::clamp(entries[*reveal].offset + (viewport_height - 1) / 2,
-                                        0, total_height);
-            anchor.reveal_message_id.clear();
+        if (placed) {
+            anchor.focus_y = std::clamp(
+                placement_focus(entries[*placed], *anchor.placement, viewport_height),
+                0, total_height);
+            anchor.placement.reset();
         }
     }
 
-    /// The card the anchor asks to reveal, once it is in the transcript. A
+    /// The focus line that puts @p entry where @p placement wants it.
+    [[nodiscard]] static int placement_focus(const Entry& entry,
+                                             const ConversationCardPlacement& placement,
+                                             int viewport_height) {
+        int top_row = placement.top_row;
+        if (placement.opening) {
+            const auto& [header_row, closed_height] = *placement.opening;
+            const int last_opened_row = header_row + entry.height - closed_height;
+            top_row = std::max(
+                top_row, std::min(header_row, last_opened_row - viewport_height + 1));
+        }
+        return entry.offset + top_row + (viewport_height - 1) / 2;
+    }
+
+    /// The card the anchor has a place for, once it is in the transcript. A
     /// request for a card not there yet (the transcript is being replaced)
     /// waits for it.
-    [[nodiscard]] std::optional<std::size_t> reveal_target(
+    [[nodiscard]] std::optional<std::size_t> placement_target(
         const ConversationScrollAnchor& anchor) const {
-        if (anchor.reveal_message_id.empty()) return std::nullopt;
-        const auto it = std::ranges::find(entries, anchor.reveal_message_id, &Entry::id);
+        if (!anchor.placement) return std::nullopt;
+        const auto it = std::ranges::find(entries, anchor.placement->message_id, &Entry::id);
         if (it == entries.end()) return std::nullopt;
         return static_cast<std::size_t>(it - entries.begin());
     }
@@ -520,6 +644,10 @@ struct TranscriptViewport::State {
             anchor->focus_y - (viewport_height - 1) / 2,
             0,
             max_scroll);
+        if (std::exchange(anchor->follow_if_at_bottom, false) && scroll_top == max_scroll) {
+            anchor->follow_bottom = true;
+            anchor->focus_y = total_height;
+        }
         const bool geometry_reusable = frame.valid
             && frame.width == width
             && frame.height == viewport_height
@@ -639,6 +767,7 @@ public:
         const int viewport_width = std::max(box.x_max - box.x_min + 1, 1);
         content_width_ = std::max(viewport_width - kScrollbarColumns, 1);
         viewport_height_ = std::max(box.y_max - box.y_min + 1, 1);
+        state_->screen_box = box;
         needs_layout_iteration_ |= state_->prepare(
             content_width_, viewport_height_, tick_, options_, anchor_);
         publish_hitboxes();
@@ -655,24 +784,28 @@ public:
     }
 
     void Select(ftxui::Selection& selection) override {
-        if (ftxui::Box::Intersection(selection.GetBox(), box_).IsEmpty()) {
+        selection_elements_.clear();
+        const auto& visible = state_->frame.visible_entries;
+        if (visible.empty()) {
+            return;
+        }
+        if (!state_->pointer_selection) {
+            // Not made with the pointer: its cells are all there is to go by.
+            if (!ftxui::Box::Intersection(selection.GetBox(), box_).IsEmpty()) {
+                select_cards(selection, visible.front(), visible.back());
+            }
             return;
         }
 
-        // Selection is rare and semantic fidelity matters more than caching.
-        // Rebuild only the visible cards, let their native Select() methods add
-        // exact text parts, then render those selected nodes in Render().
-        selection_elements_.clear();
-        auto selection_options = options_;
-        selection_options.system_disclosure_hitboxes = disclosure_hitboxes_;
-        for (const std::size_t index : state_->frame.visible_entries) {
-            auto element = render_history_message(
-                (*state_->snapshot)[index], tick_, selection_options);
-            const auto& entry = state_->entries[index];
-            const int y = box_.y_min + entry.offset - state_->frame.scroll_top;
-            layout_element(element, content_width_, box_.x_min, y);
-            element->Select(selection);
-            selection_elements_.push_back(std::move(element));
+        const auto placed = state_->place_selection();
+        if (!placed) {
+            return;
+        }
+        ftxui::Selection on_text(
+            placed->start_x, placed->start_y, placed->end_x, placed->end_y);
+        select_cards(on_text, placed->first_entry, placed->last_entry);
+        if (const auto text = on_text.GetParts(); !text.empty()) {
+            selection.AddPart(text, box_.y_min, box_.x_min, box_.x_max);
         }
     }
 
@@ -698,6 +831,34 @@ public:
     }
 
 private:
+    /// Selects the text of cards @p first to @p last, on screen or not.
+    ///
+    /// Selection is rare and semantic fidelity matters more than caching.
+    /// Rebuild the cards, let their native Select() methods add exact text
+    /// parts, and keep the visible ones for Render() to draw highlighted. A
+    /// selection scrolled out of view leaves the cached frame to be drawn.
+    void select_cards(ftxui::Selection& selection, std::size_t first, std::size_t last) {
+        const auto& visible = state_->frame.visible_entries;
+        const bool on_screen = first <= visible.back() && last >= visible.front();
+        if (on_screen) {
+            first = std::min(first, visible.front());
+            last = std::max(last, visible.back());
+        }
+        for (std::size_t index = first; index <= last; ++index) {
+            const bool shown = index >= visible.front() && index <= visible.back();
+            auto selection_options = options_;
+            selection_options.system_disclosure_hitboxes =
+                shown ? disclosure_hitboxes_ : nullptr;
+            auto element = render_history_message(
+                (*state_->snapshot)[index], tick_, selection_options);
+            const auto& entry = state_->entries[index];
+            const int y = box_.y_min + entry.offset - state_->frame.scroll_top;
+            layout_element(element, content_width_, box_.x_min, y);
+            element->Select(selection);
+            if (shown) selection_elements_.push_back(std::move(element));
+        }
+    }
+
     void publish_hitboxes() {
         if (disclosure_hitboxes_ == nullptr) {
             return;
@@ -830,12 +991,13 @@ TranscriptViewport::SyncResult TranscriptViewport::Sync(
     const bool visual_changed = !state_->has_snapshot || content_changed || structure_changed;
 
     if (visual_changed) {
+        // Also when the structure changed: the old heights are measured anew
+        // before a card is drawn, but until then they are far better estimates
+        // than the text alone gives, and keep the view from jumping.
         std::unordered_map<std::string, State::Entry> reusable;
-        if (!structure_changed) {
-            reusable.reserve(state_->entries.size());
-            for (auto& entry : state_->entries) {
-                reusable.emplace(entry.id, std::move(entry));
-            }
+        reusable.reserve(state_->entries.size());
+        for (auto& entry : state_->entries) {
+            reusable.emplace(entry.id, std::move(entry));
         }
 
         std::vector<State::Entry> next;
@@ -877,6 +1039,26 @@ ftxui::Element TranscriptViewport::Render(
     std::unordered_map<std::string, ftxui::Box>* disclosure_hitboxes) {
     return std::make_shared<TranscriptViewportNode>(
         state_, tick, std::move(options), std::move(scroll_anchor), disclosure_hitboxes);
+}
+
+void TranscriptViewport::TrackSelection(const ftxui::Mouse& mouse) {
+    state_->track_selection(mouse);
+}
+
+std::optional<ConversationCardPlacement> TranscriptViewport::PlacementAt(
+    int y, bool opening) const {
+    const auto point = state_->content_point(state_->screen_box.x_min, y);
+    if (!point) return std::nullopt;
+    ConversationCardPlacement placement{
+        .message_id = point->entry_id,
+        .top_row = point->row - (y - state_->screen_box.y_min),
+    };
+    if (opening) {
+        const auto entry = std::ranges::find(
+            state_->entries, point->entry_id, &State::Entry::id);
+        placement.opening = {.header_row = point->row, .closed_height = entry->height};
+    }
+    return placement;
 }
 
 std::size_t TranscriptViewport::CacheBuildCount() const noexcept {
