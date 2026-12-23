@@ -21,10 +21,13 @@ TEST_CASE("WebSocket probes respect the original idle deadline", "[transport][we
     using Action = WebSocketWatchdog::Action;
     const auto start = WebSocketWatchdog::Clock::time_point{};
     WebSocketWatchdog watch({}, 90s, start);
+    CHECK(watch.next_wake(start) == start + 30s);
+    CHECK(watch.next_wake(start + 76s) == start + 90s);
     watch.pong(start + 20s); // An unsolicited pong must not defer the probe.
     CHECK(watch.poll(start + 29s) == Action::Wait);
     CHECK(watch.poll(start + 30s) == Action::Ping);
     watch.sent(start + 30s);
+    CHECK(watch.next_wake(start + 31s) == start + 45s);
     CHECK(watch.poll(start + 44s) == Action::Wait);
     SECTION("missed pong") {
         CHECK(watch.poll(start + 45s) == Action::PongTimeout);
@@ -38,6 +41,7 @@ TEST_CASE("WebSocket probes respect the original idle deadline", "[transport][we
     }
     SECTION("no room for a full probe") {
         WebSocketWatchdog short_wait({}, 45s, start);
+        CHECK(short_wait.next_wake(start) == start + 45s);
         CHECK(short_wait.poll(start + 30s) == Action::Wait);
         CHECK(short_wait.poll(start + 45s) == Action::IdleTimeout);
     }

@@ -2,6 +2,7 @@
 
 #include <cpr/cpr.h>
 
+#include <algorithm>
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
@@ -47,13 +48,17 @@ public:
                       Clock::time_point now = Clock::now())
         : policy_(policy), deadline_(now + idle), probe_(now + policy.interval) {}
 
-    [[nodiscard]] Clock::time_point deadline() const noexcept { return deadline_; }
+    // A late wake can leave too little time for a probe. Sleeping until
+    // idle expiry then avoids repeatedly waiting on a past deadline.
+    [[nodiscard]] Clock::time_point next_wake(Clock::time_point now = Clock::now()) const noexcept {
+        if (!pending_ && std::max(now, probe_) + policy_.grace >= deadline_) return deadline_;
+        return std::min(probe_, deadline_);
+    }
 
     [[nodiscard]] Action poll(Clock::time_point now) const noexcept {
         if (now >= deadline_) return Action::IdleTimeout;
-        if (now < probe_) return Action::Wait;
-        if (pending_) return Action::PongTimeout;
-        return now + policy_.grace < deadline_ ? Action::Ping : Action::Wait;
+        if (now < next_wake(now)) return Action::Wait;
+        return pending_ ? Action::PongTimeout : Action::Ping;
     }
 
     void sent(Clock::time_point now) noexcept {

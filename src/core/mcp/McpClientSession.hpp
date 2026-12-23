@@ -258,9 +258,10 @@ private:
     };
 
     [[nodiscard]] cpr::Header build_request_headers(bool include_protocol_header) const;
-    [[nodiscard]] HttpJsonResponse post_json_once(core::net::EgressScope& scope,
-                                                  const std::string& body,
-                                                  bool include_protocol_header);
+    // A null body ends the session with DELETE.
+    [[nodiscard]] HttpJsonResponse request_once(core::net::EgressScope& scope,
+                                                const std::string* body,
+                                                bool include_protocol_header);
     [[nodiscard]] HttpJsonResponse post_json(const std::string& body,
                                              bool include_protocol_header = true);
     [[nodiscard]] std::string send_request(std::string_view method,

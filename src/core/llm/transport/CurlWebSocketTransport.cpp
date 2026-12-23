@@ -13,7 +13,8 @@
 #include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
+#include <poll.h>
+#include <cerrno>
 
 namespace core::llm::transport {
 
@@ -168,6 +169,20 @@ int handshake_progress(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_
 constexpr auto kHandshakeTimeout = std::chrono::seconds(15);
 
 #if !defined(FILO_WEBSOCKET_NATIVE_APPLE)
+// libcurl has already drained its own buffers on CURLE_AGAIN. Wait for
+// kernel readiness, bounding the wait for resets and queued control frames.
+bool wait_socket(CURL* curl, short events, std::chrono::steady_clock::time_point deadline) {
+    using namespace std::chrono;
+    curl_socket_t fd = CURL_SOCKET_BAD;
+    if (curl_easy_getinfo(curl, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD)
+        return false;
+    pollfd socket{fd, events, 0};
+    const auto remaining = ceil<milliseconds>(deadline - steady_clock::now());
+    const auto timeout = std::clamp(remaining, milliseconds(1), milliseconds(20));
+    const int ready = ::poll(&socket, 1, static_cast<int>(timeout.count()));
+    return ready < 0 ? errno == EINTR : !(socket.revents & POLLNVAL);
+}
+
 struct SendResult {
     CURLcode code = CURLE_OK;
     bool sent_any = false;
@@ -207,7 +222,8 @@ struct SendResult {
             if (sent_bytes) {
                 payload.remove_prefix(std::min(sent, payload.size()));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (!payload.empty() && !wait_socket(curl, POLLOUT, last_activity + idle))
+                return SendResult{CURLE_SEND_ERROR, sent_any, bytes_sent};
             continue;
         }
         if (code != CURLE_OK) {
@@ -532,7 +548,10 @@ WebSocketStreamResult CurlWebSocketTransport::stream_text(
                     if (sent == 1) watchdog.sent(now);
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (!wait_socket(conn->curl.get(), POLLIN, drain_deadline.value_or(watchdog.next_wake()))) {
+                return fail(WebSocketStreamResult::Status::StreamFailed, CURLE_RECV_ERROR,
+                            "websocket wait failed", true);
+            }
             continue;
         }
         if (code != CURLE_OK) {

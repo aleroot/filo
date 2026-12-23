@@ -45,14 +45,21 @@ void capture_response(SocketState& state, NSURLSessionTask* task) {
 
 // All completion blocks own their result state. Cancellation may return before
 // Foundation delivers a callback, so no block may capture stack references.
-struct Operation {
-    std::mutex mutex;
-    std::condition_variable changed;
+// Receive and pong callbacks use SocketState's mutex and wake the same
+// waiter as queued frames. Standalone sends have their own wait state.
+struct Result {
     bool done = false;
     long code = 0;
     std::string error;
     std::string text;
 };
+
+struct Operation : Result {
+    std::mutex mutex;
+    std::condition_variable changed;
+};
+
+constexpr auto kCancellationPollInterval = std::chrono::milliseconds(50);
 
 template<class State, class Predicate>
 bool wait_for(const std::shared_ptr<State>& state, Predicate ready,
@@ -63,7 +70,8 @@ bool wait_for(const std::shared_ptr<State>& state, Predicate ready,
         if (cancelled && cancelled->load(std::memory_order_acquire)) return false;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) return false;
-        state->changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(50)));
+        state->changed.wait_until(lock, cancelled
+            ? std::min(deadline, now + kCancellationPollInterval) : deadline);
     }
     return true;
 }
@@ -74,7 +82,7 @@ enum class WaitResult { Message, Cancelled, Idle, PongTimeout, PingFailed };
 
 template<class SendPending>
 WaitResult wait_for_message(NSURLSessionWebSocketTask* task,
-                            const std::shared_ptr<Operation>& received,
+                            const std::shared_ptr<Result>& received,
                             const std::shared_ptr<SocketState>& state,
                             const std::atomic_bool* cancelled,
                             std::chrono::milliseconds timeout,
@@ -84,42 +92,44 @@ WaitResult wait_for_message(NSURLSessionWebSocketTask* task,
     using core::llm::transport::WebSocketWatchdog;
     using Action = WebSocketWatchdog::Action;
     WebSocketWatchdog watchdog(policy, timeout);
-    std::shared_ptr<Operation> ping;
+    std::shared_ptr<Result> ping;
     while (true) {
-        {
-            std::unique_lock lock(received->mutex);
-            if (received->done) return WaitResult::Message;
-            received->changed.wait_until(lock, std::min(watchdog.deadline(), steady_clock::now() + milliseconds(20)));
-            if (received->done) return WaitResult::Message;
-        }
-        if (cancelled && cancelled->load(std::memory_order_acquire)) return WaitResult::Cancelled;
         bool pending;
         {
-            std::lock_guard lock(state->mutex);
+            std::unique_lock lock(state->mutex);
+            // Only a bare cancellation flag has no wakeup of its own.
+            auto wake = watchdog.next_wake();
+            if (cancelled) wake = std::min(wake, steady_clock::now() + kCancellationPollInterval);
+            state->changed.wait_until(lock, wake, [&] {
+                return received->done || !state->pending_sends.empty() || (ping && ping->done)
+                    || (cancelled && cancelled->load(std::memory_order_acquire));
+            });
+            if (received->done) return WaitResult::Message;
+            if (cancelled && cancelled->load(std::memory_order_acquire)) return WaitResult::Cancelled;
             pending = !state->pending_sends.empty();
-        }
-        if (pending) send_pending();
-        const auto now = steady_clock::now();
-        if (ping) {
-            std::unique_lock lock(ping->mutex);
-            if (ping->done) {
+            if (ping && ping->done) {
                 ping_error = ping->code;
-                lock.unlock();
                 if (ping_error) return WaitResult::PingFailed;
-                watchdog.pong(now);
+                watchdog.pong(steady_clock::now());
                 ping.reset();
             }
         }
+        if (pending) send_pending();
+        const auto now = steady_clock::now();
         const auto action = watchdog.poll(now);
         if (action == Action::IdleTimeout) return WaitResult::Idle;
         if (action == Action::PongTimeout) return WaitResult::PongTimeout;
         if (action == Action::Ping) {
-            ping = std::make_shared<Operation>();
+            ping = std::make_shared<Result>();
             watchdog.sent(now);
+            // The block can run after stream_text returns. Capture an
+            // owning copy, since state here is a reference parameter.
+            const auto socket = state;
             [task sendPingWithPongReceiveHandler:^(NSError* error) {
-                std::lock_guard lock(ping->mutex);
+                std::lock_guard lock(socket->mutex);
                 ping->code = error.code;
                 ping->done = true;
+                socket->changed.notify_one();
             }];
         }
     }
@@ -386,9 +396,9 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
                     + CurlWebSocketTransport::kInterruptAckWindow;
                 send_pending_frames();
             }
-            auto received = std::make_shared<Operation>();
+            auto received = std::make_shared<Result>();
             [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* incoming, NSError* error) {
-                std::lock_guard lock(received->mutex);
+                std::lock_guard lock(state->mutex);
                 received->code = error.code;
                 received->error = utf8(error.localizedDescription);
                 if (incoming.type == NSURLSessionWebSocketMessageTypeString && incoming.string) {
@@ -397,7 +407,7 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
                     received->error = "expected a websocket text message";
                 }
                 received->done = true;
-                received->changed.notify_all();
+                state->changed.notify_one();
             }];
             if (!drain_deadline) {
                 long code = 0;
@@ -419,7 +429,7 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
             }
             if (drain_deadline) {
                 const auto remaining = *drain_deadline - std::chrono::steady_clock::now();
-                if (!wait_for(received, [](const auto& s) { return s.done; }, nullptr,
+                if (!wait_for(state, [&](const auto&) { return received->done; }, nullptr,
                               std::chrono::duration_cast<std::chrono::milliseconds>(remaining))) {
                     return fail("request cancelled by user");
                 }

@@ -353,9 +353,15 @@ ModelCatalogDiscoveryResult discover_and_register_models(
         const ModelCatalogRequest page_request =
             catalog_provider->catalog_request(page_token, auth);
         const cpr::Timeout timeout{std::max(1, options.timeout_ms)};
-        cpr::Response response = page_request.method == "POST"
-            ? cpr::Post(cpr::Url{url}, headers, cpr::Body{page_request.body}, timeout)
-            : cpr::Get(cpr::Url{url}, headers, timeout);
+        transport::ConnectionLease connections(url);
+        cpr::Session session;
+        connections.attach(session);
+        session.SetUrl(cpr::Url{url});
+        session.SetHeader(headers);
+        session.SetTimeout(timeout);
+        const bool post = page_request.method == "POST";
+        if (post) session.SetBody(cpr::Body{page_request.body});
+        auto response = post ? session.Post() : session.Get();
 
         if (response.error) {
             discovery.error = response.error.message;

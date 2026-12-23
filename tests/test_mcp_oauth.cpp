@@ -73,6 +73,7 @@ struct MockAsState {
     std::vector<std::string> registration_bodies;
     std::vector<std::string> token_bodies;
     std::map<std::string, std::string> auth_headers_seen;
+    std::vector<int> mcp_ports;
     int token_calls = 0;
     std::string last_grant_type;
     std::string last_code_verifier;
@@ -103,12 +104,19 @@ struct MockRemoteMcpStack {
         auto* st = &state;
         const bool use_sse = sse_mode;
 
+        server.Delete("/mcp", [st](const httplib::Request& req, httplib::Response& res) {
+            std::lock_guard lock(st->mutex);
+            st->mcp_ports.push_back(req.remote_port);
+            res.status = 204;
+        });
+
         // Unauthorized probe for discovery (initialize without token).
         server.Post("/mcp", [st, use_sse, this](const httplib::Request& req, httplib::Response& res) {
             const auto auth = req.get_header_value("Authorization");
             {
                 std::lock_guard lock(st->mutex);
                 st->auth_headers_seen["mcp"] = auth;
+                st->mcp_ports.push_back(req.remote_port);
             }
 
             if (auth.empty() || auth == "Bearer " || auth.find("Bearer ") != 0) {
@@ -523,9 +531,14 @@ TEST_CASE("HttpMcpSession handles Streamable HTTP SSE tool results with bearer a
     const auto result = session.call_tool("list_issues", "{}");
     REQUIRE_THAT(result, ContainsSubstring("ENG-1"));
 
+    session.shutdown();
     {
         std::lock_guard lock(stack.state.mutex);
         CHECK(stack.state.auth_headers_seen["mcp"] == "Bearer sse-token");
+        // Initialize, initialized notification, tools/list, tools/call and DELETE.
+        const auto& ports = stack.state.mcp_ports;
+        REQUIRE(ports.size() == 5);
+        CHECK(ports == std::vector<int>(5, ports.front()));
     }
 }
 

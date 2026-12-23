@@ -3,6 +3,7 @@
 #include "../landrun/LandrunSettings.hpp"
 #include "../policy/PolicySnapshot.hpp"
 #include "../net/EgressScope.hpp"
+#include "../llm/transport/ConnectionReuse.hpp"
 #include "core/net/NetworkTraffic.hpp"
 #include "core/version/Version.hpp"
 #include "../tools/ToolResultMedia.hpp"
@@ -1324,49 +1325,38 @@ cpr::Header HttpMcpSession::build_request_headers(bool include_protocol_header) 
     return headers;
 }
 
-HttpMcpSession::HttpJsonResponse HttpMcpSession::post_json_once(
+HttpMcpSession::HttpJsonResponse HttpMcpSession::request_once(
     core::net::EgressScope& scope,
-    const std::string& body,
+    const std::string* body,
     bool include_protocol_header) {
-    // The server is decided before its headers are built, so a refused server
-    // never sends its refresh token anywhere.
+    // Authorize before building headers, which can trigger a token refresh.
     if (const auto refusal = scope.authorize(url_))
         throw std::runtime_error("MCP HTTP: " + *refusal);
-    cpr::Header headers = build_request_headers(include_protocol_header);
+    const auto headers = build_request_headers(include_protocol_header);
+    const auto timeout_ms = std::min<std::int64_t>(
+        request_timeout_.count(), std::numeric_limits<int32_t>::max());
 
-    // Clamp to int32 for cpr; request_timeout_ is already non-negative.
-    const auto timeout_ms = request_timeout_.count() > 0
-        ? static_cast<int32_t>(std::min<std::int64_t>(
-              request_timeout_.count(),
-              static_cast<std::int64_t>(std::numeric_limits<int32_t>::max())))
-        : static_cast<int32_t>(kDefaultMcpHttpTimeout.count());
-
-    cpr::Response r;
-    if (scope.enforcing()) {
-        // The decision has to reach the socket. A raw Post would connect to
-        // whatever the name resolved to, including a metadata address, and
-        // would honour an ambient proxy the user did not approve.
-        cpr::Session session;
-        session.SetUrl(cpr::Url{url_});
-        session.SetHeader(headers);
-        session.SetBody(cpr::Body{body});
-        session.SetRedirect(cpr::Redirect{false});
-        session.SetTimeout(cpr::Timeout{timeout_ms});
-        if (const auto refusal = scope.admit(session))
-            throw std::runtime_error("MCP HTTP: " + *refusal);
-        r = session.Post();
+    core::llm::transport::ConnectionLease connections(url_, scope.enforcing() ? "mcp-policy" : "mcp");
+    cpr::Session session;
+    connections.attach(session);
+    session.SetUrl(cpr::Url{url_});
+    session.SetHeader(headers);
+    session.SetTimeout(cpr::Timeout{static_cast<int32_t>(timeout_ms)});
+    if (scope.enforcing()) session.SetRedirect(cpr::Redirect{false});
+    if (const auto refusal = scope.admit(session))
+        throw std::runtime_error("MCP HTTP: " + *refusal);
+    if (body) {
+        session.SetBody(cpr::Body{*body});
     } else {
-        r = cpr::Post(
-            cpr::Url{url_},
-            headers,
-            cpr::Body{body},
-            cpr::Timeout{timeout_ms});
+        // Release the socket after explicit session shutdown.
+        curl_easy_setopt(session.GetCurlHolder()->handle, CURLOPT_FORBID_REUSE, 1L);
     }
+    auto r = body ? session.Post() : session.Delete();
     const bool request_observed =
         r.error.code == cpr::ErrorCode::OK || r.status_code != 0 || !r.text.empty();
     core::net::NetworkTrafficStats::get_instance().record({
         .bytes_sent = request_observed
-            ? static_cast<uint64_t>(body.size()) + core::net::estimated_http_header_bytes(headers)
+            ? static_cast<uint64_t>(body ? body->size() : 0) + core::net::estimated_http_header_bytes(headers)
             : 0,
         .bytes_received = static_cast<uint64_t>(r.text.size())
             + core::net::estimated_http_header_bytes(r.header),
@@ -1387,12 +1377,12 @@ HttpMcpSession::HttpJsonResponse HttpMcpSession::post_json(const std::string& bo
     // triggers included.
     core::net::EgressScope scope(core::policy::active_policy(),
                                  server_subject(server_name_), server_action(), url_);
-    auto response = post_json_once(scope, body, include_protocol_header);
+    auto response = request_once(scope, &body, include_protocol_header);
 
     // Mid-session OAuth recovery: one forced refresh + single retry on 401.
     if (response.status_code == 401 && auth_ && auth_->can_refresh()) {
         if (auth_->refresh_after_unauthorized()) {
-            response = post_json_once(scope, body, include_protocol_header);
+            response = request_once(scope, &body, include_protocol_header);
         }
     }
 
@@ -1513,23 +1503,7 @@ void HttpMcpSession::shutdown() noexcept {
     try {
         core::net::EgressScope scope(core::policy::active_policy(),
                                      server_subject(server_name_), server_action(), url_);
-        cpr::Header headers = build_request_headers(/*include_protocol_header=*/true);
-        const auto timeout = cpr::Timeout{static_cast<int32_t>(request_timeout_.count())};
-        if (scope.enforcing()) {
-            cpr::Session session;
-            session.SetUrl(cpr::Url{url_});
-            session.SetHeader(headers);
-            session.SetTimeout(timeout);
-            session.SetRedirect(cpr::Redirect{false});
-            if (!scope.admit(session)) {
-                [[maybe_unused]] const auto response = session.Delete();
-            }
-        } else {
-            [[maybe_unused]] const auto response = cpr::Delete(
-                cpr::Url{url_},
-                headers,
-                timeout);
-        }
+        (void)request_once(scope, nullptr, /*include_protocol_header=*/true);
     } catch (...) {}
 
     session_id_.clear();

@@ -102,9 +102,10 @@ std::chrono::steady_clock::time_point idle_now() {
 void evict_stale(IdleLanes& idle, std::chrono::steady_clock::time_point now, LaneList& evicted) {
     for (auto it = idle.by_origin.begin(); it != idle.by_origin.end();) {
         auto& lanes = it->second.lanes;
-        // Swaps, not move assignments: no lane is destroyed under the lock.
-        const auto fresh = std::stable_partition(lanes.begin(), lanes.end(), [&](const auto& lane) {
-            return now - lane->idle_since >= kMaxIdleLaneAge;
+        // Returns append under this lock, so only a prefix can be stale.
+        // Leave fresh lanes in place without allocating partition scratch space.
+        const auto fresh = std::find_if(lanes.begin(), lanes.end(), [&](const auto& lane) {
+            return now - lane->idle_since < kMaxIdleLaneAge;
         });
         std::move(lanes.begin(), fresh, std::back_inserter(evicted));
         lanes.erase(lanes.begin(), fresh);
@@ -123,7 +124,7 @@ std::string lane_key(std::string_view url, std::string_view partition) {
 
 int close_on_exec(void*, curl_socket_t socket, curlsocktype) {
     const int flags = ::fcntl(socket, F_GETFD);
-    if (flags >= 0) ::fcntl(socket, F_SETFD, flags | FD_CLOEXEC);
+    if (flags >= 0 && !(flags & FD_CLOEXEC)) ::fcntl(socket, F_SETFD, flags | FD_CLOEXEC);
     return CURL_SOCKOPT_OK;
 }
 
