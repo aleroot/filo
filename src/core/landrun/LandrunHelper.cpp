@@ -96,6 +96,14 @@ int run_landrun_helper(int argc, char* const argv[]) {
             policy.allow_network = false;
             continue;
         }
+        if (argument == "--report-label") {
+            if (++index >= argc || !argv[index] || !*argv[index]) {
+                std::cerr << "[landrun] --report-label requires a label\n";
+                return kLandrunHelperFailure;
+            }
+            policy.report_label = argv[index];
+            continue;
+        }
         std::cerr << "[landrun] unknown helper option: " << argument << '\n';
         return kLandrunHelperFailure;
     }

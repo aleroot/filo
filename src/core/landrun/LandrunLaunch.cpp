@@ -1,4 +1,5 @@
 #include "LandrunLaunch.hpp"
+#include "SandboxReport.hpp"
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -55,7 +56,7 @@ LandrunLaunch prepare_landrun_launch(
     }
     std::vector<std::string> arguments;
     arguments.reserve(
-        7 + (policy.readable_roots.size()
+        9 + (policy.readable_roots.size()
              + policy.writable_roots.size()
              + policy.protected_read_paths.size()
              + policy.protected_write_paths.size()) * 2
@@ -81,6 +82,9 @@ LandrunLaunch prepare_landrun_launch(
         arguments.push_back(path.string());
     }
     arguments.emplace_back(policy.allow_network ? "--network" : "--no-network");
+    // The helper is a separate process; the label names this one.
+    arguments.emplace_back("--report-label");
+    arguments.push_back(sandbox_report_label());
     arguments.emplace_back("--");
     arguments.push_back(target.string());
     arguments.insert(

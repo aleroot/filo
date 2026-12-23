@@ -8,6 +8,7 @@
 #include "core/landrun/LandrunRuntime.hpp"
 #include "core/landrun/LandrunSettings.hpp"
 #include "core/landrun/LandrunStatus.hpp"
+#include "core/landrun/SandboxReport.hpp"
 #include "core/tools/LandrunToolPolicy.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "core/tools/ToolNames.hpp"
@@ -650,6 +651,59 @@ TEST_CASE("enabled landrun launch transports roots as exact argv entries", "[lan
     REQUIRE(launch.arguments[5] == "/tmp/a root with spaces");
     REQUIRE(std::ranges::find(launch.arguments, std::string{"--"})
             != launch.arguments.end());
+}
+
+TEST_CASE("landrun launch labels the denials with this Filo's pid", "[landrun]") {
+    const auto launch = core::landrun::prepare_shell_launch(
+        {.mode = core::landrun::LandrunMode::workspace_write});
+    const auto label = std::ranges::find(launch.arguments, std::string{"--report-label"});
+    REQUIRE(label != launch.arguments.end());
+    REQUIRE(std::next(label) != launch.arguments.end());
+    CHECK(*std::next(label) == "filo[" + std::to_string(::getpid()) + "]");
+    CHECK(*std::next(label) == core::landrun::sandbox_report_label());
+    // The label is a helper option: it must precede the target's argv.
+    CHECK(label < std::ranges::find(launch.arguments, std::string{"--"}));
+}
+
+TEST_CASE("sandbox denial tally counts the kernel's reports by kind", "[landrun]") {
+    core::landrun::SandboxDenialTally tally("/Users/me/");
+    constexpr std::string_view kPrefix =
+        "2026-12-23 16:50:34.798 E  kernel[0:34b75] [com.apple.sandbox.reporting:violation] ";
+    const auto report = [&](std::string_view body) {
+        tally.add_line(std::string(kPrefix) + std::string(body));
+        tally.add_line("filo[4242]");  // the label line log prints after each report
+    };
+    tally.add_line("Timestamp               Ty Process[PID:TID]");
+    report("Sandbox: xcodebuild(32942) deny(1) file-write-create /Users/me/Library/Caches/com.apple.DeveloperTools");
+    report("2 duplicate reports for Sandbox: xcodebuild(32942) deny(1) file-write-create /Users/me/Library/Caches/com.apple.DeveloperTools/x/y");
+    report("Sandbox: touch(1) deny(1) file-write-create /Users/me/a file with spaces");
+    report("Sandbox: touch(1) deny(1) file-write-create /Users/meadow/x");
+    report("Sandbox: mkdir(2) deny(1) file-write-data /dev/dtracehelper");
+    report("Sandbox: cat(3) deny(1) file-read-data /Users/me/.ssh/id_ed25519");
+    report("Sandbox: curl(4) deny(1) network-outbound /private/var/run/mDNSResponder");
+    report("1 duplicate report for Sandbox: git(5) deny(1) mach-lookup com.apple.logd");
+    report("Sandbox: git(5) deny(1) system-info vfs.disk-space");
+    tally.add_line("not a report at all");
+
+    const auto denials = tally.result(2);
+    CHECK(denials.writes == 5);
+    CHECK(denials.reads == 1);
+    CHECK(denials.network == 1);
+    CHECK(denials.system == 3);  // the device write, the folded lookup, the probe
+    CHECK(denials.total() == 10);
+    REQUIRE(denials.write_targets.size() == 2);
+    // Grouped three directories below home, most frequent first; a sibling
+    // whose name merely starts with the home path is not under it.
+    CHECK(denials.write_targets[0]
+          == std::pair<std::string, std::uint64_t>{"~/Library/Caches/com.apple.DeveloperTools", 3});
+    CHECK(denials.write_targets[1].second == 1);
+    CHECK(tally.result(5).write_targets.size() == 3);
+    CHECK(std::ranges::count(tally.result(5).write_targets,
+                             std::string{"/Users/meadow/x"},
+                             &std::pair<std::string, std::uint64_t>::first) == 1);
+    CHECK(std::ranges::count(tally.result(5).write_targets,
+                             std::string{"~/a file with spaces"},
+                             &std::pair<std::string, std::uint64_t>::first) == 1);
 }
 
 TEST_CASE("platform landrun driver reports an explicit backend", "[landrun]") {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <string_view>
@@ -18,6 +19,10 @@ struct ShellCommandOptions {
     /// is discarded. It never reaches Filo's own standard error, which is the
     /// terminal the TUI draws on.
     bool merge_stderr = false;
+    /// How long the command may run while its output is read; zero waits
+    /// for as long as it takes. A command that overruns is killed, so it
+    /// should `exec` the program that does the work.
+    std::chrono::milliseconds timeout{0};
 };
 
 struct ShellCommandResult {
@@ -25,6 +30,8 @@ struct ShellCommandResult {
     /// The exit status, 128 + signal for a signalled command, -1 when it
     /// did not start or could not be collected.
     int exit_code = -1;
+    /// The command overran ShellCommandOptions::timeout and was killed.
+    bool timed_out = false;
 };
 
 /// Runs `/bin/sh -c command` and hands every chunk of its standard output to

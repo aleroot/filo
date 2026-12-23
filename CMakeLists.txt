@@ -637,6 +637,7 @@ set(FILO_CORE_SOURCES
     src/core/landrun/LandrunReadiness.cpp
     src/core/landrun/LandrunRuntime.cpp
     src/core/landrun/LandrunStatus.cpp
+    src/core/landrun/SandboxReport.cpp
     src/core/landrun/linux/LinuxLandlockDriver.cpp
     src/core/landrun/linux/LinuxSeccompHardening.cpp
     src/core/landrun/macos/MacOSSeatbeltDriver.cpp

@@ -12,6 +12,7 @@
 #include <string>
 
 #include <cerrno>
+#include <csignal>
 #include <stdexcept>
 
 #include <fcntl.h>
@@ -139,6 +140,37 @@ TEST_CASE("Shell commands start where they are told and report their status", "[
     CHECK(capture("echo out; echo err >&2") == "out\n");
     CHECK(capture("echo out; echo err >&2", {.merge_stderr = true}) == "out\nerr\n");
     fs::remove_all(directory);
+}
+
+TEST_CASE("A command that overruns its timeout is killed", "[shell-command]") {
+    std::string output;
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = run_shell_command(
+        "echo early; exec sleep 30", {.timeout = std::chrono::milliseconds(200)},
+        [&](std::string_view chunk) { output += chunk; });
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(10));
+    CHECK(result.timed_out);
+    CHECK(result.exit_code == 128 + SIGKILL);
+    CHECK(output == "early\n");  // what came before the deadline still arrives
+
+    // Closing the output does not escape the deadline.
+    const auto silent = run_shell_command(
+        "exec >/dev/null; exec sleep 30", {.timeout = std::chrono::milliseconds(200)},
+        [](std::string_view) {});
+    CHECK(silent.timed_out);
+    CHECK(silent.exit_code == 128 + SIGKILL);
+
+    // A child that keeps the output open past the shell cuts the read short:
+    // that is a timeout, not a success.
+    const auto orphaned = run_shell_command(
+        "sleep 2 & exit 0", {.timeout = std::chrono::milliseconds(200)},
+        [](std::string_view) {});
+    CHECK(orphaned.timed_out);
+
+    const auto quick = run_shell_command("exit 3", {.timeout = std::chrono::seconds(10)},
+                                         [](std::string_view) {});
+    CHECK_FALSE(quick.timed_out);
+    CHECK(quick.exit_code == 3);
 }
 
 TEST_CASE("Input larger than a pipe buffer is fed while output is drained", "[shell-command]") {

@@ -116,10 +116,12 @@ struct ScopedEnvVar {
 std::string capture_session_report(const core::budget::BudgetTracker& budget,
                                    const core::session::SessionStats::Snapshot& snap,
                                    std::string_view session_id,
-                                   std::string_view session_path) {
+                                   std::string_view session_path,
+                                   const std::optional<core::landrun::SandboxReport>& sandbox = std::nullopt,
+                                   int box_width = core::session::SessionReport::kMinBoxWidth) {
     std::ostringstream capture;
     auto* old_buf = std::cout.rdbuf(capture.rdbuf());
-    core::session::SessionReport::print(budget, snap, session_id, session_path);
+    core::session::SessionReport::print(budget, snap, session_id, session_path, sandbox, box_width);
     std::cout.rdbuf(old_buf);
     return capture.str();
 }
@@ -1418,6 +1420,105 @@ TEST_CASE("SessionReport keeps rows aligned and prints --resume command", "[sess
     CHECK(column_of(tokens_line, "\xe2\x86\x91") == column_of(network_line, "\xe2\x86\x91"));
     CHECK(column_of(tokens_line, "\xe2\x86\x93") == column_of(network_line, "\xe2\x86\x93"));
     CHECK(column_of(tokens_line, "\xce\xa3") == column_of(network_line, "\xce\xa3"));
+}
+
+namespace {
+
+core::session::SessionStats::Snapshot one_model_snapshot(std::string model) {
+    return {
+        .started_at = std::chrono::system_clock::now() - std::chrono::seconds(60),
+        .turn_count = 1,
+        .per_model = {{.model = std::move(model), .call_count = 1}},
+    };
+}
+
+/// Every non-empty line of @p out is the box at @p inner columns.
+void check_box_width(const std::string& out, int inner) {
+    std::istringstream in{out};
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty()) CHECK(ftxui::string_width(line) == inner + 2);
+    }
+}
+
+} // namespace
+
+TEST_CASE("SessionReport spans a wider terminal and gives the room to the model name",
+          "[session][report]") {
+    ScopedEnvVar no_color{"NO_COLOR", "1"};
+    auto& budget = core::budget::BudgetTracker::get_instance();
+    budget.reset_session();
+    const std::string model = "a-provider/a-model-name-far-longer-than-eighteen-cells";
+    const auto snap = one_model_snapshot(model);
+
+    const auto narrow = capture_session_report(budget, snap, "", "", std::nullopt, 64);
+    check_box_width(narrow, 64);
+    CHECK_THAT(narrow, !Catch::Matchers::ContainsSubstring(model));
+
+    const auto wide = capture_session_report(budget, snap, "", "", std::nullopt, 120);
+    check_box_width(wide, 120);
+    CHECK_THAT(wide, Catch::Matchers::ContainsSubstring(model));
+
+    // Narrower than the minimum keeps the minimum rather than breaking columns.
+    check_box_width(capture_session_report(budget, snap, "", "", std::nullopt, 30), 64);
+}
+
+TEST_CASE("SessionReport shows what the sandbox blocked", "[session][report][landrun]") {
+    ScopedEnvVar no_color{"NO_COLOR", "1"};
+    auto& budget = core::budget::BudgetTracker::get_instance();
+    budget.reset_session();
+    const auto snap = one_model_snapshot("m");
+    using core::landrun::LandrunMode;
+
+    SECTION("no section without a sandbox") {
+        CHECK_THAT(capture_session_report(budget, snap, "", ""),
+                   !Catch::Matchers::ContainsSubstring("Sandbox"));
+    }
+    SECTION("counts by kind, and where the writes went") {
+        const auto out = capture_session_report(budget, snap, "", "",
+            core::landrun::SandboxReport{
+                .mode = LandrunMode::workspace_write,
+                .denials = core::landrun::SandboxDenials{
+                    .writes = 5, .network = 2, .system = 40,
+                    .write_targets = {{"~/Library/Caches/com.apple.DeveloperTools", 4},
+                                      {"~/.zshrc", 1}},
+                },
+            });
+        check_box_width(out, 64);
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("workspace-write"));
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("47 total"));
+        const auto row_value = [&](std::string_view label) {
+            std::istringstream in{out};
+            std::string line;
+            while (std::getline(in, line)) {
+                if (const auto at = line.find(label); at != std::string::npos) {
+                    auto value = line.substr(at + label.size());
+                    value = value.substr(value.find_first_not_of(' '));
+                    return value.substr(0, value.find(' '));
+                }
+            }
+            return std::string{};
+        };
+        CHECK(row_value("Writes") == "5");
+        CHECK(row_value("Network") == "2");
+        CHECK(row_value("System") == "40");
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring(
+            "~/Library/Caches/com.apple.DeveloperTools \xc3\x97" "4"));
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("~/.zshrc \xc3\x97" "1"));
+        CHECK_THAT(out, !Catch::Matchers::ContainsSubstring("Reads"));
+    }
+    SECTION("nothing blocked") {
+        const auto out = capture_session_report(budget, snap, "", "",
+            core::landrun::SandboxReport{.mode = LandrunMode::workspace_write,
+                                         .denials = core::landrun::SandboxDenials{}});
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("nothing"));
+    }
+    SECTION("denials that could not be read say why") {
+        const auto out = capture_session_report(budget, snap, "", "",
+            core::landrun::SandboxReport{.mode = LandrunMode::workspace_write,
+                                         .unavailable = "log show timed out"});
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("unknown: log show timed out"));
+    }
 }
 
 TEST_CASE("Session resume preserves Responses message phases and boundaries",

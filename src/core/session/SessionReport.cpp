@@ -1,21 +1,25 @@
 #include "SessionReport.hpp"
 #include "../budget/TokenUsageFormatters.hpp"
 #include "../net/NetworkTraffic.hpp"
+#include "../utils/PathUtils.hpp"
 #include <ftxui/screen/string.hpp>
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <vector>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace core::session {
 
 namespace {
 
-constexpr int kBoxWidth = 64; // inner width between │ characters
+constexpr int kMinBoxWidth = SessionReport::kMinBoxWidth;
 
 // ANSI codes — used only when color is supported.
 constexpr std::string_view kReset         = "\033[0m";
@@ -119,202 +123,253 @@ std::string pad_right(std::string s, int width) {
     return s;
 }
 
-} // namespace
+/// The box spans the terminal stdout is printed to, so a wider window shows
+/// more of a long model name or path instead of an island of 64 columns.
+int terminal_box_width() noexcept {
+    winsize size{};
+    if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) != 0 || size.ws_col == 0) {
+        return kMinBoxWidth;
+    }
+    return std::max(kMinBoxWidth, static_cast<int>(size.ws_col) - 2);  // 2 borders
+}
 
-bool SessionReport::supports_color() noexcept {
-    if (const char* no_color = std::getenv("NO_COLOR"); no_color) return false;
+bool supports_color() noexcept {
+    if (std::getenv("NO_COLOR") != nullptr) return false;
     if (const char* term = std::getenv("TERM"); term && std::string_view{term} == "dumb") return false;
     return isatty(STDOUT_FILENO) != 0;
 }
 
-std::string SessionReport::fmt_tokens(int32_t n) {
+std::string fmt_tokens(std::int32_t n) {
     return core::budget::formatters::CompactTokenCountFormatter{}.format(n);
 }
 
-std::string SessionReport::fmt_cost(double usd) {
+std::string fmt_cost(double usd) {
     return core::budget::formatters::UsageCostFormatter{}.format(usd);
 }
 
-std::string SessionReport::fmt_duration(std::chrono::seconds s) {
-    const int64_t total = s.count();
+std::string fmt_duration(std::chrono::seconds s) {
+    const std::int64_t total = s.count();
     if (total < 60)   return std::format("{}s", total);
     if (total < 3600) return std::format("{}m {}s", total / 60, total % 60);
     return std::format("{}h {}m", total / 3600, (total % 3600) / 60);
 }
 
-void SessionReport::print(const core::budget::BudgetTracker& budget,
-                           const SessionStats::Snapshot& snap,
-                           std::string_view session_id,
-                           std::string_view session_file_path) {
-    if (snap.turn_count == 0) return;
+/// Draws the report's frame at one width: title, rules, label/value rows and
+/// free-form lines. Sections say what to show; the box decides how it looks.
+class Box {
+public:
+    static constexpr int kLabelWidth = 18;
 
-    const bool color = supports_color();
-    auto C = [&](std::string_view code) -> std::string_view {
-        return color ? code : std::string_view{};
-    };
+    Box(int width, bool color) : width_(width), color_(color) {}
 
-    const auto now   = std::chrono::system_clock::now();
-    const auto wall  = std::chrono::duration_cast<std::chrono::seconds>(now - snap.started_at);
-    const auto total = budget.session_total(session_id);
-    const double cost = budget.session_cost_usd(session_id);
-
-    // ── horizontal rule helper ──────────────────────────────────────────────
-    auto hr = [&](std::string_view left, std::string_view right) {
-        std::cout << C(kGray) << left << rep(kH, kBoxWidth) << right << C(kReset) << '\n';
-    };
-
-    // ── single-value row ────────────────────────────────────────────────────
-    constexpr int kLabelWidth = 18;
-    const int kValueWidth = kBoxWidth - kLabelWidth;
-    auto row = [&](std::string_view label, std::string value,
-                   std::string_view vcol = {}) {
-        const std::string label_str = std::string("  ") + std::string(label);
-        std::cout
-            << C(kGray) << kV << C(kReset)
-            << C(kDim)  << pad_right(label_str, kLabelWidth) << C(kReset)
-            << C(vcol)  << pad_right(std::move(value), kValueWidth) << C(kReset)
-            << C(kGray) << kV << C(kReset) << '\n';
-    };
-
-    // ── traffic row: ↑sent / ↓received / total laid out in fixed columns so
-    //    the "Tokens" and "Network" rows line up under each other ───────────
-    constexpr int kUpWidth   = 12;
-    constexpr int kDownWidth = 12;
-    auto traffic_row = [&](std::string_view label,
-                           std::string up, std::string down, std::string sum) {
-        // ↑ (\xe2\x86\x91) = data going UP to the LLM (input/sent)
-        // ↓ (\xe2\x86\x93) = data coming DOWN from the LLM (output/received)
-        // Σ (\xce\xa3)     = total (sum of ↑ and ↓)
-        std::string value =
-            pad_right("\xe2\x86\x91" + std::move(up),   kUpWidth) +
-            pad_right("\xe2\x86\x93" + std::move(down), kDownWidth) +
-            "\xce\xa3" + std::move(sum);
-        row(label, std::move(value), kReset);
-    };
-
-    // ── header ──────────────────────────────────────────────────────────────
-    std::cout << '\n';
-    {
-        constexpr std::string_view kTitle = " Session Summary ";
-        const int title_width = display_width(kTitle);
-        const int pad = std::max(0, (kBoxWidth - title_width) / 2);
-        const int right_pad = std::max(0, kBoxWidth - pad - title_width);
-        std::cout
-            << C(kGray) << kTL << rep(kH, pad) << C(kReset)
-            << C(kBold) << C(kYellowBright) << kTitle << C(kReset)
-            << C(kGray) << rep(kH, right_pad)
-            << kTR << C(kReset) << '\n';
+    [[nodiscard]] int width() const noexcept { return width_; }
+    /// Room for a row's value, one cell short of the border so a long value
+    /// never touches it.
+    [[nodiscard]] int value_width() const noexcept { return width_ - kLabelWidth - 1; }
+    [[nodiscard]] std::string_view paint(std::string_view code) const noexcept {
+        return color_ ? code : std::string_view{};
     }
 
-    // ── Overview ────────────────────────────────────────────────────────────
-    row("Duration", fmt_duration(wall), kReset);
-    row("Turns", std::to_string(snap.turn_count), kReset);
+    void title(std::string_view text) const {
+        const int text_width = display_width(text);
+        const int left = std::max(0, (width_ - text_width) / 2);
+        const int right = std::max(0, width_ - left - text_width);
+        std::cout << '\n'
+                  << paint(kGray) << kTL << rep(kH, left) << paint(kReset)
+                  << paint(kBold) << paint(kYellowBright) << text << paint(kReset)
+                  << paint(kGray) << rep(kH, right) << kTR << paint(kReset) << '\n';
+    }
 
+    void rule() const { edge(kML, kMR); }
+
+    void close() const {
+        edge(kBL, kBR);
+        std::cout << '\n';
+        std::cout.flush();
+    }
+
+    void row(std::string_view label, std::string value, std::string_view color = {}) const {
+        line(std::format("{}{}{}{}{}{} ",
+                         paint(kDim), pad_right(std::format("  {}", label), kLabelWidth),
+                         paint(kReset),
+                         paint(color), pad_right(std::move(value), value_width()),
+                         paint(kReset)));
+    }
+
+    /// A line whose @p content already spans the inner width.
+    void line(std::string_view content) const {
+        std::cout << paint(kGray) << kV << paint(kReset) << content
+                  << paint(kGray) << kV << paint(kReset) << '\n';
+    }
+
+private:
+    void edge(std::string_view left, std::string_view right) const {
+        std::cout << paint(kGray) << left << rep(kH, width_) << right << paint(kReset) << '\n';
+    }
+
+    int width_;
+    bool color_;
+};
+
+void print_overview(const Box& box, const SessionStats::Snapshot& snap) {
+    const auto wall = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now() - snap.started_at);
+    box.row("Duration", fmt_duration(wall), kReset);
+    box.row("Turns", std::to_string(snap.turn_count), kReset);
     if (snap.api_calls_total > 0) {
-        const int32_t api_failed = snap.api_calls_total - snap.api_calls_success;
-        row("API calls",
-            std::format("{} (\xe2\x9c\x93 {} \xe2\x9c\x97 {})",
-                snap.api_calls_total, snap.api_calls_success, api_failed),
-            (api_failed > 0) ? kYellow : kGreen);
+        const std::int32_t failed = snap.api_calls_total - snap.api_calls_success;
+        box.row("API calls",
+                std::format("{} (\xe2\x9c\x93 {} \xe2\x9c\x97 {})",
+                            snap.api_calls_total, snap.api_calls_success, failed),
+                failed > 0 ? kYellow : kGreen);
     }
-
     if (snap.tool_calls_total > 0) {
-        const int32_t failed = snap.tool_calls_total - snap.tool_calls_success;
-        row("Tool calls",
-            std::format("{} total  ({} \xe2\x9c\x93  {} \xe2\x9c\x97)",
-                snap.tool_calls_total, snap.tool_calls_success, failed),
-            (failed > 0) ? kYellow : kGreen);
+        const std::int32_t failed = snap.tool_calls_total - snap.tool_calls_success;
+        box.row("Tool calls",
+                std::format("{} total  ({} \xe2\x9c\x93  {} \xe2\x9c\x97)",
+                            snap.tool_calls_total, snap.tool_calls_success, failed),
+                failed > 0 ? kYellow : kGreen);
     }
+}
 
-    // ── Per-model table ──────────────────────────────────────────────────────
-    if (!snap.per_model.empty()) {
-        hr(kML, kMR);
+void print_models(const Box& box, const std::vector<SessionStats::PerModelSnapshot>& models) {
+    if (models.empty()) return;
+    box.rule();
 
-        constexpr int kMW = kLabelWidth; // model name column
-        constexpr int kCW =  6; // calls
-        constexpr int kIW =  9; // input tokens
-        constexpr int kOW =  9; // output tokens
-        const int kCostW = kBoxWidth - kMW - kCW - kIW - kOW;
-
-        // Table header
-        std::cout
-            << C(kGray) << kV << C(kReset)
-            << C(kBold) << C(kDim)
-            << "  " << pad_right("Model",  kMW - 2)
-            << pad_right("Calls", kCW)
-            << pad_right("Input",  kIW)
-            << pad_right("Output", kOW)
-            << pad_right("Cost",   kCostW)
-            << C(kReset)
-            << C(kGray) << kV << C(kReset) << '\n';
-
-        for (const auto& m : snap.per_model) {
-            std::string mname = ellipsize_right(m.model, kMW - 2);
-            const std::string cost_str = (m.cost_usd > 0.0) ? fmt_cost(m.cost_usd) : "-";
-
-            std::cout
-                << C(kGray) << kV << C(kReset)
-                << "  "
-                << pad_right(mname, kMW - 2)
-                << C(kCyan)  << pad_right(std::to_string(m.call_count), kCW)   << C(kReset)
-                << pad_right(fmt_tokens(m.prompt_tokens),     kIW)
-                << pad_right(fmt_tokens(m.completion_tokens), kOW)
-                << C(m.cost_usd > 0.0 ? kYellow : kDim)
-                << pad_right(cost_str, kCostW) << C(kReset)
-                << C(kGray) << kV << C(kReset) << '\n';
-        }
+    constexpr int kIndent = 2;
+    constexpr int kCallsWidth = 6;
+    constexpr int kInputWidth = 9;
+    constexpr int kOutputWidth = 9;
+    constexpr int kMinCostWidth = 10;
+    // The name column fits the longest name, so the numbers stay beside it
+    // however wide the terminal; the cost column takes the rest.
+    std::size_t longest = 0;
+    for (const auto& m : models) {
+        longest = std::max(longest, static_cast<std::size_t>(display_width(m.model)));
     }
+    const int room = box.width() - kIndent - kCallsWidth - kInputWidth - kOutputWidth - kMinCostWidth;
+    const int name_width = std::clamp(static_cast<int>(longest) + 1,
+                                      Box::kLabelWidth - kIndent, room);
+    const int cost_width = box.width() - kIndent - name_width
+                         - kCallsWidth - kInputWidth - kOutputWidth;
 
-    // ── Totals ───────────────────────────────────────────────────────────────
-    hr(kML, kMR);
-    traffic_row("Tokens",
-        fmt_tokens(total.prompt_tokens),
-        fmt_tokens(total.completion_tokens),
-        fmt_tokens(total.total_tokens));
+    box.line(std::format("{}{}  {}{}{}{}{}{}",
+                         box.paint(kBold), box.paint(kDim),
+                         pad_right("Model", name_width), pad_right("Calls", kCallsWidth),
+                         pad_right("Input", kInputWidth), pad_right("Output", kOutputWidth),
+                         pad_right("Cost", cost_width), box.paint(kReset)));
+    for (const auto& m : models) {
+        const bool priced = m.cost_usd > 0.0;
+        box.line(std::format(
+            "  {}{}{}{}{}{}{}{}{}",
+            pad_right(ellipsize_right(m.model, name_width - 1), name_width),
+            box.paint(kCyan), pad_right(std::to_string(m.call_count), kCallsWidth), box.paint(kReset),
+            pad_right(fmt_tokens(m.prompt_tokens), kInputWidth),
+            pad_right(fmt_tokens(m.completion_tokens), kOutputWidth),
+            box.paint(priced ? kYellow : kDim),
+            pad_right(priced ? fmt_cost(m.cost_usd) : "-", cost_width), box.paint(kReset)));
+    }
+}
+
+/// ↑ sent / ↓ received / Σ total in fixed sub-columns, so the "Tokens" and
+/// "Network" rows line up under each other.
+void traffic_row(const Box& box, std::string_view label,
+                 std::string up, std::string down, std::string sum) {
+    constexpr int kUpWidth = 12;
+    constexpr int kDownWidth = 12;
+    box.row(label,
+            pad_right("\xe2\x86\x91" + std::move(up), kUpWidth)
+                + pad_right("\xe2\x86\x93" + std::move(down), kDownWidth)
+                + "\xce\xa3" + std::move(sum),
+            kReset);
+}
+
+void print_totals(const Box& box, const core::budget::BudgetTracker& budget,
+                  const SessionStats::Snapshot& snap, std::string_view session_id) {
+    box.rule();
+    const auto total = budget.session_total(session_id);
+    traffic_row(box, "Tokens", fmt_tokens(total.prompt_tokens),
+                fmt_tokens(total.completion_tokens), fmt_tokens(total.total_tokens));
     if (total.cached_prompt_tokens > 0) {
-        row("Cached input", fmt_tokens(total.cached_prompt_tokens), kGreen);
+        box.row("Cached input", fmt_tokens(total.cached_prompt_tokens), kGreen);
     }
     if (total.cache_creation_prompt_tokens > 0) {
-        row("Cache creation", fmt_tokens(total.cache_creation_prompt_tokens), kReset);
+        box.row("Cache creation", fmt_tokens(total.cache_creation_prompt_tokens), kReset);
     }
     if (total.reasoning_tokens > 0) {
-        row("Reasoning", fmt_tokens(total.reasoning_tokens), kCyan);
+        box.row("Reasoning", fmt_tokens(total.reasoning_tokens), kCyan);
     }
-    if (!snap.network_traffic.empty()) {
-        traffic_row("Network",
-            core::net::format_bytes(snap.network_traffic.bytes_sent),
-            core::net::format_bytes(snap.network_traffic.bytes_received),
-            core::net::format_bytes(snap.network_traffic.total_bytes()));
+    if (const auto& traffic = snap.network_traffic; !traffic.empty()) {
+        traffic_row(box, "Network", core::net::format_bytes(traffic.bytes_sent),
+                    core::net::format_bytes(traffic.bytes_received),
+                    core::net::format_bytes(traffic.total_bytes()));
     }
-    if (cost > 0.0) {
-        row("Total cost", fmt_cost(cost), kYellow);
+    if (const double cost = budget.session_cost_usd(session_id); cost > 0.0) {
+        box.row("Total cost", fmt_cost(cost), kYellow);
     }
+}
 
-    // ── Session persistence ──────────────────────────────────────────────────
-    if (!session_id.empty()) {
-        hr(kML, kMR);
-        row("Session ID", std::string(session_id), kReset);
-
-        if (!session_file_path.empty()) {
-            // Abbreviate home directory.
-            std::string path_str{session_file_path};
-            if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-                const std::string_view home_sv{home};
-                if (std::string_view(path_str).starts_with(home_sv)) {
-                    path_str = "~" + path_str.substr(home_sv.size());
-                }
-            }
-            path_str = ellipsize_left(std::move(path_str), kValueWidth);
-            row("Saved to", path_str, kReset);
-            row("Resume with",
-                std::format("filo --resume {}", session_id), kReset);
-        }
+void print_sandbox(const Box& box, const core::landrun::SandboxReport& sandbox) {
+    box.rule();
+    box.row("Sandbox", std::string(core::landrun::landrun_mode_name(sandbox.mode)), kReset);
+    if (!sandbox.denials) {
+        box.row("Blocked", "unknown: " + sandbox.unavailable, kDim);
+        return;
     }
+    const auto& denials = *sandbox.denials;
+    if (denials.total() == 0) {
+        box.row("Blocked", "nothing", kGreen);
+        return;
+    }
+    box.row("Blocked", std::format("{} total", denials.total()), kReset);
+    // Files and connections are what a reader should look at; system probes
+    // are routine and tools cope without them.
+    const auto kind = [&](std::string_view label, std::uint64_t count, std::string_view color) {
+        if (count > 0) box.row(label, std::to_string(count), color);
+    };
+    kind("  Writes", denials.writes, kYellow);
+    for (const auto& [target, count] : denials.write_targets) {
+        const std::string times = std::format(" \xc3\x97{}", count);
+        box.row("", ellipsize_left(target, box.value_width() - display_width(times)) + times,
+                kReset);
+    }
+    kind("  Reads", denials.reads, kYellow);
+    kind("  Network", denials.network, kYellow);
+    kind("  System", denials.system, kDim);
+}
 
-    // ── Footer ───────────────────────────────────────────────────────────────
-    std::cout << C(kGray) << kBL << rep(kH, kBoxWidth) << kBR << C(kReset) << '\n';
-    std::cout << '\n';
-    std::cout.flush();
+void print_persistence(const Box& box, std::string_view session_id,
+                       std::string_view session_file_path) {
+    if (session_id.empty()) return;
+    box.rule();
+    box.row("Session ID", std::string(session_id), kReset);
+    if (session_file_path.empty()) return;
+    box.row("Saved to",
+            ellipsize_left(core::utils::path::abbreviate_user_path(session_file_path),
+                           box.value_width()),
+            kReset);
+    box.row("Resume with", std::format("filo --resume {}", session_id), kReset);
+}
+
+} // namespace
+
+void SessionReport::print(const core::budget::BudgetTracker& budget,
+                          const SessionStats::Snapshot& snap,
+                          std::string_view session_id,
+                          std::string_view session_file_path,
+                          const std::optional<core::landrun::SandboxReport>& sandbox,
+                          int box_width) {
+    if (snap.turn_count == 0) return;
+
+    const Box box(box_width > 0 ? std::max(kMinBoxWidth, box_width) : terminal_box_width(),
+                  supports_color());
+    box.title(" Session Summary ");
+    print_overview(box, snap);
+    print_models(box, snap.per_model);
+    print_totals(box, budget, snap, session_id);
+    if (sandbox) print_sandbox(box, *sandbox);
+    print_persistence(box, session_id, session_file_path);
+    box.close();
 }
 
 } // namespace core::session

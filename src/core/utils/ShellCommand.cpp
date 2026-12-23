@@ -1,7 +1,10 @@
 #include "ShellCommand.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <limits>
 #include <string>
 #include <system_error>
 
@@ -70,6 +73,23 @@ int wait_for(pid_t child) noexcept {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
+}
+
+/// Whether @p child exits by @p deadline. It is left to be collected.
+[[nodiscard]] bool exits_by(pid_t child,
+                            std::chrono::steady_clock::time_point deadline) noexcept {
+    for (;;) {
+        siginfo_t info{};
+        const int waited = ::waitid(P_PID, static_cast<id_t>(child), &info,
+                                    WEXITED | WNOHANG | WNOWAIT);
+        if (waited < 0) {
+            if (errno == EINTR) continue;
+            return true;  // nothing left to wait for; wait_for() reports it
+        }
+        if (info.si_pid == child) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        ::usleep(10 * 1000);
+    }
 }
 
 } // namespace
@@ -152,13 +172,27 @@ ShellCommandResult run_shell_command(std::string_view command,
 
     std::size_t written = 0;
     std::array<char, 8192> buffer{};
+    const bool bounded = options.timeout.count() > 0;
+    const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    bool expired = false;
     try {
         while (out[0] >= 0 || in[1] >= 0) {
+            int wait_ms = -1;
+            if (bounded) {
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+                if (left.count() <= 0) {
+                    expired = true;  // killed below
+                    break;
+                }
+                wait_ms = static_cast<int>(std::min<std::chrono::milliseconds::rep>(
+                    left.count(), std::numeric_limits<int>::max()));
+            }
             std::array<pollfd, 2> fds{
                 pollfd{.fd = out[0], .events = POLLIN, .revents = 0},
                 pollfd{.fd = in[1], .events = POLLOUT, .revents = 0},
             };
-            if (::poll(fds.data(), fds.size(), -1) < 0) {
+            if (::poll(fds.data(), fds.size(), wait_ms) < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
@@ -190,6 +224,12 @@ ShellCommandResult run_shell_command(std::string_view command,
         throw;
     }
     close_all();
+    // The deadline holds past the output too: a command can close it and
+    // keep running, or exit while a child of its keeps the output open.
+    if (bounded && (expired || !exits_by(child, deadline))) {
+        ::kill(child, SIGKILL);
+        result.timed_out = true;
+    }
     result.exit_code = wait_for(child);
     return result;
 }

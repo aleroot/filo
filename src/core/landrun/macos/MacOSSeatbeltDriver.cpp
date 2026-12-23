@@ -69,6 +69,28 @@ private:
     std::vector<std::string> values_;
 };
 
+/// Where a deny rule takes its report modifier in the profile text.
+constexpr std::string_view kReportSlot = "$REPORT";
+
+/// The modifier that labels a denial in the kernel's violation report, so
+/// the session report can count this Filo's denials and no one else's.
+[[nodiscard]] std::string report_modifier(std::string_view label,
+                                          SeatbeltParameters& parameters) {
+    if (label.empty()) return {};
+    return std::format(" (with message (param \"{}\"))",
+                       parameters.bind("REPORT_LABEL", label));
+}
+
+/// Fills every report slot of @p profile with @p modifier.
+[[nodiscard]] std::string fill_report_slots(std::string profile,
+                                            std::string_view modifier) {
+    for (auto at = profile.find(kReportSlot); at != std::string::npos;
+         at = profile.find(kReportSlot, at + modifier.size())) {
+        profile.replace(at, kReportSlot.size(), modifier);
+    }
+    return profile;
+}
+
 /**
  * The confinement profile: default-deny, host readable, writes limited to the
  * roots the policy grants, networking off unless allowed. Path rules are
@@ -77,7 +99,7 @@ private:
 [[nodiscard]] std::string confinement_profile(bool allow_network) {
     std::string profile = R"SBPL(
 (version 1)
-(deny default)
+(deny default$REPORT)
 (allow process-exec)
 (allow process-fork)
 (allow signal (target same-sandbox))
@@ -103,11 +125,11 @@ private:
   (regex #"/\.env($|\.)")
   (regex #"/(\.npmrc|\.pypirc|\.netrc|\.mcp\.json|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|service-account\.json|secrets\.json|secrets\.yaml)$")
   (regex #"\.(pem|key|p12|pfx|kdbx|jks|keystore)$")
-  (regex #"/\.(ssh|gnupg|aws|azure|kube)(/|$)"))
+  (regex #"/\.(ssh|gnupg|aws|azure|kube)(/|$)")$REPORT)
 (deny file-write*
   (regex #"/(\.bashrc|\.bash_profile|\.zshrc|\.zprofile|\.profile|\.gitconfig|\.gitmodules|\.mcp\.json)$")
   (regex #"/\.git/(config|hooks)(/|$)")
-  (regex #"/\.(filo|codex)(/|$)"))
+  (regex #"/\.(filo|codex)(/|$)")$REPORT)
 )SBPL";
     if (allow_network) {
         profile += "\n(allow network*)\n(allow system-socket)\n";
@@ -128,23 +150,25 @@ private:
 /// denies must follow every allow they carve into.
 void append_path_rules(std::string& profile,
                        SeatbeltParameters& parameters,
-                       const LandrunPolicy& policy) {
+                       const LandrunPolicy& policy,
+                       std::string_view report) {
     const auto rule = [&](std::string_view verb, std::string_view operation,
-                          std::string_view prefix, const std::filesystem::path& path) {
-        profile += std::format("({} {} (subpath (param \"{}\")))\n",
-                               verb, operation, parameters.bind(prefix, path));
+                          std::string_view prefix, const std::filesystem::path& path,
+                          std::string_view modifier) {
+        profile += std::format("({} {} (subpath (param \"{}\")){})\n",
+                               verb, operation, parameters.bind(prefix, path), modifier);
     };
     for (const auto& root : policy.readable_roots) {
-        rule("allow", "file-read*", "READABLE_ROOT", root);
+        rule("allow", "file-read*", "READABLE_ROOT", root, {});
     }
     for (const auto& root : policy.writable_roots) {
-        rule("allow", "file-write*", "WRITABLE_ROOT", root);
+        rule("allow", "file-write*", "WRITABLE_ROOT", root, {});
     }
     for (const auto& path : policy.protected_read_paths) {
-        rule("deny", "file-read*", "PROTECTED_READ", path);
+        rule("deny", "file-read*", "PROTECTED_READ", path, report);
     }
     for (const auto& path : policy.protected_write_paths) {
-        rule("deny", "file-write*", "PROTECTED_WRITE", path);
+        rule("deny", "file-write*", "PROTECTED_WRITE", path, report);
     }
 }
 
@@ -170,11 +194,13 @@ LandrunResult MacOSSeatbeltDriver::apply(const LandrunPolicy& policy) const {
     }
     if (!policy.enabled()) return {.success = true};
 
-    std::string profile = policy.confines()
-        ? confinement_profile(policy.allow_network)
-        : protection_profile();
     SeatbeltParameters parameters;
-    append_path_rules(profile, parameters, policy);
+    const auto report = report_modifier(policy.report_label, parameters);
+    std::string profile = fill_report_slots(
+        policy.confines() ? confinement_profile(policy.allow_network)
+                          : protection_profile(),
+        report);
+    append_path_rules(profile, parameters, policy, report);
     const auto parameter_argv = parameters.argv();
 
     char* error_buffer = nullptr;

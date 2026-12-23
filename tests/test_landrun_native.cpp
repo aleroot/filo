@@ -5,6 +5,7 @@
 #include "core/landrun/LandrunReadiness.hpp"
 #include "core/landrun/LandrunRuntime.hpp"
 #include "core/landrun/LandrunSettings.hpp"
+#include "core/landrun/SandboxReport.hpp"
 #include "core/tools/shell/PosixShellExecutor.hpp"
 #include "core/scm/GitProvider.hpp"
 #include "core/review/Git.hpp"
@@ -542,6 +543,30 @@ int main(int argc, char** argv) {
             std::filesystem::remove_all(base, ec);
             return 26;
         }
+#if defined(__APPLE__)
+        // The kernel reports the denial with this process's label, and the
+        // session report finds it in the system log. Delivery is not instant.
+        const auto since = std::chrono::system_clock::now() - std::chrono::seconds(1);
+        const auto blocked = core::landrun::run_confined_command(
+            shell_policy, "echo leaked > " + shell_quote(shell_denied_file.string()),
+            [](std::string_view) {});
+        std::uint64_t writes = 0;
+        std::string unavailable;
+        for (int attempt = 0; attempt < 10 && writes == 0; ++attempt) {
+            const auto report = core::landrun::collect_sandbox_report(
+                core::landrun::LandrunMode::workspace_write, since);
+            writes = report.denials ? report.denials->writes : 0;
+            unavailable = report.unavailable;
+            if (writes == 0) ::usleep(500 * 1000);
+        }
+        if (blocked.exit_code == 0 || writes == 0) {
+            std::cerr << "sandbox report did not find the labelled denial"
+                      << (unavailable.empty() ? "" : ": " + unavailable) << '\n';
+            std::filesystem::remove(shell_denied_file, ec);
+            std::filesystem::remove_all(base, ec);
+            return 26;
+        }
+#endif
     }
     shell.configure_landrun(std::move(shell_policy));
     const auto global_tmp_file = std::filesystem::path("/tmp")

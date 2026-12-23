@@ -24,6 +24,7 @@
 #include "core/landrun/LandrunRuntime.hpp"
 #include "core/landrun/LandrunSettings.hpp"
 #include "core/landrun/LandrunStatus.hpp"
+#include "core/landrun/SandboxReport.hpp"
 #include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/memory/MemoryLocation.hpp"
 #include "core/policy/PolicyFamily.hpp"
@@ -978,12 +979,19 @@ static int run_filo(int argc, char** argv) {
         if (http_daemon_thread.joinable()) http_daemon_thread.join();
 
         // Print the end-of-session summary report.
+        const auto snapshot = core::session::SessionStatsRegistry::get_instance().snapshot(
+            run_result.session_id);
+        std::optional<core::landrun::SandboxReport> sandbox_report;
+        if (landrun_settings.enabled() && snapshot.turn_count > 0) {
+            sandbox_report = core::landrun::collect_sandbox_report(
+                landrun_settings.mode(), snapshot.started_at);
+        }
         core::session::SessionReport::print(
             core::budget::BudgetTracker::get_instance(),
-            core::session::SessionStatsRegistry::get_instance().snapshot(
-                run_result.session_id),
+            snapshot,
             run_result.session_id,
-            run_result.session_file_path);
+            run_result.session_file_path,
+            sandbox_report);
     } else {
         // Headless: block until all servers stop.
         if (mcp_stdio_thread.joinable()) mcp_stdio_thread.join();

@@ -37,6 +37,9 @@ struct LandrunPolicy {
     std::vector<std::filesystem::path> protected_read_paths = {};
     std::vector<std::filesystem::path> protected_write_paths = {};
     bool allow_network{false};
+    /// Attached to every denial the kernel reports, where the backend can
+    /// (Seatbelt), so the denials of this Filo can be told from others.
+    std::string report_label{};
 
     /// The user asked for a confined process tree (`--sandbox`).
     [[nodiscard]] bool confines() const noexcept {
