@@ -123,6 +123,7 @@ struct UiMessage {
     // Core identity
     MessageType type = MessageType::System;
     std::string id = {};                      // Unique identifier
+    bool prompt_not_sent = false;             // Visible bubble absent from agent history.
     
     // Content (varies by type)
     std::string text;                    // Primary text content
@@ -348,6 +349,9 @@ struct ConversationRenderOptions {
     bool        show_document_affordance = false;
     std::unordered_map<std::string, bool>* system_disclosure_expanded = nullptr;
     std::unordered_map<std::string, ftxui::Box>* system_disclosure_hitboxes = nullptr;
+    // The user prompt being edited in the composer, if any: its bubble is
+    // marked so the user sees which message Enter will rewind and resend.
+    std::string editing_user_message_id;
     std::size_t tool_result_preview_max_lines = kToolResultPreviewMaxLines;
     // Diff lines drawn in an expanded tool card (0 = every line the model kept).
     // Collapsed cards draw no diff at all, so this is purely a ceiling on how
@@ -431,6 +435,14 @@ enum class FileChangeAction {
 
 /// True for a key `turn_file_change_open_key` produced.
 [[nodiscard]] bool is_turn_file_change_open_key(std::string_view key);
+
+/// Hitbox key of a user prompt's bubble. The transcript reflects one per user
+/// message so a double-click (or an Option-click) can ask to edit it.
+[[nodiscard]] std::string user_message_hitbox_key(std::string_view message_id);
+/// True for a key `user_message_hitbox_key` produced.
+[[nodiscard]] bool is_user_message_key(std::string_view key);
+/// The UiMessage id a user-bubble key carries; empty when it is not one.
+[[nodiscard]] std::string_view user_message_id_from_key(std::string_view key);
 
 /// The turn, file and action an affordance key names.
 struct TurnFileChangeRef {

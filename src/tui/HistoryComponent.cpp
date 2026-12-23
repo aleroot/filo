@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 
 namespace tui {
@@ -16,6 +17,24 @@ constexpr int kPageScrollLines = 18;
 constexpr int kBottomThresholdLines = 3;
 
 } // namespace
+
+bool UserMessageClickTracker::edit_press(std::string_view key,
+                                         const ftxui::Mouse& mouse,
+                                         Clock::time_point now) {
+    // An Option-click says it outright, like the tab's rename gesture.
+    if (mouse.meta) {
+        last_press_.reset();
+        return true;
+    }
+    if (last_press_ && last_press_->key == key
+        && now - last_press_->at <= kDoubleClickWindow
+        && std::abs(mouse.x - last_press_->x) <= 1 && mouse.y == last_press_->y) {
+        last_press_.reset();
+        return true;
+    }
+    last_press_ = Press{.key = std::string(key), .x = mouse.x, .y = mouse.y, .at = now};
+    return false;
+}
 
 HistoryComponent::HistoryComponent(
     std::function<std::vector<UiMessage>()> get_messages,
@@ -298,6 +317,10 @@ void HistoryComponent::SetLinkOpener(std::function<void(std::string_view href)> 
     link_opener_ = std::move(opener);
 }
 
+void HistoryComponent::SetUserMessageEditOpener(std::function<void(std::string_view key)> opener) {
+    user_message_edit_opener_ = std::move(opener);
+}
+
 void HistoryComponent::SetPointerCover(std::function<bool(int x, int y)> covered) {
     pointer_covered_ = std::move(covered);
 }
@@ -335,6 +358,32 @@ bool HistoryComponent::OnMouseEvent(ftxui::Event event) {
         }
     }
 
+    // A user prompt's bubble answers the edit gesture: a double-click or an
+    // Option-click, the transcript's counterpart of the tab rename. The first
+    // press is left to FTXUI so a selection can still start; only the second
+    // press (or the Option-click) is claimed.
+    if (user_message_edit_opener_ && event.mouse().button == ftxui::Mouse::Left) {
+        const auto& mouse = event.mouse();
+        if (mouse.motion == ftxui::Mouse::Moved) {
+            user_message_clicks_.drag();
+        } else if (mouse.motion == ftxui::Mouse::Pressed) {
+            std::string_view target;
+            for (const auto& [key, box] : disclosure_hitboxes_) {
+                if (is_user_message_key(key) && box.Contain(mouse.x, mouse.y)) {
+                    target = key;
+                    break;
+                }
+            }
+            if (target.empty()) {
+                user_message_clicks_.forget();
+            } else if (user_message_clicks_.edit_press(
+                           target, mouse, std::chrono::steady_clock::now())) {
+                user_message_edit_opener_(target);
+                return true;
+            }
+        }
+    }
+
     if (event.mouse().button == ftxui::Mouse::Left
         && event.mouse().motion == ftxui::Mouse::Pressed) {
         // A file row's affordances are tested first: the row's own
@@ -354,6 +403,7 @@ bool HistoryComponent::OnMouseEvent(ftxui::Event event) {
         for (const auto& [disclosure_id, box] : disclosure_hitboxes_) {
             if (is_turn_file_change_open_key(disclosure_id)
                 || parse_markdown_link_key(disclosure_id)
+                || is_user_message_key(disclosure_id)
                 || !box.Contain(event.mouse().x, event.mouse().y)) {
                 continue;
             }
@@ -408,6 +458,8 @@ std::size_t HistoryComponent::compute_render_cache_key(
     seed = combine_hash(seed, options.show_diff_comparer_affordance ? 1 : 0);
     seed = combine_hash(seed, options.show_document_affordance ? 1 : 0);
     seed = combine_hash(seed, options.tool_result_preview_max_lines);
+    // Which prompt is being edited marks its bubble, so the mark must rebuild.
+    seed = combine_hash(seed, std::hash<std::string>{}(options.editing_user_message_id));
     // Colours resolve when cards are built, so a theme switch must rebuild.
     seed = combine_hash(seed, static_cast<std::size_t>(tui::active_theme()));
     // Per-message disclosure (▶/▼) toggle state — toggling a card must rebuild.

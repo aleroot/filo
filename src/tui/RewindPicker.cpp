@@ -37,19 +37,18 @@ constexpr std::size_t kMaxPromptPreview = 72;
     return preview.empty() ? std::string("<attachment or empty prompt>") : preview;
 }
 
-} // namespace
+struct UserTurn {
+    std::size_t history_index;
+    std::size_t user_ordinal;
+    std::string prompt;
+    std::string display;
+};
 
-bool open_rewind_picker(
-    RewindPickerState& state,
+/// The prompts the user sent, in order: synthetic user messages (tool results,
+/// compaction summaries) are not checkpoints. The prompt is the original
+/// editable text when the message kept it, the wire content otherwise.
+[[nodiscard]] std::vector<UserTurn> collect_user_turns(
     const std::vector<core::llm::Message>& messages) {
-
-    struct UserTurn {
-        std::size_t history_index;
-        std::size_t user_ordinal;
-        std::string prompt;
-        std::string display;
-    };
-
     std::vector<UserTurn> turns;
     std::size_t ordinal = 0;
     for (std::size_t i = 0; i < messages.size(); ++i) {
@@ -63,6 +62,16 @@ bool open_rewind_picker(
             .display = core::llm::message_text_for_display(messages[i]),
         });
     }
+    return turns;
+}
+
+} // namespace
+
+bool open_rewind_picker(
+    RewindPickerState& state,
+    const std::vector<core::llm::Message>& messages) {
+
+    std::vector<UserTurn> turns = collect_user_turns(messages);
 
     if (turns.empty()) {
         state = {};
@@ -95,6 +104,22 @@ bool open_rewind_picker(
         .action = RewindPickerOption::Action::Cancel,
     });
     return true;
+}
+
+std::optional<RewindPickerOption> rewind_target_for_user_ordinal(
+    const std::vector<core::llm::Message>& messages,
+    std::size_t user_ordinal) {
+    const auto turns = collect_user_turns(messages);
+    if (user_ordinal >= turns.size()) return std::nullopt;
+    const auto& turn = turns[user_ordinal];
+    return RewindPickerOption{
+        .label = prompt_preview(turn.display),
+        .description = std::format("before prompt {}", turn.user_ordinal + 1),
+        .action = RewindPickerOption::Action::RewindToMessage,
+        .history_index = turn.history_index,
+        .user_ordinal = turn.user_ordinal,
+        .prompt = turn.prompt,
+    };
 }
 
 RewindPickerEventResult handle_rewind_picker_event(

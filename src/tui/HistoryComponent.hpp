@@ -4,6 +4,7 @@
 #include "TranscriptViewport.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -16,6 +17,37 @@
 #include <ftxui/screen/box.hpp>
 
 namespace tui {
+
+/// The edit gesture on a user prompt's bubble, the transcript's counterpart
+/// of the thread tab's rename gesture: two left presses on the same cell of
+/// the same bubble within kDoubleClickWindow, or one Option-click. A drag
+/// between the presses is a text selection and cancels the gesture.
+class UserMessageClickTracker {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kDoubleClickWindow = std::chrono::milliseconds(400);
+
+    /// Whether a left press on the bubble of @p key asks to edit it. Only
+    /// presses reach this method; the caller leaves the first press of a
+    /// possible double-click to FTXUI so a selection can still start.
+    [[nodiscard]] bool edit_press(std::string_view key,
+                                  const ftxui::Mouse& mouse,
+                                  Clock::time_point now);
+
+    /// A drag moved the pointer: any pending first press is a selection.
+    void drag() { last_press_.reset(); }
+    /// A press anywhere else: the next press on a bubble starts over.
+    void forget() { last_press_.reset(); }
+
+private:
+    struct Press {
+        std::string key;
+        int x = 0;
+        int y = 0;
+        Clock::time_point at;
+    };
+    std::optional<Press> last_press_;
+};
 
 class HistoryComponent : public ftxui::ComponentBase {
 public:
@@ -61,6 +93,10 @@ public:
     /// Receives the target of a link the user clicked in a message. A click
     /// that becomes a drag is a selection, not a click.
     void SetLinkOpener(std::function<void(std::string_view href)> opener);
+
+    /// Receives the hitbox key of a user prompt the user asked to edit
+    /// (user_message_id_from_key names the UiMessage).
+    void SetUserMessageEditOpener(std::function<void(std::string_view key)> opener);
 
     /// Tells which cells something else is drawn over, beside or on top of
     /// the transcript. FTXUI offers every mouse event to every component, so
@@ -111,6 +147,8 @@ private:
     std::unordered_map<std::string, ftxui::Box>  disclosure_hitboxes_;
     std::function<void(std::string_view key)>    file_change_action_opener_;
     std::function<void(std::string_view href)>   link_opener_;
+    std::function<void(std::string_view key)>    user_message_edit_opener_;
+    UserMessageClickTracker                      user_message_clicks_;
     std::function<bool(int x, int y)>            pointer_covered_;
     /// The link under the last left press and where the press was. The link
     /// opens if the button is released where it was pressed.

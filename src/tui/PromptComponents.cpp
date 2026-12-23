@@ -2684,6 +2684,8 @@ Element render_rewind_picker_panel(const std::vector<RewindPickerOption>& option
     rows.push_back(separator());
     rows.push_back(text("Up/Down: select  Enter: continue  1-9: quick choose")
                    | color(ColorTextMuted));
+    rows.push_back(text("Tip: double-click a sent prompt to edit and resend it")
+                   | color(ColorTextMuted) | dim);
 
     return vbox(std::move(rows)) | UiBorder(ColorYellowBright)
       | size(HEIGHT, GREATER_THAN, 8);

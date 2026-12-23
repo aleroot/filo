@@ -2075,6 +2075,166 @@ TEST_CASE("HistoryComponent sends a document click to the pane, not to the compa
                !Catch::Matchers::ContainsSubstring("new-line"));
 }
 
+namespace {
+
+/// One sent prompt and its answer: the prompt's bubble is the edit target.
+std::vector<tui::UiMessage> messages_with_user_prompt() {
+    return {tui::make_user_message("EDIT_THIS_PROMPT", ""),
+            tui::make_assistant_message("done", "", false)};
+}
+
+ftxui::Mouse left_press(int x, int y, bool meta = false) {
+    ftxui::Mouse mouse;
+    mouse.button = ftxui::Mouse::Left;
+    mouse.motion = ftxui::Mouse::Pressed;
+    mouse.x = x;
+    mouse.y = y;
+    mouse.meta = meta;
+    return mouse;
+}
+
+} // namespace
+
+TEST_CASE("UserMessageClickTracker recognizes the edit gesture",
+          "[tui][history_component][message_edit]") {
+    using Clock = tui::UserMessageClickTracker::Clock;
+    using namespace std::chrono_literals;
+    const auto t0 = Clock::time_point{};
+    const auto press = left_press(10, 4);
+
+    tui::UserMessageClickTracker tracker;
+    // The first press never edits: it may still become a selection.
+    CHECK_FALSE(tracker.edit_press("user:a", press, t0));
+    // A second press on the same cell within the window edits.
+    CHECK(tracker.edit_press("user:a", press, t0 + 300ms));
+    // The gesture consumed the press: the next one starts over.
+    CHECK_FALSE(tracker.edit_press("user:a", press, t0 + 310ms));
+    // Too late for a double-click: a new first press.
+    CHECK_FALSE(tracker.edit_press("user:a", press, t0 + 800ms));
+    // A different bubble starts over.
+    CHECK_FALSE(tracker.edit_press("user:b", press, t0 + 820ms));
+    // More than one column away is not a double-click.
+    CHECK_FALSE(tracker.edit_press("user:b", left_press(13, 4), t0 + 830ms));
+    // A drag between the presses is a selection, not a gesture.
+    CHECK_FALSE(tracker.edit_press("user:c", press, t0 + 900ms));
+    tracker.drag();
+    CHECK_FALSE(tracker.edit_press("user:c", press, t0 + 910ms));
+    // An Option-click says it outright.
+    CHECK(tracker.edit_press("user:d", left_press(10, 4, /*meta=*/true), t0 + 950ms));
+    // One column of slack is allowed, as on the thread tabs.
+    CHECK_FALSE(tracker.edit_press("user:e", press, t0 + 1000ms));
+    CHECK(tracker.edit_press("user:e", left_press(11, 4), t0 + 1050ms));
+}
+
+TEST_CASE("HistoryComponent opens the prompt editor on a double-click",
+          "[tui][history_component][message_edit]") {
+    std::atomic<size_t> tick{0};
+    auto messages = messages_with_user_prompt();
+    const std::string message_id = messages.front().id;
+    tui::ConversationRenderOptions options;
+    tui::HistoryComponent history(
+        [&messages]() { return messages; }, tick, [&options]() { return options; });
+
+    std::vector<std::string> opened;
+    history.SetUserMessageEditOpener(
+        [&opened](std::string_view key) { opened.emplace_back(key); });
+
+    const auto rendered = render_history_text(history);
+    const auto cell = rendered_cell_of(rendered, "EDIT_THIS_PROMPT");
+    REQUIRE(cell.row >= 0);
+
+    // The first press stays with FTXUI so a selection can still start.
+    CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", left_press(cell.column, cell.row))));
+    CHECK(opened.empty());
+    ftxui::Mouse released = left_press(cell.column, cell.row);
+    released.motion = ftxui::Mouse::Released;
+    CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", released)));
+    // A frame drawn between the presses (the app redraws on wake) must keep
+    // the hitbox alive even when the card is served from the frame cache.
+    static_cast<void>(render_history_text(history));
+    CHECK(history.OnEvent(ftxui::Event::Mouse("", left_press(cell.column, cell.row))));
+    REQUIRE(opened.size() == 1);
+    CHECK(opened.front() == tui::user_message_hitbox_key(message_id));
+    // The gesture is not a disclosure toggle: the transcript is unchanged.
+    CHECK(render_history_text(history) == rendered);
+}
+
+TEST_CASE("HistoryComponent opens the prompt editor on an Option-click",
+          "[tui][history_component][message_edit]") {
+    std::atomic<size_t> tick{0};
+    auto messages = messages_with_user_prompt();
+    const std::string message_id = messages.front().id;
+    tui::ConversationRenderOptions options;
+    tui::HistoryComponent history(
+        [&messages]() { return messages; }, tick, [&options]() { return options; });
+
+    std::vector<std::string> opened;
+    history.SetUserMessageEditOpener(
+        [&opened](std::string_view key) { opened.emplace_back(key); });
+
+    const auto rendered = render_history_text(history);
+    const auto cell = rendered_cell_of(rendered, "EDIT_THIS_PROMPT");
+    REQUIRE(cell.row >= 0);
+    CHECK(history.OnEvent(ftxui::Event::Mouse(
+        "", left_press(cell.column, cell.row, /*meta=*/true))));
+    REQUIRE(opened.size() == 1);
+    CHECK(opened.front() == tui::user_message_hitbox_key(message_id));
+}
+
+TEST_CASE("HistoryComponent leaves a single click and a drag on a prompt to selection",
+          "[tui][history_component][message_edit]") {
+    std::atomic<size_t> tick{0};
+    auto messages = messages_with_user_prompt();
+    tui::ConversationRenderOptions options;
+    tui::HistoryComponent history(
+        [&messages]() { return messages; }, tick, [&options]() { return options; });
+
+    std::vector<std::string> opened;
+    history.SetUserMessageEditOpener(
+        [&opened](std::string_view key) { opened.emplace_back(key); });
+
+    const auto rendered = render_history_text(history);
+    const auto cell = rendered_cell_of(rendered, "EDIT_THIS_PROMPT");
+    REQUIRE(cell.row >= 0);
+
+    // A single click never edits.
+    CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", left_press(cell.column, cell.row))));
+    ftxui::Mouse released = left_press(cell.column, cell.row);
+    released.motion = ftxui::Mouse::Released;
+    CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", released)));
+    CHECK(opened.empty());
+
+    // A drag that returns to its start is still a selection: the moved
+    // pointer cancelled the pending first press.
+    ftxui::Mouse moved = left_press(cell.column + 3, cell.row);
+    moved.motion = ftxui::Mouse::Moved;
+    CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", moved)));
+    CHECK_FALSE(history.OnEvent(ftxui::Event::Mouse("", left_press(cell.column, cell.row))));
+    CHECK(opened.empty());
+}
+
+TEST_CASE("HistoryComponent marks the prompt being edited",
+          "[tui][history_component][message_edit]") {
+    std::atomic<size_t> tick{0};
+    auto messages = messages_with_user_prompt();
+    tui::ConversationRenderOptions options;
+    tui::HistoryComponent history(
+        [&messages]() { return messages; }, tick, [&options]() { return options; });
+
+    const auto plain = render_history_text(history);
+    CHECK_THAT(plain, !Catch::Matchers::ContainsSubstring("✎ editing"));
+
+    options.editing_user_message_id = messages.front().id;
+    const auto marked = render_history_text(history);
+    CHECK_THAT(marked, Catch::Matchers::ContainsSubstring("✎ editing"));
+    CHECK_THAT(marked, Catch::Matchers::ContainsSubstring("EDIT_THIS_PROMPT"));
+
+    // Ending the edit must rebuild the cached card without the mark.
+    options.editing_user_message_id.clear();
+    CHECK_THAT(render_history_text(history),
+               !Catch::Matchers::ContainsSubstring("✎ editing"));
+}
+
 TEST_CASE("HistoryComponent leaves the pointer to what covers it",
           "[tui][history_component][regression]") {
     // FTXUI offers every mouse event to the transcript first; a popover over

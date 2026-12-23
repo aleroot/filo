@@ -1149,6 +1149,20 @@ RunResult run(RunOptions opts) {
     };
     std::optional<ThreadTabRename> thread_tab_rename;
     ThreadTabClickTracker thread_tab_clicks;
+    // A sent prompt being edited in the composer (double-click or Option-click
+    // its bubble). Like the tab rename, nothing commits until Enter: Enter
+    // rewinds the conversation to that prompt and resends the edited text,
+    // Esc restores the draft the composer held. Touched only on the UI thread.
+    struct MessageEdit {
+        std::string session_id;
+        std::string message_id;      // UiMessage being edited (its bubble is marked)
+        std::size_t user_ordinal = 0;
+        std::size_t history_index = 0;
+        std::string original_prompt;
+        std::string saved_draft;
+        int saved_cursor = 0;
+    };
+    std::optional<MessageEdit> message_edit;
     ThreadTabMenuState thread_tab_menu;
     Box thread_tab_menu_box = kEmptyBox;
     std::vector<Box> thread_tab_menu_row_boxes;
@@ -1325,6 +1339,10 @@ RunResult run(RunOptions opts) {
         });
     }
     std::function<void()> reset_history_view = [] {};
+    // Cancels a pending prompt edit, restoring the composer draft. Assigned
+    // once the edit machinery exists; called by paths that replace the
+    // conversation or the thread before it is defined.
+    std::function<void()> cancel_message_edit_fn = [] {};
     // Scrolls the card with this id to the top of the transcript (a
     // bookmarked reply). Assigned once the history component exists.
     std::function<void(std::string)> reveal_transcript_message = [](std::string) {};
@@ -2493,6 +2511,7 @@ RunResult run(RunOptions opts) {
             return;
         }
         current_runtime->reset_turn_state();
+        cancel_message_edit_fn();
         {
             std::lock_guard lock(ui_mutex);
             selected_messages->clear();
@@ -3302,6 +3321,9 @@ RunResult run(RunOptions opts) {
     auto show_thread = [&](const ThreadRuntime::Ptr& target_runtime) {
         const auto metadata = target_runtime->metadata();
         const auto outgoing_runtime = current_runtime;
+        // A pending prompt edit belongs to the outgoing thread: restore its
+        // draft before the composer is adopted, so the switch carries it over.
+        cancel_message_edit_fn();
         {
             std::lock_guard lock(ui_mutex);
             status_quick_pick_state = {};
@@ -8942,16 +8964,32 @@ RunResult run(RunOptions opts) {
         return opened;
     };
 
-    auto rewind_to_message = [&](const RewindPickerOption& target) {
-        if (current_runtime->turn_active()) {
-            append_history("\nℹ  Stop the active turn before rewinding.\n");
-            return;
-        }
-
+    // The rewind core shared by the picker and prompt editing: branch the
+    // session, then truncate the agent history and the visible transcript to
+    // just before the target prompt. What happens next is the caller's: the
+    // picker loads the prompt into the composer, an edit resends it.
+    auto rewind_conversation_to = [&](const RewindPickerOption& target)
+        -> std::expected<SessionBranchIds, std::string> {
         auto history = agent->get_history();
         if (target.history_index >= history.size()
             || history[target.history_index].role != "user") {
-            append_history("\n✗  The selected rewind point is no longer available.\n");
+            return std::unexpected("The selected rewind point is no longer available.");
+        }
+        history.resize(target.history_index);
+        const auto mode = agent->get_mode();
+        auto branch = branch_session(history, {});
+        if (!branch) return std::unexpected(branch.error());
+        agent->load_history(std::move(history), {}, mode);
+        {
+            std::lock_guard lock(ui_mutex);
+            (void)truncate_ui_before_user_turn(*selected_messages, target.user_ordinal);
+        }
+        return branch;
+    };
+
+    auto rewind_to_message = [&](const RewindPickerOption& target) {
+        if (current_runtime->turn_active()) {
+            append_history("\nℹ  Stop the active turn before rewinding.\n");
             return;
         }
 
@@ -8968,18 +9006,13 @@ RunResult run(RunOptions opts) {
             return;
         }
 
-        history.resize(target.history_index);
-        const auto mode = agent->get_mode();
-        const auto branch = branch_session(history, {});
+        const auto branch = rewind_conversation_to(target);
         if (!branch) {
             append_history(std::format("\n✗  {}\n", branch.error()));
             return;
         }
-
-        agent->load_history(std::move(history), {}, mode);
         {
             std::lock_guard lock(ui_mutex);
-            (void)truncate_ui_before_user_turn(*selected_messages, target.user_ordinal);
             input_text = target.prompt;
             input_cursor_position = static_cast<int>(input_text.size());
         }
@@ -10515,6 +10548,132 @@ RunResult run(RunOptions opts) {
                 std::move(pending.callbacks));
         };
 
+    // ── Editing a sent prompt ────────────────────────────────────────────────
+    // Double-click (or Option-click) a user bubble: the composer loads the
+    // original prompt and the bubble is marked. Enter rewinds the conversation
+    // to just before that prompt — branching the session exactly as the rewind
+    // picker does — and resends the edited text; Esc restores the draft.
+    auto cancel_message_edit_locked = [&]() {
+        if (!message_edit) return;
+        input_text = message_edit->saved_draft;
+        input_cursor_position = message_edit->saved_cursor;
+        message_edit.reset();
+    };
+    auto cancel_message_edit = [&]() {
+        if (!message_edit) return;
+        cancel_message_edit_locked();
+        wake_ui();
+    };
+    cancel_message_edit_fn = cancel_message_edit;
+
+    auto begin_message_edit = [&](std::string_view message_id) {
+        if (current_runtime->turn_active()) {
+            append_history("\nℹ  Stop the active turn before editing a message.\n");
+            return;
+        }
+        // Replacing an edit in progress restores the draft first, so the user
+        // never loses what the composer held before the first double-click.
+        cancel_message_edit();
+        std::size_t ordinal = 0;
+        bool found = false;
+        std::string bubble_text;
+        bool unaligned = false;
+        std::size_t visible_user_count = 0;
+        {
+            std::lock_guard lock(ui_mutex);
+            for (const auto& message : *selected_messages) {
+                if (message.type != MessageType::User) continue;
+                ++visible_user_count;
+                unaligned |= message.prompt_not_sent;
+                if (message.id == message_id) {
+                    found = true;
+                    bubble_text = message.text;
+                } else if (!found) {
+                    ++ordinal;
+                }
+            }
+        }
+        if (!found) return;
+        const auto history = agent->get_history();
+        const auto history_user_count = std::ranges::count_if(history, [](const auto& message) {
+            return message.role == "user" && !message.synthetic;
+        });
+        if (unaligned || visible_user_count != static_cast<std::size_t>(history_user_count)) {
+            append_history("\n✗  The visible conversation differs from its history; this message cannot be edited.\n");
+            return;
+        }
+        const auto target = rewind_target_for_user_ordinal(history, ordinal);
+        if (!target.has_value()) {
+            append_history("\n✗  That message is no longer editable.\n");
+            return;
+        }
+        // The visible transcript and the agent history can diverge: a send that
+        // never started leaves its bubble on screen while the prompt never
+        // reached the agent, shifting every later ordinal. Only edit when the
+        // resolved turn really is the clicked prompt, so a shifted count can
+        // never rewind and resend at the wrong point. A live bubble holds the
+        // raw input_text; a resumed one holds the wire content.
+        const auto& turn = history[target->history_index];
+        if (bubble_text != turn.input_text && bubble_text != turn.content) {
+            append_history("\n✗  That message can't be edited right now.\n");
+            return;
+        }
+        message_edit = MessageEdit{
+            .session_id = current_runtime->session_id(),
+            .message_id = std::string(message_id),
+            .user_ordinal = ordinal,
+            .history_index = target->history_index,
+            .original_prompt = target->prompt,
+            .saved_draft = input_text,
+            .saved_cursor = input_cursor_position,
+        };
+        input_text = target->prompt;
+        input_cursor_position = static_cast<int>(input_text.size());
+        double_escape_state = {};
+        wake_ui();
+    };
+
+    auto commit_message_edit = [&]() {
+        if (!message_edit) return;
+        if (input_text.empty()) return;  // as a normal empty submit: nothing sends
+        if (current_runtime->turn_active()) {
+            cancel_message_edit();
+            append_history("\nℹ  Stop the active turn before editing a message.\n");
+            return;
+        }
+        // The conversation must still hold the edited prompt where it was when
+        // the edit began (a compaction or another rewind may have moved it).
+        auto history = agent->get_history();
+        const auto target = rewind_target_for_user_ordinal(history, message_edit->user_ordinal);
+        if (!target.has_value() || target->history_index != message_edit->history_index
+            || target->prompt != message_edit->original_prompt) {
+            cancel_message_edit();
+            append_history("\n✗  The edited message is no longer available; the draft was restored.\n");
+            return;
+        }
+        std::string text = input_text;
+        const auto branch = rewind_conversation_to(*target);
+        if (!branch) {
+            append_history(std::format("\n✗  {}\n", branch.error()));
+            return;  // the edit stays open: Esc cancels, Enter tries again
+        }
+        cancel_message_edit();
+        reset_history_view();
+        prompt_history.save(prompt_history_scope(), text);
+        append_history(std::format(
+            "\n↶  Rewound into session {} and resent the edited prompt; "
+            "the original remains in session {}.\n",
+            branch->second,
+            branch->first));
+        // The edited text is a prompt, never a command: it resends through the
+        // normal turn path, with the same effort raise a typed prompt gets.
+        core::agent::Agent::TurnCallbacks callbacks;
+        if (core::llm::ultrathink_requested(text)) {
+            callbacks.effort_floor = core::llm::kUltrathinkEffort;
+        }
+        submit_or_queue_agent_turn(std::move(text), std::move(callbacks));
+    };
+
     // Closes a turn whose cards are on screen but whose prompt never reached
     // the agent (the worker could not start, or the user cancelled a cold-cache
     // send): the cards end as a stopped turn, @p note explains why, and the
@@ -10525,6 +10684,12 @@ RunResult run(RunOptions opts) {
                                      UiMessage note) {
         {
             std::lock_guard lock(ui_mutex);
+            for (auto& message : *runtime->messages()) {
+                if (message.id == user_message_id && message.type == MessageType::User) {
+                    message.prompt_not_sent = true;
+                    break;
+                }
+            }
             runtime->activity_timers().stop(
                 std::string(live_timeline->current_message_id()));
             std::string turn_elapsed;
@@ -11303,6 +11468,12 @@ RunResult run(RunOptions opts) {
                 || session_picker_state.active
                 || notes_panel_state.active) return;
         }
+        // A pending prompt edit owns Enter: it rewinds and resends the edited
+        // text, never runs it as a command.
+        if (message_edit) {
+            commit_message_edit();
+            return;
+        }
         if (input_text.empty()) return;
         std::string text = input_text;
         input_text.clear();
@@ -11725,6 +11896,7 @@ RunResult run(RunOptions opts) {
                 .show_reasoning = ui_show_reasoning,
                 .show_diff_comparer_affordance = diff_comparer_is_external,
                 .show_document_affordance = true,
+                .editing_user_message_id = message_edit ? message_edit->message_id : std::string{},
                 .tool_result_preview_max_lines = kToolResultPreviewMaxLines,
                 // scroll_pos set by component
                 .scroll_anchor = nullptr,
@@ -11770,6 +11942,15 @@ RunResult run(RunOptions opts) {
         [&open_file_change, &modal_owns_screen](std::string_view key) {
             if (!modal_owns_screen()) {
                 open_file_change(key);
+            }
+        });
+
+    // A double-click (or Option-click) on a sent prompt asks to edit it, the
+    // transcript's counterpart of the tab rename gesture.
+    history_component->SetUserMessageEditOpener(
+        [&begin_message_edit, &modal_owns_screen](std::string_view key) {
+            if (!modal_owns_screen()) {
+                begin_message_edit(user_message_id_from_key(key));
             }
         });
 
@@ -11871,6 +12052,16 @@ RunResult run(RunOptions opts) {
                 ? std::move(*returned)
                 : std::move(*returned) + "\n" + input_text;
             input_cursor_position = static_cast<int>(input_text.size());
+        }
+
+        // A pending prompt edit cannot outlive its thread or survive a turn
+        // starting. Thread switches restore the draft before adopting another
+        // composer; an in-place session change must restore it here.
+        if (message_edit && message_edit->session_id != current_runtime->session_id()) {
+            cancel_message_edit();
+        }
+        if (message_edit && current_runtime->turn_active()) {
+            cancel_message_edit();
         }
 
         // A refresh notification is not input, and must not be reported as
@@ -13966,7 +14157,9 @@ RunResult run(RunOptions opts) {
 
         auto command_snapshot = current_command_snapshot();
         sync_command_picker(command_snapshot);
-        if (!command_snapshot.suggestions.empty() && !command_picker.suppressed) {
+        // While a prompt edit is pending the composer holds a prompt, not a
+        // command line: Enter belongs to the edit, so no command picker opens.
+        if (!message_edit && !command_snapshot.suggestions.empty() && !command_picker.suppressed) {
             if (event == Event::Return && command_snapshot.insert_prompt) {
                 return insert_from_prompt_history(command_snapshot.active->token);
             }
@@ -14004,7 +14197,7 @@ RunResult run(RunOptions opts) {
 
         auto inline_snapshot = current_inline_command_snapshot();
         sync_inline_command_picker(inline_snapshot);
-        if (inline_command_picker_visible(inline_snapshot)) {
+        if (!message_edit && inline_command_picker_visible(inline_snapshot)) {
             const int count = static_cast<int>(inline_snapshot.suggestions.size());
             if (event == Event::Tab
                 || (event == Event::Return && inline_command_accepts_on_enter(inline_snapshot))) {
@@ -14091,6 +14284,13 @@ RunResult run(RunOptions opts) {
                     return true;
                 }
             }
+        }
+
+        // A pending prompt edit is what Esc cancels first: the draft comes
+        // back and the conversation is untouched.
+        if (message_edit && event == Event::Escape) {
+            cancel_message_edit();
+            return true;
         }
 
         // An open document pane is the nearest thing Esc can dismiss once a
@@ -14715,6 +14915,7 @@ RunResult run(RunOptions opts) {
 
         // ── Permission overlay ───────────────────────────────────────────
         Element bottom_el;
+        bool composer_panel_shown = false;
         prompt_input_box = kEmptyBox;
         if (!external_session_status.empty()) {
             bottom_el = render_default_prompt_panel(
@@ -15050,17 +15251,18 @@ RunResult run(RunOptions opts) {
                 perm_allow_label,
                 perm_selected);
         } else {
+            composer_panel_shown = true;
             Element input_el =
                 input_component->Render() | color(tui::ColorYellowBright) | xflex
                 | reflect(prompt_input_box);
 
-            if (command_snapshot.active.has_value() && !command_snapshot.suggestions.empty() && !command_picker.suppressed) {
+            if (!message_edit && command_snapshot.active.has_value() && !command_snapshot.suggestions.empty() && !command_picker.suppressed) {
                 bottom_el = render_command_prompt_panel(
                     command_snapshot.suggestions,
                     command_picker.selected,
                     std::move(input_el),
                     input_text);
-            } else if (inline_command_picker_visible(inline_snapshot)) {
+            } else if (!message_edit && inline_command_picker_visible(inline_snapshot)) {
                 bottom_el = render_inline_command_prompt_panel(
                     inline_snapshot.suggestions,
                     inline_command_picker.selected,
@@ -15092,6 +15294,18 @@ RunResult run(RunOptions opts) {
             } else {
                 bottom_el = render_default_prompt_panel(std::move(input_el), input_text);
             }
+        }
+
+        // The pending prompt edit names its commit and cancel keys above the
+        // composer, so the user knows what Enter now does.
+        if (message_edit && composer_panel_shown) {
+            bottom_el = vbox({
+                hbox({
+                    text(" ✎ Editing a sent prompt ") | color(ColorQuestionCyan) | bold,
+                    text(" Enter rewinds & resends · Esc cancels ") | color(ColorTextMuted),
+                }),
+                std::move(bottom_el),
+            });
         }
 
         // ── Status bar ───────────────────────────────────────────────────

@@ -45,6 +45,14 @@ struct DoubleEscapeState {
     RewindPickerState& state,
     const std::vector<core::llm::Message>& messages);
 
+/// The rewind point of the @p user_ordinal-th prompt the user sent (counting
+/// only non-synthetic user messages, as the picker and the visible transcript
+/// do), or nothing when that ordinal is not in @p messages. The prompt is the
+/// original editable text (`input_text`) when the message kept it.
+[[nodiscard]] std::optional<RewindPickerOption> rewind_target_for_user_ordinal(
+    const std::vector<core::llm::Message>& messages,
+    std::size_t user_ordinal);
+
 [[nodiscard]] RewindPickerEventResult handle_rewind_picker_event(
     RewindPickerState& state,
     const ftxui::Event& event,

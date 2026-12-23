@@ -919,18 +919,28 @@ std::string format_message_time_label(std::string_view timestamp,
 
 Element user_message_bubble(std::string_view content,
                             std::string_view timestamp,
-                            std::string_view elapsed) {
+                            std::string_view elapsed,
+                            bool editing = false) {
     auto body = render_text_lines_preserving_newlines(content, ColorText);
     auto time_label = format_message_time_label(timestamp, elapsed);
+    // The prompt being edited keeps its own chrome colour so the user sees
+    // which message the composer now belongs to.
+    const auto border = editing ? UiBorder(ColorQuestionCyan) : UiBorder(ColorYellowBright);
+    if (editing) {
+        return vbox({
+            hbox({ filler(), ftxui::text("✎ editing") | ftxui::color(ColorQuestionCyan) | ftxui::bold }),
+            std::move(body),
+        }) | border;
+    }
     if (time_label.empty()) {
-        return body | UiBorder(ColorYellowBright);
+        return body | border;
     }
     // Keep the clock/elapsed row inside the yellow question box so start time
     // and completed-turn duration share the same chrome as the prompt itself.
     return vbox({
         hbox({ filler(), ftxui::text(std::move(time_label)) | ftxui::color(ColorTextMuted) }),
         std::move(body),
-    }) | UiBorder(ColorYellowBright);
+    }) | border;
 }
 
 // ============================================================================
@@ -2230,6 +2240,24 @@ bool is_turn_file_change_open_key(std::string_view key) {
     return key.starts_with(kFileChangeOpenPrefix) || key.starts_with(kFileChangeViewPrefix);
 }
 
+namespace {
+constexpr std::string_view kUserMessageKeyPrefix = "user:";
+} // namespace
+
+std::string user_message_hitbox_key(std::string_view message_id) {
+    return std::format("{}{}", kUserMessageKeyPrefix, message_id);
+}
+
+bool is_user_message_key(std::string_view key) {
+    return key.starts_with(kUserMessageKeyPrefix);
+}
+
+std::string_view user_message_id_from_key(std::string_view key) {
+    if (!is_user_message_key(key)) return {};
+    key.remove_prefix(kUserMessageKeyPrefix.size());
+    return key;
+}
+
 std::optional<TurnFileChangeRef> parse_turn_file_change_open_key(std::string_view key) {
     FileChangeAction action = FileChangeAction::compare;
     if (key.starts_with(kFileChangeViewPrefix)) {
@@ -2811,8 +2839,16 @@ Element render_user_message(const UiMessage& msg, const ConversationRenderOption
     const std::string_view timestamp = options.show_timestamps
         ? std::string_view{msg.timestamp}
         : std::string_view{};
+    const bool editing = !options.editing_user_message_id.empty()
+        && msg.id == options.editing_user_message_id;
+    Element bubble = user_message_bubble(
+        display_text(msg.text), timestamp, msg.activity_elapsed, editing);
+    if (options.system_disclosure_hitboxes != nullptr) {
+        bubble = std::move(bubble)
+            | reflect((*options.system_disclosure_hitboxes)[user_message_hitbox_key(msg.id)]);
+    }
     return vbox({
-        user_message_bubble(display_text(msg.text), timestamp, msg.activity_elapsed),
+        std::move(bubble),
         ftxui::text("")
     });
 }

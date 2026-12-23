@@ -205,6 +205,66 @@ TEST_CASE("rewind picker exposes recent user checkpoints",
     CHECK_FALSE(state.active);
 }
 
+TEST_CASE("rewind target for a user ordinal maps the visible prompt to its history point",
+          "[tui][conversation][rewind][message_edit]") {
+    std::vector<core::llm::Message> history{
+        {.role = "user", .content = "first prompt"},
+        {.role = "assistant", .content = "first answer"},
+        {.role = "user", .content = "tool output", .synthetic = true},
+        {.role = "user", .content = "Expanded: /tmp/example.png", .input_text = "second\nprompt"},
+        {.role = "assistant", .content = "second answer"},
+    };
+
+    const auto first = rewind_target_for_user_ordinal(history, 0);
+    REQUIRE(first.has_value());
+    CHECK(first->history_index == 0);
+    CHECK(first->user_ordinal == 0);
+    CHECK(first->prompt == "first prompt");
+    CHECK(first->action == RewindPickerOption::Action::RewindToMessage);
+
+    // The synthetic message is not a checkpoint; the editable prompt is the
+    // original input_text, not the expanded wire content.
+    const auto second = rewind_target_for_user_ordinal(history, 1);
+    REQUIRE(second.has_value());
+    CHECK(second->history_index == 3);
+    CHECK(second->user_ordinal == 1);
+    CHECK(second->prompt == "second\nprompt");
+
+    CHECK_FALSE(rewind_target_for_user_ordinal(history, 2).has_value());
+    CHECK_FALSE(rewind_target_for_user_ordinal({}, 0).has_value());
+}
+
+TEST_CASE("the edit target and the rewind picker agree on every checkpoint",
+          "[tui][conversation][rewind][message_edit]") {
+    std::vector<core::llm::Message> history{
+        {.role = "user", .content = "one"},
+        {.role = "assistant", .content = "answer"},
+        {.role = "user", .content = "expanded", .input_text = "two"},
+        {.role = "user", .content = "summary", .synthetic = true},
+        {.role = "user", .content = "three"},
+    };
+    RewindPickerState state;
+    REQUIRE(open_rewind_picker(state, history));
+    for (const auto& option : state.options) {
+        if (option.action != RewindPickerOption::Action::RewindToMessage) continue;
+        const auto target = rewind_target_for_user_ordinal(history, option.user_ordinal);
+        REQUIRE(target.has_value());
+        CHECK(target->history_index == option.history_index);
+        CHECK(target->prompt == option.prompt);
+    }
+}
+
+TEST_CASE("user bubble hitbox keys carry the message id",
+          "[tui][conversation][message_edit]") {
+    const auto key = user_message_hitbox_key("abc123");
+    CHECK(is_user_message_key(key));
+    CHECK(user_message_id_from_key(key) == "abc123");
+    CHECK_FALSE(is_user_message_key("tool:abc"));
+    CHECK(user_message_id_from_key("tool:abc").empty());
+    CHECK_FALSE(is_user_message_key(
+        turn_file_change_open_key("m", "p", FileChangeAction::compare)));
+}
+
 TEST_CASE("make_assistant_message — pending state", "[tui][conversation][factory]") {
     auto msg = make_assistant_message("Response text", "12:01:00", true);
     REQUIRE(msg.type == MessageType::Assistant);
