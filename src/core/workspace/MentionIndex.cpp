@@ -44,6 +44,11 @@ int path_depth(std::string_view path) {
     return static_cast<int>(std::ranges::count(path, '/'));
 }
 
+std::string_view without_extension(std::string_view name) {
+    const std::size_t dot = name.find_last_of('.');
+    return dot == std::string_view::npos || dot == 0 ? name : name.substr(0, dot);
+}
+
 bool should_skip_mention_directory(std::string_view name) {
     return std::ranges::contains(kSkippedDirectories, name);
 }
@@ -149,6 +154,9 @@ std::vector<MentionMatch> search_mention_indexes(
 
     struct ScoredEntry {
         int score = 0;
+        // Basename length when the basename is what matched: a name that adds
+        // fewer characters to the query is the closer match, wherever it lives.
+        std::size_t name_length = 0;
         int depth = 0;
         std::size_t length = 0;
         MentionMatch match;
@@ -161,6 +169,7 @@ std::vector<MentionMatch> search_mention_indexes(
 
     auto better = [](const ScoredEntry& lhs, const ScoredEntry& rhs) {
         if (lhs.score != rhs.score) return lhs.score < rhs.score;
+        if (lhs.name_length != rhs.name_length) return lhs.name_length < rhs.name_length;
         if (lhs.depth != rhs.depth) return lhs.depth < rhs.depth;
         if (lhs.length != rhs.length) return lhs.length < rhs.length;
         if (const auto order = lhs.match.suggestion->display_path <=> rhs.match.suggestion->display_path; order != 0) {
@@ -185,21 +194,25 @@ std::vector<MentionMatch> search_mention_indexes(
                 ? std::string_view{*fallback_base}
                 : std::string_view{suggestion.search_basename};
 
-            int score = 4;
-            if (lower_path.starts_with(lower_query)) {
+            int score;
+            if (lower_base == lower_query || without_extension(lower_base) == lower_query) {
                 score = 0;
-            } else if (lower_base.starts_with(lower_query)) {
+            } else if (lower_path.starts_with(lower_query)) {
                 score = 1;
-            } else if (lower_path.find(segment_query) != std::string::npos) {
+            } else if (lower_base.starts_with(lower_query)) {
                 score = 2;
-            } else if (lower_path.find(lower_query) != std::string::npos) {
+            } else if (lower_path.find(segment_query) != std::string::npos) {
                 score = 3;
+            } else if (lower_path.find(lower_query) != std::string::npos) {
+                score = 4;
             } else {
                 continue;
             }
+            const bool matched_basename = score == 0 || score == 2;
 
             ScoredEntry entry{
                 .score = score,
+                .name_length = matched_basename ? lower_base.size() : 0,
                 .depth = suggestion.depth != 0 ? suggestion.depth : path_depth(suggestion.display_path),
                 .length = suggestion.display_path.size(),
                 .match = MentionMatch{.index = position, .suggestion = &suggestion},

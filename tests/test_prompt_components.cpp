@@ -1145,6 +1145,42 @@ TEST_CASE("search_mention_index — case-insensitive matching",
     REQUIRE(upper.size() == 1);
 }
 
+TEST_CASE("search_mention_index — closest basename beats a shallower longer one",
+          "[tui][picker][autocomplete]") {
+    std::vector<MentionSuggestion> index = {
+        {.display_path = "AppTests/AssistantLightTests.swift", .insertion_text = "AppTests/AssistantLightTests.swift"},
+        {.display_path = "AppTests/AssistantSessionTests.swift", .insertion_text = "AppTests/AssistantSessionTests.swift"},
+        {.display_path = "App/Assistant/AssistantSession.swift", .insertion_text = "App/Assistant/AssistantSession.swift"},
+        {.display_path = "App/Assistant/Assistant.swift", .insertion_text = "App/Assistant/Assistant.swift"},
+        {.display_path = "App/Comparer/DiffAssistant.swift", .insertion_text = "App/Comparer/DiffAssistant.swift"},
+    };
+
+    const auto by_name = search_mention_index(index, "Assistant", 10);
+    REQUIRE(by_name.size() == 5);
+    CHECK(by_name[0].display_path == "App/Assistant/Assistant.swift");
+    CHECK(by_name[1].display_path == "App/Assistant/AssistantSession.swift");
+
+    const auto with_extension = search_mention_index(index, "assistant.swift", 10);
+    REQUIRE_FALSE(with_extension.empty());
+    CHECK(with_extension[0].display_path == "App/Assistant/Assistant.swift");
+
+    const auto session = search_mention_index(index, "AssistantSession", 10);
+    REQUIRE(session.size() == 2);
+    CHECK(session[0].display_path == "App/Assistant/AssistantSession.swift");
+    CHECK(session[1].display_path == "AppTests/AssistantSessionTests.swift");
+}
+
+TEST_CASE("search_mention_index — path prefix keeps shallow entries first",
+          "[tui][picker][autocomplete]") {
+    std::vector<MentionSuggestion> index = {
+        {.display_path = "src/a/b/x.h", .insertion_text = "src/a/b/x.h"},
+        {.display_path = "src/main_application.cpp", .insertion_text = "src/main_application.cpp"},
+    };
+    const auto results = search_mention_index(index, "src/", 10);
+    REQUIRE(results.size() == 2);
+    CHECK(results[0].display_path == "src/main_application.cpp");
+}
+
 TEST_CASE("build_mention_index — cancellation returns without publishing partial results",
           "[tui][picker][autocomplete]") {
     std::stop_source stop_source;

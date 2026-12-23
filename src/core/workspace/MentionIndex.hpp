@@ -29,8 +29,10 @@ struct MentionSuggestion {
 std::vector<MentionSuggestion> build_mention_index(const std::filesystem::path& root,
                                                    std::stop_token stop_token = {});
 
-/// Ranks `index` against `query`: path prefix, basename prefix, segment prefix,
-/// then substring; ties break on shallower depth, shorter path, then name.
+/// Ranks `index` against `query`: exact basename (with or without extension),
+/// path prefix, basename prefix, segment prefix, then substring. Ties break on
+/// shorter basename when the basename matched, then shallower depth, shorter
+/// path, then name.
 std::vector<MentionSuggestion> search_mention_index(const std::vector<MentionSuggestion>& index,
                                                     std::string_view query,
                                                     std::size_t max_results);
