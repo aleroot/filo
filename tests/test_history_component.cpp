@@ -1802,8 +1802,9 @@ TEST_CASE("transcript selection keeps native visible-card semantics",
 
 TEST_CASE("A selection stays on its text while the reply streams",
           "[tui][history_component][selection][regression]") {
-    constexpr int kWidth = 60;
-    constexpr int kHeight = 14;
+    // static: GCC rejects an automatic local in the lambda's default argument.
+    static constexpr int kWidth = 60;
+    static constexpr int kHeight = 14;
     std::atomic<size_t> tick{0};
     const auto reply = [](int lines) {
         std::string text;
