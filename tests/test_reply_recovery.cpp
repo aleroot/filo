@@ -72,6 +72,12 @@ TEST_CASE("A dropped connection resumes only an answer without calls in flight",
     end.calls_streamed = true;
     CHECK_FALSE(recoveries.plan(end));
     end.calls_streamed = false;
+    end.incomplete_tool_call = true;
+    CHECK_FALSE(recoveries.plan(end));
+    end.incomplete_tool_call = false;
+    end.server_tool_pending = true;
+    CHECK_FALSE(recoveries.plan(end));
+    end.server_tool_pending = false;
     end.text = "";
     CHECK_FALSE(recoveries.plan(end));
 }

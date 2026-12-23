@@ -9,6 +9,7 @@
 #include "../llm/ModelRegistry.hpp"
 #include "../llm/ToolCallAssembly.hpp"
 #include "../llm/ToolTranscript.hpp"
+#include "../llm/transport/StreamResilience.hpp"
 #include "../logging/Logger.hpp"
 #include "../session/ExecutionJournal.hpp"
 #include "../session/SessionStats.hpp"
@@ -25,6 +26,23 @@
 namespace core::agent {
 
 namespace {
+
+void write_failure(core::utils::JsonWriter& event, const core::llm::transport::FailureInfo& info) {
+    auto object = event.key("network").object();
+    event.kv_str("transport", info.transport).comma();
+    event.kv_str("cause", info.cause).comma();
+    event.kv_str("action", info.action).comma();
+    if (info.status) event.kv_num("http_status", info.status).comma();
+    if (info.code) {
+        event.kv_str("code_domain", info.code_domain).comma();
+        event.kv_num("code", info.code).comma();
+    }
+    if (info.reused) event.kv_bool("connection_reused", *info.reused).comma();
+    if (info.first_response) event.kv_num("first_response_ms", info.first_response->count()).comma();
+    if (info.idle) event.kv_num("idle_ms", info.idle->count()).comma();
+    event.kv_bool("output_emitted", info.output).comma();
+    event.kv_num("elapsed_ms", info.elapsed.count());
+}
 
 /// Keeps the first @p bytes of @p text, backed off to a whole UTF-8 character,
 /// without the blanks they end in.
@@ -143,6 +161,11 @@ void Agent::ReplyStream::reset_attempt(const core::llm::StreamChunk& chunk) {
                 core::session::ExecutionJournal::add_member(
                     payload,
                     std::format(R"("reason":"{}")", core::utils::escape_json_string(chunk.content)));
+            }
+            if (chunk.failure_info) {
+                core::utils::JsonWriter field;
+                write_failure(field, *chunk.failure_info);
+                core::session::ExecutionJournal::add_member(payload, field.view());
             }
             agent.journal_unlocked("attempt_reset", payload);
         }
@@ -395,6 +418,11 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
                 core::session::ExecutionJournal::write_token_usage(event, usage);
                 event.comma();
                 event.kv_bool("failed", chunk.is_error).comma();
+                if (chunk.failure_info) {
+                    write_failure(event, *chunk.failure_info);
+                    event.comma();
+                }
+                if (chunk.transport_cut) event.kv_bool("transport_cut", true).comma();
                 event.kv_str("stop_reason", chunk.stop_reason).comma();
                 // Why the provider left the turn open, when it did.
                 if (const auto open = open_turn_name(chunk.open_turn); !open.empty()) {

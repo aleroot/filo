@@ -1,4 +1,5 @@
 #include "ConnectionReuse.hpp"
+#include "TcpKeepAlive.hpp"
 
 #include <cpr/session.h>
 #include <curl/curl.h>
@@ -196,6 +197,7 @@ ConnectionLease::~ConnectionLease() {
 void ConnectionLease::attach(cpr::Session& session) {
     const auto holder = session.GetCurlHolder();
     if (!holder || !holder->handle) return;
+    enable_tcp_keepalive(holder->handle);
     curl_easy_setopt(holder->handle, CURLOPT_SOCKOPTFUNCTION, &close_on_exec);
     if (lane_ && lane_->share) {
         curl_easy_setopt(holder->handle, CURLOPT_SHARE, lane_->share);

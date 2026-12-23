@@ -8,12 +8,23 @@
 
 namespace core::llm::transport {
 
+void AttemptTiming::observe(TimePoint now) noexcept {
+    if (!first_) first_ = now;
+    last_ = now;
+}
+
+void AttemptTiming::measure(FailureInfo& info, TimePoint now) const noexcept {
+    using namespace std::chrono;
+    info.elapsed = duration_cast<milliseconds>(now - start_);
+    if (first_) info.first_response = duration_cast<milliseconds>(*first_ - start_);
+    if (last_) info.idle = duration_cast<milliseconds>(now - *last_);
+}
+
 StreamWatchdog::StreamWatchdog(
     StreamTimeoutPolicy policy,
     TimePoint started_at) noexcept
     : policy_(policy)
-    , started_at_(started_at)
-    , last_activity_at_(started_at) {}
+    , timing_(started_at) {}
 
 bool StreamWatchdog::poll(TimePoint now) noexcept {
     return !expire_if_needed(now);
@@ -21,22 +32,21 @@ bool StreamWatchdog::poll(TimePoint now) noexcept {
 
 bool StreamWatchdog::observe_activity(TimePoint now) noexcept {
     if (expire_if_needed(now)) return false;
-    response_started_ = true;
-    last_activity_at_ = now;
+    timing_.observe(now);
     return true;
 }
 
 bool StreamWatchdog::expire_if_needed(TimePoint now) noexcept {
     if (timeout_kind_ != StreamTimeoutKind::None) return true;
 
-    if (!response_started_) {
+    if (!timing_.last()) {
         if (policy_.response_start.count() > 0
-            && now - started_at_ >= policy_.response_start) {
+            && now - timing_.start() >= policy_.response_start) {
             timeout_kind_ = StreamTimeoutKind::ResponseStart;
             return true;
         }
     } else if (policy_.inactivity.count() > 0
-               && now - last_activity_at_ >= policy_.inactivity) {
+               && now - *timing_.last() >= policy_.inactivity) {
         timeout_kind_ = StreamTimeoutKind::Inactivity;
         return true;
     }
@@ -45,7 +55,7 @@ bool StreamWatchdog::expire_if_needed(TimePoint now) noexcept {
     // so a stream that trickles keeps it alive forever; this one does not
     // move.
     if (policy_.max_lifetime.count() > 0
-        && now - started_at_ >= policy_.max_lifetime) {
+        && now - timing_.start() >= policy_.max_lifetime) {
         timeout_kind_ = StreamTimeoutKind::MaxLifetime;
         return true;
     }

@@ -220,13 +220,13 @@ void close_socket(int fd) noexcept {
     return frame;
 }
 
-[[nodiscard]] std::optional<std::string> read_client_text_frame(int fd) {
+[[nodiscard]] std::optional<std::string> read_client_frame(int fd, bool ping = false) {
     std::array<std::uint8_t, 2> header{};
     if (!read_exact(fd, header)) return std::nullopt;
 
     const std::uint8_t opcode = header[0] & 0x0Fu;
     if (opcode == 0x8u) return std::nullopt;
-    if (opcode != 0x1u && opcode != 0x0u) return std::nullopt;
+    if (ping ? opcode != 0x9u : (opcode != 0x1u && opcode != 0x0u)) return std::nullopt;
 
     const bool masked = (header[1] & 0x80u) != 0;
     std::uint64_t len = header[1] & 0x7Fu;
@@ -268,10 +268,10 @@ public:
                                      std::vector<std::size_t> reconnect_after = {},
                                      bool fragment_messages = false,
                                      std::chrono::milliseconds response_delay = {},
-                                     int reject_handshakes = 0)
+                                     int reject_handshakes = 0, int pongs = 0)
         : responses_(std::move(responses)), reconnect_after_(std::move(reconnect_after)),
           fragment_messages_(fragment_messages), response_delay_(response_delay),
-          reject_handshakes_(reject_handshakes) {
+          reject_handshakes_(reject_handshakes), pongs_(pongs) {
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ < 0) throw std::runtime_error("socket failed");
 
@@ -357,11 +357,15 @@ private:
                 if (accepted >= 0) { client = accepted; break; }
                 // -2: a refused handshake; wait for the client's next attempt.
             }
-            auto payload = read_client_text_frame(client);
+            auto payload = read_client_frame(client);
             if (!payload.has_value()) return;
             {
                 std::lock_guard lock(mutex_);
                 received_payloads_.push_back(std::move(*payload));
+            }
+            for (int i = 0; i < pongs_; ++i) {
+                auto ping = read_client_frame(client, true);
+                if (!ping || !write_all(client, text_frame(*ping, 0x8A))) return;
             }
             std::this_thread::sleep_for(response_delay_);
             for (const auto& message : response_group) {
@@ -386,6 +390,7 @@ private:
     bool fragment_messages_ = false;
     std::chrono::milliseconds response_delay_;
     int reject_handshakes_ = 0;
+    int pongs_;
     mutable std::mutex mutex_;
     std::vector<std::string> received_payloads_;
     std::thread thread_;
@@ -1330,6 +1335,33 @@ TEST_CASE("WebSocket transport discards a connection when its consumer throws",
     CHECK_THROWS_AS(transport.stream_text(url, "throwing-consumer", {}, "{}",
         [](std::string_view) -> bool { throw std::runtime_error("consumer failed"); }), std::runtime_error);
     CHECK_FALSE(transport.matches_connection("throwing-consumer"));
+#endif
+}
+
+TEST_CASE("WebSocket probes distinguish a quiet model from a dead peer",
+          "[transport][websocket][regression][timeout]") {
+#if defined(_WIN32)
+    SKIP("loopback websocket transport test is POSIX-only");
+#else
+    if (!CurlWebSocketTransport::runtime_supports_url("ws://127.0.0.1/")) SKIP("WebSocket transport unavailable");
+    using namespace std::chrono_literals;
+    int pongs = 0;
+    bool answer = false;
+    SECTION("unresponsive peer fails before the model deadline") {}
+    SECTION("several pongs leave the original receive intact") { pongs = 2; answer = true; }
+    SECTION("pongs do not extend the generation deadline") { pongs = 10; }
+    LoopbackWebSocketServer server({answer ? std::vector<std::string>{"answer"} : std::vector<std::string>{}},
+                                  {}, false, {}, 0, pongs);
+    CurlWebSocketTransport transport(650ms, {.interval = 60ms, .grace = 250ms});
+    int messages = 0;
+    const auto result = transport.stream_text(
+        "ws://127.0.0.1:" + std::to_string(server.port()) + "/responses", "ping", {},
+        "{}", [&](std::string_view text) { ++messages; return text == "answer"; });
+    CHECK(result.completed() == answer);
+    CHECK(messages == (answer ? 1 : 0));
+    CHECK(result.pong_timeout == (pongs == 0));
+    CHECK(result.idle_timeout == (pongs > 0 && !answer));
+    CHECK(transport.matches_connection("ping") == answer);
 #endif
 }
 

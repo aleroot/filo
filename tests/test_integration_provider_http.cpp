@@ -19,6 +19,7 @@
 #include "core/llm/ToolCallAssembly.hpp"
 #include "core/llm/transport/CurlWebSocketTransport.hpp"
 #include "core/llm/transport/ProviderEgress.hpp"
+#include "core/llm/transport/StreamResilience.hpp"
 #include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/llm/protocols/ClaudeProtocol.hpp"
 #include "core/llm/protocols/GeminiCodeAssistProtocol.hpp"
@@ -956,6 +957,13 @@ TEST_CASE("HttpLLMProvider honors protocol retry policy for server errors",
     provider->stream_response(
         request, [&](const StreamChunk& chunk) { chunks.push_back(chunk); });
 
+    const auto reset = std::ranges::find_if(chunks, [](const auto& c) { return c.reset_attempt; });
+    REQUIRE(reset != chunks.end());
+    REQUIRE(reset->failure_info);
+    CHECK(reset->failure_info->status == 500);
+    CHECK(reset->failure_info->cause == "http_status");
+    CHECK(reset->failure_info->action == "retry");
+    CHECK(reset->failure_info->first_response.has_value());
     CHECK(attempts.load() == 2);
     CHECK(std::ranges::any_of(chunks, [](const StreamChunk& chunk) {
         return chunk.content == "recovered";
@@ -1164,14 +1172,24 @@ TEST_CASE("HttpLLMProvider aborts a request whose response never starts",
 
 TEST_CASE("HttpLLMProvider aborts an inactive response stream",
           "[integration][http][timeout]") {
+    std::string first = ": connected\n\n";
+    bool cut = false;
+    SECTION("no answer yet") {}
+    SECTION("a visible prefix can be continued") {
+        first = R"(data: {"choices":[{"delta":{"content":"partial"}}]})" "\n\n";
+        cut = true;
+    }
+    SECTION("an answer with a finish reason is closed") {
+        first = R"(data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]})" "\n\n";
+    }
     httplib::Server server;
     server.Post("/v1/chat/completions",
-                [](const httplib::Request&, httplib::Response& res) {
+                [&](const httplib::Request&, httplib::Response& res) {
         res.set_chunked_content_provider(
             "text/event-stream",
-            [phase = 0](std::size_t, httplib::DataSink& sink) mutable {
+            [phase = 0, first](std::size_t, httplib::DataSink& sink) mutable {
                 if (phase++ == 0) {
-                    return sink.write(": connected\n\n", 13);
+                    return sink.write(first.data(), first.size());
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(750));
                 sink.write("data: [DONE]\n\n", 14);
@@ -1217,8 +1235,66 @@ TEST_CASE("HttpLLMProvider aborts an inactive response stream",
         return chunk.is_error;
     });
     REQUIRE(error != chunks.end());
+    CHECK(error->transport_cut == cut);
+    REQUIRE(error->failure_info);
+    CHECK(error->failure_info->action == (cut ? "return_prefix" : "stop"));
+    CHECK(error->failure_info->cause == "stream inactivity timeout");
+    CHECK(error->failure_info->transport == "http");
+    CHECK(error->failure_info->idle >= std::chrono::milliseconds(100));
+    CHECK(error->failure_info->first_response.has_value());
+    CHECK(error->content.find("http://") == std::string::npos);
     CHECK_THAT(error->content,
                Catch::Matchers::ContainsSubstring("idle timeout"));
+}
+
+TEST_CASE("Claude idle recovery respects parser boundaries before message_stop",
+          "[integration][http][claude][timeout]") {
+    std::string stream =
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n"
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"prefix\"}}\n\n";
+    bool resume = false;
+    SECTION("plain text") { resume = true; }
+    SECTION("a tool has started but no arguments have arrived") {
+        stream += "event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"read\"}}\n\n";
+    }
+    SECTION("the provider already closed the answer") {
+        stream += "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
+    }
+    httplib::Server server;
+    std::atomic<int> requests{0};
+    server.Post("/v1/messages", [&](const auto&, httplib::Response& response) {
+        ++requests;
+        response.set_chunked_content_provider("text/event-stream",
+            [&](std::size_t offset, httplib::DataSink& sink) {
+                if (offset == 0) return sink.write(stream.data(), stream.size());
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                sink.done();
+                return false;
+            });
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) SKIP("Local sockets unavailable");
+    std::jthread thread([&] { server.listen_after_bind(); });
+    ScopedServerStop stop(server);
+    wait_until_running(server);
+    HttpStreamTransportOptions options;
+    options.timeouts.inactivity = std::chrono::milliseconds(100);
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}", port), nullptr, "claude-sonnet-4-6",
+        std::make_unique<ClaudeProtocol>(), core::config::ApiType::Unknown,
+        "", nullptr, nullptr, "", options);
+    std::string text;
+    StreamChunk last;
+    provider->stream_response(make_claude_request(), [&](const StreamChunk& chunk) {
+        if (chunk.is_final) last = chunk;
+        else text += chunk.content;
+    });
+    CHECK(requests == 1);
+    CHECK(text == "prefix");
+    REQUIRE(last.is_error);
+    CHECK(last.transport_cut == resume);
+    REQUIRE(last.failure_info);
+    CHECK(last.failure_info->cause == "stream inactivity timeout");
 }
 
 TEST_CASE("A stalled MiniMax stream is an idle timeout, not a missing terminal event",
@@ -3178,6 +3254,13 @@ TEST_CASE("Codex WebSocket failure recovery falls back safely and honors permane
     if (!core::llm::transport::CurlWebSocketTransport::runtime_supports_url("ws://127.0.0.1/")) {
         SKIP("WebSocket transport unavailable");
     }
+    bool disconnect = false;
+    bool tool_started = false;
+    SECTION("disconnect after visible output continues without replay") { disconnect = true; }
+    SECTION("disconnect inside a provisional tool cannot continue the prefix") {
+        disconnect = true;
+        tool_started = true;
+    }
     bool permanent = false;
     bool server_delay = false;
     bool warmup = false;
@@ -3196,6 +3279,10 @@ TEST_CASE("Codex WebSocket failure recovery falls back safely and honors permane
         std::string message;
         if (socket.read(message) != httplib::ws::Text) return;
         socket.send(R"({"type":"response.output_text.delta","delta":"provisional"})");
+        if (tool_started) {
+            socket.send(R"({"type":"response.output_item.added","item":{"type":"function_call","name":"read"}})");
+        }
+        if (disconnect) return;
         socket.send(std::string{R"({"type":"response.failed",)"}
             + (server_delay ? R"("headers":{"Retry-After":"1"},)" : "")
             + (veto ? R"("headers":{"x-should-retry":"false"},)" : "")
@@ -3217,7 +3304,7 @@ TEST_CASE("Codex WebSocket failure recovery falls back safely and honors permane
     wait_until_running(server);
     HttpStreamTransportOptions options;
     options.retries.max_retries = 1;
-    options.retries.retry_only_before_output = false;
+    options.retries.retry_only_before_output = disconnect;
     options.retries.initial_backoff = std::chrono::milliseconds(1);
     options.retries.minimum_delay = std::chrono::milliseconds(0);
     options.retries.jitter_ratio = 0;
@@ -3234,11 +3321,30 @@ TEST_CASE("Codex WebSocket failure recovery falls back safely and honors permane
     std::string text;
     const auto started = std::chrono::steady_clock::now();
     provider->stream_response(request, [&](const auto& chunk) {
+        if (chunk.is_error || chunk.reset_attempt) {
+            REQUIRE(chunk.failure_info);
+            CHECK(chunk.failure_info->transport == "websocket");
+            CHECK(chunk.failure_info->cause == (disconnect ? "stream_interrupted" : "provider_error"));
+            CHECK(chunk.transport_cut == (disconnect && !tool_started));
+            if (disconnect) CHECK(chunk.failure_info->action == (tool_started ? "stop" : "return_prefix"));
+        }
         if (chunk.reset_attempt) { text.clear(); return; }
         text += chunk.content;
         terminals += chunk.is_final;
         error |= chunk.is_error;
     });
+    if (disconnect) {
+        CHECK(sockets == 1);
+        CHECK(posts == 0);
+        CHECK(error);
+        CHECK(terminals == 1);
+        CHECK(text.starts_with("provisional"));
+        return;
+    }
+    if (permanent || veto) {
+        CHECK(text.find("Provider") != std::string::npos);
+        CHECK(text.find("WebSocket stream failed") == std::string::npos);
+    }
     CHECK(sockets == (permanent || veto ? 1 : 2));
     CHECK(posts == (permanent || veto ? 0 : 1));
     CHECK(terminals == 1);

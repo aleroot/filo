@@ -31,6 +31,49 @@ inline constexpr std::size_t kMaxWebSocketMessageBytes = 16 * 1024 * 1024;
 class AppleWebSocketTransport;
 #endif
 
+struct WebSocketProbe {
+    std::chrono::milliseconds interval = std::chrono::seconds(30);
+    std::chrono::milliseconds grace = std::chrono::seconds(15);
+};
+
+// Both backends use the same monotonic deadlines. Only response data
+// starts a new idle window. A pong schedules the next probe within it.
+class WebSocketWatchdog {
+public:
+    using Clock = std::chrono::steady_clock;
+    enum class Action { Wait, Ping, PongTimeout, IdleTimeout };
+
+    WebSocketWatchdog(WebSocketProbe policy, std::chrono::milliseconds idle,
+                      Clock::time_point now = Clock::now())
+        : policy_(policy), deadline_(now + idle), probe_(now + policy.interval) {}
+
+    [[nodiscard]] Clock::time_point deadline() const noexcept { return deadline_; }
+
+    [[nodiscard]] Action poll(Clock::time_point now) const noexcept {
+        if (now >= deadline_) return Action::IdleTimeout;
+        if (now < probe_) return Action::Wait;
+        if (pending_) return Action::PongTimeout;
+        return now + policy_.grace < deadline_ ? Action::Ping : Action::Wait;
+    }
+
+    void sent(Clock::time_point now) noexcept {
+        pending_ = true;
+        probe_ = now + policy_.grace;
+    }
+
+    void pong(Clock::time_point now) noexcept {
+        if (!pending_) return;
+        pending_ = false;
+        probe_ = now + policy_.interval;
+    }
+
+private:
+    WebSocketProbe policy_;
+    Clock::time_point deadline_;
+    Clock::time_point probe_;
+    bool pending_ = false;
+};
+
 struct WebSocketStreamResult {
     enum class Status {
         Completed,
@@ -53,6 +96,9 @@ struct WebSocketStreamResult {
     cpr::Header response_headers = {};
     bool request_sent = false;
     bool connection_reused = false;
+    long native_code = 0;
+    bool idle_timeout = false;
+    bool pong_timeout = false;
 
     [[nodiscard]] bool completed() const noexcept {
         return status == Status::Completed;
@@ -77,7 +123,8 @@ public:
     /// interrupt before the connection goes away.
     static constexpr std::chrono::milliseconds kInterruptAckWindow{500};
 
-    explicit CurlWebSocketTransport(std::chrono::milliseconds idle_timeout = std::chrono::seconds(120));
+    explicit CurlWebSocketTransport(std::chrono::milliseconds idle_timeout = std::chrono::seconds(120),
+                                    WebSocketProbe probe = {});
     ~CurlWebSocketTransport();
 
     [[nodiscard]] static bool runtime_supports_url(std::string_view url) noexcept;
@@ -127,6 +174,9 @@ private:
         std::uint64_t expected_generation);
 
     std::chrono::milliseconds idle_timeout_;
+#if !defined(FILO_WEBSOCKET_NATIVE_APPLE)
+    WebSocketProbe probe_;
+#endif
     // Plain, and only ever held for bookkeeping: never across on_message, the
     // handshake, or a receive. A recursive mutex here once let a re-entrant
     // reset() destroy the connection underneath the loop still using it.

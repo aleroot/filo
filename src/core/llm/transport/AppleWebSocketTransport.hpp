@@ -9,7 +9,8 @@ namespace core::llm::transport {
 class AppleWebSocketTransport {
 public:
     explicit AppleWebSocketTransport(
-        std::chrono::milliseconds handshake_timeout = std::chrono::seconds(15));
+        std::chrono::milliseconds handshake_timeout = std::chrono::seconds(15),
+        WebSocketProbe probe = {});
     ~AppleWebSocketTransport();
     void reset();
     [[nodiscard]] bool matches_connection(std::string_view key) const;
@@ -31,6 +32,7 @@ private:
     void reset_locked();
     [[nodiscard]] bool matches_connection_locked(std::string_view key) const;
     std::chrono::milliseconds handshake_timeout_;
+    WebSocketProbe probe_;
     std::unique_ptr<Impl> impl_;
 };
 

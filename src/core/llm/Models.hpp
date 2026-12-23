@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,6 +30,8 @@
 #include <vector>
 
 namespace core::llm {
+
+namespace transport { struct FailureInfo; }
 
 inline constexpr std::uintmax_t kMaxLocalVideoBytes = 100ULL * 1024ULL * 1024ULL;
 inline constexpr std::uintmax_t kMaxInlineVideoBytes = 20ULL * 1024ULL * 1024ULL;
@@ -572,6 +575,9 @@ struct StreamChunk {
     // On a final chunk: the speed the response was served at, and why a fast
     // request was not. Empty when the transport did not settle one.
     std::optional<SpeedOutcome> speed = {};
+
+    // Present on transport retries and failures only. Never sent to a model.
+    std::shared_ptr<const transport::FailureInfo> failure_info = {};
 
     // Factory methods for common cases
     [[nodiscard]] static StreamChunk make_final(

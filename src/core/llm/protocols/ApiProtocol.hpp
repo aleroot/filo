@@ -319,6 +319,9 @@ struct ParseResult {
     std::string stream_error_type = {};          ///< Provider error type for stream_error.
     std::string stream_error_message = {};       ///< Provider error message for stream_error.
     std::string stop_reason = {};                ///< Provider terminal reason, when reported.
+    // A tool or a stop has been announced but may not yet be delivered.
+    // A cut after this event cannot be continued as a plain text prefix.
+    bool blocks_text_resume = false;
     bool incomplete_tool_call = false;      ///< True when a stream ended mid-tool-use block.
     /// See StreamChunk::server_tool_pending.
     bool server_tool_pending = false;

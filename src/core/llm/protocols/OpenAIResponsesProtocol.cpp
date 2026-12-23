@@ -3692,6 +3692,7 @@ ParseResult OpenAIResponsesProtocol::decode(std::string_view raw_event) {
 
         if (event_type == "response.output_item.added") {
             if (item_type == "message") saw_text_delta_ = false;
+            result.blocks_text_resume = item_type == "function_call" || item_type == "custom_tool_call";
             return result;
         }
 

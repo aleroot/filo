@@ -13,6 +13,8 @@
 #include "../utils/StringUtils.hpp"
 #include "../utils/UriUtils.hpp"
 
+#include <curl/curl.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -98,6 +100,32 @@ struct WebSocketRetryState {
     bool resent_full_input = false;
 };
 
+// A continuation is a new user turn after a plain text prefix. Never
+// insert it across a tool boundary, including calls still inside the parser.
+struct AnswerProgress {
+    using Output = transport::StreamOutputState;
+    Output output = Output::None;
+    bool text = false;
+    bool blocked = false;
+
+    void observe(const protocols::ParseResult& event) {
+        blocked |= event.blocks_text_resume || !event.stop_reason.empty()
+            || event.incomplete_tool_call || event.server_tool_pending;
+    }
+
+    void observe(const StreamChunk& chunk) {
+        text |= !chunk.content.empty() && !chunk.is_error;
+        blocked |= !chunk.tools.empty() || chunk.advisor_event.has_value();
+        // Thinking is retractable on an HTTP retry. Answer text and tools
+        // are visible until a protocol explicitly permits a full reset.
+        if (!chunk.content.empty() || !chunk.tools.empty()) output = Output::Visible;
+        else if (!chunk.reasoning_content.empty() && output == Output::None) output = Output::ThinkingOnly;
+    }
+
+    [[nodiscard]] bool emitted() const noexcept { return output != Output::None; }
+    [[nodiscard]] bool resumable() const noexcept { return text && !blocked; }
+};
+
 /// What one WebSocket attempt saw. The transport's message callback writes
 /// it while the attempt runs, so it stays where it was made.
 struct WebSocketAttempt {
@@ -108,10 +136,11 @@ struct WebSocketAttempt {
     transport::WebSocketStreamResult result;
     /// Held until stream_text() has returned and the response is committed.
     std::optional<StreamChunk> terminal_chunk;
+    AnswerProgress answer;
     bool output_emitted = false;
     bool stream_error = false;
     bool retryable = false;
-    bool received_event = false;
+    transport::AttemptTiming timing;
     int32_t retry_after = 0;
     std::string error_message;
     /// The rate limit or exhausted quota the failed stream named, if any.
@@ -147,12 +176,25 @@ struct WebSocketAttempt {
         || code == cpr::ErrorCode::COULDNT_CONNECT;
 }
 
+std::string_view connection_failure_label(cpr::ErrorCode code) {
+    switch (code) {
+        case cpr::ErrorCode::COULDNT_RESOLVE_HOST: return "DNS lookup failed";
+        case cpr::ErrorCode::COULDNT_RESOLVE_PROXY: return "Proxy DNS lookup failed";
+        case cpr::ErrorCode::COULDNT_CONNECT: return "Connection failed";
+        case cpr::ErrorCode::OPERATION_TIMEDOUT: return "Connection timed out";
+        case cpr::ErrorCode::SSL_CONNECT_ERROR: return "TLS handshake failed";
+        case cpr::ErrorCode::PEER_FAILED_VERIFICATION: return "TLS verification failed";
+        default: return "Connection interrupted";
+    }
+}
+
 /// What one request has spent over HTTPS.
 struct HttpRetryState {
     transport::RetryController retries;
     transport::UnreachableRetry unreachable;
     /// Cleared once the server rejects an encoded body, so it is resent plain.
     bool encode_body = true;
+    bool fresh_connection = false;
     int protocol_rebuilds = 0;
 };
 
@@ -165,6 +207,7 @@ struct HttpAttempt {
     HttpAttempt& operator=(const HttpAttempt&) = delete("the session's callbacks hold it");
 
     cpr::Response response;
+    std::optional<bool> reused;
     std::string body_capture;
     /// The status line seen while streaming; events of an error body are not
     /// parsed.
@@ -182,10 +225,7 @@ struct HttpAttempt {
     std::string stream_error_message;
     /// The rate limit or exhausted quota the failed stream named, if any.
     std::optional<protocols::RateLimitInfo> stream_limit;
-    bool output_emitted = false;
-    /// Tracks what the attempt delivered: the agent can retract the model's
-    /// thinking on an attempt reset, but not answer text.
-    transport::StreamOutputState output_state = transport::StreamOutputState::None;
+    AnswerProgress answer;
     /// The reason the provider closed the attempt with, empty while the
     /// attempt is still running.
     std::string finish_reason;
@@ -203,6 +243,55 @@ struct HttpAttempt {
 };
 
 // ---------------------------------------------------------------------------
+// Describe a failed attempt from local facts only. CPR maps curl errors to
+// its own enum, so use its symbolic name and identify the code domain.
+transport::FailureInfo failure_info(const HttpAttempt& attempt) {
+    const auto& r = attempt.response;
+    const auto timeout = transport::timeout_log_label(attempt.watchdog.timeout_kind());
+    transport::FailureInfo info{
+        .transport = "http",
+        .cause = !timeout.empty() ? std::string(timeout)
+            : attempt.stream_error_seen ? "provider_error"
+            : r.error ? std::to_string(r.error.code)
+            : r.status_code != 200 ? "http_status" : "incomplete_stream",
+        .status = r.status_code,
+        .code = static_cast<long>(r.error.code),
+        .code_domain = "cpr",
+        .reused = attempt.reused,
+        .output = attempt.answer.emitted(),
+    };
+    attempt.watchdog.timing().measure(info);
+    return info;
+}
+
+transport::FailureInfo failure_info(const WebSocketAttempt& attempt) {
+    const auto& r = attempt.result;
+    transport::FailureInfo info{
+        .transport = "websocket",
+        .cause = attempt.stream_error ? "provider_error"
+            : r.pong_timeout ? "pong_timeout" : r.idle_timeout ? "idle_timeout"
+            : r.http_status >= 400 ? "handshake_rejected"
+            : !r.request_sent ? "connect_failed" : "stream_interrupted",
+        .status = r.http_status,
+        .code = r.native_code,
+#if defined(FILO_WEBSOCKET_NATIVE_APPLE)
+        .code_domain = "foundation",
+#else
+        .code_domain = "curl",
+#endif
+        .reused = r.connection_reused,
+        .output = attempt.output_emitted,
+    };
+    attempt.timing.measure(info);
+    return info;
+}
+
+StreamChunk diagnosed(StreamChunk chunk, transport::FailureInfo info, std::string_view action) {
+    info.action = chunk.transport_cut ? "return_prefix" : action;
+    chunk.failure_info = std::make_shared<const transport::FailureInfo>(std::move(info));
+    return chunk;
+}
+
 // Exchange
 // ---------------------------------------------------------------------------
 
@@ -245,7 +334,7 @@ private:
     // HTTPS.
     void stream_over_http();
     /// Sends one attempt; the error is the network policy's refusal.
-    [[nodiscard]] std::expected<void, std::string> send_http(HttpAttempt& attempt, bool encode_body);
+    [[nodiscard]] std::expected<void, std::string> send_http(HttpAttempt& attempt, const HttpRetryState& state);
     void forward_http_event(std::string_view event, HttpAttempt& attempt);
     void forward_http_result(protocols::ParseResult result, HttpAttempt& attempt);
     [[nodiscard]] HttpStep settle_http_attempt(HttpAttempt& attempt, HttpRetryState& state);
@@ -270,7 +359,8 @@ private:
     // Shared.
     void read_auth();
     void prepare_http_headers();
-    void emit_retry_reset(const transport::RetrySchedule& retry, std::string_view reason);
+    void emit_retry_reset(const transport::RetrySchedule& retry, std::string_view reason,
+                          transport::FailureInfo info);
     void enrich_rate_limit(const cpr::Header& request_headers,
                            const protocols::HttpResponse& response);
     /// Carries the turn's routing token, and settles a turn the endpoint left
@@ -384,10 +474,11 @@ void Exchange::prepare_http_headers() {
         protocol_->build_url(endpoint_.base_url, request_.model), auth_.query_params);
 }
 
-void Exchange::emit_retry_reset(const transport::RetrySchedule& retry, std::string_view reason) {
-    callback_(StreamChunk::make_attempt_reset(std::format(
+void Exchange::emit_retry_reset(const transport::RetrySchedule& retry, std::string_view reason,
+                                transport::FailureInfo info) {
+    callback_(diagnosed(StreamChunk::make_attempt_reset(std::format(
         "[{} retrying after {} ({}/{})]",
-        protocol_->name(), reason, retry.attempt, retry.max_retries)));
+        protocol_->name(), reason, retry.attempt, retry.max_retries)), std::move(info), "retry"));
 }
 
 void Exchange::enrich_rate_limit(const cpr::Header& request_headers,
@@ -510,7 +601,7 @@ void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& 
     attempt.result = client.stream_text(
         target.url, target.connection_key, target.headers, frame.payload,
         [&](std::string_view event) {
-            attempt.received_event = true;
+            attempt.timing.observe();
             // A failed generation leaves the socket in an unknown state, so it
             // is dropped here, while this stream still owns the transport. The
             // reset makes stream_text() report Aborted; stream_error decides
@@ -543,13 +634,13 @@ void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& 
                 return end_failed_generation();
             }
             if (!frame.suppress_output) {
+                attempt.answer.observe(parsed);
                 if (parsed.prompt_tokens > 0 || parsed.completion_tokens > 0) {
                     context_.report_usage(token_usage_from(parsed));
                 }
                 for (const auto& chunk : parsed.chunks) {
-                    attempt.output_emitted |= !chunk.content.empty()
-                        || !chunk.reasoning_content.empty() || !chunk.tools.empty()
-                        || !chunk.continuation_items.empty();
+                    attempt.answer.observe(chunk);
+                    attempt.output_emitted |= attempt.answer.emitted() || !chunk.continuation_items.empty();
                     // Held until stream_text() has returned and the response
                     // is committed: an is_final callback may reset the
                     // transport (which would abort an uncommitted response)
@@ -668,7 +759,10 @@ std::optional<Exchange::WebSocketStep> Exchange::finish_websocket_response(
 std::optional<Exchange::WebSocketStep> Exchange::reconnect_websocket(
     const WebSocketAttempt& attempt, WebSocketRetryState& state) {
     const auto& result = attempt.result;
-    if (result.connection_reused && !attempt.received_event && !attempt.stream_error
+    // A socket found closed on reuse gets a silent reconnect. A socket
+    // that spent a whole deadline waiting must use the visible retry budget.
+    if (result.connection_reused && !attempt.timing.last() && !attempt.stream_error
+        && !result.pong_timeout && !result.idle_timeout
         && result.status == transport::WebSocketStreamResult::Status::StreamFailed
         && !state.reconnected_stale_socket) {
         core::logging::debug("[WebSocket] Reused connection failed before any event ({}); reconnecting",
@@ -702,18 +796,26 @@ Exchange::WebSocketStep Exchange::fail_or_retry_websocket(
                 {static_cast<int>(result.http_status), {}, result.response_headers});
         }
         if (heard) context_.report_rate_limit(protocols::with_limit(protocol_->last_rate_limit(), *heard));
-        callback_(StreamChunk::make_error(std::move(message)));
+        auto failure = StreamChunk::make_error(std::move(message));
+        failure.transport_cut = !attempt.stream_error && attempt.answer.resumable()
+            && result.status == transport::WebSocketStreamResult::Status::StreamFailed;
+        callback_(diagnosed(std::move(failure), failure_info(attempt), "stop"));
         return WebSocketStep::Finished;
     };
+    const auto label = attempt.stream_error
+        ? (attempt.stream_limit ? "Provider limit"
+           : attempt.retryable ? "Provider error" : "Provider rejected request")
+        : (result.http_status >= 400 ? "WebSocket handshake rejected" : "WebSocket interrupted");
+    const auto message = std::format("\n[{}: {}]", label, attempt.error_message);
     if (transport::retry_vetoed(result.response_headers)
         || (attempt.stream_error && !attempt.retryable)) {
-        return fail("\n[WebSocket stream failed: " + attempt.error_message + "]");
+        return fail(message);
     }
     // A server deadline too far off to wait for ends the request on either
     // transport, as it does over HTTPS.
     if (state.retries.exceeds_server_delay_limit(std::chrono::seconds(attempt.retry_after))) {
-        return fail(std::format("\n[WebSocket stream failed: {} (retry after {} s)]",
-                                attempt.error_message, attempt.retry_after));
+        return fail(std::format("\n[{}: {} (retry after {} s)]",
+                                label, attempt.error_message, attempt.retry_after));
     }
     // A warmup that failed while streaming, or an unsupported handshake, goes
     // directly to HTTP: no generated model output has been committed. A
@@ -724,16 +826,18 @@ Exchange::WebSocketStep Exchange::fail_or_retry_websocket(
     const bool connect_failed =
         result.status == transport::WebSocketStreamResult::Status::ConnectFailed;
     if ((result.request_sent && !frame.suppress_output) || connect_failed) {
-        // A WebSocket response is committed server-side: the endpoint keeps
-        // serving it after the socket drops, so any delivered output blocks a
-        // restart here.
+        // A restart after output requires an explicit protocol opt-in:
+        // only those callers can retract the provisional response.
         const auto retry = state.retries.schedule(
             !attempt.stream_error || attempt.retryable,
             attempt.output_emitted ? transport::StreamOutputState::Visible
                                    : transport::StreamOutputState::None,
             std::chrono::seconds(attempt.retry_after));
         if (retry) {
-            emit_retry_reset(*retry, "a WebSocket failure");
+            emit_retry_reset(*retry, attempt.stream_error ? "a provider error"
+                : result.pong_timeout ? "a missed WebSocket pong"
+                : result.idle_timeout ? "a WebSocket idle timeout" : "a WebSocket failure",
+                failure_info(attempt));
             if (!transport::wait_for_retry(retry->delay, context_.cancelled)) {
                 callback_(StreamChunk::make_final());
                 return WebSocketStep::Finished;
@@ -745,9 +849,10 @@ Exchange::WebSocketStep Exchange::fail_or_retry_websocket(
             return WebSocketStep::Reconnect;
         }
         if (attempt.output_emitted && retries_.retry_only_before_output) {
-            return fail("\n[WebSocket stream failed: " + attempt.error_message + "]");
+            return fail(message);
         }
-        callback_(StreamChunk::make_attempt_reset("[WebSocket retries exhausted; continuing over HTTPS]"));
+        callback_(diagnosed(StreamChunk::make_attempt_reset("[WebSocket retries exhausted; continuing over HTTPS]"),
+                             failure_info(attempt), "fallback"));
     }
     return fall_back_to_http(attempt.retry_after);
 }
@@ -772,7 +877,7 @@ void Exchange::stream_over_http() {
     HttpRetryState state{.retries = transport::RetryController(retries_)};
     while (true) {
         HttpAttempt attempt(timeouts_, delimiter_);
-        if (const auto sent = send_http(attempt, state.encode_body); !sent) {
+        if (const auto sent = send_http(attempt, state); !sent) {
             callback_(StreamChunk::make_error("\n[" + sent.error() + "]"));
             callback_(StreamChunk::make_final());
             return;
@@ -782,12 +887,15 @@ void Exchange::stream_over_http() {
             return;
         }
         if (settle_http_attempt(attempt, state) == HttpStep::Stop) return;
+        // A retry after a broken transfer must not pick up a sibling
+        // connection left on the same dead path in the pool.
+        state.fresh_connection = attempt.transport_failed();
     }
 }
 
-std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, bool encode_body) {
+std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, const HttpRetryState& state) {
     // Only the wire bytes change; `payload_` stays the retry source.
-    if (encode_body) attempt.encoded_body = protocol_->encode_request_body(payload_, url_);
+    if (state.encode_body) attempt.encoded_body = protocol_->encode_request_body(payload_, url_);
     if (attempt.encoded_body) {
         headers_["Content-Encoding"] = attempt.encoded_body->content_encoding;
     } else {
@@ -812,6 +920,11 @@ std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, bool 
     auto connections = context_.egress.connections(url_);
     cpr::Session session;
     connections.attach(session);
+    // Bound DNS, TCP and TLS independently of the model's thinking time.
+    session.SetConnectTimeout(cpr::ConnectTimeout{15'000});
+    if (state.fresh_connection) {
+        curl_easy_setopt(session.GetCurlHolder()->handle, CURLOPT_FRESH_CONNECT, 1L);
+    }
     session.SetUrl(cpr::Url{url_});
     session.SetHeader(headers_);
     if (protocol_->stream_over_http1()) {
@@ -872,6 +985,12 @@ std::expected<void, std::string> Exchange::send_http(HttpAttempt& attempt, bool 
 
     if (auto refusal = context_.egress.admit(session)) return std::unexpected(std::move(*refusal));
     attempt.response = session.Post();
+    if (attempt.response.status_code > 0) {
+        long opened = 0;
+        if (curl_easy_getinfo(session.GetCurlHolder()->handle, CURLINFO_NUM_CONNECTS, &opened) == CURLE_OK) {
+            attempt.reused = opened == 0;
+        }
+    }
     // CPR's custom header callback can leave Response::header empty. Give
     // protocol lifecycle/retry hooks the headers we collected.
     for (const auto& [key, value] : response_headers_seen) {
@@ -898,6 +1017,7 @@ void Exchange::forward_http_result(protocols::ParseResult result, HttpAttempt& a
     // name it.
     context_.interrupts.observe_response(result.response_id);
 
+    attempt.answer.observe(result);
     attempt.stream_started = attempt.stream_started || result.stream_started;
     if (!result.stop_reason.empty()) {
         // The provider closed the attempt with this reason: a stream that
@@ -924,20 +1044,7 @@ void Exchange::forward_http_result(protocols::ParseResult result, HttpAttempt& a
 
     bool has_terminal_chunk = false;
     for (auto& chunk : result.chunks) {
-        if (!chunk.content.empty() || !chunk.reasoning_content.empty() || !chunk.tools.empty()) {
-            attempt.output_emitted = true;
-        }
-        // Answer text and tool calls cannot be taken back, so a retry would
-        // duplicate them. The model's thinking can: the attempt reset drops
-        // it. A cut stream during the thinking phase is therefore replayable,
-        // exactly as Qwen Code replays it when a gateway closes a long-lived
-        // SSE connection mid-thinking.
-        if (!chunk.content.empty() || !chunk.tools.empty()) {
-            attempt.output_state = transport::StreamOutputState::Visible;
-        } else if (!chunk.reasoning_content.empty()
-                   && attempt.output_state == transport::StreamOutputState::None) {
-            attempt.output_state = transport::StreamOutputState::ThinkingOnly;
-        }
+        attempt.answer.observe(chunk);
         callback_(chunk);
         if (chunk.is_final) has_terminal_chunk = true;
     }
@@ -957,7 +1064,7 @@ void Exchange::forward_http_result(protocols::ParseResult result, HttpAttempt& a
 }
 
 Exchange::HttpStep Exchange::settle_http_attempt(HttpAttempt& attempt, HttpRetryState& state) {
-    if (!attempt.done_signalled) {
+    if (!attempt.done_signalled && !attempt.transport_failed()) {
         // Some providers close the stream without a trailing delimiter. Parse
         // any non-whitespace remainder as one final event.
         const std::string_view remainder = attempt.framer.remainder();
@@ -1000,7 +1107,7 @@ Exchange::HttpStep Exchange::settle_http_attempt(HttpAttempt& attempt, HttpRetry
 
 std::optional<Exchange::HttpStep> Exchange::resend_rejected_request(
     const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state) {
-    if (attempt.output_emitted) return std::nullopt;
+    if (attempt.answer.emitted()) return std::nullopt;
     if (attempt.encoded_body && protocol_->rejects_encoded_body(response)) {
         core::logging::warn("[HTTP] {} rejected the {} request body (HTTP {}); resending it unencoded",
                             protocol_->name(), attempt.encoded_body->content_encoding,
@@ -1044,7 +1151,7 @@ std::optional<Exchange::HttpStep> Exchange::settle_stream_failure(
         ? protocols::with_limit(protocol_->last_rate_limit(), *attempt.stream_limit)
         : protocol_->last_rate_limit();
     if (const auto retry = state.retries.schedule(
-            retryable, attempt.output_state,
+            retryable, attempt.answer.output,
             std::chrono::seconds(std::max(rate_limit_info.retry_after, attempt.stream_retry_after)))) {
         core::logging::warn(
             "[HTTP] Retrying {} stream failure type='{}' message='{}' attempt={}/{}",
@@ -1056,7 +1163,7 @@ std::optional<Exchange::HttpStep> Exchange::settle_stream_failure(
                 : attempt.stream_error_message,
             retry->attempt, retry->max_retries);
         emit_retry_reset(*retry, incomplete_required_stream ? "an incomplete stream"
-                                                            : "a generation failure");
+                                                            : "a generation failure", failure_info(attempt));
         return prepare_retry(*retry);
     }
 
@@ -1085,9 +1192,8 @@ std::optional<Exchange::HttpStep> Exchange::settle_stream_failure(
     // is a prefix the model can be asked to continue. The agent owns the
     // conversation and owns that recovery; other callers still see the
     // failure.
-    failure.transport_cut = incomplete_required_stream && !answer_closed
-        && attempt.output_state == transport::StreamOutputState::Visible;
-    callback_(std::move(failure));
+    failure.transport_cut = incomplete_required_stream && attempt.answer.resumable();
+    callback_(diagnosed(std::move(failure), failure_info(attempt), "stop"));
     return HttpStep::Stop;
 }
 
@@ -1098,7 +1204,8 @@ std::optional<Exchange::HttpStep> Exchange::wait_for_network(
     // that answered badly. A local server that refuses the connection is not
     // running, and waiting will not start it.
     const auto& error = attempt.response.error;
-    if (attempt.timed_out() || !connection_never_established(error.code)
+    if (attempt.stream_started || attempt.answer.emitted() || attempt.timed_out()
+        || !connection_never_established(error.code)
         || core::utils::uri::is_loopback_http_url(url_)) {
         return std::nullopt;
     }
@@ -1106,9 +1213,9 @@ std::optional<Exchange::HttpStep> Exchange::wait_for_network(
     if (!delay) return std::nullopt;
     core::logging::warn("[HTTP] Provider unreachable '{}'; retrying in {} ms (attempt {})",
                         error.message, delay->count(), state.unreachable.attempts());
-    callback_(StreamChunk::make_attempt_reset(std::format(
-        "[{} cannot reach the provider ({}); retrying in {} s]", protocol_->name(), error.message,
-        std::chrono::duration_cast<std::chrono::seconds>(*delay).count())));
+    callback_(diagnosed(StreamChunk::make_attempt_reset(std::format(
+        "[{} · {}. Retrying in {} s]", protocol_->name(), connection_failure_label(error.code),
+        std::chrono::duration_cast<std::chrono::seconds>(*delay).count())), failure_info(attempt), "wait"));
     return prepare_retry(transport::RetrySchedule{
         .attempt = state.unreachable.attempts(), .delay = *delay});
 }
@@ -1117,14 +1224,15 @@ std::optional<Exchange::HttpStep> Exchange::retry_transport_failure(
     const HttpAttempt& attempt, HttpRetryState& state) {
     const auto& r = attempt.response;
     const auto retry = state.retries.schedule(
-        attempt.transport_failed() && !transport::retry_vetoed(r.header), attempt.output_state);
+        attempt.transport_failed() && !transport::retry_vetoed(r.header), attempt.answer.output);
     if (!retry) return std::nullopt;
     const std::string_view timeout_label =
         transport::timeout_log_label(attempt.watchdog.timeout_kind());
     core::logging::warn("[HTTP] Retrying transport failure '{}' attempt={}/{}",
                         timeout_label.empty() ? std::string_view(r.error.message) : timeout_label,
                         retry->attempt, retry->max_retries);
-    emit_retry_reset(*retry, "a transport failure");
+    const auto reason = timeout_label.empty() ? connection_failure_label(r.error.code) : timeout_label;
+    emit_retry_reset(*retry, reason, failure_info(attempt));
     return prepare_retry(*retry);
 }
 
@@ -1161,11 +1269,12 @@ std::optional<Exchange::HttpStep> Exchange::retry_http_status(
     const HttpAttempt& attempt, const protocols::HttpResponse& response, HttpRetryState& state) {
     // Protocols own status-code semantics (including permanent quota failures
     // that deliberately bypass retries).
+    if (attempt.transport_failed() || response.status_code == 200) return std::nullopt;
     const auto retry = state.retries.schedule(
-        protocol_->is_retryable(response), attempt.output_state,
+        protocol_->is_retryable(response), attempt.answer.output,
         std::chrono::seconds(protocol_->last_rate_limit().retry_after));
     if (!retry) return std::nullopt;
-    emit_retry_reset(*retry, std::format("HTTP {}", response.status_code));
+    emit_retry_reset(*retry, std::format("HTTP {}", response.status_code), failure_info(attempt));
     return prepare_retry(*retry);
 }
 
@@ -1186,13 +1295,18 @@ void Exchange::report_http_outcome(const HttpAttempt& attempt,
         const std::string transport_message =
             timeout_message.empty() ? r.error.message : std::string(timeout_message);
         core::logging::error("[HTTP] Connection error: {}", transport_message);
-        callback_(StreamChunk::make_error(
-            "\n[Error connecting to " + url_ + ": " + transport_message + "]"));
+        auto failure = StreamChunk::make_error(std::format("\n[{}: {}]",
+            attempt.timed_out() ? "Response timeout" : connection_failure_label(r.error.code), transport_message));
+        // Continue a prefix, never replay a visible answer. A lifetime cap,
+        // closed answer or provider rejection cannot be resumed this way.
+        failure.transport_cut = attempt.watchdog.timeout_kind() == transport::StreamTimeoutKind::Inactivity
+            && attempt.streamed_status == 200 && attempt.answer.resumable();
+        callback_(diagnosed(std::move(failure), failure_info(attempt), "stop"));
     } else if (r.status_code != 200) {
-        core::logging::error("[HTTP] Error status={} url={}", r.status_code, url_);
+        core::logging::error("[HTTP] {} error status={}", protocol_->name(), r.status_code);
         auto failure = StreamChunk::make_error("\n" + protocol_->format_error_message(response));
         failure.context_overflow = protocol_->is_context_overflow(response);
-        callback_(std::move(failure));
+        callback_(diagnosed(std::move(failure), failure_info(attempt), "stop"));
     } else if (!attempt.done_signalled) {
         callback_(StreamChunk::make_final(attempt.finish_reason));
     }

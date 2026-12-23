@@ -2,6 +2,7 @@
 
 #include "core/llm/protocols/ClaudeProtocol.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
+#include "core/llm/transport/CurlWebSocketTransport.hpp"
 #include "core/llm/transport/StreamResilience.hpp"
 
 #include <vector>
@@ -14,6 +15,33 @@ using core::llm::transport::StreamTimeoutKind;
 using core::llm::transport::StreamTimeoutPolicy;
 using core::llm::transport::StreamWatchdog;
 using core::llm::transport::timeout_user_message;
+
+TEST_CASE("WebSocket probes respect the original idle deadline", "[transport][websocket]") {
+    using core::llm::transport::WebSocketWatchdog;
+    using Action = WebSocketWatchdog::Action;
+    const auto start = WebSocketWatchdog::Clock::time_point{};
+    WebSocketWatchdog watch({}, 90s, start);
+    watch.pong(start + 20s); // An unsolicited pong must not defer the probe.
+    CHECK(watch.poll(start + 29s) == Action::Wait);
+    CHECK(watch.poll(start + 30s) == Action::Ping);
+    watch.sent(start + 30s);
+    CHECK(watch.poll(start + 44s) == Action::Wait);
+    SECTION("missed pong") {
+        CHECK(watch.poll(start + 45s) == Action::PongTimeout);
+    }
+    SECTION("healthy but silent peer") {
+        watch.pong(start + 40s);
+        CHECK(watch.poll(start + 70s) == Action::Ping);
+        watch.sent(start + 70s);
+        watch.pong(start + 71s);
+        CHECK(watch.poll(start + 90s) == Action::IdleTimeout);
+    }
+    SECTION("no room for a full probe") {
+        WebSocketWatchdog short_wait({}, 45s, start);
+        CHECK(short_wait.poll(start + 30s) == Action::Wait);
+        CHECK(short_wait.poll(start + 45s) == Action::IdleTimeout);
+    }
+}
 
 TEST_CASE("Retry jitter never shortens the server retry deadline", "[http][resilience][retry]") {
     for (int i = 0; i < 100; ++i) {

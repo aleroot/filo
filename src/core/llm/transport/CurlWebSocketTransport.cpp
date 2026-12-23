@@ -1,4 +1,5 @@
 #include "CurlWebSocketTransport.hpp"
+#include "TcpKeepAlive.hpp"
 #include "HttpHeaderUtils.hpp"
 #include "core/net/EgressScope.hpp"
 #include "core/net/NetworkTraffic.hpp"
@@ -109,6 +110,7 @@ using SlistPtr = std::unique_ptr<curl_slist, SlistDeleter>;
         .response_headers = std::move(response_headers),
         .request_sent = request_sent,
         .connection_reused = connection_reused,
+        .native_code = static_cast<long>(code),
     };
 }
 
@@ -259,10 +261,12 @@ private:
     CurlWebSocketTransport& transport_;
 };
 
-CurlWebSocketTransport::CurlWebSocketTransport(std::chrono::milliseconds idle_timeout)
+CurlWebSocketTransport::CurlWebSocketTransport(std::chrono::milliseconds idle_timeout, WebSocketProbe probe)
     : idle_timeout_(idle_timeout)
 #if defined(FILO_WEBSOCKET_NATIVE_APPLE)
-    , native_(std::make_unique<AppleWebSocketTransport>())
+    , native_(std::make_unique<AppleWebSocketTransport>(kHandshakeTimeout, probe))
+#else
+    , probe_(probe)
 #endif
 {}
 
@@ -442,7 +446,8 @@ WebSocketStreamResult CurlWebSocketTransport::stream_text(
     }
 
     std::string message;
-    auto last_activity = std::chrono::steady_clock::now();
+    using Action = WebSocketWatchdog::Action;
+    WebSocketWatchdog watchdog(probe_, idle);
     // Set while a cancelled stream waits for the endpoint's answer to the
     // interrupt it was sent.
     std::optional<std::chrono::steady_clock::time_point> drain_deadline;
@@ -508,9 +513,24 @@ WebSocketStreamResult CurlWebSocketTransport::stream_text(
                                 CURLE_ABORTED_BY_CALLBACK,
                                 "request cancelled by user", true);
                 }
-            } else if (now - last_activity > idle) {
-                return fail(WebSocketStreamResult::Status::StreamFailed, CURLE_OPERATION_TIMEDOUT,
-                            "idle timeout waiting for websocket event", true);
+            } else {
+                const auto action = watchdog.poll(now);
+                if (action == Action::IdleTimeout || action == Action::PongTimeout) {
+                    const bool pong = action == Action::PongTimeout;
+                    auto result = fail(WebSocketStreamResult::Status::StreamFailed, CURLE_OPERATION_TIMEDOUT,
+                                       pong ? "websocket pong timeout" : "idle timeout waiting for websocket event", true);
+                    result.pong_timeout = pong;
+                    result.idle_timeout = !pong;
+                    return result;
+                }
+                if (action == Action::Ping) {
+                    std::size_t sent = 0;
+                    const auto ping = curl_ws_send(conn->curl.get(), "?", 1, &sent, 0, CURLWS_PING);
+                    if (ping != CURLE_OK && ping != CURLE_AGAIN) {
+                        return fail(WebSocketStreamResult::Status::StreamFailed, ping, "websocket ping failed", true);
+                    }
+                    if (sent == 1) watchdog.sent(now);
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
@@ -522,16 +542,19 @@ WebSocketStreamResult CurlWebSocketTransport::stream_text(
             continue;
         }
 
-        last_activity = std::chrono::steady_clock::now();
-
         if (meta->flags & CURLWS_CLOSE) {
             return fail(WebSocketStreamResult::Status::StreamFailed, CURLE_OK,
                         "websocket closed before response.completed", true);
+        }
+        if (meta->flags & CURLWS_PONG) {
+            if (received == 1 && buffer[0] == '?') watchdog.pong(WebSocketWatchdog::Clock::now());
+            continue;
         }
         if (!(meta->flags & (CURLWS_TEXT | CURLWS_CONT))) {
             continue;
         }
 
+        watchdog = WebSocketWatchdog(probe_, idle);
         if (received > kMaxWebSocketMessageBytes - message.size()) {
             return fail(WebSocketStreamResult::Status::StreamFailed, CURLE_RECV_ERROR,
                         "websocket message exceeds size limit", true);
@@ -600,6 +623,7 @@ CurlWebSocketTransport::connect(
     curl_easy_setopt(curl.get(), CURLOPT_URL, url_string.c_str());
     curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, header_list.get());
     curl_easy_setopt(curl.get(), CURLOPT_CONNECT_ONLY, 2L);
+    enable_tcp_keepalive(curl.get());
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS,
                      static_cast<long>(std::chrono::milliseconds(kHandshakeTimeout).count()));

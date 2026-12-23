@@ -617,6 +617,7 @@ AnthropicSSEParser::Result AnthropicSSEParser::process_event(std::string_view ev
         std::string_view type_v;
         if (content_block["type"].get(type_v) != simdjson::SUCCESS) return result;
 
+        result.tool_started = type_v == "tool_use" || type_v == "server_tool_use";
         if (type_v == "tool_use") {
             AnthropicToolBlockState state;
             int64_t index_v;
@@ -948,7 +949,9 @@ ParseResult AnthropicProtocol::parse_event(std::string_view raw_event) {
         accumulated_cache_creation_ = r.cache_creation_input_tokens;
     }
     if (r.output_tokens > 0) accumulated_output_ = r.output_tokens;
+    // message_delta can close the answer before message_stop closes the wire.
     if (!r.stop_reason.empty()) last_stop_reason_ = r.stop_reason;
+    result.blocks_text_resume = r.tool_started || !last_stop_reason_.empty();
     if (r.prefix_binding_mismatches > 0 || r.model_binding_mismatches > 0) {
         core::logging::debug(
             "[Anthropic] Dropped thinking blocks: {} after context edits, {} after model switches",

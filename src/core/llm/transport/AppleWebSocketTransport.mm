@@ -16,6 +16,7 @@ struct SocketState {
     bool closed = false;
     long status = 0;
     cpr::Header headers;
+    long code = 0;
     std::string error;
     // Frames queued for the live connection while a stream runs. The stream
     // loop sends them, so a caller never writes to the task itself.
@@ -48,6 +49,7 @@ struct Operation {
     std::mutex mutex;
     std::condition_variable changed;
     bool done = false;
+    long code = 0;
     std::string error;
     std::string text;
 };
@@ -66,27 +68,60 @@ bool wait_for(const std::shared_ptr<State>& state, Predicate ready,
     return true;
 }
 
-/// Waits for the message, the cancellation, or a frame queued for the
-/// connection. The wait is sliced, so a queued frame is noticed promptly even
-/// while the endpoint stays silent.
-bool wait_for_message(const std::shared_ptr<Operation>& received,
-                      const std::shared_ptr<SocketState>& state,
-                      const std::atomic_bool* cancelled,
-                      std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+// Keep exactly one receive outstanding across pings and interrupt sends.
+// A pong proves reachability, never progress on the model response.
+enum class WaitResult { Message, Cancelled, Idle, PongTimeout, PingFailed };
+
+template<class SendPending>
+WaitResult wait_for_message(NSURLSessionWebSocketTask* task,
+                            const std::shared_ptr<Operation>& received,
+                            const std::shared_ptr<SocketState>& state,
+                            const std::atomic_bool* cancelled,
+                            std::chrono::milliseconds timeout,
+                            core::llm::transport::WebSocketProbe policy,
+                            const SendPending& send_pending, long& ping_error) {
+    using namespace std::chrono;
+    using core::llm::transport::WebSocketWatchdog;
+    using Action = WebSocketWatchdog::Action;
+    WebSocketWatchdog watchdog(policy, timeout);
+    std::shared_ptr<Operation> ping;
     while (true) {
         {
             std::unique_lock lock(received->mutex);
-            if (received->done) return true;
-            received->changed.wait_until(
-                lock, std::chrono::steady_clock::now() + std::chrono::milliseconds(20));
+            if (received->done) return WaitResult::Message;
+            received->changed.wait_until(lock, std::min(watchdog.deadline(), steady_clock::now() + milliseconds(20)));
+            if (received->done) return WaitResult::Message;
         }
-        if (cancelled && cancelled->load(std::memory_order_acquire)) return false;
+        if (cancelled && cancelled->load(std::memory_order_acquire)) return WaitResult::Cancelled;
+        bool pending;
         {
             std::lock_guard lock(state->mutex);
-            if (!state->pending_sends.empty()) return true;
+            pending = !state->pending_sends.empty();
         }
-        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (pending) send_pending();
+        const auto now = steady_clock::now();
+        if (ping) {
+            std::unique_lock lock(ping->mutex);
+            if (ping->done) {
+                ping_error = ping->code;
+                lock.unlock();
+                if (ping_error) return WaitResult::PingFailed;
+                watchdog.pong(now);
+                ping.reset();
+            }
+        }
+        const auto action = watchdog.poll(now);
+        if (action == Action::IdleTimeout) return WaitResult::Idle;
+        if (action == Action::PongTimeout) return WaitResult::PongTimeout;
+        if (action == Action::Ping) {
+            ping = std::make_shared<Operation>();
+            watchdog.sent(now);
+            [task sendPingWithPongReceiveHandler:^(NSError* error) {
+                std::lock_guard lock(ping->mutex);
+                ping->code = error.code;
+                ping->done = true;
+            }];
+        }
     }
 }
 
@@ -126,6 +161,7 @@ bool wait_for_message(const std::shared_ptr<Operation>& received,
     std::lock_guard lock(_state->mutex);
     capture_response(*_state, task);
     _state->closed = true;
+    _state->code = error.code;
     _state->error = utf8(error.localizedDescription);
     _state->changed.notify_all();
 }
@@ -153,8 +189,9 @@ struct AppleWebSocketTransport::Impl {
     std::mutex mutex;
 };
 
-AppleWebSocketTransport::AppleWebSocketTransport(std::chrono::milliseconds handshake_timeout)
-    : handshake_timeout_(handshake_timeout), impl_(std::make_unique<Impl>()) {}
+AppleWebSocketTransport::AppleWebSocketTransport(std::chrono::milliseconds handshake_timeout,
+                                                 WebSocketProbe probe)
+    : handshake_timeout_(handshake_timeout), probe_(probe), impl_(std::make_unique<Impl>()) {}
 AppleWebSocketTransport::~AppleWebSocketTransport() { reset(); }
 
 void AppleWebSocketTransport::reset() {
@@ -216,18 +253,20 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
         NSURLSessionWebSocketTask* task = nil;
         std::shared_ptr<SocketState> state;
 
-        const auto fail = [&](std::string message) {
+        const auto fail = [&](std::string message, long code = 0) {
             WebSocketStreamResult result{
                 .status = request_sent ? WebSocketStreamResult::Status::StreamFailed
                                        : WebSocketStreamResult::Status::ConnectFailed,
                 .message = is_cancelled() ? "request cancelled by user" : std::move(message),
                 .request_sent = request_sent,
                 .connection_reused = reused,
+                .native_code = code,
             };
             if (state) {
                 std::lock_guard lock(state->mutex);
                 result.http_status = state->status;
                 result.response_headers = state->headers;
+                if (!result.native_code) result.native_code = state->code;
                 if (result.http_status == 426) result.status = WebSocketStreamResult::Status::UpgradeRequired;
             }
             reset();
@@ -298,12 +337,13 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
         request_sent = true;
         [task sendMessage:message completionHandler:^(NSError* error) {
             std::lock_guard lock(sent->mutex);
+            sent->code = error.code;
             sent->error = utf8(error.localizedDescription);
             sent->done = true;
             sent->changed.notify_all();
         }];
         if (!wait_for(sent, [](const auto& s) { return s.done; }, cancelled, idle)) return fail("websocket send timed out");
-        if (!sent->error.empty()) return fail(sent->error);
+        if (!sent->error.empty()) return fail(sent->error, sent->code);
         message = nil;
         payload_string = nil;
         core::net::NetworkTrafficStats::get_instance().record_sent(payload.size());
@@ -349,6 +389,7 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
             auto received = std::make_shared<Operation>();
             [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* incoming, NSError* error) {
                 std::lock_guard lock(received->mutex);
+                received->code = error.code;
                 received->error = utf8(error.localizedDescription);
                 if (incoming.type == NSURLSessionWebSocketMessageTypeString && incoming.string) {
                     received->text = utf8(incoming.string);
@@ -358,42 +399,32 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
                 received->done = true;
                 received->changed.notify_all();
             }];
+            if (!drain_deadline) {
+                long code = 0;
+                const auto outcome = wait_for_message(task, received, state, cancelled, idle,
+                                                      probe_, send_pending_frames, code);
+                if (outcome == WaitResult::Idle || outcome == WaitResult::PongTimeout) {
+                    const bool pong = outcome == WaitResult::PongTimeout;
+                    auto result = fail(pong ? "websocket pong timeout" : "idle timeout waiting for websocket event");
+                    result.pong_timeout = pong;
+                    result.idle_timeout = !pong;
+                    return result;
+                }
+                if (outcome == WaitResult::PingFailed) return fail("websocket ping failed", code);
+                if (outcome == WaitResult::Cancelled) {
+                    drain_deadline = std::chrono::steady_clock::now()
+                        + CurlWebSocketTransport::kInterruptAckWindow;
+                    send_pending_frames();
+                }
+            }
             if (drain_deadline) {
-                // The endpoint answers whether it stopped the response: the
-                // caller wants to know, so the loop reads until the window
-                // closes.
                 const auto remaining = *drain_deadline - std::chrono::steady_clock::now();
-                const auto window = remaining > std::chrono::milliseconds::zero()
-                    ? std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
-                    : std::chrono::milliseconds::zero();
-                if (!wait_for_message(received, state, nullptr, window)) {
-                    return fail("request cancelled by user");
-                }
-            } else if (!wait_for_message(received, state, cancelled, idle)) {
-                if (!is_cancelled()) {
-                    return fail("idle timeout waiting for websocket event");
-                }
-                // The user asked the turn to stop while the endpoint was
-                // silent: the endpoint must hear that the response may stop,
-                // and the pending receive is still outstanding, so its answer
-                // can still arrive.
-                drain_deadline = std::chrono::steady_clock::now()
-                    + CurlWebSocketTransport::kInterruptAckWindow;
-                send_pending_frames();
-                const auto remaining = *drain_deadline - std::chrono::steady_clock::now();
-                if (remaining <= std::chrono::milliseconds::zero()
-                    || !wait_for_message(received, state, nullptr,
-                                         std::chrono::duration_cast<std::chrono::milliseconds>(remaining))) {
+                if (!wait_for(received, [](const auto& s) { return s.done; }, nullptr,
+                              std::chrono::duration_cast<std::chrono::milliseconds>(remaining))) {
                     return fail("request cancelled by user");
                 }
             }
-            if (!received->done) {
-                // A frame was queued while the endpoint stayed silent: it
-                // goes out before the next message is read.
-                send_pending_frames();
-                continue;
-            }
-            if (!received->error.empty()) return fail(received->error);
+            if (!received->error.empty()) return fail(received->error, received->code);
             core::net::NetworkTrafficStats::get_instance().record_received(received->text.size());
             // No transport lock is held here, so the consumer may reset this
             // transport — directly or by starting the next request — and the

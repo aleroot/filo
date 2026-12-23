@@ -3,9 +3,41 @@
 #include <atomic>
 #include <chrono>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace core::llm::transport {
+
+// Only local labels and measurements belong here. Never copy a URL, header,
+// request, provider message or other remote text into the diagnostic.
+struct FailureInfo {
+    std::string transport;
+    std::string cause;
+    std::string action;
+    long status = 0;
+    long code = 0;
+    std::string code_domain;
+    std::optional<bool> reused;
+    bool output = false;
+    std::chrono::milliseconds elapsed{};
+    std::optional<std::chrono::milliseconds> first_response;
+    std::optional<std::chrono::milliseconds> idle;
+};
+
+class AttemptTiming {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+    explicit AttemptTiming(TimePoint start = Clock::now()) : start_(start) {}
+    void observe(TimePoint now = Clock::now()) noexcept;
+    void measure(FailureInfo& info, TimePoint now = Clock::now()) const noexcept;
+    [[nodiscard]] TimePoint start() const noexcept { return start_; }
+    [[nodiscard]] std::optional<TimePoint> last() const noexcept { return last_; }
+private:
+    TimePoint start_;
+    std::optional<TimePoint> first_;
+    std::optional<TimePoint> last_;
+};
 
 enum class StreamTimeoutKind {
     None,
@@ -41,6 +73,7 @@ public:
     /** Check the deadline, then record a header/body activity timestamp. */
     [[nodiscard]] bool observe_activity(TimePoint now = Clock::now()) noexcept;
 
+    [[nodiscard]] const AttemptTiming& timing() const noexcept { return timing_; }
     [[nodiscard]] StreamTimeoutKind timeout_kind() const noexcept {
         return timeout_kind_;
     }
@@ -49,9 +82,7 @@ private:
     [[nodiscard]] bool expire_if_needed(TimePoint now) noexcept;
 
     StreamTimeoutPolicy policy_;
-    TimePoint started_at_;
-    TimePoint last_activity_at_;
-    bool response_started_ = false;
+    AttemptTiming timing_;
     StreamTimeoutKind timeout_kind_ = StreamTimeoutKind::None;
 };
 

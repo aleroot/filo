@@ -159,7 +159,8 @@ std::optional<ReplyRecovery> ReplyRecoveries::plan(const ReplyEnd& end) {
     // What arrived before the connection dropped is a prefix of the answer.
     // A cut with a tool call in flight is left alone: a user turn in the
     // middle of a call is a sequence providers reject.
-    if (end.transport_cut && !end.calls_streamed && !end.text.empty()) {
+    if (end.transport_cut && !end.calls_streamed && !end.incomplete_tool_call
+        && !end.server_tool_pending && !end.text.empty()) {
         if (const auto attempt = take(transport_cut_, kMaxTransportCutRecoveryLimit)) {
             return resume(ReplyRecoveryKind::TransportCut, *attempt, kTransportCutRecoveryPrompt);
         }

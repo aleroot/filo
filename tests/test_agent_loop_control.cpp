@@ -14,6 +14,7 @@
 #include "core/utils/DetachedWorkTracker.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
+#include "core/llm/transport/StreamResilience.hpp"
 #include "core/llm/protocols/AnthropicProtocol.hpp"
 #include "core/llm/protocols/ClaudeProtocol.hpp"
 #include "core/memory/MemoryStore.hpp"
@@ -620,8 +621,13 @@ public:
             .payload = R"({"type":"reasoning","encrypted_content":"provisional"})",
         });
         callback(opaque);
-        callback(core::llm::StreamChunk::make_attempt_reset(
-            "[grok_responses retrying after a generation failure (1/3)]"));
+        auto reset = core::llm::StreamChunk::make_attempt_reset(
+            "[grok_responses retrying after a generation failure (1/3)]");
+        using core::llm::transport::FailureInfo;
+        reset.failure_info = std::make_shared<FailureInfo>(FailureInfo{
+            .transport = "http", .cause = "provider_error", .action = "retry",
+            .status = 200, .reused = false, .elapsed = std::chrono::milliseconds(42)});
+        callback(reset);
         callback(core::llm::StreamChunk::make_content("recovered after generation failure"));
         callback(core::llm::StreamChunk::make_final());
     }
@@ -2415,6 +2421,9 @@ TEST_CASE("Agent retracts in-progress output when the transport resets an attemp
         if (line.find(R"("event":"attempt_reset")") != std::string::npos) resets.push_back(line);
     }
     REQUIRE(resets.size() == 1);
+    CHECK_THAT(resets.front(), Catch::Matchers::ContainsSubstring(R"("network":{"transport":"http")"));
+    CHECK_THAT(resets.front(), Catch::Matchers::ContainsSubstring(R"("connection_reused":false)"));
+    CHECK_THAT(resets.front(), Catch::Matchers::ContainsSubstring(R"("elapsed_ms":42)"));
     CHECK_THAT(resets.front(), Catch::Matchers::ContainsSubstring("retrying after a generation failure (1/3)"));
     std::filesystem::remove_all(journal_root);
 }
