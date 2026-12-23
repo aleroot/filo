@@ -1802,9 +1802,8 @@ TEST_CASE("transcript selection keeps native visible-card semantics",
 
 TEST_CASE("A selection stays on its text while the reply streams",
           "[tui][history_component][selection][regression]") {
-    // static: GCC rejects an automatic local in the lambda's default argument.
-    static constexpr int kWidth = 60;
-    static constexpr int kHeight = 14;
+    constexpr int kWidth = 60;
+    constexpr int kHeight = 14;
     std::atomic<size_t> tick{0};
     const auto reply = [](int lines) {
         std::string text;
@@ -1845,7 +1844,7 @@ TEST_CASE("A selection stays on its text while the reply streams",
         std::string highlighted;
         std::string text;
     };
-    const auto draw = [&](int width = kWidth) {
+    const auto draw_at = [&](int width) {
         auto panel = ftxui::vbox({ftxui::text("BANNER"), history.OnRender() | ftxui::flex});
         ftxui::Screen screen(width, kHeight);
         screen.SetSelectionStyle([](ftxui::Cell& cell) { cell.blink = true; });
@@ -1859,6 +1858,8 @@ TEST_CASE("A selection stays on its text while the reply streams",
         }
         return drawn;
     };
+    // GCC rejects any local variable, even a static one, in a default argument.
+    const auto draw = [&] { return draw_at(kWidth); };
 
     const auto line = rendered_cell_of(draw().text, "STREAMED_LINE_10");
     REQUIRE(line.row > 1);
@@ -1885,7 +1886,7 @@ TEST_CASE("A selection stays on its text while the reply streams",
 
         history.ScrollUp(0.5f);
         // The rows it covered are laid out anew at another width.
-        CHECK(draw(kWidth - 10).highlighted.empty());
+        CHECK(draw_at(kWidth - 10).highlighted.empty());
     }
 
     SECTION("a drag keeps the text it started on, also once that is off the screen") {
