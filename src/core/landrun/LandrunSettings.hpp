@@ -114,10 +114,10 @@ public:
     [[nodiscard]] std::filesystem::path effective_tmpdir(
         LandrunMode effective_mode) const
     {
-        if (landrun_enabled(effective_mode)
-            && !landrun_workspace_writable(effective_mode)) {
-            return runtime_tmp();
-        }
+        // A confined tree gets the private temp root, which is removed when
+        // Filo exits, so scratch files cannot pile up in the host TMPDIR. The
+        // shared roots stay writable for tools that hardcode them.
+        if (landrun_enabled(effective_mode)) return runtime_tmp();
         if (!host_tmpdir_.empty() && !is_excluded(host_tmpdir_)) {
             return host_tmpdir_;
         }

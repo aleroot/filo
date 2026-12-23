@@ -22,7 +22,9 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <sys/file.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace {
@@ -383,10 +385,72 @@ TEST_CASE("secure landrun environment strips credentials and selects allowed tem
     REQUIRE(std::ranges::any_of(environment, [&](const std::string& entry) {
         return entry == "HOME=" + (runtime.root() / "home").string();
     }));
+    // Scratch goes to the private root Filo deletes on exit, not the host
+    // TMPDIR, even though the host TMPDIR stays writable in this mode.
     REQUIRE(std::ranges::any_of(environment, [&](const std::string& entry) {
-        return entry == "TMPDIR="
-            + core::landrun::LandrunSettings::instance().effective_tmpdir().string();
+        return entry == "TMPDIR=" + (runtime.root() / "tmp").string();
     }));
+    REQUIRE(core::landrun::LandrunSettings::instance().effective_tmpdir(
+                core::landrun::LandrunMode::workspace_write)
+            == runtime.root() / "tmp");
+}
+
+TEST_CASE("landrun sweeps only the runtimes of processes that are gone",
+          "[landrun]") {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path()
+        / ("filo-sweep-test-" + std::to_string(::getpid()));
+    fs::remove_all(base);
+    fs::create_directories(base);
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{base};
+
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) ::_exit(0);
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    const auto dead = std::to_string(child);
+    const auto alive = std::to_string(::getppid());
+
+    const auto orphan = base / ("filo-sandbox-" + dead + "-abcdef");
+    const auto live = base / ("filo-sandbox-" + alive + "-abcdef");
+    const auto own = base / ("filo-sandbox-" + std::to_string(::getpid()) + "-abcdef");
+    const auto unrelated = base / ("filo-" + dead);
+    const auto malformed = base / ("filo-sandbox-" + dead + "-abc");
+    for (const auto& dir : {orphan, live, own, unrelated, malformed}) {
+        fs::create_directories(dir / "tmp");
+        std::ofstream(dir / "tmp" / "scratch") << "x";
+    }
+    const auto target = base / "target";
+    fs::create_directories(target);
+    std::ofstream(target / "keep") << "x";
+    fs::create_directory_symlink(target, base / ("filo-sandbox-" + dead + "-zzzzzz"));
+    // A link planted inside an orphan is unlinked, never followed.
+    fs::create_directory_symlink(target, orphan / "tmp" / "planted");
+    // A dead pid whose directory is still locked belongs to a live owner the
+    // pid cannot see, such as one in another pid namespace sharing /tmp.
+    const auto locked = base / ("filo-sandbox-" + dead + "-locked");
+    fs::create_directories(locked);
+    const int lock = ::open(locked.c_str(), O_RDONLY | O_DIRECTORY);
+    REQUIRE(lock >= 0);
+    REQUIRE(::flock(lock, LOCK_EX | LOCK_NB) == 0);
+
+    CHECK(core::landrun::remove_stale_landrun_runtimes(base) == 1);
+    CHECK(fs::exists(locked));
+    ::close(lock);
+    CHECK(core::landrun::remove_stale_landrun_runtimes(base) == 1);
+    CHECK_FALSE(fs::exists(locked));
+    CHECK_FALSE(fs::exists(orphan));
+    CHECK(fs::exists(live / "tmp" / "scratch"));
+    CHECK(fs::exists(own / "tmp" / "scratch"));
+    CHECK(fs::exists(unrelated));
+    CHECK(fs::exists(malformed));
+    CHECK(fs::exists(target / "keep"));
+    CHECK(fs::is_symlink(base / ("filo-sandbox-" + dead + "-zzzzzz")));
+    CHECK(core::landrun::remove_stale_landrun_runtimes(base / "missing") == 0);
 }
 
 /**

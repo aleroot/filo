@@ -249,9 +249,9 @@ static int run_filo(int argc, char** argv) {
                                "advanced, full; 'none'; or tool names)", value);
         });
     auto* sandbox_opt = app.add_option(
-        "--sandbox",
+        "-s,--sandbox",
         requested_sandbox_mode,
-        "OS process sandbox: bare --sandbox enables workspace-write; "
+        "OS process sandbox: bare -s/--sandbox enables workspace-write; "
         "otherwise off (default), read-only, or workspace-write.")
         ->expected(0, 1)
         ->check(CLI::IsMember(core::landrun::landrun_mode_names()));

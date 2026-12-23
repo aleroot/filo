@@ -547,7 +547,8 @@ int main(int argc, char** argv) {
     const auto global_tmp_file = std::filesystem::path("/tmp")
         / ("filo-native-shared-tmp-" + std::to_string(::getpid()));
     const auto effective_tmpdir =
-        core::landrun::LandrunSettings::instance().effective_tmpdir();
+        core::landrun::LandrunSettings::instance().effective_tmpdir(
+            core::landrun::LandrunMode::workspace_write);
     const int inherited_fd = ::open("/dev/null", O_RDONLY);
     if (inherited_fd < 0) {
         std::filesystem::remove(shell_denied_file, ec);
