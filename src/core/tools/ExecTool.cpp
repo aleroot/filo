@@ -461,7 +461,7 @@ constexpr std::string_view kPrelude = R"((() => {
     attach(result.image_url);
     if (result.output_hint !== undefined && result.output_hint !== null) emit(show(result.output_hint));
   };
-  globalThis.store = (key, value) => put(String(key), JSON.stringify(value));
+  globalThis.store = (key, value) => put(String(key), value);
   globalThis.load = (key) => {
     const json = get(String(key));
     return json === undefined ? undefined : JSON.parse(json);
@@ -724,12 +724,24 @@ private:
 
     static JSValue native_store(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
         if (argc < 1) return JS_ThrowTypeError(context, "store() needs a key");
-        std::optional<std::string> json;
-        if (argc > 1 && JS_IsString(argv[1])) json = to_text(context, argv[1]);
-        if (!of(context).store_.store(to_text(context, argv[0]), std::move(json))) {
+        const auto full = [context] {
             return JS_ThrowRangeError(context, "store() is full: a session keeps at most %zu bytes",
                                       ToolScriptStore::kMaxBytes);
+        };
+        const JSValueConst value = argc > 1 ? argv[1] : JS_UNDEFINED;
+        // Serializing copies the value several times over. A string that can
+        // never fit is refused first, or it would run the script out of memory.
+        std::int64_t length = 0;
+        if (JS_IsString(value) && JS_GetLength(context, value, &length) == 0
+            && std::cmp_greater(length, ToolScriptStore::kMaxBytes)) {
+            return full();
         }
+        const OwnedValue serialized(
+            context, JS_JSONStringify(context, value, JS_UNDEFINED, JS_UNDEFINED));
+        if (serialized.exception()) return JS_EXCEPTION;
+        std::optional<std::string> json;
+        if (JS_IsString(serialized.get())) json = to_text(context, serialized.get());
+        if (!of(context).store_.store(to_text(context, argv[0]), std::move(json))) return full();
         return JS_UNDEFINED;
     }
 

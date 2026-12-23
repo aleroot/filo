@@ -8,7 +8,8 @@ namespace core::llm::transport {
 // where Apple's libcurl does not advertise ws/wss support.
 class AppleWebSocketTransport {
 public:
-    AppleWebSocketTransport();
+    explicit AppleWebSocketTransport(
+        std::chrono::milliseconds handshake_timeout = std::chrono::seconds(15));
     ~AppleWebSocketTransport();
     void reset();
     [[nodiscard]] bool matches_connection(std::string_view key) const;
@@ -29,6 +30,7 @@ private:
     // lock from a path that already holds it.
     void reset_locked();
     [[nodiscard]] bool matches_connection_locked(std::string_view key) const;
+    std::chrono::milliseconds handshake_timeout_;
     std::unique_ptr<Impl> impl_;
 };
 

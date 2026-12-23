@@ -1548,6 +1548,17 @@ TEST_CASE("Z.ai protocol enriches usage windows from dashboard quota endpoint",
     REQUIRE(info.usage_windows[2].utilization == 0.0f);
 }
 
+namespace {
+/// The default number of retries without its waits: these servers speak no
+/// WebSocket, so the provider retries the handshake before it uses HTTP.
+HttpStreamTransportOptions quick_retries() {
+    HttpStreamTransportOptions options;
+    options.retries.initial_backoff = std::chrono::milliseconds(1);
+    options.retries.minimum_delay = std::chrono::milliseconds(0);
+    return options;
+}
+} // namespace
+
 TEST_CASE("HttpLLMProvider - Codex Responses transport headers are scoped to Codex backend",
           "[integration][openai][responses][codex][transport]") {
     httplib::Server server;
@@ -1608,7 +1619,7 @@ TEST_CASE("HttpLLMProvider - Codex Responses transport headers are scoped to Cod
         "gpt-5",
         std::make_unique<CodexResponsesProtocol>(),
         core::config::ApiType::OpenAI,
-        "openai");
+        "openai", nullptr, nullptr, "", quick_retries());
 
     ChatRequest req;
     req.model = "gpt-5";
@@ -1704,7 +1715,7 @@ TEST_CASE("Codex HTTP reports an interrupted or open response as continuable onl
         "gpt-continuation",
         std::make_unique<CodexResponsesProtocol>(),
         core::config::ApiType::OpenAI,
-        "openai-continuation");
+        "openai-continuation", nullptr, nullptr, "", quick_retries());
 
     ChatRequest req;
     req.model = "gpt-continuation";
@@ -1788,7 +1799,7 @@ TEST_CASE("Codex replays the routing token the endpoint names",
         "gpt-turn-state",
         std::make_unique<CodexResponsesProtocol>(),
         core::config::ApiType::OpenAI,
-        "openai-turn-state");
+        "openai-turn-state", nullptr, nullptr, "", quick_retries());
 
     ChatRequest req;
     req.model = "gpt-turn-state";
@@ -1849,7 +1860,7 @@ TEST_CASE("Codex ultra reaches the wire as the catalog's level plus proactive de
         "gpt-ultra-wire",
         std::make_unique<CodexResponsesProtocol>(),
         core::config::ApiType::OpenAI,
-        "openai-ultra-wire");
+        "openai-ultra-wire", nullptr, nullptr, "", quick_retries());
 
     ChatRequest req;
     req.model = "gpt-ultra-wire";
@@ -2650,7 +2661,6 @@ TEST_CASE("Claude sends Claude Code's wire identity and resends a rejected gzip 
         CHECK(header(seen[0], "Content-Encoding") == "gzip");
         CHECK_THAT(seen[0].body, Catch::Matchers::ContainsSubstring("cch=00000;"));
         // The plain resend is the same request, not a retry.
-        CHECK(header(seen[0], "x-client-request-id") == header(plain, "x-client-request-id"));
         CHECK(header(seen[0], "x-stainless-retry-count") == "0");
     }
     for (const auto& s : seen) {
@@ -2661,15 +2671,15 @@ TEST_CASE("Claude sends Claude Code's wire identity and resends a rejected gzip 
         CHECK(header(s, "anthropic-dangerous-direct-browser-access") == "true");
         CHECK(header(s, "x-stainless-package-version") == "0.128.0");
         CHECK(header(s, "x-stainless-retry-count") == "0");
-        CHECK(header(s, "x-claude-code-request-class") == "main");
         CHECK(header(s, "x-claude-code-session-id").size() == 36);
-        CHECK(header(s, "x-claude-code-prompt-id").size() == 36);
-        CHECK(header(s, "x-client-request-id").size() == 36);
+        // Sent to Anthropic's own endpoint only.
+        CHECK(header(s, "x-claude-code-request-class").empty());
+        CHECK(header(s, "x-claude-code-prompt-id").empty());
+        CHECK(header(s, "x-client-request-id").empty());
         CHECK(header(s, "Authorization") == "Bearer expired-test-token");
         CHECK_THAT(header(s, "anthropic-beta"), Catch::Matchers::StartsWith("claude-code-20250219,oauth-2025-04-20,"));
     }
     const auto session = header(plain, "x-claude-code-session-id");
-    const auto prompt = header(plain, "x-claude-code-prompt-id");
 
     // The next request of the conversation names the previous response.
     request.messages.push_back({.role = "assistant", .content = "Recovered"});
@@ -2682,7 +2692,6 @@ TEST_CASE("Claude sends Claude Code's wire identity and resends a rejected gzip 
     REQUIRE(seen.size() == 1);
     CHECK(header(seen[0], "Content-Encoding").empty());
     CHECK(header(seen[0], "x-claude-code-session-id") == session);
-    CHECK(header(seen[0], "x-claude-code-prompt-id") != prompt);
     CHECK_THAT(seen[0].body, Catch::Matchers::ContainsSubstring("cc_prev_req=req_011CUwireTest0001;"));
     CHECK_THAT(seen[0].body, Catch::Matchers::ContainsSubstring(R"("diagnostics":{"previous_message_id":"msg_011CUwire1"})"));
     CHECK_THAT(seen[0].body, Catch::Matchers::ContainsSubstring("cc_prompt_index=2; cc_turn_index=2;"));

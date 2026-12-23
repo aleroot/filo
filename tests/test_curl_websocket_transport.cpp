@@ -5,6 +5,7 @@
 #include "core/llm/HttpLLMProvider.hpp"
 #include "core/llm/protocols/ApiProtocol.hpp"
 #include "core/llm/protocols/OpenAIResponsesProtocol.hpp"
+#include "core/llm/transport/AppleWebSocketTransport.hpp"
 #include "core/llm/transport/CurlWebSocketTransport.hpp"
 #include "core/utils/Base64.hpp"
 
@@ -1337,14 +1338,14 @@ TEST_CASE("WebSocket transport discards a connection when its consumer throws",
 #if defined(FILO_WEBSOCKET_NATIVE_APPLE)
 TEST_CASE("Native WebSocket handshake timeout does not shorten the generation idle budget",
           "[transport][websocket][regression][timeout]") {
-    // Codex reasoning can remain silent longer than the 15-second handshake
+    // Codex reasoning can remain silent longer than the handshake
     // timeout. Foundation must leave established receives under our idle budget.
     LoopbackWebSocketServer server({{R"({"type":"response.completed"})"}}, {}, false,
-                                  std::chrono::seconds(16));
-    CurlWebSocketTransport transport(std::chrono::seconds(25));
+                                  std::chrono::seconds(2));
+    core::llm::transport::AppleWebSocketTransport transport(std::chrono::seconds(1));
     const auto result = transport.stream_text(
         "ws://127.0.0.1:" + std::to_string(server.port()) + "/responses", "long-reasoning", {},
-        "{}", [](std::string_view) { return true; });
+        "{}", [](std::string_view) { return true; }, nullptr, std::chrono::seconds(10));
     CHECK(result.completed());
 }
 

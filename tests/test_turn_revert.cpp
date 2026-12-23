@@ -137,6 +137,16 @@ std::string refusal_of(const RevertResult& result, std::string_view path) {
     return {};
 }
 
+/// A clock standing kSettleTime after this call: it trusts the stamps of the
+/// files written before it, and of none written later. The pauses keep both
+/// apart where the kernel stamps files from a coarse clock.
+core::changes::TurnRecovery::Clock settled_so_far() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto at = std::chrono::system_clock::now() + core::utils::FileStamp::kSettleTime;
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    return [at] { return at; };
+}
+
 /// A clock far enough ahead that every file looks settled: what a turn sees
 /// of files written long before it, without sleeping through kSettleTime.
 std::chrono::system_clock::time_point settled_clock() {
@@ -1549,11 +1559,11 @@ TEST_CASE("A later turn shares the originals of files it did not change",
         return manifest->entries;
     };
     // A stamp is trusted only once its file has settled.
-    std::this_thread::sleep_for(core::utils::FileStamp::kSettleTime + std::chrono::milliseconds(200));
+    const auto clock = settled_so_far();
 
     const auto first = core::changes::RecoveryStore::new_directory(storage.path);
     {
-        core::changes::TurnRecovery turn(first, dir.path);
+        core::changes::TurnRecovery turn(first, dir.path, clock);
         turn.before(paths);
         put(edited, "second\n");
         turn.after(paths);
@@ -1564,7 +1574,7 @@ TEST_CASE("A later turn shares the originals of files it did not change",
 
     const auto second = core::changes::RecoveryStore::new_directory(storage.path);
     {
-        core::changes::TurnRecovery turn(second, dir.path);
+        core::changes::TurnRecovery turn(second, dir.path, clock);
         turn.before(paths);
         put(kept, "changed in the second turn\n");
         turn.after(paths);
@@ -1631,15 +1641,17 @@ TEST_CASE("A settled post-image is captured before a later turn reuses it",
     const auto file = dir.path / "source.swift";
     const std::vector<fs::path> paths{file};
     put(file, "original\n");
+    core::changes::TurnRecovery::Clock clock = [] { return std::chrono::system_clock::now(); };
+    const auto now = [&clock] { return clock(); };
     const auto first = core::changes::RecoveryStore::new_directory(storage.path);
     {
-        core::changes::TurnRecovery turn(first, dir.path);
+        core::changes::TurnRecovery turn(first, dir.path, now);
         turn.before(paths);
         put(file, "second\n");
         // A long-running build lets the edited file settle before the final
         // observation. Its post-image has a trusted stamp, but only a hash:
         // after() does not store the bytes.
-        std::this_thread::sleep_for(core::utils::FileStamp::kSettleTime + std::chrono::milliseconds(200));
+        clock = settled_so_far();
         turn.after(paths);
         turn.finish();
     }
@@ -1653,7 +1665,7 @@ TEST_CASE("A settled post-image is captured before a later turn reuses it",
     const auto second = core::changes::RecoveryStore::new_directory(storage.path);
     {
         TurnChangeTracker tracker(dir.path);
-        tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(second, dir.path));
+        tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(second, dir.path, now));
         edit(tracker, MutationScope{.unbounded = true, .tool = "run_terminal_command"}, [] {});
         CHECK(tracker.changes().empty());
         tracker.finish_recovery();
@@ -1666,7 +1678,7 @@ TEST_CASE("A settled post-image is captured before a later turn reuses it",
 
     const auto third = core::changes::RecoveryStore::new_directory(storage.path);
     TurnChangeTracker tracker(dir.path);
-    tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(third, dir.path));
+    tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(third, dir.path, now));
     MutationScope scope;
     SECTION("shell mutation") { scope = {.unbounded = true, .tool = "run_terminal_command"}; }
     SECTION("file tool mutation") { scope = scope_of({file}); }
@@ -1691,10 +1703,10 @@ TEST_CASE("Missing or replaced shared objects cannot become a later turn's basel
     put(file, "before\n");
     put(unrelated, "leave alone\n");
     const std::vector<fs::path> paths{file};
-    std::this_thread::sleep_for(core::utils::FileStamp::kSettleTime + std::chrono::milliseconds(200));
+    const auto clock = settled_so_far();
     const auto first = core::changes::RecoveryStore::new_directory(storage.path);
     {
-        core::changes::TurnRecovery turn(first, dir.path);
+        core::changes::TurnRecovery turn(first, dir.path, clock);
         turn.before(paths);
         turn.after(paths);
         turn.finish();
@@ -1716,7 +1728,7 @@ TEST_CASE("Missing or replaced shared objects cannot become a later turn's basel
     CHECK_FALSE(previous.has_object(image));
     const auto second = core::changes::RecoveryStore::new_directory(storage.path);
     TurnChangeTracker tracker(dir.path);
-    tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(second, dir.path));
+    tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(second, dir.path, clock));
     bool ran = false;
     const auto mutate = [&] {
         edit(tracker, scope_of({file}), [&] { ran = true; put(file, "after\n"); });
@@ -1746,13 +1758,13 @@ TEST_CASE("Shared baselines survive pruning their original checkpoint",
     TempDir dir, storage;
     const auto file = dir.path / "shared.swift";
     put(file, "original\n");
-    std::this_thread::sleep_for(core::utils::FileStamp::kSettleTime + std::chrono::milliseconds(200));
+    const auto clock = settled_so_far();
     fs::path first;
     for (std::size_t i = 0; i <= core::changes::TurnRecovery::kRetainedTurns; ++i) {
         const auto directory = core::changes::RecoveryStore::new_directory(storage.path);
         if (first.empty()) first = directory;
         TurnChangeTracker tracker(dir.path);
-        tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(directory, dir.path));
+        tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(directory, dir.path, clock));
         edit(tracker, MutationScope{.unbounded = true, .tool = "run_terminal_command"}, [] {});
         tracker.finish_recovery();
         CHECK(tracker.changes().empty());
@@ -1762,7 +1774,7 @@ TEST_CASE("Shared baselines survive pruning their original checkpoint",
     CHECK(std::distance(fs::directory_iterator(storage.path / "objects"), fs::directory_iterator{}) == 1);
     TurnChangeTracker tracker(dir.path);
     tracker.set_recovery(std::make_shared<core::changes::TurnRecovery>(
-        core::changes::RecoveryStore::new_directory(storage.path), dir.path));
+        core::changes::RecoveryStore::new_directory(storage.path), dir.path, clock));
     edit(tracker, scope_of({file}), [&] { put(file, "edited\n"); });
     tracker.finish_recovery();
     const auto changes = tracker.changes();

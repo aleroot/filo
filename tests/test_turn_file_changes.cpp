@@ -848,14 +848,17 @@ TEST_CASE("A resumed multi-file review keeps every diff across long-running turn
     for (int i = 0; i < 40; ++i) put(std::format("untouched{}.swift", i), std::string(255, 'x') + "\n");
     TurnChangeTracker::Limits limits;
     limits.max_tracked_bytes = 1024; // Changes fit, the entire workspace does not.
+    auto clock_offset = std::chrono::system_clock::duration::zero();
     const auto run = [&](std::string_view text, bool wait_for_build) {
         TurnChangeTracker tracker(root, limits);
         tracker.set_recovery(std::make_shared<TurnRecovery>(
-            core::changes::RecoveryStore::new_directory(storage), root));
+            core::changes::RecoveryStore::new_directory(storage), root,
+            [&] { return std::chrono::system_clock::now() + clock_offset; }));
         tracker.track(MutationScope{.unbounded = true, .tool = "run_terminal_command"}, [&] {
             for (int i = 0; i < changed_files; ++i) put(std::format("source{}.swift", i), std::string(text));
             if (wait_for_build) {
-                std::this_thread::sleep_for(core::utils::FileStamp::kSettleTime + std::chrono::milliseconds(200));
+                // The build outlasts the settle time of the files it wrote.
+                clock_offset += core::utils::FileStamp::kSettleTime + std::chrono::milliseconds(200);
             }
             return 0;
         });

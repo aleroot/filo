@@ -184,9 +184,10 @@ TEST_CASE("store() refuses a value past the session's budget", "[exec]") {
     Script script;
     const auto outcome = script.run(R"(
 store("small", 1);
-try { store("big", "x".repeat(17 * 1024 * 1024)); } catch (e) { text(e.message); }
+try { store("big", "x".repeat(40 * 1024 * 1024)); } catch (e) { text(e.message); }
 text(load("small") + ":" + String(load("big")));
 )");
+    INFO(outcome.output);
     REQUIRE(outcome.completed);
     CHECK_THAT(output_of(outcome), StartsWith("store() is full"));
     CHECK_THAT(output_of(outcome), ContainsSubstring("\n1:undefined"));

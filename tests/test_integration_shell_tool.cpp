@@ -499,13 +499,15 @@ TEST_CASE("ShellTool timed-out command does not leak child output into next comm
     ShellTool tool;
 
     [[maybe_unused]] const auto timeout_res = tool.execute(
-        R"({"command":"(sleep 2; echo should_not_leak_after_timeout) & sleep 60","timeout_seconds":1})");
+        R"({"command":"(sleep 2; echo leaked_$((40 + 2))) & sleep 60","timeout_seconds":1})");
 
     ::sleep(3);
 
     auto res = tool.execute(R"({"command":"echo clean_after_timeout"})");
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("clean_after_timeout"));
-    REQUIRE_THAT(res, !Catch::Matchers::ContainsSubstring("should_not_leak_after_timeout"));
+    // Computed by the child: bash's own notice that the job was killed quotes
+    // the command, and may come this late.
+    REQUIRE_THAT(res, !Catch::Matchers::ContainsSubstring("leaked_42"));
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
 }
 
@@ -711,9 +713,9 @@ TEST_CASE("ShellTool finite eval preserves session state and exit codes",
     REQUIRE_THAT(bg_res, Catch::Matchers::ContainsSubstring("bg_done"));
     REQUIRE_THAT(bg_res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
 
-    // Whitespace-only commands must not produce a syntax error.
+    // Whitespace-only commands are refused, not reported as a syntax error.
     auto empty_res = tool.execute(R"({"command":"   "})");
-    REQUIRE_THAT(empty_res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
+    REQUIRE_THAT(empty_res, Catch::Matchers::ContainsSubstring("The command is empty"));
 }
 
 // ---------------------------------------------------------------------------

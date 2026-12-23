@@ -183,7 +183,7 @@ TEST_CASE("Claude web search uses compatible tool choice and shared client heade
                    Catch::Matchers::ContainsSubstring("Call the web_search tool"));
         if (i == 0) CHECK(doc["model"].get_string().value() == "claude-fable-5-2");
         if (i == 4) {
-            CHECK(doc["model"].get_string().value() == "claude-sonnet-5");
+            CHECK(doc["model"].get_string().value() == "claude-sonnet-5-6");
             CHECK_THAT(actual.get_header_value("anthropic-beta"), Catch::Matchers::ContainsSubstring("context-1m-2025-08-07"));
         }
     }

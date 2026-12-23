@@ -189,6 +189,7 @@ struct World {
             .worktrees_dir = root / "worktrees",
             .now = [this] { return std::format("t{}", ++clock); },
             .new_id = [this] { return std::format("fork{:04}", ++ids); },
+            .stopped_grace = std::chrono::milliseconds(200),
         };
     }
 
@@ -577,7 +578,7 @@ TEST_CASE("A wait does not outlast forks that stopped without delivering",
             "parent01", forks::WaitOrder{.group = "g", .timeout = std::chrono::seconds(60)},
             [] { return false; });
     });
-    std::this_thread::sleep_for(std::chrono::seconds(3));
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
     REQUIRE(world.forker->deliver("fork0002", done("resumed")));
     const auto joined = waiting.get();
     REQUIRE(joined.has_value());

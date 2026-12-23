@@ -22,10 +22,6 @@ using core::workspace::SessionWorkspace;
 namespace {
 
 constexpr auto kWaitPoll = std::chrono::milliseconds(250);
-/// How long every fork without a delivery must stay idle before a wait
-/// gives up on them, so a turn that ends and another that starts at once
-/// (a queued prompt, a resubmission) do not end it.
-constexpr auto kStoppedGrace = std::chrono::seconds(2);
 
 [[nodiscard]] std::string label_of(const ThreadRuntime::Ptr& runtime) {
     const auto metadata = runtime->metadata();
@@ -389,7 +385,7 @@ std::expected<fork::WaitResult, std::string> ThreadForker::wait(
             idle_since.reset();
         } else if (!idle_since) {
             idle_since = now;
-        } else if (now - *idle_since >= kStoppedGrace) {
+        } else if (now - *idle_since >= port_.stopped_grace) {
             return fork::WaitResult{.stopped = true, .forks = views(members)};
         }
         delivered_.wait_until(lock, std::min(deadline, now + kWaitPoll));

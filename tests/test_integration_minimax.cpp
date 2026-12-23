@@ -128,11 +128,18 @@ TEST_CASE("MiniMax HTTP refuses incomplete tools and permanent business errors",
         response.set_content(event(R"({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"bad","name":"read","input":{}}})")
             + event(R"({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}})"), "text/event-stream");
     });
-    auto provider = fixture.provider();
+    // MiniMax waits up to five minutes for a transient failure to pass.
+    HttpStreamTransportOptions options;
+    options.retries = {.max_retries = 2, .initial_backoff = std::chrono::milliseconds(1),
+                       .minimum_delay = std::chrono::milliseconds(0)};
+    auto provider = std::make_shared<HttpLLMProvider>(
+        fixture.url(), core::auth::ApiKeyCredentialSource::as_custom_header("fixture-key", "x-api-key"),
+        "MiniMax-M3.1-Flash", std::make_unique<MiniMaxProtocol>(true),
+        core::config::ApiType::Anthropic, "minimax-m-plan", nullptr, nullptr, "", options);
     ChatRequest req; req.messages = {{.role = "user", .content = "Read"}};
     bool error = false; int tools = 0;
     provider->stream_response(req, [&](const auto& chunk) { error |= chunk.is_error; tools += static_cast<int>(chunk.tools.size()); });
-    CHECK(error); CHECK(tools == 0);
+    CHECK(error); CHECK(tools == 0); CHECK(calls == 3);
     MiniMaxServer exhausted;
     std::atomic<int> exhausted_calls{0};
     exhausted.server.Post("/anthropic/v1/messages", [&](const auto&, auto& response) {
@@ -319,7 +326,7 @@ TEST_CASE("MiniMax M Plan reads its quota while the model generates", "[integrat
 TEST_CASE("MiniMax failed native counting keeps conservative context admission", "[integration][minimax][budget]") {
     MiniMaxServer fixture;
     std::atomic<int> generations{0}, counts{0};
-    std::atomic<bool> full_output_budget{false};
+    std::atomic<bool> full_output_budget{false}, minimum_output_budget{false};
     bool oversized_response = false;
     fixture.server.Post("/anthropic/v1/messages/count_tokens", [&](const auto&, auto& response) {
         ++counts;
@@ -331,19 +338,22 @@ TEST_CASE("MiniMax failed native counting keeps conservative context admission",
     });
     fixture.server.Post("/anthropic/v1/messages", [&](const auto& req, auto& response) {
         full_output_budget = req.body.find(R"("max_tokens":128000)") != std::string::npos;
+        minimum_output_budget = req.body.find(R"("max_tokens":1024)") != std::string::npos;
         ++generations; response.set_content(end_turn(), "text/event-stream");
     });
     std::size_t bytes = 2800000;
     bool overfull = false;
     SECTION("Local fallback admits a fitting request") {}
-    SECTION("Local fallback refuses an overfull request") { bytes = 3200000; overfull = true; }
+    SECTION("Local fallback sends an overfull request with the smallest output") { bytes = 3200000; overfull = true; }
     SECTION("Oversized count responses use the local fallback") { oversized_response = true; }
     ChatRequest req; req.messages = {{.role = "user", .content = std::string(bytes, 'a')}};
     bool error = false;
     fixture.provider()->stream_response(req, [&](const auto& chunk) { error |= chunk.is_error; });
     CHECK(counts == 1);
-    CHECK(error == overfull);
-    CHECK(generations == (overfull ? 0 : 1));
+    // An estimate cannot prove overflow: the provider decides.
+    CHECK_FALSE(error);
+    CHECK(generations == 1);
+    CHECK(minimum_output_budget == overfull);
     if (oversized_response) CHECK_FALSE(full_output_budget.load());
 }
 

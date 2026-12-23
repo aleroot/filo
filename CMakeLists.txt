@@ -1302,24 +1302,22 @@ if(FILO_BUILD_INTEGRATION_TESTS)
         INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL ${FILO_IPO_SUPPORTED}
     )
 
-    # Local-server subsets of test_integration, available to a local `ctest`.
-    # Labelled "integration" so CI can exclude them (ctest -LE integration);
-    # no model service is contacted.
-    add_test(NAME read_http_integration
-        COMMAND test_integration "[integration][tools][web][read]" --reporter compact)
-    set_tests_properties(read_http_integration PROPERTIES TIMEOUT 60 LABELS integration)
-
-    add_test(NAME provider_http_integration
-        COMMAND test_integration "[integration][http]" --reporter compact)
-    set_tests_properties(provider_http_integration PROPERTIES TIMEOUT 60 LABELS integration)
-
-    add_test(NAME websocket_transport_integration
-        COMMAND test_integration "[transport][websocket]" --reporter compact)
-    set_tests_properties(websocket_transport_integration PROPERTIES TIMEOUT 60 LABELS integration)
-
-    add_test(NAME qwen_web_integration
-        COMMAND test_integration "[integration][qwen][web]" --reporter compact)
-    set_tests_properties(qwen_web_integration PROPERTIES TIMEOUT 60 LABELS integration)
+    # Everything but the cases that need a live model service, split so that
+    # `ctest --parallel` runs the waits of its local servers and shells side by
+    # side. Labelled "integration" so CI can exclude them (ctest -LE integration).
+    set(filo_integration_shards 16)
+    foreach(filo_test_number RANGE 1 ${filo_integration_shards})
+        math(EXPR filo_test_shard "${filo_test_number} - 1")
+        add_test(NAME filo_integration_shard_${filo_test_number}
+            COMMAND test_integration "~[live]"
+                --order rand
+                --rng-seed 1
+                --shard-count ${filo_integration_shards}
+                --shard-index ${filo_test_shard}
+                --reporter compact)
+        set_tests_properties(filo_integration_shard_${filo_test_number} PROPERTIES
+            TIMEOUT 120 LABELS integration)
+    endforeach()
 endif()
 
 add_executable(test_agent_freeze tests/test_agent_freeze.cpp)
@@ -1389,7 +1387,9 @@ foreach(filo_ftxui_consumer ${filo_ftxui_consumers})
     )
 endforeach()
 
-set(FILO_TEST_SHARDS 4 CACHE STRING "Number of independent filo_tests processes used by CTest")
+# The cases mostly wait rather than compute, so there are more shards than cores
+# would suggest: `ctest --parallel 16` finishes in seconds.
+set(FILO_TEST_SHARDS 16 CACHE STRING "Number of independent filo_tests processes used by CTest")
 if(FILO_TEST_SHARDS LESS 1)
     message(FATAL_ERROR "FILO_TEST_SHARDS must be at least 1")
 endif()

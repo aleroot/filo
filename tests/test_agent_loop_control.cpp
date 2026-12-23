@@ -146,7 +146,7 @@ public:
     [[nodiscard]] core::tools::ToolDefinition get_definition() const override {
         return {
             .name = name_,
-            .title = "Counting tool",
+            .title = name_,  // titles are unique among registered tools
             .description = "Records executions for failed-turn safety tests.",
             .parameters = {},
             .annotations = {

@@ -153,7 +153,8 @@ struct AppleWebSocketTransport::Impl {
     std::mutex mutex;
 };
 
-AppleWebSocketTransport::AppleWebSocketTransport() : impl_(std::make_unique<Impl>()) {}
+AppleWebSocketTransport::AppleWebSocketTransport(std::chrono::milliseconds handshake_timeout)
+    : handshake_timeout_(handshake_timeout), impl_(std::make_unique<Impl>()) {}
 AppleWebSocketTransport::~AppleWebSocketTransport() { reset(); }
 
 void AppleWebSocketTransport::reset() {
@@ -248,7 +249,7 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
                     connect_error = "invalid websocket URL";
                 } else {
                     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:endpoint];
-                    request.timeoutInterval = 15;
+                    request.timeoutInterval = std::chrono::duration<double>(handshake_timeout_).count();
                     for (const auto& [name, value] : headers) {
                         [request setValue:ns_string(value) forHTTPHeaderField:ns_string(name)];
                     }
@@ -277,7 +278,7 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
         if (!reused) {
             [task resume];
             if (!wait_for(state, [](const auto& s) { return s.opened || s.closed; },
-                          cancelled, std::chrono::seconds(15))) return fail("websocket handshake timed out");
+                          cancelled, handshake_timeout_)) return fail("websocket handshake timed out");
             bool opened;
             std::string error;
             {

@@ -277,8 +277,17 @@ public:
         if (group <= 0) return true;
         kill_session();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        // A child forked while the group was signalled can miss the signal and
+        // not be listed yet: signal what is left on every pass, and take the
+        // group for gone once two in a row find it so.
+        int empty_passes = 0;
         do {
-            if (!core::utils::process::group_may_exist(group)) return true;
+            if (core::utils::process::group_may_exist(group)) {
+                empty_passes = 0;
+                ::killpg(group, SIGKILL);
+            } else if (++empty_passes == 2) {
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         } while (std::chrono::steady_clock::now() < deadline);
         return false;

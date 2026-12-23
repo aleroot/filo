@@ -81,6 +81,10 @@ public:
         std::filesystem::path worktrees_dir;
         std::function<std::string()> now;
         std::function<std::string()> new_id;
+        /// How long every fork without a delivery must stay idle before a wait
+        /// gives up on them, so a turn that ends and another that starts at
+        /// once (a queued prompt, a resubmission) do not end it.
+        std::chrono::milliseconds stopped_grace = std::chrono::seconds(2);
     };
 
     ThreadForker(ThreadRuntimeRegistry& threads, Port port);
