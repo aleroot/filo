@@ -1,6 +1,7 @@
 #include "GoalGraph.hpp"
 
 #include "core/utils/JsonUtils.hpp"
+#include "core/utils/Utf8.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -69,6 +70,7 @@ std::expected<NodeId, std::string> GoalGraph::add_node(Node node) {
     node.check_command = clamp_copy(node.check_command, Node::kMaxCheckChars);
     node.acceptance = clamp_copy(node.acceptance, Node::kMaxAcceptanceChars);
     node.result_summary = clamp_copy(node.result_summary, Node::kMaxResultChars);
+    node.evidence = core::utils::utf8::keep_end(node.evidence, Node::kMaxEvidenceChars);
     node.max_attempts = clamp_attempts(node.max_attempts);
     if (node.verification_recipe_ids.size() > Node::kMaxVerificationRecipes) {
       node.verification_recipe_ids.resize(Node::kMaxVerificationRecipes);
@@ -524,6 +526,10 @@ std::string GoalGraph::to_json() const {
         out += std::to_string(node.retry_target);
         out += ",\"result\":\"";
         core::utils::append_escaped(out, node.result_summary);
+        if (!node.evidence.empty()) {
+            out += "\",\"evidence\":\"";
+            core::utils::append_escaped(out, node.evidence);
+        }
         out += "\",\"lessons\":";
         core::utils::append_string_array(out, node.lessons);
         out += '}';
@@ -635,6 +641,8 @@ std::expected<GoalGraph, std::string> GoalGraph::from_json(std::string_view json
     }
     if (element["result"].get(sv) == simdjson::SUCCESS)
       node.result_summary = std::string(sv);
+    if (element["evidence"].get(sv) == simdjson::SUCCESS)
+      node.evidence = std::string(sv);
     simdjson::dom::array lessons;
     if (element["lessons"].get(lessons) == simdjson::SUCCESS) {
       for (simdjson::dom::element lesson : lessons) {

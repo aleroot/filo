@@ -43,6 +43,7 @@ using CompletionFn =
 
 struct VerifyContext {
     std::string work_output;   ///< summary produced by the work node under check
+    std::string evidence = {}; ///< what Filo observed of the work the check covers
     std::string workspace_dir; ///< session working directory, for prompt grounding
 };
 

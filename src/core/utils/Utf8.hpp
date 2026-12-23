@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 namespace core::utils::utf8 {
 
@@ -35,6 +36,35 @@ namespace core::utils::utf8 {
 inline void append(std::string& out, char32_t code_point) {
     char bytes[4];
     out.append(bytes, encode(code_point, bytes));
+}
+
+/// Whether @p byte continues a character instead of starting one.
+[[nodiscard]] constexpr bool is_continuation(char byte) noexcept {
+    return (static_cast<unsigned char>(byte) & 0xC0U) == 0x80U;
+}
+
+/// Stands for what @ref keep_start and @ref keep_end cut off.
+inline constexpr std::string_view kCutMark = "[... cut ...]";
+
+/// The start of @p text, cut between characters and marked, in at most
+/// @p max_bytes (which must hold the mark); all of it when it fits.
+[[nodiscard]] inline std::string keep_start(std::string_view text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return std::string(text);
+    std::size_t end = max_bytes - kCutMark.size();
+    while (end > 0 && is_continuation(text[end])) --end;
+    std::string out(text.substr(0, end));
+    out += kCutMark;
+    return out;
+}
+
+/// The end of @p text, as @ref keep_start keeps its start.
+[[nodiscard]] inline std::string keep_end(std::string_view text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return std::string(text);
+    std::size_t start = text.size() - (max_bytes - kCutMark.size());
+    while (start < text.size() && is_continuation(text[start])) ++start;
+    std::string out(kCutMark);
+    out += text.substr(start);
+    return out;
 }
 
 } // namespace core::utils::utf8

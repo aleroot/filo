@@ -211,6 +211,7 @@ struct Node {
   static constexpr std::size_t kMaxCheckChars = 1024;
   static constexpr std::size_t kMaxAcceptanceChars = 2048;
   static constexpr std::size_t kMaxResultChars = 2048;
+  static constexpr std::size_t kMaxEvidenceChars = 24 * 1024;
   static constexpr std::size_t kMaxLessonChars = 512;
   static constexpr std::size_t kMaxLessons = 8;
   static constexpr std::size_t kMaxVerificationRecipes = 16;
@@ -235,6 +236,8 @@ struct Node {
   /// never stores caller-provided shell strings for new plans.
   std::vector<std::string> verification_recipe_ids;
   std::string result_summary; ///< filled on completion (clamped)
+  std::string evidence; ///< work: what Filo observed of its attempts, for the
+                        ///< model judge
   std::vector<std::string>
       lessons; ///< accumulated reflections (Reflexion memory)
 };

@@ -7,7 +7,12 @@
 #include "core/goal/GoalReflector.hpp"
 #include "core/goal/GoalScheduler.hpp"
 #include "core/goal/GoalVerifier.hpp"
+#include "core/goal/WorkEvidence.hpp"
+#include "core/goal/EvidenceTrail.hpp"
+#include "core/commands/GoalToolEvidence.hpp"
+#include "core/utils/Utf8.hpp"
 #include "core/session/SessionStore.hpp"
+#include "core/utils/JsonUtils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -571,6 +576,148 @@ TEST_CASE("GoalScheduler requeues the retry target with lessons on verify failur
     REQUIRE(work_prompts.size() == 2);
     REQUIRE(work_prompts[0].empty());
     REQUIRE_THAT(work_prompts[1], ContainsSubstring("tests failed"));
+}
+
+TEST_CASE("WorkEvidence keeps commands in order with their results", "[goal][evidence]") {
+    WorkEvidence evidence;
+    CHECK_THAT(evidence.render(), ContainsSubstring("Files changed:\n(none recorded)"));
+    CHECK_THAT(evidence.render(), ContainsSubstring("oldest first:\n(none)"));
+    evidence.record_edit();
+    evidence.record_edit();
+    evidence.record_command("make test", 2, "2 failed\n");
+    evidence.record_edit();
+    evidence.record_command("ls", std::nullopt, "denied by the user");
+    CHECK_THAT(evidence.render(),
+               ContainsSubstring("oldest first:\n(files edited here)\n$ make test\nexit code 2\n2 failed\n"
+                                 "(files edited here)\n$ ls\ndenied by the user\n"));
+
+    for (int i = 0; i < 100; ++i) {
+        evidence.record_command(std::format("step {}", i), 0, std::string(9000, 'x') + "TAIL");
+    }
+    const auto many = evidence.render();
+    CHECK(many.size() < 10 * 1024);
+    CHECK_THAT(many, ContainsSubstring("$ step 99"));
+    CHECK_THAT(many, ContainsSubstring("TAIL"));
+    CHECK_THAT(many, ContainsSubstring("earlier step(s) left out"));
+}
+
+TEST_CASE("Finished tool calls become goal evidence", "[goal][evidence]") {
+    WorkEvidence evidence;
+    const auto finish = [&](std::string name, std::string arguments, std::string content) {
+        core::llm::ToolCall call;
+        call.function = {.name = std::move(name), .arguments = std::move(arguments)};
+        core::commands::record_tool_evidence(evidence, call, {.role = "tool", .content = std::move(content)});
+    };
+    finish("read", R"({"path":"a"})", "text");
+    finish("write", R"({"file_path":"a"})", R"json({"diff":"+log(\"error\")"})json");
+    finish("shell", R"({"command":"make"})", R"({"output":"ok\n","exit_code":0})");
+    finish("python", R"json({"code":"print(1)"})json", R"({"output":"1\n","success":true})");
+    finish("write_file", R"({"file_path":"a"})", R"({"error":"denied"})");
+    finish("run_verification", R"({"recipe_id":"t"})", "refused");
+    CHECK_THAT(evidence.render(),
+               ContainsSubstring("oldest first:\n(files edited here)\n$ make\nexit code 0\nok\n"
+                                 "$ print(1)\n1\n$ {\"recipe_id\":\"t\"}\nrefused\n"));
+}
+
+TEST_CASE("WorkEvidence lists every change and states its gaps", "[goal][evidence]") {
+    core::changes::TurnChanges changes;
+    changes.files.push_back({.path = "a.cpp", .diff = "+int a;\n", .added = 1});
+    changes.files.push_back({.content = core::changes::FileChangeContent::Binary, .path = "b.png"});
+    for (int i = 0; i < 9; ++i) {
+        changes.files.push_back({.path = std::format("big{}", i), .diff = std::string(9000, '+')});
+    }
+    changes.partial_enumeration = true;
+    WorkEvidence evidence;
+    evidence.record_changes(changes);
+    const auto text = evidence.render();
+    CHECK_THAT(text, ContainsSubstring("- modified a.cpp +1 -0\n"));
+    CHECK_THAT(text, ContainsSubstring("b.png +0 -0 (binary)"));
+    CHECK_THAT(text, ContainsSubstring("+int a;"));
+    CHECK_THAT(text, ContainsSubstring("big8"));
+    CHECK_THAT(text, ContainsSubstring("may be missing files"));
+    CHECK_THAT(text, ContainsSubstring("left out for length"));
+    CHECK(text.size() < 20 * 1024);
+}
+
+TEST_CASE("Kept text is valid UTF-8 within its bound", "[utf8][evidence]") {
+    namespace utf8 = core::utils::utf8;
+    std::string accents;
+    for (int i = 0; i < 100; ++i) accents += "\xc3\xa9";
+    for (std::size_t bound = utf8::kCutMark.size(); bound < 30; ++bound) {
+        for (const auto& cut : {utf8::keep_start(accents, bound), utf8::keep_end(accents, bound)}) {
+            CHECK(cut.size() <= bound);
+            CHECK(core::utils::repair_utf8(cut) == cut);
+        }
+    }
+    CHECK(utf8::keep_start("whole", 20) == "whole");
+}
+
+TEST_CASE("A step keeps the evidence of its newest attempts", "[goal][evidence]") {
+    Node node = make_work("w");
+    node.attempts = 1;
+    append_attempt(node, "old");
+    append_attempt(node, "");
+    node.attempts = 2;
+    append_attempt(node, "new");
+    CHECK(node.evidence == "Attempt 1\nold\nAttempt 2\nnew");
+
+    // The graph drops the same end when it takes in an oversized node.
+    node.evidence += std::string(Node::kMaxEvidenceChars, 'x') + "END";
+    GoalGraph graph;
+    const auto& stored = graph.node(*graph.add_node(node))->evidence;
+    CHECK(stored.size() <= Node::kMaxEvidenceChars);
+    CHECK_THAT(stored, !ContainsSubstring("old"));
+    CHECK(stored.ends_with("END"));
+}
+
+TEST_CASE("The judge sees what every earlier step and attempt did", "[goal][scheduler][evidence]") {
+    GoalGraph graph;
+    graph.set_objective("two steps");
+    const NodeId api = *graph.add_node(make_work("api"));
+    const NodeId ui = *graph.add_node(make_work("ui"));
+    const NodeId later = *graph.add_node(make_work("later"));
+    const NodeId verify = *graph.add_node(make_verify("verify"));
+    graph.node(verify)->retry_target = ui;
+    REQUIRE(graph.add_edge(api, ui, EdgeCondition::OnPass).has_value());
+    REQUIRE(graph.add_edge(ui, verify, EdgeCondition::OnPass).has_value());
+    REQUIRE(graph.add_edge(verify, later, EdgeCondition::OnPass).has_value());
+
+    SchedulerDelegates delegates = make_happy_delegates();
+    delegates.run_work = [](const Node& node, std::string_view) {
+        return WorkOutcome{.ok = true, .output = "claim",
+                           .evidence = std::format("{} diff {}", node.name, node.attempts)};
+    };
+    std::vector<std::string> seen;
+    delegates.verify = [&](const Node&, const VerifyContext& context) {
+        seen.push_back(context.evidence);
+        return Verdict{.passed = seen.size() > 1, .reason = "r"};
+    };
+    REQUIRE(GoalScheduler(std::move(delegates)).run(graph) == RunState::Completed);
+    REQUIRE(seen.size() == 2);
+    CHECK_THAT(seen[1], ContainsSubstring("ui diff 1"));
+    CHECK_THAT(seen[1], ContainsSubstring("ui diff 2"));
+    CHECK_THAT(seen[1], ContainsSubstring("api diff 1"));
+    CHECK(seen[1].find("\"ui\"") < seen[1].find("\"api\""));
+    CHECK_THAT(seen[1], !ContainsSubstring("later"));
+
+    // A goal resumed in another process judges on the same evidence.
+    const auto restored = GoalGraph::from_json(graph.to_json());
+    REQUIRE(restored.has_value());
+    CHECK(restored->node(ui)->evidence == graph.node(ui)->evidence);
+}
+
+TEST_CASE("The judge prompt tells a claim from what was recorded", "[goal][verifier][evidence]") {
+    std::string prompt;
+    const ModelCheckVerifier judge([&](std::string_view text) -> std::expected<std::string, std::string> {
+        prompt = text;
+        return "FAIL\nno";
+    });
+    std::ignore = judge.verify(make_verify("v"), {.work_output = "All tests pass.", .evidence = "exit code 1"});
+    CHECK(prompt.find("not proof") < prompt.find("All tests pass."));
+    CHECK_THAT(prompt, ContainsSubstring("exit code 1"));
+    CHECK(prompt.find("All tests pass.") < prompt.find("exit code 1"));
+    std::ignore = judge.verify(make_verify("v"), {.work_output = "Read the docs."});
+    CHECK_THAT(prompt, !ContainsSubstring("Filo recorded"));
 }
 
 TEST_CASE("GoalScheduler exhausts the retry budget and routes on_exhausted",

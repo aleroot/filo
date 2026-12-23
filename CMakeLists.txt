@@ -741,6 +741,7 @@ set(FILO_CORE_SOURCES
     src/core/commands/CommandExecutor.cpp
     src/core/commands/InlineCommands.cpp
     src/core/commands/GoalExecutor.cpp
+    src/core/commands/GoalToolEvidence.cpp
     src/core/commands/IssueQueueExecutor.cpp
     src/core/commands/NoteCommand.cpp
     src/core/commands/ReviewExecutor.cpp
@@ -771,6 +772,8 @@ set(FILO_CORE_SOURCES
     src/core/session/GoalManager.cpp
     src/core/goal/GoalGraph.cpp
     src/core/goal/GoalVerifier.cpp
+    src/core/goal/WorkEvidence.cpp
+    src/core/goal/EvidenceTrail.cpp
     src/core/goal/GoalReflector.cpp
     src/core/goal/GoalPlanner.cpp
     src/core/goal/GoalScheduler.cpp

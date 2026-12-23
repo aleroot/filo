@@ -1,4 +1,5 @@
 #include "GoalScheduler.hpp"
+#include "EvidenceTrail.hpp"
 
 #include <algorithm>
 #include <format>
@@ -302,6 +303,8 @@ void GoalScheduler::apply_work_outcome(GoalGraph& graph, NodeId id,
         return;
     }
 
+    append_attempt(*node, outcome.evidence);
+
     if (outcome.ok) {
         node->result_summary = outcome.output.size() > Node::kMaxResultChars
             ? outcome.output.substr(0, Node::kMaxResultChars)
@@ -354,6 +357,7 @@ VerifyContext GoalScheduler::make_context(const GoalGraph& graph,
     if (verify == nullptr) {
         return context;
     }
+    context.evidence = evidence_behind(graph, verify_id);
     if (verify->retry_target != kInvalidNodeId) {
         if (const Node* target = graph.node(verify->retry_target)) {
             context.work_output = target->result_summary;

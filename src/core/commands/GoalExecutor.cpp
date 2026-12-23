@@ -1,11 +1,14 @@
 #include "GoalExecutor.hpp"
+#include "GoalToolEvidence.hpp"
 
 #include "core/goal/GoalVerifier.hpp"
+#include "core/goal/WorkEvidence.hpp"
 #include "core/llm/OneShotCompletion.hpp"
 #include "core/verification/Verification.hpp"
 
 #include <atomic>
 #include <format>
+#include <future>
 #include <memory>
 #include <string>
 
@@ -67,6 +70,51 @@ constexpr std::string_view kStoppedMarker = "[Generation stopped by user]";
     return {};
 }
 
+/// Exclusive work is one full parent turn with tools: act, don't just think.
+/// The scheduler serializes it. The turn runs on its own threads, so this
+/// returns once the turn reports done.
+[[nodiscard]] WorkOutcome run_exclusive_turn(core::agent::Agent& agent, const std::string& prompt) {
+    auto output = std::make_shared<std::string>();
+    auto interrupted = std::make_shared<std::atomic<bool>>(false);
+    auto evidence = std::make_shared<core::goal::WorkEvidence>();
+    auto ended = std::make_shared<std::promise<void>>();
+    const auto turn_end = ended->get_future();
+
+    core::agent::Agent::TurnCallbacks callbacks;
+    callbacks.on_tool_finish = [evidence](const core::llm::ToolCall& call,
+                                          const core::llm::Message& result) {
+        record_tool_evidence(*evidence, call, result);
+    };
+    callbacks.on_turn_changes = [evidence](const core::changes::TurnChanges& changes) {
+        evidence->record_changes(changes);
+    };
+
+    agent.clear_stop_request();
+    agent.send_message(
+        prompt,
+        [output, interrupted](const std::string& chunk) {
+            *output += chunk;
+            if (chunk.find(kStoppedMarker) != std::string::npos) {
+                interrupted->store(true, std::memory_order_release);
+            }
+        },
+        [](const std::string&, const std::string&) {},
+        [ended = std::move(ended)] { ended->set_value(); },
+        std::move(callbacks));
+    turn_end.wait();
+
+    WorkOutcome outcome{.output = std::string(trim(*output)), .evidence = evidence->render()};
+    if (interrupted->load(std::memory_order_acquire)
+        || outcome.output.find(kStoppedMarker) != std::string::npos) {
+        outcome.output = "the turn was interrupted by the user";
+    } else if (agent.last_turn_failed()) {
+        if (outcome.output.empty()) outcome.output = "the agent turn failed";
+    } else {
+        outcome.ok = true;
+    }
+    return outcome;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -111,39 +159,7 @@ GoalExecutor::make_work_fn(const CommandContext& ctx) {
                      : WorkOutcome{.ok = false, .output = evidence.error()};
         }
 
-        auto output = std::make_shared<std::string>();
-        auto interrupted = std::make_shared<std::atomic<bool>>(false);
-
-        // Exclusive work is one full parent turn with tools: act, don't just
-        // think. It is serialized by the graph scheduler.
-        agent->clear_stop_request();
-        agent->send_message(
-            prompt,
-            [output, interrupted](const std::string& chunk) {
-                *output += chunk;
-                if (chunk.find(kStoppedMarker) != std::string::npos) {
-                    interrupted->store(true, std::memory_order_release);
-                }
-            },
-            [](const std::string&, const std::string&) {},
-            [] {});
-
-        WorkOutcome outcome;
-        const std::string text(trim(*output));
-        if (interrupted->load(std::memory_order_acquire)
-            || text.find(kStoppedMarker) != std::string::npos) {
-            outcome.ok = false;
-            outcome.output = "the turn was interrupted by the user";
-            return outcome;
-        }
-        if (agent->last_turn_failed()) {
-            outcome.ok = false;
-            outcome.output = text.empty() ? "the agent turn failed" : text;
-            return outcome;
-        }
-        outcome.ok = true;
-        outcome.output = text;
-        return outcome;
+        return run_exclusive_turn(*agent, prompt);
     };
 }
 

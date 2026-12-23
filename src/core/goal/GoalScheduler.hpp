@@ -35,6 +35,7 @@ namespace core::goal {
 struct WorkOutcome {
     bool ok = false;
     std::string output = {}; ///< summary on success, error description on failure
+    std::string evidence = {}; ///< what the host observed of the work, if anything
 };
 
 struct GoalEvent {

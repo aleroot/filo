@@ -10,6 +10,7 @@
 #include "core/scm/GitWorkspaceCoordinator.hpp"
 #include "core/context/SessionContext.hpp"
 #include "core/commands/CommandExecutor.hpp"
+#include "core/commands/GoalExecutor.hpp"
 #include "core/utils/DetachedWorkTracker.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
@@ -1029,6 +1030,53 @@ public:
 private:
     std::vector<std::string> write_arguments_;
     std::atomic<std::size_t> calls_{0};
+};
+
+// Edits a file, runs a failing command, then claims success. As the judge it
+// keeps the prompt it was given.
+class OverclaimingProvider final : public core::llm::LLMProvider {
+public:
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        const auto& asked = request.messages.back().content;
+        if (asked.contains("verification judge")) {
+            judged = asked;
+            answer(callback, "PASS\nfine");
+            return;
+        }
+        if (request.tools.empty()) {
+            answer(callback, "no plan");  // the planner falls back to its linear plan
+            return;
+        }
+        switch (calls_++) {
+        case 0: call(callback, "write_file", R"({"file_path":"notes.txt","content":"observed line\n"})"); return;
+        case 1: call(callback, "run_terminal_command", R"json({"command":"echo two broken; (exit 3)"})json"); return;
+        default: answer(callback, "All tests pass.");
+        }
+    }
+
+    std::string judged;
+
+private:
+    static void answer(const std::function<void(const core::llm::StreamChunk&)>& callback, std::string text) {
+        callback(core::llm::StreamChunk::make_content(std::move(text)));
+        callback(core::llm::StreamChunk::make_final());
+    }
+    void call(const std::function<void(const core::llm::StreamChunk&)>& callback, std::string name,
+              std::string arguments) {
+        core::llm::ToolCall tool_call;
+        tool_call.index = 0;
+        tool_call.id = std::format("call-{}", calls_);
+        tool_call.function.name = std::move(name);
+        tool_call.function.arguments = std::move(arguments);
+        core::llm::StreamChunk chunk;
+        chunk.tools = {std::move(tool_call)};
+        chunk.is_final = true;
+        callback(chunk);
+    }
+
+    int calls_ = 0;
 };
 
 // Asks `read` for one path, then answers.
@@ -4486,6 +4534,34 @@ TEST_CASE("AUTO explore subagents complete under a parent writer transaction",
             });
         return delegated && auto_system;
       }));
+}
+
+TEST_CASE("The goal judge reads what a work turn really did, not only its claim", "[goal][evidence][agent]") {
+    TempDir temp(std::filesystem::temp_directory_path()
+                 / std::format("filo_goal_evidence_{}", ::getpid()));
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<core::tools::WriteFileTool>());
+    tools.register_tool(std::make_shared<core::tools::ShellTool>());
+    auto provider = std::make_shared<OverclaimingProvider>();
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools,
+        test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+            .primary = temp.path(), .enforce = true, .version = 1}));
+    agent->set_permission_fn([](std::string_view, std::string_view) { return true; });
+    const core::commands::CommandContext ctx{
+        .clear_input_fn = [] {},
+        .append_history_fn = [](const std::string&) {},
+        .agent = agent,
+    };
+    const auto engine = core::commands::GoalExecutor::make_engine(ctx);
+    core::commands::GoalExecutor::plan(ctx, engine, "Extend the notes.");
+    core::commands::GoalExecutor::run(ctx, engine);
+
+    CAPTURE(provider->judged);
+    CHECK(provider->judged.contains("All tests pass."));
+    CHECK(provider->judged.contains("- added notes.txt +1 -0"));
+    CHECK(provider->judged.contains("+observed line"));
+    CHECK(provider->judged.contains("$ echo two broken; (exit 3)\nexit code 3\ntwo broken"));
 }
 
 TEST_CASE("A turn publishes and records the net changes of its file tools",
