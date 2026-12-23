@@ -69,3 +69,62 @@ TEST_CASE("Text builds bounded search snippets", "[tui][text]") {
     REQUIRE_THAT(snippet, Catch::Matchers::ContainsSubstring("needle"));
     REQUIRE(snippet.size() <= 206); // 200 chars + optional leading/trailing "..."
 }
+
+namespace {
+/// Restores the host-terminal width quirk so a case cannot leak it into the
+/// rest of the suite.
+struct WidthQuirkGuard {
+    bool previous = tui::apple_terminal_widths();
+    explicit WidthQuirkGuard(bool enabled) { tui::set_apple_terminal_widths(enabled); }
+    ~WidthQuirkGuard() { tui::set_apple_terminal_widths(previous); }
+};
+} // namespace
+
+TEST_CASE("Emoji presentation stripping removes only U+FE0F", "[tui][text][terminal_width]") {
+    // 🗑️ = U+1F5D1 U+FE0F; the base stays, the selector goes.
+    REQUIRE(tui::strip_emoji_presentation("\U0001F5D1️ Removed") == "\U0001F5D1 Removed");
+    REQUIRE(tui::strip_emoji_presentation("⚠️️") == "⚠");
+    // U+FE0E (text presentation) and ZWJ sequences are not the quirk's cause.
+    REQUIRE(tui::strip_emoji_presentation("⚠︎") == "⚠︎");
+    REQUIRE(tui::strip_emoji_presentation("\U0001F468‍\U0001F4BB") == "\U0001F468‍\U0001F4BB");
+    REQUIRE(tui::strip_emoji_presentation("plain ascii") == "plain ascii");
+    REQUIRE(tui::strip_emoji_presentation("") == "");
+    // Malformed bytes pass through untouched; sanitize owns dropping them.
+    REQUIRE(tui::strip_emoji_presentation("a\xff" "b") == "a\xff" "b");
+}
+
+TEST_CASE("Apple Terminal width quirk is detected from TERM_PROGRAM", "[tui][text][terminal_width]") {
+    const auto env = [](std::string program) {
+        return [program](const char* name) -> std::optional<std::string> {
+            if (std::string_view{name} == "TERM_PROGRAM" && !program.empty()) return program;
+            return std::nullopt;
+        };
+    };
+    REQUIRE(tui::detect_apple_terminal_widths(env("Apple_Terminal")));
+    REQUIRE_FALSE(tui::detect_apple_terminal_widths(env("iTerm.app")));
+    REQUIRE_FALSE(tui::detect_apple_terminal_widths(env("tmux")));
+    REQUIRE_FALSE(tui::detect_apple_terminal_widths(env("")));
+}
+
+TEST_CASE("Display text rewrites only for the quirk and never copies otherwise",
+          "[tui][text][terminal_width]") {
+    const std::string input = "\U0001F5D1️ Removed 1428 chunks";
+    {
+        WidthQuirkGuard guard(false);
+        REQUIRE(tui::display_text(input) == input);
+        std::string scratch = "untouched";
+        const std::string_view view = tui::display_text_view(input, scratch);
+        REQUIRE(view.data() == input.data());
+        REQUIRE(scratch == "untouched");
+        REQUIRE(tui::sanitize_terminal_text(input) == input);
+    }
+    {
+        WidthQuirkGuard guard(true);
+        REQUIRE(tui::display_text(input) == "\U0001F5D1 Removed 1428 chunks");
+        std::string scratch;
+        const std::string_view view = tui::display_text_view(input, scratch);
+        REQUIRE(view == "\U0001F5D1 Removed 1428 chunks");
+        REQUIRE(view.data() == scratch.data());
+        REQUIRE(tui::sanitize_terminal_text("\U0001F5D1️ x\r\n") == "\U0001F5D1 x\n");
+    }
+}

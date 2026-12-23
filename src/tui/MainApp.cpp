@@ -1160,12 +1160,14 @@ RunResult run(RunOptions opts) {
     SelectionClipboardCopier selection_clipboard_copier;
     SelectionDragTracker selection_drag;
     auto screen = App::Fullscreen();
+    const auto terminal_env = [](const char* name) -> std::optional<std::string> {
+        const char* value = std::getenv(name);
+        return value == nullptr ? std::nullopt : std::optional<std::string>(value);
+    };
     set_terminal_image_protocol(detect_terminal_image_protocol(
-        [](const char* name) -> std::optional<std::string> {
-            const char* value = std::getenv(name);
-            return value == nullptr ? std::nullopt : std::optional<std::string>(value);
-        },
+        terminal_env,
         Terminal::ColorSupport() == Terminal::Color::TrueColor));
+    set_apple_terminal_widths(detect_apple_terminal_widths(terminal_env));
     // Enable mouse tracking for scrolling and focus.
     screen.TrackMouse(true);
     // By default FTXUI exits the main loop on Ctrl+C even when the component

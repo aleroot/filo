@@ -3,6 +3,7 @@
 #include "MarkdownRenderer.hpp"
 #include "MarkdownBlockCache.hpp"
 #include "StringUtils.hpp"
+#include "Text.hpp"
 #include "TextLayout.hpp"
 #include "ToolResultParsing.hpp"
 #include "TuiTheme.hpp"
@@ -440,7 +441,7 @@ std::string generate_message_id() {
 // ============================================================================
 
 Element render_text_lines_preserving_newlines(std::string_view content, Color text_color) {
-    std::vector<std::string> lines = split_lines(std::string(content));
+    std::vector<std::string> lines = split_lines(display_text(content));
     if (lines.empty()) {
         lines.emplace_back();
     }
@@ -708,13 +709,17 @@ std::string summarize_read_arguments(const core::tools::read::Options& options);
 ToolResultView build_tool_result_view(const ToolActivity& tool) {
     ToolResultView view;
     view.kind = tool_presentation_kind(tool.name);
-    const std::string_view payload = tool_result_payload(tool);
+    std::string payload_scratch;
+    const std::string_view payload =
+        display_text_view(tool_result_payload(tool), payload_scratch);
+    std::string args_scratch;
+    const std::string_view args = display_text_view(tool.args, args_scratch);
 
     switch (view.kind) {
         case ToolPresentationKind::Read:
             view.read_line_count = read_result_line_count(tool.result.summary);
-            view.read_start_line = read_start_line(tool.args);
-            if (auto options = core::tools::read::parse_options(tool.args);
+            view.read_start_line = read_start_line(args);
+            if (auto options = core::tools::read::parse_options(args);
                 options && options->sliced) {
                 view.read_range = std::format("offset {}", options->offset_line);
                 if (options->limit_lines) {
@@ -750,7 +755,7 @@ ToolResultView build_tool_result_view(const ToolActivity& tool) {
             // The result echoes the persisted plan; the arguments are the only
             // source while the call is still pending.
             view.payload_parsed = parse_todo_rows(payload, view.todo_rows)
-                || parse_todo_rows(tool.args, view.todo_rows);
+                || parse_todo_rows(args, view.todo_rows);
             break;
         case ToolPresentationKind::Review:
             view.payload_parsed = parse_review_result(payload, view.review);
@@ -761,7 +766,7 @@ ToolResultView build_tool_result_view(const ToolActivity& tool) {
                 || parse_json_fields(payload, view.json_fields);
             break;
         case ToolPresentationKind::Question:
-            view.payload_parsed = parse_question_answers(payload, tool.args, view.answers);
+            view.payload_parsed = parse_question_answers(payload, args, view.answers);
             break;
         case ToolPresentationKind::Generic:
             view.payload_parsed = parse_json_fields(payload, view.json_fields);
@@ -937,7 +942,7 @@ Element render_info_badge(std::string_view icon, Color badge_color) {
 }
 
 Element render_status_text(std::string_view text_content, Color text_color, std::size_t indent_width = 3) {
-    std::vector<std::string> lines = split_lines(std::string(text_content));
+    std::vector<std::string> lines = split_lines(display_text(text_content));
     if (lines.empty()) {
         return ftxui::text("") | ftxui::color(text_color);
     }
@@ -1011,7 +1016,8 @@ Element render_numbered_tool_text(std::string_view content,
                                   const ConversationRenderOptions& options) {
     // Views into `content`; the caller owns the buffer for the duration of the
     // call, and only the lines actually shown are copied into elements.
-    auto lines = split_lines_view(content);
+    std::string content_scratch;
+    auto lines = split_lines_view(display_text_view(content, content_scratch));
     while (!lines.empty() && lines.back().empty()) lines.pop_back();
     if (lines.empty()) {
         return placeholder_text("No content");
@@ -1493,7 +1499,7 @@ Element render_tool_header(const ToolActivity& tool,
     if (!description.empty()) {
         header_items.push_back(ftxui::text("  "));
         header_items.push_back(
-            elided_text(description) | ftxui::color(ColorTextMuted) | xflex);
+            elided_text(display_text(description)) | ftxui::color(ColorTextMuted) | xflex);
     }
 
     // Right-edge label. A collapsed card is the only thing standing between the
@@ -1724,10 +1730,11 @@ Element render_tool_diff_preview(const ToolDiffPreview& preview, std::size_t max
 
     std::vector<Element> rows;
     if (!preview.title.empty()) {
-        rows.push_back(ftxui::text(std::format("Diff: {}", preview.title)) | 
+        rows.push_back(ftxui::text(std::format("Diff: {}", display_text(preview.title))) | 
                       ftxui::color(ColorYellowDark) | ftxui::bold);
     }
 
+    std::string line_scratch;
     for (const auto& line : std::span{all_lines}.first(shown)) {
         Color line_color = ColorTextSecondary;
         std::string prefix = "  ";
@@ -1756,7 +1763,8 @@ Element render_tool_diff_preview(const ToolDiffPreview& preview, std::size_t max
         rows.push_back(
             hbox({
                 ftxui::text(prefix) | ftxui::color(line_color),
-                ftxui::text(line.content) | ftxui::color(line_color) | xflex
+                ftxui::text(std::string(display_text_view(line.content, line_scratch)))
+                    | ftxui::color(line_color) | xflex
             }));
     }
     
@@ -2804,7 +2812,7 @@ Element render_user_message(const UiMessage& msg, const ConversationRenderOption
         ? std::string_view{msg.timestamp}
         : std::string_view{};
     return vbox({
-        user_message_bubble(msg.text, timestamp, msg.activity_elapsed),
+        user_message_bubble(display_text(msg.text), timestamp, msg.activity_elapsed),
         ftxui::text("")
     });
 }
@@ -2821,7 +2829,7 @@ Element render_shell_command_message(const UiMessage& msg,
     rows.push_back(
         hbox({
             ftxui::text("$ ") | ftxui::color(ColorYellowBright) | ftxui::bold,
-            paragraph(msg.text) | ftxui::color(ColorText) | xflex,
+            paragraph(display_text(msg.text)) | ftxui::color(ColorText) | xflex,
         }));
 
     const ftxui::Color output_color = msg.stopped
@@ -3040,7 +3048,7 @@ namespace {
     if (expanded) {
         // While streaming, clamp to the tail so the box does not grow without
         // bound; when finished/expanded, show the full text.
-        std::string body = msg.reasoning_text;
+        std::string body = display_text(msg.reasoning_text);
         if (msg.reasoning_active
             && options.reasoning_stream_preview_max_lines > 0) {
             const auto all = split_lines(body);

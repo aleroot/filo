@@ -1,6 +1,7 @@
 #include "Text.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 
@@ -98,7 +99,66 @@ std::string sanitize_terminal_text(std::string_view input) {
         i += len;
     }
 
+    if (apple_terminal_widths()) return strip_emoji_presentation(out);
     return out;
+}
+
+namespace {
+std::atomic<bool> g_apple_terminal_widths{false};
+} // namespace
+
+void set_apple_terminal_widths(bool enabled) noexcept {
+    g_apple_terminal_widths.store(enabled, std::memory_order_relaxed);
+}
+
+bool apple_terminal_widths() noexcept {
+    return g_apple_terminal_widths.load(std::memory_order_relaxed);
+}
+
+bool detect_apple_terminal_widths(
+    const std::function<std::optional<std::string>(const char*)>& env) {
+    return env("TERM_PROGRAM").value_or("") == "Apple_Terminal";
+}
+
+std::string strip_emoji_presentation(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (std::size_t i = 0; i < input.size();) {
+        const unsigned char c = static_cast<unsigned char>(input[i]);
+        const std::size_t len = utf8_sequence_length(c);
+        if (len == 0 || !is_valid_utf8_sequence(input, i, len)) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        if (len == 3) {
+            const unsigned char b1 = static_cast<unsigned char>(input[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(input[i + 2]);
+            const std::uint32_t cp = ((c & 0x0Fu) << 12)
+                                   | ((b1 & 0x3Fu) << 6)
+                                   | (b2 & 0x3Fu);
+            if (cp == 0xFE0Fu) {
+                i += len;
+                continue;
+            }
+        }
+        out.append(input.substr(i, len));
+        i += len;
+    }
+    return out;
+}
+
+std::string display_text(std::string_view input) {
+    if (apple_terminal_widths()) return strip_emoji_presentation(input);
+    return std::string(input);
+}
+
+std::string_view display_text_view(std::string_view input, std::string& scratch) {
+    if (apple_terminal_widths()) {
+        scratch = strip_emoji_presentation(input);
+        return scratch;
+    }
+    return input;
 }
 
 

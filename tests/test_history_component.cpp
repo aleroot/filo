@@ -6,6 +6,7 @@
 #include "tui/Conversation.hpp"
 #include "tui/MarkdownBlockCache.hpp"
 #include "tui/KeyInput.hpp"
+#include "tui/Text.hpp"
 #include "core/tools/ToolManager.hpp"
 
 #include <ftxui/component/component.hpp>
@@ -14,6 +15,7 @@
 #include <ftxui/dom/node.hpp>
 #include <ftxui/dom/selection.hpp>
 #include <ftxui/screen/screen.hpp>
+#include <ftxui/screen/string.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -2432,4 +2434,96 @@ TEST_CASE("Scrolling replaces a card still waiting to be revealed",
 
     CHECK(history.IsAutoScrollFollowing());
     CHECK_THAT(screen, Catch::Matchers::ContainsSubstring("answer 59"));
+}
+
+namespace {
+/// Restores the host-terminal width quirk so a case cannot leak it into the
+/// rest of the suite.
+struct WidthQuirkGuard {
+    bool previous = tui::apple_terminal_widths();
+    explicit WidthQuirkGuard(bool enabled) { tui::set_apple_terminal_widths(enabled); }
+    ~WidthQuirkGuard() { tui::set_apple_terminal_widths(previous); }
+};
+
+/// How many cells macOS Terminal.app advances for one rendered cell: it treats
+/// U+FE0F as zero-width and never widens the base (fish-shell#8276), i.e. the
+/// width of the cell without its emoji presentation selectors.
+int apple_terminal_advance(std::string_view cell) {
+    return ftxui::string_width(tui::strip_emoji_presentation(cell));
+}
+
+/// Columns the terminal's cursor drifts left of the model on one row, summed
+/// over every cell before the row's right border. Zero means the border lands
+/// where the layout put it.
+int row_border_drift(const ftxui::Screen& screen, int y) {
+    int right = -1;
+    for (int x = screen.dimx() - 1; x >= 0; --x) {
+        if (screen.CellAt(x, y).character == "│") {
+            right = x;
+            break;
+        }
+    }
+    if (right < 0) return 0;
+    int drift = 0;
+    for (int x = 0; x < right; ++x) {
+        const std::string& cell = screen.CellAt(x, y).character;
+        drift += ftxui::string_width(cell) - apple_terminal_advance(cell);
+    }
+    return drift;
+}
+} // namespace
+
+TEST_CASE("Apple Terminal width quirk keeps box borders on one column",
+          "[tui][history_component][terminal_width]") {
+    // The indexing-log shape from the field report: VS16 emoji lines mixed with
+    // bare-emoji and plain lines inside one bordered shell card.
+    tui::UiMessage msg;
+    msg.type = tui::MessageType::ShellCommand;
+    msg.id = "shell-1";
+    msg.text = "index Downloads";
+    msg.secondary_text =
+        "⏭️ Source not being watched: Downloads\n"
+        "📊 Existing index contains 6 unique files\n"
+        "🗑️ Removed 1428 outdated/stale chunks\n"
+        "⚠️ Truncated extracted text to 1000000 chars\n"
+        "plain line without any emoji";
+    msg.pending = false;
+    msg.stopped = false;
+    const std::vector<tui::UiMessage> messages{msg};
+
+    const auto render = [&] {
+        auto panel = tui::render_history_panel(messages, 0, mock_options());
+        auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(60),
+                                            ftxui::Dimension::Fit(panel));
+        ftxui::Render(screen, panel);
+        return screen;
+    };
+
+    {
+        // Without the quirk the model and the terminal disagree: every VS16
+        // line pulls the right border one column left of the plain lines.
+        WidthQuirkGuard guard(false);
+        const auto screen = render();
+        bool drifted = false;
+        for (int y = 0; y < screen.dimy(); ++y) {
+            if (row_border_drift(screen, y) > 0) drifted = true;
+        }
+        REQUIRE(drifted);
+    }
+    {
+        WidthQuirkGuard guard(true);
+        const auto screen = render();
+        bool saw_trash_base = false;
+        for (int y = 0; y < screen.dimy(); ++y) {
+            INFO("row " << y);
+            REQUIRE(row_border_drift(screen, y) == 0);
+            for (int x = 0; x < screen.dimx(); ++x) {
+                const std::string& cell = screen.CellAt(x, y).character;
+                REQUIRE(cell.find("\xEF\xB8\x8F") == std::string::npos);
+                if (cell == "\U0001F5D1") saw_trash_base = true;
+            }
+        }
+        // Stripping the selector must keep the emoji itself, not delete it.
+        REQUIRE(saw_trash_base);
+    }
 }
