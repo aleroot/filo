@@ -68,7 +68,7 @@ set(CMAKE_FOLDER "Dependencies")
 CPMAddPackage("gh:CLIutils/CLI11@2.7.2")
 
 # Add simdjson for MCP communication (replacing nlohmann/json)
-CPMAddPackage("gh:simdjson/simdjson@5.0.1")
+CPMAddPackage("gh:simdjson/simdjson@5.5.0")
 
 # Terminal UI
 # Pinned to a main commit past v7.0.3 for two fixes no release carries yet:
@@ -76,7 +76,7 @@ CPMAddPackage("gh:simdjson/simdjson@5.0.1")
 # #1384 (print only the cells that changed). Move back to a release tag once
 # one includes them.
 set(FILO_FTXUI_VERSION 7.1.0)
-set(FILO_FTXUI_COMMIT 51cb501b1b755e8d29e82507d6758542dae7142c)
+set(FILO_FTXUI_COMMIT 3008fc004d317e50932c0178876b0021a9a88411)
 string(REGEX REPLACE "[^0-9]" "" FILO_FTXUI_ABI_EPOCH "${FILO_FTXUI_VERSION}")
 CPMAddPackage(
     NAME FTXUI
@@ -121,8 +121,8 @@ endif()
 CPMAddPackage(
     NAME cpr
     GITHUB_REPOSITORY libcpr/cpr
-    GIT_TAG 1.14.2
-    VERSION 1.14.2
+    GIT_TAG 1.15.1
+    VERSION 1.15.1
     EXCLUDE_FROM_ALL YES
 )
 if(APPLE AND TARGET cpr)
@@ -145,7 +145,7 @@ endif()
 if(APPLE)
     set(HTTPLIB_USE_ZLIB_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
 endif()
-CPMAddPackage("gh:yhirose/cpp-httplib@0.58.0")
+CPMAddPackage("gh:yhirose/cpp-httplib@0.72.0")
 
 # Unicode algorithms (UAX #29 word segmentation, case folding, normalization).
 # Memory recall ranks text with BM25, and a hand-rolled ASCII tokenizer cannot
@@ -189,7 +189,7 @@ if(FILO_ENABLE_LLAMACPP)
     CPMAddPackage(
         NAME llama_cpp
         GITHUB_REPOSITORY ggml-org/llama.cpp
-        GIT_TAG b11242
+        GIT_TAG b13661
         EXCLUDE_FROM_ALL YES
         OPTIONS
             "BUILD_SHARED_LIBS OFF"
@@ -1002,7 +1002,7 @@ install(FILES LICENSE NOTICE
 enable_testing()
 set(_filo_saved_folder "${CMAKE_FOLDER}")
 set(CMAKE_FOLDER "Dependencies")
-CPMAddPackage("gh:catchorg/Catch2@3.16.0")
+CPMAddPackage("gh:catchorg/Catch2@3.16.1")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     foreach(catch2_target Catch2 Catch2WithMain)
         if(TARGET ${catch2_target})

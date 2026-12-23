@@ -135,14 +135,9 @@ common_chat_tool to_common_tool(const core::llm::Tool& tool) {
     };
 }
 
-struct PreparedChat {
-    common_chat_params chat_params;
-    common_chat_parser_params parser_params;
-};
-
-PreparedChat prepare_chat(const core::llm::ChatRequest& request,
-                          const llama_model* model,
-                          const std::string& chat_template_override) {
+common_chat_session make_chat_session(const core::llm::ChatRequest& request,
+                                      const llama_model* model,
+                                      const std::string& chat_template_override) {
     auto templates = common_chat_templates_init(model, chat_template_override);
     if (!templates) {
         throw std::runtime_error("failed to initialize llama.cpp chat templates");
@@ -168,24 +163,30 @@ PreparedChat prepare_chat(const core::llm::ChatRequest& request,
     inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
     inputs.enable_thinking = false;
 
-    PreparedChat prepared{
-        .chat_params = common_chat_templates_apply(templates.get(), inputs),
-        .parser_params = common_chat_parser_params{},
-    };
-
-    prepared.parser_params = common_chat_parser_params(prepared.chat_params);
-    prepared.parser_params.reasoning_format = COMMON_REASONING_FORMAT_NONE;
-    prepared.parser_params.parse_tool_calls = !request.tools.empty();
-    if (!prepared.chat_params.parser.empty()) {
-        prepared.parser_params.parser.load(prepared.chat_params.parser);
-    }
-
-    return prepared;
+    return common_chat_session(templates.get(), llama_model_get_vocab(model), inputs);
 }
 
-common_params_sampling make_sampling_params(const PreparedChat& prepared,
-                                            const llama_vocab* vocab,
-                                            bool has_tools,
+// Template text may spell special tokens; user input inside the prompt may not.
+std::vector<llama_token> tokenize_prompt(const llama_vocab* vocab, const common_chat_prompt& prompt) {
+    std::vector<llama_token> tokens;
+    if (llama_vocab_get_add_bos(vocab)) {
+        tokens.push_back(llama_vocab_bos(vocab));
+    }
+    for (const auto& part : prompt.parts) {
+        const auto ids = common_tokenize(
+            vocab,
+            part.text,
+            /* add_special = */ false,
+            /* parse_special = */ !part.is_input());
+        tokens.insert(tokens.end(), ids.begin(), ids.end());
+    }
+    if (llama_vocab_get_add_eos(vocab)) {
+        tokens.push_back(llama_vocab_eos(vocab));
+    }
+    return tokens;
+}
+
+common_params_sampling make_sampling_params(const common_chat_session& session,
                                             int top_k,
                                             float top_p,
                                             float temperature,
@@ -196,27 +197,7 @@ common_params_sampling make_sampling_params(const PreparedChat& prepared,
     sampling.top_p = top_p;
     sampling.temp = temperature;
     sampling.no_perf = true;
-    if (!prepared.chat_params.grammar.empty()) {
-        sampling.grammar = common_grammar{
-            has_tools ? COMMON_GRAMMAR_TYPE_TOOL_CALLS : COMMON_GRAMMAR_TYPE_USER,
-            prepared.chat_params.grammar,
-        };
-    }
-    sampling.grammar_lazy = prepared.chat_params.grammar_lazy;
-    sampling.grammar_triggers = prepared.chat_params.grammar_triggers;
-    sampling.generation_prompt = prepared.chat_params.generation_prompt;
-
-    for (const auto& preserved_token : prepared.chat_params.preserved_tokens) {
-        const auto ids = common_tokenize(
-            vocab,
-            preserved_token,
-            /* add_special = */ false,
-            /* parse_special = */ true);
-        if (ids.size() == 1) {
-            sampling.preserved_tokens.insert(ids.front());
-        }
-    }
-
+    session.apply_sampling(sampling);
     return sampling;
 }
 
@@ -245,16 +226,27 @@ std::vector<core::llm::ToolCall> to_tool_deltas(const std::vector<common_chat_ms
 
 class StructuredOutputBridge {
 public:
-    explicit StructuredOutputBridge(common_chat_parser_params parser_params)
-        : parser_params_(std::move(parser_params)) {}
+    explicit StructuredOutputBridge(common_chat_session session)
+        : session_(std::move(session)) {}
 
+    const std::vector<std::string>& stop_sequences() const { return session_.additional_stops(); }
+
+    // The parser matches special tokens by id, so each piece carries the token it came from.
     std::pair<std::string, std::vector<core::llm::ToolCall>> ingest(
-        const std::string& text_added,
+        const std::string& piece,
+        llama_token token,
         bool is_final) {
 
+        // The session parses its final message once; later calls have nothing to add.
+        if (finished_) {
+            return {};
+        }
+
+        common_chat_input chunk;
+        chunk.append(piece, token);
         std::vector<common_chat_msg_diff> diffs;
         try {
-            update_chat_message(text_added, !is_final, diffs, true);
+            update_chat_message(chunk, !is_final, diffs, true);
         } catch (const std::exception&) {
             if (is_final) {
                 throw;
@@ -272,13 +264,13 @@ public:
     }
 
 private:
-    void update_chat_message(const std::string& text_added,
+    void update_chat_message(const common_chat_input& chunk,
                              bool is_partial,
                              std::vector<common_chat_msg_diff>& diffs,
                              bool filter_tool_calls) {
-        generated_text_ += text_added;
         auto previous_message = chat_message_;
-        auto new_message = common_chat_parse(generated_text_, is_partial, parser_params_);
+        finished_ = !is_partial;
+        auto new_message = is_partial ? session_.feed(chunk) : session_.finish(chunk);
 
         if (new_message.empty()) {
             return;
@@ -345,13 +337,33 @@ private:
         }
     }
 
-    common_chat_parser_params parser_params_;
-    std::string generated_text_;
+    common_chat_session session_;
+    bool finished_ = false;
     common_chat_msg chat_message_;
     std::vector<std::string> generated_tool_call_ids_;
     std::set<std::size_t> sent_tool_call_names_;
     int next_tool_call_id_ = 0;
 };
+
+// Fills the batch with tokens at consecutive positions from pos_0 and decodes them;
+// only the last token outputs logits. Returns llama_process's status.
+int32_t decode_tokens(llama_context* ctx,
+                      llama_batch_ext* batch,
+                      const llama_token* tokens,
+                      int32_t n_tokens,
+                      llama_pos pos_0) {
+    llama_batch_ext_clear(batch);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        if (idx < 0) {
+            return idx;
+        }
+        const llama_pos pos = pos_0 + i;
+        llama_batch_ext_set_pos(batch, idx, &pos);
+    }
+    llama_batch_ext_set_output_logits(batch, n_tokens - 1, true);
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+}
 
 bool trim_stop_sequence(std::string& output, const std::vector<std::string>& stop_sequences) {
     for (const auto& stop : stop_sequences) {
@@ -455,28 +467,13 @@ void LlamaCppProvider::stream_response(
                 self->last_model_ = self->effective_model_label(req);
             }
 
-            const PreparedChat prepared = prepare_chat(req, model_raw, self->chat_template_override_);
-            const std::string& prompt = prepared.chat_params.prompt;
+            common_chat_session session = make_chat_session(req, model_raw, self->chat_template_override_);
 
             const llama_vocab* vocab = llama_model_get_vocab(model_raw);
-            const int32_t required_prompt_tokens = -llama_tokenize(
-                vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), nullptr, 0, true, true);
-
+            std::vector<llama_token> prompt_tokens = tokenize_prompt(vocab, session.prompt());
+            const auto required_prompt_tokens = static_cast<int32_t>(prompt_tokens.size());
             if (required_prompt_tokens <= 0) {
                 callback(StreamChunk::make_error("\n[llama.cpp error: failed to tokenize prompt]"));
-                return;
-            }
-
-            std::vector<llama_token> prompt_tokens(required_prompt_tokens);
-            if (llama_tokenize(
-                    vocab,
-                    prompt.c_str(),
-                    static_cast<int32_t>(prompt.size()),
-                    prompt_tokens.data(),
-                    static_cast<int32_t>(prompt_tokens.size()),
-                    true,
-                    true) < 0) {
-                callback(StreamChunk::make_error("\n[llama.cpp error: prompt tokenization failed]"));
                 return;
             }
 
@@ -512,9 +509,7 @@ void LlamaCppProvider::stream_response(
             }
 
             common_params_sampling sampling = make_sampling_params(
-                prepared,
-                vocab,
-                !req.tools.empty(),
+                session,
                 self->top_k_,
                 self->top_p_,
                 req.temperature.value_or(self->temperature_),
@@ -525,12 +520,15 @@ void LlamaCppProvider::stream_response(
                 return;
             }
 
-            StructuredOutputBridge output_bridge(prepared.parser_params);
+            StructuredOutputBridge output_bridge(std::move(session));
 
-            llama_batch batch =
-                llama_batch_get_one(prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()));
-
-            if (llama_decode(ctx.get(), batch) != 0) {
+            llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
+            if (!batch) {
+                callback(StreamChunk::make_error("\n[llama.cpp error: failed to create batch]"));
+                return;
+            }
+            llama_pos n_past = required_prompt_tokens;
+            if (decode_tokens(ctx.get(), batch.get(), prompt_tokens.data(), required_prompt_tokens, 0) != 0) {
                 callback(StreamChunk::make_error("\n[llama.cpp error: initial prompt evaluation failed]"));
                 return;
             }
@@ -559,10 +557,10 @@ void LlamaCppProvider::stream_response(
                 }
 
                 std::string output_piece(piece_buffer, piece_len);
-                bool hit_stop = trim_stop_sequence(output_piece, prepared.chat_params.additional_stops);
+                bool hit_stop = trim_stop_sequence(output_piece, output_bridge.stop_sequences());
 
                 const auto [content_delta, tool_deltas] =
-                    output_bridge.ingest(output_piece, hit_stop);
+                    output_bridge.ingest(output_piece, token, hit_stop);
                 if (!content_delta.empty() || !tool_deltas.empty()) {
                     StreamChunk chunk;
                     chunk.content = std::move(content_delta);
@@ -573,15 +571,13 @@ void LlamaCppProvider::stream_response(
                     break;
                 }
 
-                llama_token sampled_token = token;
-                llama_batch next_batch = llama_batch_get_one(&sampled_token, 1);
-                if (llama_decode(ctx.get(), next_batch) != 0) {
+                if (decode_tokens(ctx.get(), batch.get(), &token, 1, n_past++) != 0) {
                     callback(StreamChunk::make_error("\n[llama.cpp error: token decode failed]"));
                     return;
                 }
             }
 
-            const auto [final_content_delta, final_tool_deltas] = output_bridge.ingest("", true);
+            const auto [final_content_delta, final_tool_deltas] = output_bridge.ingest("", LLAMA_TOKEN_NULL, true);
             if (!final_content_delta.empty() || !final_tool_deltas.empty()) {
                 StreamChunk chunk;
                 chunk.content = std::move(final_content_delta);
