@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <future>
+#include <thread>
 #include <string>
 
 #include <cerrno>
@@ -171,6 +173,24 @@ TEST_CASE("A command that overruns its timeout is killed", "[shell-command]") {
                                          [](std::string_view) {});
     CHECK_FALSE(quick.timed_out);
     CHECK(quick.exit_code == 3);
+}
+
+TEST_CASE("Stopping a silent stream wakes the reader and reaps the command", "[shell-command]") {
+    using namespace std::chrono_literals;
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    core::utils::process::ShellCommandResult result;
+    std::jthread reader([&](std::stop_token stop) {
+        result = run_shell_command("echo ready; exec sleep 10", {.timeout = 5s, .stop = stop},
+                                   [&](std::string_view) { ready.set_value(); });
+    });
+    REQUIRE(started.wait_for(2s) == std::future_status::ready);
+    const auto start = std::chrono::steady_clock::now();
+    reader.request_stop();
+    reader.join();
+    CHECK(std::chrono::steady_clock::now() - start < 1s);
+    CHECK_FALSE(result.timed_out);
+    CHECK(result.exit_code == 128 + SIGKILL);
 }
 
 TEST_CASE("Input larger than a pipe buffer is fed while output is drained", "[shell-command]") {

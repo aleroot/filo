@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <stop_token>
 #include <string_view>
 
 namespace core::utils::process {
@@ -23,6 +24,8 @@ struct ShellCommandOptions {
     /// for as long as it takes. A command that overruns is killed, so it
     /// should `exec` the program that does the work.
     std::chrono::milliseconds timeout{0};
+    /// Interrupt a running command. Like timeout, targets the direct child.
+    std::stop_token stop{};
 };
 
 struct ShellCommandResult {

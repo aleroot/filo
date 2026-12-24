@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
-#include <ctime>
+#include <exception>
 #include <format>
 #include <unistd.h>
 
@@ -22,7 +22,7 @@ struct ViolationReport {
     std::string_view target;
 };
 
-/// One kernel report, as `log show --style compact` prints it:
+/// One kernel report, as `log stream --style compact` prints it:
 ///   `... [com.apple.sandbox.reporting:violation] Sandbox: mkdir(42) deny(1) file-write-create /path`
 /// or, for repeats the kernel folded together,
 ///   `... [com.apple.sandbox.reporting:violation] 3 duplicate reports for Sandbox: ...`
@@ -94,11 +94,13 @@ void SandboxDenialTally::add_line(std::string_view line) {
 
 SandboxDenials SandboxDenialTally::result(std::size_t max_targets) const {
     SandboxDenials denials = counts_;
-    denials.write_targets.assign(targets_.begin(), targets_.end());
-    std::ranges::stable_sort(denials.write_targets, [](const auto& left, const auto& right) {
-        return left.second > right.second;
-    });
-    if (denials.write_targets.size() > max_targets) denials.write_targets.resize(max_targets);
+    // Keep only the requested leaders, breaking ties in map order.
+    denials.write_targets.resize(std::min(max_targets, targets_.size()));
+    std::partial_sort_copy(targets_.begin(), targets_.end(),
+                           denials.write_targets.begin(), denials.write_targets.end(),
+                           [](const auto& a, const auto& b) {
+                               return a.second != b.second ? a.second > b.second : a.first < b.first;
+                           });
     return denials;
 }
 
@@ -117,56 +119,55 @@ std::string SandboxDenialTally::write_target(std::string_view target) const {
     return core::utils::path::abbreviate_user_path(grouped, home_);
 }
 
-SandboxReport collect_sandbox_report(LandrunMode mode,
-                                     std::chrono::system_clock::time_point since,
-                                     std::chrono::milliseconds timeout) {
-    SandboxReport report{.mode = mode};
-#if !defined(__APPLE__)
-    (void)since;
-    (void)timeout;
-    report.unavailable = "only reported on macOS";
-    return report;
-#else
-    const std::time_t start = std::chrono::system_clock::to_time_t(since);
-    std::tm local{};
-    char stamp[32] = {};
-    if (::localtime_r(&start, &local) == nullptr
-        || std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local) == 0) {
-        report.unavailable = "no session start time";
-        return report;
-    }
-    // `exec`, so the timeout kills `log` itself and not just its shell.
-    const auto command = std::format(
-        "exec /usr/bin/log show --style compact --start '{}' --predicate "
-        "'subsystem == \"com.apple.sandbox.reporting\" AND eventMessage CONTAINS \"{}\"'",
-        stamp, sandbox_report_label());
-
-    SandboxDenialTally tally(core::utils::path::home_directory());
-    std::string pending;
-    const auto result = core::utils::process::run_shell_command(
-        command, {.timeout = timeout}, [&](std::string_view chunk) {
-            pending.append(chunk);
-            std::size_t begin = 0;
-            for (auto end = pending.find('\n'); end != std::string::npos;
-                 end = pending.find('\n', begin)) {
-                tally.add_line(std::string_view(pending).substr(begin, end - begin));
-                begin = end + 1;
+SandboxReportMonitor::SandboxReportMonitor(LandrunMode mode)
+    : mode_(mode), tally_(core::utils::path::home_directory()) {
+    if (!landrun_enabled(mode)) return;
+#if defined(__APPLE__)
+    unavailable_ = "log stream not ready";
+    try {
+        worker_ = std::jthread([this](std::stop_token stop) {
+            try {
+                // On macOS a subsystem-only subscription can miss kernel
+                // violations unless another client is already streaming them.
+                const auto command = std::format(
+                    "exec /usr/bin/log stream --style compact --predicate "
+                    "'process == \"kernel\" AND eventMessage CONTAINS \"{}\"'",
+                    sandbox_report_label());
+                std::string pending;
+                core::utils::process::run_shell_command(
+                    command, {.stop = stop}, [&](std::string_view chunk) {
+                        pending.append(chunk);
+                        std::lock_guard lock(mutex_);
+                        unavailable_.clear();
+                        std::size_t begin = 0;
+                        for (auto end = pending.find('\n'); end != std::string::npos;
+                             end = pending.find('\n', begin)) {
+                            tally_.add_line(std::string_view(pending).substr(begin, end - begin));
+                            begin = end + 1;
+                        }
+                        pending.erase(0, begin);
+                    });
+            } catch (const std::exception&) {
+                // Optional diagnostics must never bring down the session.
             }
-            pending.erase(0, begin);
+            if (!stop.stop_requested()) {
+                std::lock_guard lock(mutex_);
+                unavailable_ = "log stream unavailable";
+            }
         });
-    if (!pending.empty()) tally.add_line(pending);
-
-    if (!result.started) {
-        report.unavailable = "log show could not start";
-    } else if (result.timed_out) {
-        report.unavailable = "log show timed out";
-    } else if (result.exit_code != 0) {
-        report.unavailable = std::format("log show failed (exit {})", result.exit_code);
-    } else {
-        report.denials = tally.result(kReportedTargets);
+    } catch (const std::system_error&) {
+        unavailable_ = "log stream could not start";
     }
-    return report;
+#else
+    unavailable_ = "only reported on macOS";
 #endif
+}
+
+SandboxReport SandboxReportMonitor::snapshot() const {
+    std::lock_guard lock(mutex_);
+    SandboxReport report{.mode = mode_, .unavailable = unavailable_};
+    if (unavailable_.empty() && landrun_enabled(mode_)) report.denials = tally_.result(kReportedTargets);
+    return report;
 }
 
 } // namespace core::landrun

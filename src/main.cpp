@@ -966,6 +966,7 @@ static int run_filo(int argc, char** argv) {
         if (tools_opt->count() > 0) {
             run_opts.startup_tools = startup_tools;
         }
+        core::landrun::SandboxReportMonitor sandbox_monitor(landrun_settings.mode());
         const auto run_result = tui::run(run_opts);
 
         if (mcp_stdio_mode) exec::mcp::stop_server();
@@ -983,8 +984,7 @@ static int run_filo(int argc, char** argv) {
             run_result.session_id);
         std::optional<core::landrun::SandboxReport> sandbox_report;
         if (landrun_settings.enabled() && snapshot.turn_count > 0) {
-            sandbox_report = core::landrun::collect_sandbox_report(
-                landrun_settings.mode(), snapshot.started_at);
+            sandbox_report = sandbox_monitor.snapshot();
         }
         core::session::SessionReport::print(
             core::budget::BudgetTracker::get_instance(),

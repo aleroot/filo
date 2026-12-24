@@ -544,22 +544,26 @@ int main(int argc, char** argv) {
             return 26;
         }
 #if defined(__APPLE__)
-        // The kernel reports the denial with this process's label, and the
-        // session report finds it in the system log. Delivery is not instant.
-        const auto since = std::chrono::system_clock::now() - std::chrono::seconds(1);
-        const auto blocked = core::landrun::run_confined_command(
-            shell_policy, "echo leaked > " + shell_quote(shell_denied_file.string()),
-            [](std::string_view) {});
+        // A live subscription takes time to start and kernel delivery is
+        // asynchronous. Retry the probe, never a historical log search.
+        core::landrun::SandboxReportMonitor monitor(shell_policy.mode);
         std::uint64_t writes = 0;
         std::string unavailable;
-        for (int attempt = 0; attempt < 10 && writes == 0; ++attempt) {
-            const auto report = core::landrun::collect_sandbox_report(
-                core::landrun::LandrunMode::workspace_write, since);
+        bool escaped = false;
+        for (int attempt = 0; attempt < 20 && writes == 0; ++attempt) {
+            ::usleep(250 * 1000);
+            const auto blocked = core::landrun::run_confined_command(
+                shell_policy, "echo leaked > " + shell_quote(shell_denied_file.string()),
+                [](std::string_view) {});
+            if (blocked.exit_code == 0) {
+                escaped = true;
+                break;
+            }
+            const auto report = monitor.snapshot();
             writes = report.denials ? report.denials->writes : 0;
             unavailable = report.unavailable;
-            if (writes == 0) ::usleep(500 * 1000);
         }
-        if (blocked.exit_code == 0 || writes == 0) {
+        if (escaped || writes == 0) {
             std::cerr << "sandbox report did not find the labelled denial"
                       << (unavailable.empty() ? "" : ": " + unavailable) << '\n';
             std::filesystem::remove(shell_denied_file, ec);

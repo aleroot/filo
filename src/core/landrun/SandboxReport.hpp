@@ -2,7 +2,8 @@
 
 #include "LandrunMode.hpp"
 
-#include <chrono>
+#include <mutex>
+#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -35,7 +36,7 @@ struct SandboxDenials {
 };
 
 /// Counts the kernel's violation reports, one line of
-/// `log show --style compact` at a time. Lines that are not a report (the
+/// `log stream --style compact` at a time. Lines that are not a report (the
 /// header, the label line that follows each report) are ignored.
 class SandboxDenialTally {
 public:
@@ -62,13 +63,19 @@ struct SandboxReport {
     std::string unavailable = {};
 };
 
-inline constexpr std::chrono::milliseconds kSandboxReportTimeout = std::chrono::seconds(10);
+/// Listen while the TUI runs. A snapshot never queries the system log or
+/// waits for messages still in transit. The worker stops before its state dies.
+class SandboxReportMonitor {
+public:
+    explicit SandboxReportMonitor(LandrunMode mode);
+    [[nodiscard]] SandboxReport snapshot() const;
 
-/// This Filo's denials since @p since, read from the system log. Only macOS
-/// reports them where a user can read them; elsewhere the report says so.
-[[nodiscard]] SandboxReport collect_sandbox_report(
-    LandrunMode mode,
-    std::chrono::system_clock::time_point since,
-    std::chrono::milliseconds timeout = kSandboxReportTimeout);
+private:
+    LandrunMode mode_;
+    mutable std::mutex mutex_;
+    SandboxDenialTally tally_;
+    std::string unavailable_;
+    std::jthread worker_;
+};
 
 } // namespace core::landrun

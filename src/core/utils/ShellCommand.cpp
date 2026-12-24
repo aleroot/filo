@@ -77,7 +77,8 @@ int wait_for(pid_t child) noexcept {
 
 /// Whether @p child exits by @p deadline. It is left to be collected.
 [[nodiscard]] bool exits_by(pid_t child,
-                            std::chrono::steady_clock::time_point deadline) noexcept {
+                            std::chrono::steady_clock::time_point deadline,
+                            const std::stop_token& stop) noexcept {
     for (;;) {
         siginfo_t info{};
         const int waited = ::waitid(P_PID, static_cast<id_t>(child), &info,
@@ -87,7 +88,7 @@ int wait_for(pid_t child) noexcept {
             return true;  // nothing left to wait for; wait_for() reports it
         }
         if (info.si_pid == child) return true;
-        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
         ::usleep(10 * 1000);
     }
 }
@@ -98,6 +99,7 @@ ShellCommandResult run_shell_command(std::string_view command,
                                      const ShellCommandOptions& options,
                                      const std::function<void(std::string_view)>& consume) {
     ShellCommandResult result;
+    if (options.stop.stop_requested()) return result;
     const bool feeds_input = !options.input.empty();
     // Without a consumer the output goes to /dev/null rather than a pipe: a
     // command that daemonizes (xclip, wl-copy) would otherwise hold the pipe
@@ -173,10 +175,15 @@ ShellCommandResult run_shell_command(std::string_view command,
     std::size_t written = 0;
     std::array<char, 8192> buffer{};
     const bool bounded = options.timeout.count() > 0;
-    const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+    const auto deadline = bounded ? std::chrono::steady_clock::now() + options.timeout
+                                  : std::chrono::steady_clock::time_point::max();
     bool expired = false;
     try {
+        // Killing an exec'd stream closes its pipe and wakes poll even when
+        // silent. Unregister before reaping so the PID cannot be reused.
+        std::stop_callback cancel(options.stop, [child] { ::kill(child, SIGKILL); });
         while (out[0] >= 0 || in[1] >= 0) {
+            if (options.stop.stop_requested()) break;
             int wait_ms = -1;
             if (bounded) {
                 const auto left = std::chrono::ceil<std::chrono::milliseconds>(
@@ -217,8 +224,8 @@ ShellCommandResult run_shell_command(std::string_view command,
             }
         }
     } catch (...) {
-        // A throwing consumer must not leak the pipes or leave a zombie:
-        // closing the pipes lets the command finish, then it is collected.
+        // A silent stream may never write again to notice the closed pipe.
+        ::kill(child, SIGKILL);
         close_all();
         (void)wait_for(child);
         throw;
@@ -226,9 +233,10 @@ ShellCommandResult run_shell_command(std::string_view command,
     close_all();
     // The deadline holds past the output too: a command can close it and
     // keep running, or exit while a child of its keeps the output open.
-    if (bounded && (expired || !exits_by(child, deadline))) {
+    if ((bounded || options.stop.stop_possible())
+        && (expired || !exits_by(child, deadline, options.stop))) {
         ::kill(child, SIGKILL);
-        result.timed_out = true;
+        result.timed_out = expired || !options.stop.stop_requested();
     }
     result.exit_code = wait_for(child);
     return result;

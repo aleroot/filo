@@ -1516,8 +1516,8 @@ TEST_CASE("SessionReport shows what the sandbox blocked", "[session][report][lan
     SECTION("denials that could not be read say why") {
         const auto out = capture_session_report(budget, snap, "", "",
             core::landrun::SandboxReport{.mode = LandrunMode::workspace_write,
-                                         .unavailable = "log show timed out"});
-        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("unknown: log show timed out"));
+                                         .unavailable = "log stream unavailable"});
+        CHECK_THAT(out, Catch::Matchers::ContainsSubstring("unknown: log stream unavailable"));
     }
 }
 
