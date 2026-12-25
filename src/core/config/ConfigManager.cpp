@@ -559,6 +559,23 @@ std::optional<LoginProfileMapping> resolve_login_profile(std::string_view login_
             .default_model = "qwen3-max",
         };
     }
+    if (normalized == "mistral") {
+        // Reached with the strategy's canonical name (its aliases resolve in
+        // AuthenticationManager).
+        return LoginProfileMapping{
+            .provider_name = "mistral",
+            .auth_type = "oauth_mistral",
+            .default_model = "mistral-large-4-0",
+        };
+    }
+    if (normalized == "mistral-api") {
+        // Explicit, so it overrides an oauth_mistral set in a base config.
+        return LoginProfileMapping{
+            .provider_name = "mistral",
+            .auth_type = "api_key",
+            .default_model = "mistral-large-4-0",
+        };
+    }
     if (normalized == "zai" || normalized == "z.ai" || normalized == "z-ai") {
         return LoginProfileMapping{
             .provider_name = "zai",
@@ -762,7 +779,7 @@ AppConfig make_default_config() {
     };
 
     add_provider("openai",         "gpt-6.2-sol");
-    add_provider("mistral",        "mistral-vibe-cli-latest", "high");
+    add_provider("mistral",        "mistral-large-4-0", "high");
     add_provider("grok",           "grok-4.6", "high", {}, {}, "responses");
     add_provider("grok-4-5",       "grok-4.5", {}, {}, {}, "responses");
     add_provider("grok-4",         "grok-4");
@@ -840,7 +857,7 @@ std::string default_config_json() {
         "grok-mini":      { "model": "grok-3-mini",      "reasoning_effort": "high" },
         "grok-mini-fast": { "model": "grok-3-mini-fast", "reasoning_effort": "low" },
         "openai":         { "model": "gpt-6.2-sol" },
-        "mistral":        { "model": "mistral-vibe-cli-latest", "reasoning_effort": "high" },
+        "mistral":        { "model": "mistral-large-4-0", "reasoning_effort": "high" },
         "claude":         { "model": "claude-sonnet-5-6" },
         "claude-thinking":{ "model": "claude-sonnet-4-6", "thinking_budget": 10000 },
         "gemini":         { "model": "gemini-2.5-flash" },

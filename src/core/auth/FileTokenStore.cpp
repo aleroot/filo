@@ -130,6 +130,8 @@ std::optional<OAuthToken> FileTokenStore::load(std::string_view provider_id) {
             token.principal_id = std::string(sv);
         if (doc["team_id"].get_string().get(sv) == simdjson::SUCCESS)
             token.team_id = std::string(sv);
+        if (doc["workspace_id"].get_string().get(sv) == simdjson::SUCCESS)
+            token.workspace_id = std::string(sv);
         simdjson::dom::array scopes;
         if (doc["scopes"].get(scopes) == simdjson::SUCCESS) {
             for (auto entry : scopes) {
@@ -195,6 +197,7 @@ void FileTokenStore::save(std::string_view provider_id, const OAuthToken& token)
                 << "  \"principal_type\": \"" << core::utils::escape_json_string(token.principal_type) << "\",\n"
                 << "  \"principal_id\":  \"" << core::utils::escape_json_string(token.principal_id)  << "\",\n"
                 << "  \"team_id\":       \"" << core::utils::escape_json_string(token.team_id)       << "\",\n"
+                << "  \"workspace_id\":  \"" << core::utils::escape_json_string(token.workspace_id)  << "\",\n"
                 << "  \"scopes\":        [";
 
             for (std::size_t i = 0; i < token.scopes.size(); ++i) {

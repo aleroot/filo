@@ -5,11 +5,13 @@
  * @brief Reader for the claims of an OAuth `id_token` (a JWT).
  *
  * Shared by the flows that learn something about the signed-in account from the
- * id_token: `XaiOAuthFlow` (subject, email, principal and team claims) and the
+ * id_token: `XaiOAuthFlow` (subject, email, principal and team claims),
+ * `MistralOAuthFlow` (the token is the bearer, so its `exp` is the expiry) and the
  * Antigravity import (the `aud` claim, which is the OAuth client the Antigravity
  * app signed in with — the same client Filo authenticates as).
  */
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -24,6 +26,8 @@ struct IdTokenClaims {
     std::string principal_type;
     std::string principal_id;
     std::string team_id;
+    /// `exp` — Unix seconds after which the token is refused; 0 when absent.
+    std::int64_t expires_at = 0;
 };
 
 /**

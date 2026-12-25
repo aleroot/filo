@@ -284,7 +284,7 @@ TEST_CASE("Tool-result images move to one follow-up user message where tool mess
 
     CHECK(core::llm::protocols::AnthropicProtocol{}.tool_result_media() == ToolResultMediaPlacement::native);
     CHECK(core::llm::protocols::OpenAIProtocol{}.tool_result_media() == ToolResultMediaPlacement::follow_up_user);
-    CHECK(core::llm::protocols::MistralProtocol{}.tool_result_media() == ToolResultMediaPlacement::omit);
+    CHECK(core::llm::protocols::MistralProtocol{}.tool_result_media() == ToolResultMediaPlacement::native);
 }
 
 TEST_CASE("Anthropic Messages carries a tool-result image inside the tool_result block",

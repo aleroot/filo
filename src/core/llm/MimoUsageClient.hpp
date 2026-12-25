@@ -1,6 +1,5 @@
 #pragma once
-#include "protocols/ApiProtocol.hpp"
-#include <functional>
+#include "AccountUsageSource.hpp"
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -16,25 +15,11 @@ namespace core::llm {
 /// with the money left. nullopt when the body names no balance.
 [[nodiscard]] std::optional<protocols::RateLimitInfo> parse_mimo_balance(std::string_view body);
 
-class IMimoUsageSource {
-public:
-    virtual ~IMimoUsageSource() = default;
-    /// True when MiMo serves an account document for this host and key. Team
-    /// keys (`ttp-`) have none: the endpoint covers individual plans only.
-    [[nodiscard]] virtual bool available(
-        std::string_view base_url, const cpr::Header& request_headers) const = 0;
-    /// The account's quota, read with the chat request's own headers.
-    /// nullopt = unknown.
-    [[nodiscard]] virtual std::optional<protocols::RateLimitInfo> read(
-        std::string_view base_url, const cpr::Header& request_headers) = 0;
-};
-
-using MimoUsageFetcher = std::function<std::optional<protocols::RateLimitInfo>(
-    std::string_view base_url, const cpr::Header& request_headers)>;
-
+/// Available where MiMo serves an account document for the host and key. Team
+/// keys (`ttp-`) have none: the endpoint covers individual plans only.
 /// Defaults to a shared source so protocol clones coalesce reads per account.
 /// An injected fetcher creates an isolated cache for deterministic tests.
-[[nodiscard]] std::shared_ptr<IMimoUsageSource> make_mimo_usage_source(
-    MimoUsageFetcher fetcher = {});
+[[nodiscard]] std::shared_ptr<IAccountUsageSource> make_mimo_usage_source(
+    AccountUsageFetcher fetcher = {});
 
 } // namespace core::llm

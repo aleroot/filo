@@ -6,12 +6,20 @@
  *
  * Mistral's API is OpenAI-compatible, but mistral-vibe's backend uses a
  * distinct reasoning contract that must stay on this subclass:
- *   - `reasoning_effort` is only `"none"` or `"high"`
- *   - reasoning turns use temperature 1
+ *   - `reasoning_effort` takes each model's own levels (MistralModelTraits):
+ *     Large 4 low/medium/high, Medium 3.5 none/high, Mistral 5 low/high/max
+ *   - models that pick their own sampling get no temperature; other reasoning
+ *     turns use temperature 1
  *   - assistant thinking is replayed as typed content blocks, not a sibling field
+ *   - tool results carry their images as content chunks, within the model's
+ *     per-request image count
  *   - streams can think for several minutes (720s idle budget, matching Vibe)
+ *   - the Vibe plan's monthly and weekly usage comes from the billing API
+ *     beside each request (AccountUsageProtocol, MistralUsageClient)
  */
 
+#include "../MistralUsageClient.hpp"
+#include "AccountUsageProtocol.hpp"
 #include "OpenAIProtocol.hpp"
 
 #include <chrono>
@@ -28,11 +36,12 @@ mistral_stream_timeouts() noexcept {
     };
 }
 
-class MistralProtocol final : public OpenAIProtocol {
+class MistralProtocol final : public AccountUsageProtocol<OpenAIProtocol> {
 public:
     // Always request usage in the stream so subscription cache hits surface.
-    explicit MistralProtocol(bool stream_usage = true)
-        : OpenAIProtocol(stream_usage) {}
+    explicit MistralProtocol(std::shared_ptr<IAccountUsageSource> usage = {})
+        : AccountUsageProtocol(usage ? std::move(usage) : make_mistral_usage_source(),
+                               /*stream_usage=*/true) {}
 
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
@@ -41,10 +50,11 @@ public:
     [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
         return {.exact_length = 9, .alphanumeric = true};
     }
-    /// Mistral rejects a user message right after a tool message
-    /// ("Unexpected role 'user' after role 'tool'").
+    /// "The API accepts chunked content on tool messages" (Vibe's Mistral
+    /// adapter), so tool images stay on the tool message: a user message may
+    /// not follow one ("Unexpected role 'user' after role 'tool'").
     [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {
-        return ToolResultMediaPlacement::omit;
+        return ToolResultMediaPlacement::native;
     }
     /// Voxtral's `input_audio` is a bare base64 string, not OpenAI's object;
     /// until that shape is sent, no recording is.
@@ -62,7 +72,7 @@ public:
         const HttpResponse& response) const override;
 
     [[nodiscard]] std::unique_ptr<ApiProtocolBase> clone() const override {
-        return std::make_unique<MistralProtocol>(*this);
+        return std::make_unique<MistralProtocol>(usage_source());
     }
 
 protected:

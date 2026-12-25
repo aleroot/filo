@@ -37,6 +37,13 @@ IdTokenClaims parse_id_token_claims(std::string_view jwt) {
     claims.principal_id = read("principal_id");
     if (claims.principal_id.empty()) claims.principal_id = read("principalId");
     claims.team_id = read("team_id");
+    std::int64_t expires_at = 0;
+    if (doc["exp"].get_int64().get(expires_at) == simdjson::SUCCESS) {
+        claims.expires_at = expires_at;
+    } else if (double exp = 0; doc["exp"].get_double().get(exp) == simdjson::SUCCESS
+               && exp > 0 && exp < 9.2e18) {
+        claims.expires_at = static_cast<std::int64_t>(exp);
+    }
     return claims;
 }
 

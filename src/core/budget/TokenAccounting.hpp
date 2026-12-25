@@ -77,10 +77,15 @@ namespace core::budget {
     if (model.find("gpt-4")            != std::string_view::npos) return     8'192;
     if (model.find("gpt-3.5")          != std::string_view::npos) return    16'385;
     if (model.find("mimo-")            != std::string_view::npos) return 1'048'576;
+    if (model.find("mistral-large-4") != std::string_view::npos
+        || model.find("mistral-5-") != std::string_view::npos
+        || model.find("mistral-flash-5") != std::string_view::npos
+        || model.find("mistral-nano-5") != std::string_view::npos) return 1'048'576;
     if (model == "mistral-vibe-cli-latest"
         || model.find("mistral-medium-3.5") != std::string_view::npos
         || model.find("mistral-medium-3-5") != std::string_view::npos
-        || model == "mistral-medium-latest") return 256'000;
+        || model.find("mistral-medium-2604") != std::string_view::npos
+        || model == "mistral-medium-latest") return 262'144;
     if (model.find("mistral-small-2603") != std::string_view::npos
         || model == "mistral-small-latest") return 256'000;
     if (model.find("mistral-large-2512") != std::string_view::npos
@@ -187,6 +192,7 @@ inline constexpr RateRow kFallbackRates[] = {
     {"gpt-4",            RateMatch::Contains, {30.00, 60.00}},
     {"gpt-3.5",          RateMatch::Contains, { 0.50,  1.50}},
     {"mimo-",            RateMatch::Contains, { 0.14,  0.28}},
+    {"mistral-large-4",         RateMatch::Contains, { 0.70, 2.10}},
     {"mistral-vibe-cli-latest", RateMatch::Exact,    { 1.50, 7.50}},
     {"mistral-medium-3.5",      RateMatch::Contains, { 1.50, 7.50}},
     {"mistral-medium-3-5",      RateMatch::Contains, { 1.50, 7.50}},

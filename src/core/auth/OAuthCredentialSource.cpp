@@ -78,6 +78,7 @@ AuthInfo OAuthCredentialSource::get_auth() {
     if (!token.principal_type.empty()) auth.properties["principal_type"] = token.principal_type;
     if (!token.principal_id.empty()) auth.properties["principal_id"] = token.principal_id;
     if (!token.team_id.empty()) auth.properties["team_id"] = token.team_id;
+    if (!token.workspace_id.empty()) auth.properties["workspace_id"] = token.workspace_id;
 
     return auth;
 }

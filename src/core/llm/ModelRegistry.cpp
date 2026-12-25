@@ -194,9 +194,11 @@ constexpr LegacyModelEntry kLegacyRegistry[] = {
     { "mimo-v2.6",         1048576 },
     { "mimo-",             1048576 },
 
-    { "mistral-vibe-cli-latest", 256000 },
-    { "mistral-medium-3.5", 256000 },
-    { "mistral-medium-3-5", 256000 },
+    { "mistral-large-4",    1048576 },
+    { "mistral-vibe-cli-latest", 262144 },
+    { "mistral-medium-3.5", 262144 },
+    { "mistral-medium-3-5", 262144 },
+    { "mistral-medium-2604", 262144 },
     { "mistral-small-2603", 256000 },
     { "mistral-large-2512", 256000 },
     { "ministral-8b-2512",  256000 },
@@ -936,7 +938,7 @@ std::vector<ModelInfo> build_openai_catalog() {
     };
 }
 
-// Mistral API models (updated July 2026)
+// Mistral API models (updated December 2026, mistral-vibe 3.2.9).
 std::vector<ModelInfo> build_mistral_catalog() {
     constexpr ModelCapabilities CAP_MISTRAL_REASONING =
         CAP_FULL
@@ -945,15 +947,28 @@ std::vector<ModelInfo> build_mistral_catalog() {
 
     return {
         {
+            // Vibe's default model (DEFAULT_ACTIVE_MODEL_CONFIG).
+            .canonical_id = "mistral-large-4-0",
+            .aliases = {"mistral-large-4"},
+            .display_name = "Mistral Large 4",
+            .provider = "mistral",
+            .context_window = 1'048'576,
+            .capabilities = CAP_MISTRAL_REASONING,
+            .tier = ModelTier::Reasoning,
+            .pricing = {0.70, 2.10, 0.07, -1.0},
+            .constraints = kStandardConstraints,
+        },
+        {
             .canonical_id = "mistral-vibe-cli-latest",
             .aliases = {
                 "mistral-medium-3.5",
                 "mistral-medium-3-5",
+                "mistral-medium-2604",
                 "mistral-medium-latest",
             },
             .display_name = "Mistral Medium 3.5 (Vibe)",
             .provider = "mistral",
-            .context_window = 256'000,
+            .context_window = 262'144,
             .capabilities = CAP_MISTRAL_REASONING,
             .tier = ModelTier::Reasoning,
             .pricing = {1.50, 7.50, 0.15, -1.0},

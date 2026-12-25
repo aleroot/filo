@@ -351,6 +351,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/QwenModelTraits.cpp
     src/core/llm/QwenSubscription.cpp
     src/core/llm/ZaiModelTraits.cpp
+    src/core/llm/MistralModelTraits.cpp
     src/core/llm/LLMProvider.cpp
     src/core/llm/HttpLLMProvider.cpp
     src/core/llm/HttpStreamExchange.cpp
@@ -436,6 +437,8 @@ set(FILO_CORE_SOURCES
     src/core/llm/MiniMaxUsageClient.cpp
     src/core/llm/AccountDocumentHttp.cpp
     src/core/llm/MimoUsageClient.cpp
+    src/core/llm/AccountUsageSource.cpp
+    src/core/llm/MistralUsageClient.cpp
     src/core/llm/KimiUsageClient.cpp
     src/core/llm/KimiCacheLifetimes.cpp
     src/core/llm/protocols/GeminiProtocol.cpp
@@ -491,6 +494,8 @@ set(FILO_CORE_SOURCES
     src/core/auth/QwenSubscriptionOAuthFlow.cpp
     src/core/auth/QwenOAuthFlow.cpp
     src/core/auth/XaiOAuthFlow.cpp
+    src/core/auth/OidcOAuthFlow.cpp
+    src/core/auth/MistralOAuthFlow.cpp
     src/core/auth/OAuthTokenManager.cpp
     src/core/auth/OAuthCredentialSource.cpp
     src/core/auth/XaiOAuthCredentialSource.cpp
@@ -1134,6 +1139,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_thinking_tag_leak.cpp
     tests/test_media_rejection.cpp
     tests/test_xai_oauth.cpp
+    tests/test_mistral_oauth.cpp
     tests/test_zai_provider.cpp
     tests/test_ollama_provider.cpp
     tests/test_llamacpp_provider.cpp

@@ -1,13 +1,10 @@
 #include "MimoUsageClient.hpp"
 #include "AccountDocumentHttp.hpp"
 #include "MimoModelTraits.hpp"
-#include "UsageSnapshotCache.hpp"
 #include "transport/HttpHeaderUtils.hpp"
-#include "core/utils/Crypto.hpp"
 #include "core/utils/TimeUtils.hpp"
 #include <simdjson.h>
 #include <algorithm>
-#include <chrono>
 #include <format>
 #include <string>
 #include <utility>
@@ -30,11 +27,6 @@ std::string compact_credits(double credits) {
     return std::format("{:.0f}", credits);
 }
 
-std::string_view trimmed_base(std::string_view base_url) {
-    while (base_url.ends_with('/')) base_url.remove_suffix(1);
-    return base_url;
-}
-
 /// The request's MiMo key: `api-key`, as the built-in providers send it, or a
 /// bearer token. Empty when it carries neither.
 std::string request_key(const cpr::Header& headers) {
@@ -54,25 +46,10 @@ std::optional<RateLimitInfo> fetch_usage(std::string_view base_url, const cpr::H
         : parse_mimo_balance(read_account_document(base_url, "/platform/balance", headers));
 }
 
-class MimoUsageClient final : public IMimoUsageSource {
-    UsageSnapshotCache<RateLimitInfo> cache_{std::chrono::seconds(60)};
-    MimoUsageFetcher fetcher_;
-
-public:
-    explicit MimoUsageClient(MimoUsageFetcher fetcher) : fetcher_(std::move(fetcher)) {}
-
-    bool available(std::string_view base_url, const cpr::Header& headers) const override {
-        const std::string key = request_key(headers);
-        return is_mimo_endpoint(base_url) && !key.empty() && !key.starts_with("ttp-");
-    }
-
-    std::optional<RateLimitInfo> read(std::string_view base_url, const cpr::Header& headers) override {
-        if (!available(base_url, headers)) return std::nullopt;
-        return cache_.get(std::string(trimmed_base(base_url)) + "|"
-                              + core::utils::crypto::sha256_hex(request_key(headers)),
-                          [&] { return fetcher_(base_url, headers); });
-    }
-};
+bool usage_available(std::string_view base_url, const cpr::Header& headers) {
+    const std::string key = request_key(headers);
+    return is_mimo_endpoint(base_url) && !key.empty() && !key.starts_with("ttp-");
+}
 } // namespace
 
 std::optional<RateLimitInfo> parse_mimo_token_plan(std::string_view body) {
@@ -125,9 +102,9 @@ std::optional<RateLimitInfo> parse_mimo_balance(std::string_view body) {
     return info;
 }
 
-std::shared_ptr<IMimoUsageSource> make_mimo_usage_source(MimoUsageFetcher fetcher) {
-    if (fetcher) return std::make_shared<MimoUsageClient>(std::move(fetcher));
-    static const auto source = std::make_shared<MimoUsageClient>(fetch_usage);
+std::shared_ptr<IAccountUsageSource> make_mimo_usage_source(AccountUsageFetcher fetcher) {
+    if (fetcher) return make_cached_account_usage_source(usage_available, std::move(fetcher));
+    static const auto source = make_cached_account_usage_source(usage_available, fetch_usage);
     return source;
 }
 

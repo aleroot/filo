@@ -84,9 +84,10 @@ TEST_CASE("ModelRegistry - Legacy API returns correct context sizes for known mo
     REQUIRE(get_max_context_size("grok-1") == 128000);
 
     // Mistral (via new registry)
-    REQUIRE(get_max_context_size("mistral-vibe-cli-latest") == 256000);
-    REQUIRE(get_max_context_size("mistral-medium-3.5") == 256000);
-    REQUIRE(get_max_context_size("mistral-medium-latest") == 256000);
+    REQUIRE(get_max_context_size("mistral-large-4-0") == 1048576);
+    REQUIRE(get_max_context_size("mistral-vibe-cli-latest") == 262144);
+    REQUIRE(get_max_context_size("mistral-medium-3.5") == 262144);
+    REQUIRE(get_max_context_size("mistral-medium-latest") == 262144);
     REQUIRE(get_max_context_size("mistral-small-latest") == 256000);
     REQUIRE(get_max_context_size("mistral-large-latest") == 256000);
     REQUIRE(get_max_context_size("codestral-latest") == 128000);

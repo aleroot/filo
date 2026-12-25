@@ -1158,7 +1158,7 @@ public:
         if (!provider.has_value()) {
             ctx.append_history_fn(
                 "\nℹ  Usage: /logout <provider> "
-                "(one of: claude, google, grok, kimi, openai, qwen-subscription)\n");
+                "(one of: claude, google, grok, kimi, mistral, openai, qwen-subscription)\n");
             return;
         }
         const std::string provider_name(*provider);

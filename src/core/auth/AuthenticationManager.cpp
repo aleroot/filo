@@ -13,6 +13,7 @@
 #include "KimiOAuthFlow.hpp"
 #include "KimiSessionStore.hpp"
 #include "MimoAuthenticationStrategy.hpp"
+#include "MistralOAuthFlow.hpp"
 #include "QwenOAuthFlow.hpp"
 #include "QwenSubscriptionAuthenticationStrategy.hpp"
 #include "XaiOAuthFlow.hpp"
@@ -412,6 +413,51 @@ public:
     }
 };
 
+/// Mistral account sign-in: the Vibe plan (or the workspace's pay-as-you-go)
+/// bills the session, as in mistral-vibe. API keys stay on `mistral-api`.
+class MistralOAuthStrategy final : public IAuthStrategy {
+public:
+    std::string_view login_provider() const noexcept override { return "mistral"; }
+    std::string_view display_name() const noexcept override { return "Mistral"; }
+    std::vector<std::string_view> login_aliases() const override {
+        return {"mistral-vibe", "vibe", "le-chat"};
+    }
+    std::string_view token_store_key() const noexcept override { return "mistral"; }
+
+    std::shared_ptr<IOAuthTokenRevoker> logout_revocation_flow() const override {
+        return std::make_shared<MistralOAuthFlow>();
+    }
+
+    bool supports(std::string_view provider_type,
+                  std::string_view auth_type) const noexcept override {
+        return provider_type == "mistral" && auth_type == "oauth_mistral";
+    }
+
+    std::shared_ptr<ICredentialSource> create_credential_source(
+        const core::config::ProviderConfig& /*provider_config*/,
+        std::string_view config_dir) const override {
+        return std::make_shared<OAuthCredentialSource>(
+            token_manager(config_dir, /*allow_interactive_login=*/false));
+    }
+
+    std::vector<std::string> login(std::string_view config_dir) const override {
+        token_manager(config_dir, /*allow_interactive_login=*/true)->login();
+        return {
+            "Signed in with your Mistral account; requests use your Vibe plan's included usage.",
+            "To use an API key instead, run `filo --auth mistral-api` or export MISTRAL_API_KEY "
+            "and set auth_type to api_key.",
+        };
+    }
+
+private:
+    [[nodiscard]] std::shared_ptr<OAuthTokenManager> token_manager(
+        std::string_view config_dir, bool allow_interactive_login) const {
+        return std::make_shared<OAuthTokenManager>(
+            std::string(token_store_key()), std::make_shared<MistralOAuthFlow>(),
+            std::make_shared<FileTokenStore>(std::string(config_dir)), allow_interactive_login);
+    }
+};
+
 } // namespace
 
 AuthenticationManager::AuthenticationManager(std::string config_dir)
@@ -545,20 +591,21 @@ AuthenticationManager AuthenticationManager::create_with_defaults(std::string co
                 "Uses the General API at https://api.z.ai/api/paas/v4. "
                 "For a GLM Coding Plan subscription use `filo --auth zai-coding` instead.",
         }));
+    manager.register_strategy(std::make_shared<MistralOAuthStrategy>());
     manager.register_strategy(std::make_shared<ApiKeyPromptStrategy>(
         ApiKeyPromptStrategySpec{
-            .login_provider = "mistral",
+            .login_provider = "mistral-api",
+            .login_aliases = {"mistral-api-key", "mistral-key"},
             .display_name = "Mistral",
             .profiles = {ApiKeyLoginProfile{
                 .provider_name = "mistral",
-                .default_model = "mistral-vibe-cli-latest",
+                .default_model = "mistral-large-4-0",
             }},
             .env_var = "MISTRAL_API_KEY",
             .docs_hint =
-                "Uses api.mistral.ai. A Vibe or Studio key from console.mistral.ai "
-                "works with your subscription plan's included monthly usage. "
-                "mistral-vibe browser sign-in stores the same key as MISTRAL_API_KEY "
-                "in ~/.vibe/.env.",
+                "Uses api.mistral.ai with a key from console.mistral.ai. To sign in "
+                "with your Mistral account and use your Vibe plan, run "
+                "`filo --auth mistral` instead.",
         }));
     return manager;
 }

@@ -19,6 +19,7 @@ void inherit_refresh_context(OAuthToken& refreshed, const OAuthToken& stored) {
     if (refreshed.principal_type.empty()) refreshed.principal_type = stored.principal_type;
     if (refreshed.principal_id.empty()) refreshed.principal_id = stored.principal_id;
     if (refreshed.team_id.empty()) refreshed.team_id = stored.team_id;
+    if (refreshed.workspace_id.empty()) refreshed.workspace_id = stored.workspace_id;
 }
 
 } // namespace

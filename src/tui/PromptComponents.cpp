@@ -1149,6 +1149,11 @@ std::string format_provider_setup_hint(std::string_view provider_name,
         return "Run `filo --auth dashscope` and paste a Qwen API key, or set QWEN_API_KEY.\n"
                "For Coding Plan use `filo --auth qwen-coding` instead.\n";
     }
+    if (provider_name.starts_with("mistral") && api_key.empty()
+        && normalized_auth != "oauth_mistral") {
+        return "Run `filo --auth mistral` to sign in with your Mistral account (Vibe plan),\n"
+               "or `filo --auth mistral-api` / set MISTRAL_API_KEY to use an API key.\n";
+    }
     return {};
 }
 

@@ -81,10 +81,12 @@ TEST_CASE("context_window_for_model returns correct sizes", "[BudgetTracker]") {
     }
 
     SECTION("Mistral models") {
-        CHECK(context_window_for_model("mistral-vibe-cli-latest") == 256'000);
-        CHECK(context_window_for_model("mistral-medium-3.5")       == 256'000);
-        CHECK(context_window_for_model("mistral-medium-3-5")      == 256'000);
-        CHECK(context_window_for_model("mistral-medium-latest")   == 256'000);
+        CHECK(context_window_for_model("mistral-large-4-0")       == 1'048'576);
+        CHECK(context_window_for_model("mistral-5-flash")         == 1'048'576);
+        CHECK(context_window_for_model("mistral-vibe-cli-latest") == 262'144);
+        CHECK(context_window_for_model("mistral-medium-3.5")       == 262'144);
+        CHECK(context_window_for_model("mistral-medium-3-5")      == 262'144);
+        CHECK(context_window_for_model("mistral-medium-latest")   == 262'144);
         CHECK(context_window_for_model("mistral-small-2603")      == 256'000);
         CHECK(context_window_for_model("mistral-small-latest")    == 256'000);
         CHECK(context_window_for_model("mistral-large-2512")      == 256'000);

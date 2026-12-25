@@ -979,7 +979,7 @@ TEST_CASE("ConfigManager writes Grok-first defaults for a fresh install", "[conf
     REQUIRE(config.providers.contains("openai"));
     REQUIRE(config.providers.at("openai").model == "gpt-6.2-sol");
     REQUIRE(config.providers.contains("mistral"));
-    REQUIRE(config.providers.at("mistral").model == "mistral-vibe-cli-latest");
+    REQUIRE(config.providers.at("mistral").model == "mistral-large-4-0");
     REQUIRE(config.providers.at("mistral").reasoning_effort == "high");
     REQUIRE(config.providers.contains("kimi"));
     REQUIRE(config.providers.at("kimi").model == "kimi-k3");
@@ -1064,6 +1064,36 @@ TEST_CASE("ConfigManager persist_login_profile('kimi') selects oauth_kimi and K3
     REQUIRE(config.providers.at("kimi-code").auth_type == "oauth_kimi");
     REQUIRE(config.providers.at("kimi-code-fast").auth_type == "oauth_kimi");
     REQUIRE(config.providers.at("kimi-for-coding").auth_type == "oauth_kimi");
+
+    fs::remove_all(sandbox);
+}
+
+TEST_CASE("ConfigManager persist_login_profile switches Mistral between account and key",
+          "[config][mistral]") {
+    const fs::path sandbox = make_temp_dir("filo_config_login_mistral_profile");
+    const fs::path xdg_home = sandbox / "xdg";
+    const fs::path project_dir = sandbox / "project";
+    const fs::path global_config = xdg_home / "filo" / "config.json";
+
+    ScopedEnvVar xdg("XDG_CONFIG_HOME", xdg_home.string());
+    write_text(global_config, R"({
+        "default_provider": "openai",
+        "default_model_selection": "manual",
+        "providers": { "openai": { "type": "openai", "model": "gpt-5.4" } }
+    })");
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    manager.load(project_dir);
+
+    std::string error;
+    REQUIRE(manager.persist_login_profile("mistral", &error));
+    REQUIRE(manager.get_config().default_provider == "mistral");
+    REQUIRE(manager.get_config().providers.at("mistral").auth_type == "oauth_mistral");
+    REQUIRE(manager.get_config().providers.at("mistral").model == "mistral-large-4-0");
+
+    // An API-key login afterwards drops the account session.
+    REQUIRE(manager.persist_login_profile("mistral-api", &error));
+    REQUIRE(manager.get_config().providers.at("mistral").auth_type == "api_key");
 
     fs::remove_all(sandbox);
 }

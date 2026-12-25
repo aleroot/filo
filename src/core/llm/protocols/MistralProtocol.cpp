@@ -1,61 +1,33 @@
 #include "MistralProtocol.hpp"
 
 #include "SseUtils.hpp"
+#include "../MistralModelTraits.hpp"
 #include "../StrictToolPolicy.hpp"
-#include "core/utils/AsciiUtils.hpp"
 #include "core/version/Version.hpp"
 #include "core/utils/JsonUtils.hpp"
 
-#include <algorithm>
-#include <array>
 #include <simdjson.h>
 
 namespace core::llm::protocols {
 namespace {
 
-[[nodiscard]] std::string_view normalize_mistral_effort(
-    std::string_view effort) noexcept {
-    using core::utils::ascii::iequals;
-
-    if (iequals(effort, "low")) return "none";
-    if (iequals(effort, "medium")
-        || iequals(effort, "high")
-        || iequals(effort, "xhigh")
-        || iequals(effort, "max")
-        || iequals(effort, "ultra")) {
-        return "high";
+/// Vibe's request shaping for the model: its own sampling where it picks it,
+/// temperature 1 while a reasoning model thinks, and no more images than the
+/// model takes in one request (the oldest give way, as in Vibe's
+/// _keep_recent_images).
+[[nodiscard]] ChatRequest apply_mistral_model_traits(ChatRequest req) {
+    if (const std::size_t images = count_image_inputs(req),
+        limit = mistral_max_request_images(req.model);
+        images > limit) {
+        evict_oldest_image_inputs(req, images - limit);
     }
-    return {};
-}
+    const auto traits = find_mistral_model_traits(req.model);
+    if (!traits) return req;
 
-[[nodiscard]] bool is_mistral_reasoning_model(std::string_view model) noexcept {
-    using core::utils::ascii::iequals;
-    static constexpr std::array<std::string_view, 6> kModels{
-        "mistral-vibe-cli-latest",
-        "mistral-medium-3.5",
-        "mistral-medium-3-5",
-        "mistral-medium-latest",
-        "mistral-small-2603",
-        "mistral-small-latest",
-    };
-    return std::ranges::any_of(kModels, [&](std::string_view candidate) {
-        return iequals(model, candidate);
-    });
-}
-
-[[nodiscard]] bool should_replay_thinking(const ChatRequest& req) noexcept {
-    return is_mistral_reasoning_model(req.model)
-        && !normalize_mistral_effort(req.effort).empty();
-}
-
-[[nodiscard]] ChatRequest apply_mistral_reasoning_defaults(ChatRequest req) {
-    if (!is_mistral_reasoning_model(req.model)) return req;
-
-    if (req.effort.empty()) {
-        // mistral-vibe's default model card is thinking=high.
-        req.effort = "high";
-    }
-    if (!normalize_mistral_effort(req.effort).empty()) {
+    if (traits->picks_own_sampling) {
+        req.temperature.reset();
+    } else if (const std::string_view effort = mistral_wire_effort(req.model, req.effort);
+               !effort.empty() && effort != "none") {
         req.temperature = 1.0F;
     }
     return req;
@@ -81,12 +53,14 @@ namespace {
 } // namespace
 
 std::string MistralProtocol::serialize(const ChatRequest& req) const {
-    const ChatRequest adjusted = apply_mistral_reasoning_defaults(req);
+    const ChatRequest adjusted = apply_mistral_model_traits(req);
 
     Serializer::Options options = serializer_options();
     options.strict_tools = configured_strict_tool_dialect(
         ToolSchemaWire::OpenAI, adjusted.model);
-    if (should_replay_thinking(adjusted)) {
+    // Earlier reasoning goes back to any model known to reason, its own
+    // effort aside (Vibe's takes_reasoning_input).
+    if (!mistral_reasoning_capabilities(adjusted.model).empty()) {
         options.reasoning_layout = Serializer::ReasoningContentLayout::ThinkingBlocks;
         options.reasoning_protocol = std::string(name());
     }
@@ -105,9 +79,7 @@ std::string MistralProtocol::serialize(const ChatRequest& req) const {
 
 void MistralProtocol::append_extra_fields(std::string& payload,
                                           const ChatRequest& req) const {
-    if (!reasoning_capabilities(req.model).supports_effort()) return;
-
-    const std::string_view effort = normalize_mistral_effort(req.effort);
+    const std::string_view effort = mistral_wire_effort(req.model, req.effort);
     if (effort.empty()) return;
 
     payload += R"(,"reasoning_effort":")";
@@ -117,14 +89,24 @@ void MistralProtocol::append_extra_fields(std::string& payload,
 
 ReasoningCapabilities MistralProtocol::reasoning_capabilities(
     std::string_view model) const noexcept {
-    if (!is_mistral_reasoning_model(model)) return {};
-    return ReasoningCapability::Effort | ReasoningCapability::MaxEffort;
+    return mistral_reasoning_capabilities(model);
 }
 
 cpr::Header MistralProtocol::build_headers(
     const core::auth::AuthInfo& auth) const {
     cpr::Header headers = OpenAIProtocol::build_headers(auth);
     headers["User-Agent"] = std::string(core::version::user_agent);
+    // An account sign-in's ID token names a user, not a tenant: the platform
+    // gateway takes the tenant from these headers (Vibe's OidcTenant.headers).
+    const auto property = [&](std::string_view key) -> std::string_view {
+        const auto it = auth.properties.find(std::string(key));
+        return it == auth.properties.end() ? std::string_view{} : std::string_view(it->second);
+    };
+    if (property("oauth") != "1") return headers;
+    for (const auto& [key, header] : {std::pair{"organization_id", "x-external-organization-id"},
+                                      std::pair{"workspace_id", "x-external-workspace-id"}}) {
+        if (const auto value = property(key); !value.empty()) headers[header] = std::string(value);
+    }
     return headers;
 }
 
@@ -138,13 +120,13 @@ std::string MistralProtocol::format_error_message(
     switch (response.status_code) {
         case 401:
             return "[Mistral API Error 401: Authentication failed. "
-                   "Check MISTRAL_API_KEY, or run `filo --auth mistral`. "
-                   "A Vibe/Studio key from console.mistral.ai uses your "
-                   "subscription plan's included usage.]";
+                   "Run `filo --auth mistral` to sign in with your Mistral "
+                   "account, or check MISTRAL_API_KEY (`filo --auth mistral-api`).]";
         case 402:
             return "[Mistral API Error 402: Payment required. "
-                   "Your plan's included usage may be exhausted. "
-                   "Enable pay-as-you-go in Admin or wait for the next billing period.]";
+                   "Your Vibe plan's weekly included usage, or your account's credit, "
+                   "may be used up. Enable pay-as-you-go at admin.mistral.ai or wait "
+                   "for the weekly reset.]";
         case 403:
             return "[Mistral API Error 403: Permission denied. "
                    + (detail.empty()

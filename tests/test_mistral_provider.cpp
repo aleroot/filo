@@ -1,3 +1,4 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -6,6 +7,7 @@
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/ProviderFactory.hpp"
 #include "core/llm/Models.hpp"
+#include "core/llm/MistralUsageClient.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/llm/protocols/MistralProtocol.hpp"
 #include "core/version/Version.hpp"
@@ -85,44 +87,133 @@ TEST_CASE("Mistral serializer - max_tokens included when set", "[mistral][serial
                  Catch::Matchers::ContainsSubstring(R"("max_tokens":2048)"));
 }
 
-TEST_CASE("Mistral protocol mirrors Vibe reasoning effort semantics",
+namespace {
+
+[[nodiscard]] std::string serialized_effort(std::string_view model, std::string_view effort) {
+    MistralProtocol protocol;
+    auto request = make_mistral_request(std::string(model));
+    request.effort = std::string(effort);
+    const std::string payload = protocol.serialize(request);
+    const auto at = payload.find(R"("reasoning_effort":")");
+    if (at == std::string::npos) return "<omitted>";
+    const auto begin = at + std::string_view(R"("reasoning_effort":")").size();
+    return payload.substr(begin, payload.find('"', begin) - begin);
+}
+
+} // namespace
+
+TEST_CASE("Mistral Medium 3.5 takes only none or high, as in Vibe",
           "[mistral][serializer][effort]") {
     MistralProtocol protocol;
-
     auto high = make_mistral_request("mistral-vibe-cli-latest");
     high.effort = "max";
     high.temperature = 0.2F;
     const auto high_payload = protocol.serialize(high);
-    REQUIRE_THAT(high_payload,
-                 Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
-    REQUIRE_THAT(high_payload,
-                 !Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"max")"));
-    REQUIRE_THAT(high_payload,
-                 Catch::Matchers::ContainsSubstring(R"("temperature":1)"));
+    CHECK_THAT(high_payload, Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
+    CHECK_THAT(high_payload, Catch::Matchers::ContainsSubstring(R"("temperature":1)"));
 
-    auto low = make_mistral_request("mistral-vibe-cli-latest");
-    low.effort = "low";
-    REQUIRE_THAT(protocol.serialize(low),
-                 Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"none")"));
-
+    CHECK(serialized_effort("mistral-vibe-cli-latest", "low") == "none");
+    CHECK(serialized_effort("mistral-medium-3.5", "medium") == "high");
     // xhigh (what `ultrathink` asks for) and ultra must raise, not drop, reasoning.
-    for (const char* stronger : {"xhigh", "ultra"}) {
-        INFO(stronger);
-        auto request = make_mistral_request("mistral-vibe-cli-latest");
-        request.effort = stronger;
-        REQUIRE_THAT(protocol.serialize(request),
-                     Catch::Matchers::ContainsSubstring(R"("reasoning_effort":"high")"));
+    CHECK(serialized_effort("mistral-medium-latest", "xhigh") == "high");
+    CHECK(serialized_effort("mistral-medium-2604", "ultra") == "high");
+    // Off goes out as none to a model known to reason (Vibe's _EFFORT_WIRE).
+    CHECK(serialized_effort("mistral-vibe-cli-latest", "off") == "none");
+}
+
+TEST_CASE("Mistral Large 4 takes low, medium and high and picks its own sampling",
+          "[mistral][serializer][effort]") {
+    for (const char* level : {"low", "medium", "high"}) {
+        CHECK(serialized_effort("mistral-large-4-0", level) == level);
     }
+    CHECK(serialized_effort("mistral-large-4", "max") == "high");
+    CHECK(serialized_effort("mistral-large-4-0", "xhigh") == "high");
+    // It cannot stop reasoning: off is its lowest level.
+    CHECK(serialized_effort("mistral-large-4-0", "off") == "low");
+    // Unset is Vibe's default thinking level.
+    CHECK(serialized_effort("mistral-large-4-0", "") == "high");
 
-    auto off = make_mistral_request("mistral-vibe-cli-latest");
-    off.effort = "off";
-    REQUIRE_THAT(protocol.serialize(off),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
+    MistralProtocol protocol;
+    auto request = make_mistral_request("mistral-large-4-0");
+    request.temperature = 0.2F;
+    CHECK_THAT(protocol.serialize(request),
+               !Catch::Matchers::ContainsSubstring("temperature"));
+}
 
-    auto non_reasoning = make_mistral_request("codestral-latest");
-    non_reasoning.effort = "high";
-    REQUIRE_THAT(protocol.serialize(non_reasoning),
-                 !Catch::Matchers::ContainsSubstring("reasoning_effort"));
+TEST_CASE("Mistral 5 and served third-party models round to their own levels",
+          "[mistral][serializer][effort]") {
+    CHECK(serialized_effort("mistral-5-flash", "medium") == "low");
+    CHECK(serialized_effort("mistral-5-nano", "xhigh") == "high");
+    CHECK(serialized_effort("mistral-flash-5-0", "max") == "max");
+    CHECK(serialized_effort("mistral-5-flash", "ultra") == "max");
+    CHECK(serialized_effort("mistral-5-flash", "off") == "low");
+    CHECK(serialized_effort("zai-glm-5-4", "off") == "low");
+    CHECK(serialized_effort("deepseek-v4-1-flash-1017", "xhigh") == "xhigh");
+    CHECK(serialized_effort("deepseek-v4-1-flash-1017", "off") == "none");
+    // A route prefix is not part of the model's name.
+    CHECK(serialized_effort("mistral/mistral-large-4-0", "medium") == "medium");
+}
+
+TEST_CASE("Mistral models without reasoning get no effort",
+          "[mistral][serializer][effort]") {
+    for (const char* model : {"codestral-latest", "mistral-large-2512", "ministral-8b-2512"}) {
+        INFO(model);
+        CHECK(serialized_effort(model, "high") == "<omitted>");
+    }
+}
+
+TEST_CASE("Mistral requests keep the model's per-request image count",
+          "[mistral][serializer][images]") {
+    MistralProtocol protocol;
+    const auto with_images = [](std::string model, int count) {
+        ChatRequest request = make_mistral_request(std::move(model));
+        for (int i = 0; i < count; ++i) {
+            request.messages.back().content_parts.push_back(ContentPart::make_image_url(
+                "data:image/png;base64,aW1hZ2U" + std::to_string(i)));
+        }
+        return request;
+    };
+    const auto image_parts = [](const std::string& payload) {
+        std::size_t count = 0;
+        for (auto at = payload.find(R"("type":"image_url")"); at != std::string::npos;
+             at = payload.find(R"("type":"image_url")", at + 1)) {
+            ++count;
+        }
+        return count;
+    };
+
+    const std::string medium = protocol.serialize(with_images("mistral-medium-3.5", 10));
+    CHECK(image_parts(medium) == 8);
+    CHECK_THAT(medium, Catch::Matchers::ContainsSubstring("provider image limit"));
+    // The newest images are the ones kept.
+    CHECK_THAT(medium, Catch::Matchers::ContainsSubstring("aW1hZ2U9"));
+    CHECK_THAT(medium, !Catch::Matchers::ContainsSubstring("aW1hZ2U0\""));
+
+    CHECK(image_parts(protocol.serialize(with_images("mistral-large-4-0", 10))) == 10);
+    // A model Filo does not know gets the count every Mistral model takes.
+    CHECK(image_parts(protocol.serialize(with_images("pixtral-next", 10))) == 8);
+}
+
+TEST_CASE("Mistral tool results carry their images on the tool message",
+          "[mistral][serializer][images]") {
+    CHECK(MistralProtocol{}.tool_result_media() == ToolResultMediaPlacement::native);
+
+    MistralProtocol protocol;
+    ChatRequest request = make_mistral_request("mistral-large-4-0");
+    request.messages.push_back(Message{
+        .role = "assistant",
+        .tool_calls = {{.id = "abc123XYZ", .function = {.name = "read", .arguments = "{}"}}},
+    });
+    Message result{.role = "tool", .content = "screenshot.png", .name = "read",
+                   .tool_call_id = "abc123XYZ"};
+    result.content_parts.push_back(
+        ContentPart::make_image_url("data:image/png;base64,aW1hZ2U="));
+    request.messages.push_back(std::move(result));
+
+    const std::string payload = protocol.serialize(request);
+    const auto tool = payload.find(R"("role":"tool")");
+    REQUIRE(tool != std::string::npos);
+    CHECK(payload.find(R"("type":"image_url")", tool) != std::string::npos);
 }
 
 TEST_CASE("Mistral serializer - tool definition uses OpenAI parameters format",
@@ -259,7 +350,7 @@ TEST_CASE("Mistral protocol omits an empty text chunk when replaying reasoning",
             R"("content":[{"type":"thinking","thinking":[{"type":"text","text":"Let me think step by step."}]}])"));
 }
 
-TEST_CASE("Mistral protocol drops thinking blocks when effort is off",
+TEST_CASE("Mistral protocol replays thinking to any model known to reason",
           "[mistral][serializer][thinking]") {
     MistralProtocol protocol;
     ChatRequest req;
@@ -268,10 +359,15 @@ TEST_CASE("Mistral protocol drops thinking blocks when effort is off",
     req.messages.push_back(Message{
         .role = "assistant",
         .content = "answer",
-        .reasoning_content = "hidden",
+        .reasoning_content = "earlier",
         .reasoning_protocol = "mistral",
     });
+    // Vibe's takes_reasoning_input: the model reasons, whatever this turn's effort.
+    REQUIRE_THAT(protocol.serialize(req),
+                 Catch::Matchers::ContainsSubstring(R"("type":"thinking")"));
 
+    // A model without reasoning rejects reasoning input.
+    req.model = "mistral-large-2512";
     const auto payload = protocol.serialize(req);
     REQUIRE_THAT(payload,
                  !Catch::Matchers::ContainsSubstring(R"("type":"thinking")"));
@@ -303,6 +399,8 @@ TEST_CASE("Mistral protocol formats subscription auth errors",
     const cpr::Header headers;
     const protocols::HttpResponse unauthorized{401, "{}", headers};
     REQUIRE_THAT(protocol.format_error_message(unauthorized),
+                 Catch::Matchers::ContainsSubstring("filo --auth mistral"));
+    REQUIRE_THAT(protocol.format_error_message(unauthorized),
                  Catch::Matchers::ContainsSubstring("MISTRAL_API_KEY"));
 
     const protocols::HttpResponse limited{
@@ -317,4 +415,148 @@ TEST_CASE("filo --auth mistral is a first-class login",
         core::auth::AuthenticationManager::create_with_defaults("/tmp")
             .available_login_providers();
     REQUIRE(std::ranges::find(providers, std::string("mistral")) != providers.end());
+    REQUIRE(std::ranges::find(providers, std::string("mistral-api")) != providers.end());
+}
+
+TEST_CASE("Mistral account sessions send the tenant the gateway needs",
+          "[mistral][auth][headers]") {
+    MistralProtocol protocol;
+    core::auth::AuthInfo account;
+    account.headers["Authorization"] = "Bearer id-token";
+    account.properties = {{"oauth", "1"}, {"organization_id", "org-1"}, {"workspace_id", "ws-1"}};
+    const cpr::Header headers = protocol.build_headers(account);
+    CHECK(headers.at("x-external-organization-id") == "org-1");
+    CHECK(headers.at("x-external-workspace-id") == "ws-1");
+    CHECK(headers.at("Authorization") == "Bearer id-token");
+
+    // An API key carries no tenant, and none comes from elsewhere.
+    core::auth::AuthInfo key;
+    key.headers["Authorization"] = "Bearer key";
+    key.properties = {{"organization_id", "org-1"}};
+    const cpr::Header key_headers = protocol.build_headers(key);
+    CHECK_FALSE(key_headers.contains("x-external-organization-id"));
+    CHECK_FALSE(key_headers.contains("x-external-workspace-id"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Vibe plan usage — /v1/billing/subscription + /v1/billing/budget
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+constexpr std::string_view kProSubscription =
+    R"({"plan_name":"INDIVIDUAL","vibe_payg_enabled":false})";
+constexpr std::string_view kBudget = R"({"vibe_budget":{
+    "usage_percentage":42.7,"included":true,"reset_at":"2027-01-01T00:00:00Z",
+    "payg_enabled":null,"windows":[
+        {"name":"week","usage_percentage":100,"resets_at":"2026-12-28T09:00:00Z"},
+        {"name":"day","usage_percentage":3},
+        {"name":"week"}]}})";
+
+} // namespace
+
+TEST_CASE("Mistral billing becomes the Vibe plan's month and week",
+          "[mistral][usage]") {
+    const auto info = parse_mistral_billing(kProSubscription, kBudget);
+    REQUIRE(info);
+    CHECK(info->subscription.tier_label == "Mistral Vibe Pro");
+    REQUIRE(info->usage_windows.size() == 2);
+    CHECK(info->usage_windows[0].label == "30d");
+    CHECK(info->usage_windows[0].utilization == Catch::Approx(0.427F));
+    CHECK(info->usage_windows[0].resets_at == 1798761600);
+    CHECK(info->subscription_ends_at == 1798761600);
+    // Only the week is shown; a malformed window is dropped alone.
+    CHECK(info->usage_windows[1].label == "7d");
+    CHECK(info->usage_windows[1].resets_at == 1798448400);
+    // A spent week pauses Vibe Code unless pay-as-you-go covers it.
+    CHECK(info->is_rate_limited);
+    CHECK_FALSE(info->subscription.limit_reached_reason.empty());
+}
+
+TEST_CASE("Mistral pay-as-you-go keeps a spent plan usable", "[mistral][usage]") {
+    const auto info = parse_mistral_billing(
+        R"({"plan_name":"MAX","vibe_payg_enabled":true})", kBudget);
+    REQUIRE(info);
+    CHECK(info->subscription.tier_label == "Mistral Vibe Max");
+    CHECK_FALSE(info->is_rate_limited);
+    CHECK_THAT(info->subscription.notice, Catch::Matchers::ContainsSubstring("Pay-as-you-go"));
+}
+
+TEST_CASE("Mistral billing without a Vibe allowance shows only the plan",
+          "[mistral][usage]") {
+    // No allowance (`included` false, or an old Billing's zero initial_budget).
+    for (const std::string_view budget : {
+             R"({"vibe_budget":{"usage_percentage":0,"included":false}})",
+             R"({"vibe_budget":{"usage_percentage":0,"initial_budget":0}})",
+             R"({"vibe_budget":null})", ""}) {
+        INFO(budget);
+        const auto info = parse_mistral_billing(R"({"plan_name":"Scale"})", budget);
+        REQUIRE(info);
+        CHECK(info->subscription.tier_label == "Mistral Vibe Scale");
+        CHECK(info->usage_windows.empty());
+    }
+    // An old Billing's positive initial_budget still means an allowance.
+    const auto legacy = parse_mistral_billing(
+        "", R"({"vibe_budget":{"usage_percentage":10,"initial_budget":20}})");
+    REQUIRE(legacy);
+    CHECK(legacy->usage_windows.size() == 1);
+    // A 403 on both (a member without the permission) is no reading at all.
+    CHECK_FALSE(parse_mistral_billing("", ""));
+    CHECK_FALSE(parse_mistral_billing("not json", "{}"));
+}
+
+TEST_CASE("Mistral reads the plan only on its own API with a credential",
+          "[mistral][usage]") {
+    int reads = 0;
+    const auto usage = make_mistral_usage_source([&](std::string_view, const cpr::Header&) {
+        ++reads;
+        return parse_mistral_billing(kProSubscription, kBudget);
+    });
+    constexpr std::string_view kApi = "https://api.mistral.ai/v1/";
+    const cpr::Header key{{"Authorization", "Bearer token"}};
+
+    MistralProtocol protocol(usage);
+    CHECK(protocol.refresh_rate_limit(kApi, key, {}) == QuotaReading::Read);
+    CHECK(protocol.last_rate_limit().usage_windows.size() == 2);
+    // A clone shares the source, never a reading, so the account is not read again.
+    const auto clone = protocol.clone();
+    CHECK(clone->last_rate_limit().usage_windows.empty());
+    CHECK(clone->refresh_rate_limit(kApi, key, {}) == QuotaReading::Read);
+    CHECK(reads == 1);
+
+    CHECK(protocol.refresh_rate_limit("https://relay.example/v1", key, {})
+          == QuotaReading::Unavailable);
+    CHECK(protocol.refresh_rate_limit(kApi, {}, {}) == QuotaReading::Unavailable);
+    CHECK(reads == 1);
+
+    // The reading started with a request lands beside the response's own state.
+    ChatRequest request = make_mistral_request("mistral-large-4-0");
+    cpr::Header headers = key;
+    MistralProtocol fresh(usage);
+    fresh.prepare_headers(headers, request, kApi);
+    fresh.on_response(HttpResponse{429, "{}", {{"retry-after", "7"}}});
+    fresh.enrich_rate_limit(kApi, headers, HttpResponse{429, "{}", {}});
+    CHECK(fresh.last_rate_limit().retry_after == 7);
+    CHECK(fresh.last_rate_limit().usage_windows.size() == 2);
+    CHECK(fresh.last_rate_limit().subscription.tier_label == "Mistral Vibe Pro");
+
+    // A refresh after the plan resets stops reporting the limit.
+    bool spent = true;
+    MistralProtocol resetting(make_cached_account_usage_source(
+        [](std::string_view, const cpr::Header&) { return true; },
+        [&](std::string_view, const cpr::Header&) {
+            return parse_mistral_billing(
+                kProSubscription,
+                spent ? kBudget : R"({"vibe_budget":{"usage_percentage":1,"included":true}})");
+        },
+        std::chrono::seconds(0)));
+    CHECK(resetting.refresh_rate_limit(kApi, key, {}) == QuotaReading::Read);
+    CHECK(resetting.last_rate_limit().is_rate_limited);
+    spent = false;
+    CHECK(resetting.refresh_rate_limit(kApi, key, {}) == QuotaReading::Read);
+    CHECK_FALSE(resetting.last_rate_limit().is_rate_limited);
+
+    MistralProtocol failing(make_mistral_usage_source(
+        [](std::string_view, const cpr::Header&) { return std::nullopt; }));
+    CHECK(failing.refresh_rate_limit(kApi, key, {}) == QuotaReading::Failed);
 }

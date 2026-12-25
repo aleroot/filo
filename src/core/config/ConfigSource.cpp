@@ -327,6 +327,7 @@ bool same_login(const core::auth::OAuthToken& a, const core::auth::OAuthToken& b
     };
     if (conflict(a.issuer, b.issuer) || conflict(a.client_id, b.client_id)
         || conflict(a.organization_id, b.organization_id) || conflict(a.team_id, b.team_id)
+        || conflict(a.workspace_id, b.workspace_id)
         || conflict(a.principal_id, b.principal_id)) {
         return false;
     }

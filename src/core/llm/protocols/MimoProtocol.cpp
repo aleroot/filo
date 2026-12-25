@@ -199,42 +199,7 @@ void MimoProtocol::prepare_headers(cpr::Header& headers,
                                    const ChatRequest& request,
                                    std::string_view base_url) {
     if (!request.session_id.empty()) headers["x-session-affinity"] = request.session_id;
-    usage_prefetch_.drop();
-    if (!usage_->available(base_url, headers)) return;
-    usage_prefetch_.start([usage = usage_, base = std::string(base_url), headers] {
-        return usage->read(base, headers);
-    });
-}
-
-void MimoProtocol::on_response(const HttpResponse& response) {
-    OpenAIProtocol::on_response(response);
-    rate_limit_ = OpenAIProtocol::last_rate_limit();
-}
-
-void MimoProtocol::merge_usage(RateLimitInfo usage) {
-    rate_limit_.usage_windows = std::move(usage.usage_windows);
-    rate_limit_.subscription = std::move(usage.subscription);
-    rate_limit_.subscription_ends_at = usage.subscription_ends_at;
-    rate_limit_.is_rate_limited |= usage.is_rate_limited;
-}
-
-void MimoProtocol::enrich_rate_limit(std::string_view base_url,
-                                     const cpr::Header& request_headers,
-                                     const HttpResponse&) {
-    if (!usage_->available(base_url, request_headers)) return;
-    if (auto usage = usage_prefetch_.take([&] { return usage_->read(base_url, request_headers); })) {
-        merge_usage(std::move(*usage));
-    }
-}
-
-QuotaReading MimoProtocol::refresh_rate_limit(std::string_view base_url,
-                                              const cpr::Header& request_headers,
-                                              std::string_view) {
-    if (!usage_->available(base_url, request_headers)) return QuotaReading::Unavailable;
-    auto usage = usage_->read(base_url, request_headers);
-    if (!usage) return QuotaReading::Failed;
-    merge_usage(std::move(*usage));
-    return QuotaReading::Read;
+    AccountUsageProtocol::prepare_headers(headers, request, base_url);
 }
 
 std::string MimoProtocol::format_error_message(

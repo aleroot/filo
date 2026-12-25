@@ -17,6 +17,7 @@
 #include "protocols/OpenAIProtocol.hpp"
 #include "protocols/ZaiProtocol.hpp"
 #include "protocols/OpenAIResponsesProtocol.hpp"
+#include "MistralEndpoints.hpp"
 #include "protocols/MistralProtocol.hpp"
 #include "protocols/MimoProtocol.hpp"
 #include "protocols/KimiProtocol.hpp"
@@ -260,6 +261,16 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
         base_url = "https://cli-chat-proxy.grok.com/v1";
         if (wire_api.empty()) wire_api = "responses";
         core::logging::debug("Using Grok OAuth session endpoint: {}", base_url);
+    }
+
+    // A Mistral account's ID token goes only to the hosts its registration
+    // names (Vibe's audience and regional API origins), never a custom one.
+    if (cred && canonical_type == "mistral" && normalized_auth_type == "oauth_mistral"
+        && !is_mistral_api_base(base_url)) {
+        core::logging::warn(
+            "Ignoring the base_url configured for '{}': a Mistral account "
+            "sign-in is only sent to Mistral's API.", name);
+        base_url = std::string(kMistralApiBases.front());
     }
 
     if (cred && canonical_type == "gemini" && normalized_auth_type == "oauth_google") {

@@ -66,14 +66,26 @@ TEST_CASE("OpenAI protocols own their reasoning capability policy", "[llm][effor
 TEST_CASE("Mistral protocol owns its reasoning model allow-list",
           "[llm][effort][mistral]") {
     MistralProtocol protocol;
+    // Medium 3.5 takes none or high (Vibe's KNOWN_MODELS row).
     for (const auto model : {"mistral-vibe-cli-latest", "mistral-medium-3.5",
                              "mistral-medium-latest", "mistral-small-2603",
                              "MISTRAL-SMALL-LATEST"}) {
         CAPTURE(model);
         CHECK(supports(protocol, model, ReasoningCapability::Effort));
-        CHECK(supports(protocol, model, ReasoningCapability::MaxEffort));
+        CHECK(supports(protocol, model, ReasoningCapability::Disable));
+        CHECK(supports(protocol, model, ReasoningCapability::MapsMediumToHigh));
+        CHECK_FALSE(supports(protocol, model, ReasoningCapability::MaxEffort));
     }
+    // Large 4 always reasons, at low, medium or high.
+    CHECK(supports(protocol, "mistral-large-4-0", ReasoningCapability::Effort));
+    CHECK(supports(protocol, "mistral-large-4-0", ReasoningCapability::Required));
+    CHECK_FALSE(supports(protocol, "mistral-large-4-0", ReasoningCapability::Disable));
+    CHECK_FALSE(supports(protocol, "mistral-large-4-0", ReasoningCapability::MaxEffort));
+    CHECK_FALSE(supports(protocol, "mistral-large-4-0", ReasoningCapability::MapsMediumToHigh));
+    // Mistral 5 reaches max.
+    CHECK(supports(protocol, "mistral-5-flash", ReasoningCapability::MaxEffort));
     CHECK_FALSE(supports(protocol, "mistral-large-latest", ReasoningCapability::Effort));
+    CHECK_FALSE(supports(protocol, "mistral-large-2512", ReasoningCapability::Effort));
     CHECK_FALSE(supports(protocol, "codestral-latest", ReasoningCapability::Effort));
 }
 

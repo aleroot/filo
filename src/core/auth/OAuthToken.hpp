@@ -33,6 +33,7 @@ struct OAuthToken {
     std::string principal_type; // xAI personal/team principal type
     std::string principal_id;   // xAI selected principal identifier
     std::string team_id;        // xAI team identifier, when selected
+    std::string workspace_id;   // Mistral workspace the session acts in
 
     bool is_valid() const noexcept {
         if (access_token.empty()) return false;
