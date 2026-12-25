@@ -869,36 +869,18 @@ std::string_view request_id_of(simdjson::dom::element doc) {
 }
 } // namespace
 
-TEST_CASE("GeminiAntigravityProtocol rotates daily and sandbox on failed attempts",
+TEST_CASE("GeminiAntigravityProtocol retries on the daily host",
           "[gemini][antigravity][failover]") {
+    // The hub's sandbox failover host refuses non-Google users with an
+    // UberProxy 403, which replaced the error that caused the retry.
     GeminiAntigravityProtocol protocol;
     cpr::Header headers;
     const std::string daily = std::string(kAntigravityEndpoint);
-    const std::string sandbox = std::string(kAntigravitySandboxEndpoint);
-    const auto url = [&](std::string_view base) { return protocol.build_url(base, "m"); };
-    const auto fail = [&](int status) { protocol.on_response(HttpResponse{status, {}, headers}); };
     const std::string tail = "/v1internal:streamGenerateContent?alt=sse";
-
-    REQUIRE(url(daily) == daily + tail);
-    fail(503);
-    REQUIRE(url(daily) == sandbox + tail);
-    fail(0);                                  // transport failure
-    REQUIRE(url(daily) == daily + tail);      // cycles back
-    fail(429);
-    REQUIRE(url(daily + "/") == sandbox + tail);
-    fail(400);                                // not an endpoint failure
-    REQUIRE(url(daily) == sandbox + tail);
-    protocol.on_response(HttpResponse{200, {}, headers});
-    REQUIRE(url(daily) == sandbox + tail);
-}
-
-TEST_CASE("GeminiAntigravityProtocol never rotates a user-supplied endpoint",
-          "[gemini][antigravity][failover]") {
-    GeminiAntigravityProtocol protocol;
-    cpr::Header headers;
-    protocol.on_response(HttpResponse{503, {}, headers});
-    REQUIRE(protocol.build_url("http://localhost:9999", "m")
-            == "http://localhost:9999/v1internal:streamGenerateContent?alt=sse");
+    for (const int status : {503, 0, 429}) {
+        protocol.on_response(HttpResponse{status, {}, headers});
+        REQUIRE(protocol.build_url(daily, "m") == daily + tail);
+    }
 }
 
 TEST_CASE("GeminiAntigravityProtocol retries only transient failures",

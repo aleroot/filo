@@ -7,10 +7,9 @@
 
 namespace core::llm::protocols {
 
-/// Cloud Code Assist hosts the real Antigravity client uses, in rotation
-/// order; single source of truth lives in core::auth::antigravity.
+/// Cloud Code Assist host the real Antigravity client uses; single source of
+/// truth lives in core::auth::antigravity.
 using core::auth::antigravity::kAntigravityEndpoint;
-using core::auth::antigravity::kAntigravitySandboxEndpoint;
 
 /// Latest Antigravity client release; single source of truth lives in
 /// core::auth::antigravity so the control plane reports the same identity.
@@ -103,10 +102,10 @@ struct GoogleErrorVerdict {
  *  - retries: capacity shortages (`MODEL_CAPACITY_EXHAUSTED`) and other
  *    429/5xx are retried on a ~1.5 min ladder that honours a short
  *    `RetryInfo` delay; a spent quota (`QUOTA_EXHAUSTED`) fails at once;
- *  - host rotation: each failed attempt (transport error, 408, 429, 5xx) moves
- *    the next retry to the following host of daily -> sandbox -> daily ...
- *    `build_url` reflects that, so HttpLLMProvider needs no endpoint logic;
- *    a user-supplied CODE_ASSIST_ENDPOINT never rotates;
+ *  - one host: every attempt goes to the daily host. The hub's failover
+ *    host, `daily-cloudcode-pa.sandbox.googleapis.com`, is restricted to
+ *    Google-internal users (UberProxy 403, "Sandbox Service Lockdown",
+ *    observed 2026-12-25), so a retry there only replaced the real error;
  *  - plan usage: after each response the 5-hour and weekly windows of the
  *    quota group the SKU belongs to are read (`retrieveUserQuota` and
  *    `retrieveUserQuotaSummary`, see AntigravityUsageClient) for the status bar;
@@ -159,8 +158,6 @@ public:
         const core::auth::AuthInfo& auth) const override;
     void prepare_headers(cpr::Header& headers, const ChatRequest& request,
                          std::string_view base_url) override;
-    [[nodiscard]] std::string build_url(std::string_view base_url,
-                                        std::string_view model) const override;
     void on_response(const HttpResponse& response) override;
     void enrich_rate_limit(std::string_view base_url, const cpr::Header& headers,
                            const HttpResponse& response) override;
@@ -197,8 +194,6 @@ private:
     [[nodiscard]] std::string envelope_tail(std::string_view request_type) const;
 
     CreditSpending credits_;
-    /// Failed attempts seen by this per-stream clone; selects the host.
-    int failed_attempts_ = 0;
     std::shared_ptr<antigravity::IUsageSource> usage_;
     /// SKU and Code Assist project of the request this clone is streaming,
     /// latched by prepare_request() so the quota read matches the wire.

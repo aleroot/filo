@@ -34,8 +34,8 @@ namespace core::auth {
  * account could be suspended or banned.
  *
  * The Cloud Code Assist backend it talks to is the daily host
- * (`daily-cloudcode-pa.googleapis.com`, sandbox as streaming failover) the
- * real Antigravity client uses, not gemini-cli's production host; the OAuth
+ * (`daily-cloudcode-pa.googleapis.com`) the real Antigravity client uses,
+ * not gemini-cli's production host; the OAuth
  * client identity, requested scopes, and per-request "Antigravity" client
  * metadata differ too.
  *

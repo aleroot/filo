@@ -879,7 +879,7 @@ TEST_CASE("HttpLLMProvider preserves streamed non-2xx JSON error bodies",
     server.Post("/v1/responses", [](const httplib::Request&, httplib::Response& res) {
         res.status = 418;
         res.set_content(
-            R"({"error":"Upstream diagnostic details."})",
+            R"({"error":"Upstream diagnostic details for <html> input."})",
             "application/json");
     });
 
@@ -913,9 +913,60 @@ TEST_CASE("HttpLLMProvider preserves streamed non-2xx JSON error bodies",
     });
     REQUIRE(error != chunks.end());
     CHECK_THAT(error->content,
-               Catch::Matchers::ContainsSubstring("Upstream diagnostic details"));
+               Catch::Matchers::ContainsSubstring("Upstream diagnostic details for <html> input"));
     CHECK_THAT(error->content,
                !Catch::Matchers::ContainsSubstring("[HTTP Error: 418 - ]"));
+}
+
+TEST_CASE("HttpLLMProvider shows only the text of an HTML error page",
+          "[integration][http][errors]") {
+    // A proxy in front of the API refuses with a page full of styles and
+    // scripts (observed: Google's UberProxy 403 on the Antigravity sandbox).
+    httplib::Server server;
+    server.Post("/v1/responses", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 403;
+        res.set_content(
+            "<!DOCTYPE html><html><head><title>Error 403</title>"
+            "<style>#card { color: grey; }</style></head><body>"
+            "<h1>You do not have access</h1><p>Error Code 69: restricted &amp; locked</p>"
+            "<script>function copyText() { return 1; }</script></body></html>",
+            "text/html; charset=UTF-8");
+    });
+
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        SKIP("Local socket bind/listen is unavailable in this environment.");
+    }
+    std::jthread server_thread([&server]() {
+        server.listen_after_bind();
+    });
+    ScopedServerStop stop_server(server);
+    wait_until_running(server);
+
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}/v1", port),
+        core::auth::ApiKeyCredentialSource::as_bearer("test-token"),
+        "gpt-5",
+        std::make_unique<OpenAIResponsesProtocol>());
+
+    ChatRequest request;
+    request.model = "gpt-5";
+    request.messages.push_back(Message{.role = "user", .content = "Hello"});
+
+    std::vector<StreamChunk> chunks;
+    provider->stream_response(
+        request,
+        [&](const StreamChunk& chunk) { chunks.push_back(chunk); });
+
+    const auto error = std::ranges::find_if(chunks, [](const StreamChunk& chunk) {
+        return chunk.is_error;
+    });
+    REQUIRE(error != chunks.end());
+    CHECK_THAT(error->content, Catch::Matchers::ContainsSubstring(
+        "You do not have access Error Code 69: restricted & locked"));
+    CHECK_THAT(error->content, !Catch::Matchers::ContainsSubstring("<"));
+    CHECK_THAT(error->content, !Catch::Matchers::ContainsSubstring("color: grey"));
+    CHECK_THAT(error->content, !Catch::Matchers::ContainsSubstring("copyText"));
 }
 
 TEST_CASE("HttpLLMProvider honors protocol retry policy for server errors",

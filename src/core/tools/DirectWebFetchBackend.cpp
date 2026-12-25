@@ -3,6 +3,7 @@
 #include "ToolNames.hpp"
 #include "ToolPolicy.hpp"
 #include "WebBackendSupport.hpp"
+#include "../utils/HtmlText.hpp"
 #include "../utils/StringUtils.hpp"
 #include "../utils/UriUtils.hpp"
 #include "../net/EgressScope.hpp"
@@ -12,7 +13,6 @@
 #include <curl/curl.h>
 
 #include <algorithm>
-#include <cstring>
 #include <charconv>
 #include <expected>
 #include <format>
@@ -40,58 +40,9 @@ constexpr int kMaxRedirects = 5;
         .id = tool_name.empty() ? std::string(names::kFetchUrl) : std::string(tool_name)};
 }
 
-// A fetched page is up to kMaxFetchBytes. Every step below rewrites it in
-// place, since none of them makes text longer: no lowered copy of the page per
-// pass, and no erase()/replace() per match, which shifted the rest of the page
-// each time and took seconds on entity- or script-heavy pages.
-
 [[nodiscard]] std::string normalize_space(std::string text) {
     core::utils::str::collapse_ascii_whitespace(text);
     return text;
-}
-
-/// Replaces every @p from with the shorter @p to, left to right.
-void replace_all(std::string& text, std::string_view from, std::string_view to) {
-    std::size_t write = 0;
-    std::size_t read = 0;
-    for (std::size_t match = text.find(from); ; match = text.find(from, read)) {
-        const std::size_t keep_end = match == std::string::npos ? text.size() : match;
-        std::memmove(text.data() + write, text.data() + read, keep_end - read);
-        write += keep_end - read;
-        if (match == std::string::npos) break;
-        std::memcpy(text.data() + write, to.data(), to.size());
-        write += to.size();
-        read = match + from.size();
-    }
-    text.resize(write);
-}
-
-[[nodiscard]] std::string decode_html_entities(std::string text) {
-    replace_all(text, "&amp;", "&");
-    replace_all(text, "&lt;", "<");
-    replace_all(text, "&gt;", ">");
-    replace_all(text, "&quot;", "\"");
-    replace_all(text, "&#39;", "'");
-    replace_all(text, "&nbsp;", " ");
-    return text;
-}
-
-void erase_tag_blocks(std::string& html,
-                      std::string_view open_tag,
-                      std::string_view close_tag) {
-    const core::utils::str::CaseInsensitiveAsciiSearcher open(open_tag);
-    const core::utils::str::CaseInsensitiveAsciiSearcher close(close_tag);
-    std::size_t write = 0;
-    std::size_t read = 0;
-    for (std::size_t begin = open.find(html); ; begin = open.find(html, read)) {
-        const std::size_t keep_end = begin == std::string::npos ? html.size() : begin;
-        std::memmove(html.data() + write, html.data() + read, keep_end - read);
-        write += keep_end - read;
-        if (begin == std::string::npos) break;
-        const auto end = close.find(html, begin);
-        read = end == std::string::npos ? html.size() : end + close_tag.size();
-    }
-    html.resize(write);
 }
 
 [[nodiscard]] std::string extract_title(std::string_view html) {
@@ -102,33 +53,8 @@ void erase_tag_blocks(std::string& html,
     const auto end =
         core::utils::str::CaseInsensitiveAsciiSearcher("</title>").find(html, start_close + 1);
     if (end == std::string::npos) return {};
-    return normalize_space(decode_html_entities(
+    return normalize_space(core::utils::html::decode_entities(
         std::string(html.substr(start_close + 1, end - start_close - 1))));
-}
-
-[[nodiscard]] std::string html_to_text(std::string html) {
-    erase_tag_blocks(html, "<script", "</script>");
-    erase_tag_blocks(html, "<style", "</style>");
-    erase_tag_blocks(html, "<noscript", "</noscript>");
-
-    // Tags become single spaces, so the text never outgrows the page.
-    std::size_t write = 0;
-    bool in_tag = false;
-    for (const char ch : html) {
-        if (ch == '<') {
-            in_tag = true;
-            html[write++] = ' ';
-            continue;
-        }
-        if (ch == '>') {
-            in_tag = false;
-            html[write++] = ' ';
-            continue;
-        }
-        if (!in_tag) html[write++] = ch;
-    }
-    html.resize(write);
-    return normalize_space(decode_html_entities(std::move(html)));
 }
 
 [[nodiscard]] std::expected<void, std::string> validate_http_url(std::string_view url) {
@@ -340,16 +266,13 @@ public:
         const std::string content_type =
             detail::find_header_case_insensitive(response.header, "content-type").value_or("");
 
-        const std::string preview = body.substr(0, std::min<std::size_t>(body.size(), 512));
-        const bool looks_html = core::utils::str::contains_case_insensitive(content_type, "text/html")
-            || core::utils::str::contains_case_insensitive(preview, "<html")
-            || core::utils::str::contains_case_insensitive(preview, "<!doctype html");
+        const bool looks_html = core::utils::html::looks_like_html(content_type, body);
 
         FetchResponse out{
             .final_url = response.url.str().empty() ? current_url : response.url.str(),
             .content_type = content_type,
             .title = looks_html ? extract_title(body) : std::string{},
-            .text = looks_html ? html_to_text(std::move(body))
+            .text = looks_html ? core::utils::html::to_text(std::move(body))
                 : request.preserve_bytes ? std::move(body) : normalize_space(std::move(body)),
             .status_code = response.status_code,
             .truncated = truncated,

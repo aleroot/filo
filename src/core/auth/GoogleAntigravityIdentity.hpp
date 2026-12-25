@@ -37,7 +37,6 @@
 namespace core::auth::antigravity {
 
 inline constexpr std::string_view kAntigravityEndpoint = "https://daily-cloudcode-pa.googleapis.com";
-inline constexpr std::string_view kAntigravitySandboxEndpoint = "https://daily-cloudcode-pa.sandbox.googleapis.com";
 inline constexpr std::string_view kAntigravityClientVersion = "2.42.0";
 /// Build changelist of the `language_server` shipped with kAntigravityClientVersion.
 inline constexpr std::string_view kAntigravityChangelist = "1047352452";

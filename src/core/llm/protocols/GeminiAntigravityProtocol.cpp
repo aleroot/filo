@@ -831,18 +831,6 @@ void GeminiAntigravityProtocol::prepare_headers(cpr::Header& headers, const Chat
     core::auth::antigravity::apply_hub_transport_headers(headers);
 }
 
-std::string GeminiAntigravityProtocol::build_url(std::string_view base_url,
-                                                 std::string_view model) const {
-    // Computed from per-stream state: the first host until an attempt fails,
-    // then the ordered hosts cycle. A user-supplied endpoint never rotates.
-    static constexpr std::array<std::string_view, 2> kHosts{
-        kAntigravityEndpoint, kAntigravitySandboxEndpoint};
-    if (trim_trailing_slashes(base_url) == kHosts.front()) {
-        base_url = kHosts[static_cast<std::size_t>(failed_attempts_) % kHosts.size()];
-    }
-    return GeminiCodeAssistProtocol::build_url(base_url, model);
-}
-
 GoogleErrorVerdict classify_google_error(std::string_view body) {
     GoogleErrorVerdict verdict;
     if (body.empty()) return verdict;
@@ -902,7 +890,6 @@ void GeminiAntigravityProtocol::on_response(const HttpResponse& response) {
     if (response.status_code == 200) return;
     // Status 0 is a transport failure.
     if (is_retryable(response)) {
-        ++failed_attempts_;
         // A short server delay (RetryInfo) paces the retry; a long one made
         // the error terminal above, so it never holds the request.
         rate_limit_.retry_after = classify_google_error(response.body).retry_delay_seconds;
@@ -913,8 +900,8 @@ transport::RetryPolicy GeminiAntigravityProtocol::stream_retry_policy() const no
     // "No capacity available for model …" (503/429 MODEL_CAPACITY_EXHAUSTED)
     // is routine on the shared Antigravity pool, and the hub client retries
     // it (`enable-model-capacity-exhausted-retries`). The generic three tries
-    // within ~3.5 s surfaced it to the user; this ladder spans ~1.5 min
-    // across both hosts, in the spirit of gemini-cli's 5 s → 30 s backoff.
+    // within ~3.5 s surfaced it to the user; this ladder spans ~1.5 min,
+    // in the spirit of gemini-cli's 5 s → 30 s backoff.
     transport::RetryPolicy policy;
     policy.max_retries = 6;
     policy.initial_backoff = std::chrono::seconds(2);

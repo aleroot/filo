@@ -10,6 +10,7 @@
 #include "../auth/OAuthErrors.hpp"
 #include "../logging/Logger.hpp"
 #include "../net/NetworkTraffic.hpp"
+#include "../utils/HtmlText.hpp"
 #include "../utils/StringUtils.hpp"
 #include "../utils/UriUtils.hpp"
 
@@ -48,6 +49,21 @@ constexpr int kMaxProtocolRebuilds = 4;
         .cache_creation_prompt_tokens = result.cache_creation_prompt_tokens,
         .reasoning_tokens = result.reasoning_tokens,
     };
+}
+
+// A refusal from something in front of the API (a proxy, a gateway, a
+// captive portal) is an HTML page: its styles and scripts would fill the
+// transcript, so the formatter reads only the page's text.
+[[nodiscard]] std::string error_message(const protocols::ApiProtocolBase& protocol,
+                                        const protocols::HttpResponse& response) {
+    const auto content_type = response.headers.find("Content-Type");
+    if (!core::utils::html::is_html_document(
+            content_type == response.headers.end() ? std::string_view{} : content_type->second,
+            response.body)) {
+        return protocol.format_error_message(response);
+    }
+    const std::string text = core::utils::html::to_text(std::string(response.body));
+    return protocol.format_error_message({response.status_code, text, response.headers});
 }
 
 // A turn the provider left open can only be continued by a caller that
@@ -1304,7 +1320,7 @@ void Exchange::report_http_outcome(const HttpAttempt& attempt,
         callback_(diagnosed(std::move(failure), failure_info(attempt), "stop"));
     } else if (r.status_code != 200) {
         core::logging::error("[HTTP] {} error status={}", protocol_->name(), r.status_code);
-        auto failure = StreamChunk::make_error("\n" + protocol_->format_error_message(response));
+        auto failure = StreamChunk::make_error("\n" + error_message(*protocol_, response));
         failure.context_overflow = protocol_->is_context_overflow(response);
         callback_(diagnosed(std::move(failure), failure_info(attempt), "stop"));
     } else if (!attempt.done_signalled) {

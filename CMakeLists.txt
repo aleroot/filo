@@ -577,6 +577,7 @@ set(FILO_CORE_SOURCES
     src/core/utils/DetachedWorkTracker.cpp
     src/core/utils/DeadlineScheduler.cpp
     src/core/utils/Gzip.cpp
+    src/core/utils/HtmlText.cpp
     src/core/utils/Crypto.cpp
     src/core/utils/Xxh64.cpp
     src/core/utils/InterprocessFile.cpp
