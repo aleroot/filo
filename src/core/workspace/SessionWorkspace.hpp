@@ -374,7 +374,7 @@ public:
         std::error_code ec;
         auto normalized = std::filesystem::weakly_canonical(path, ec);
         if (!ec) {
-            return normalized.lexically_normal();
+            return follow_missing_links(normalized.lexically_normal());
         }
 
         ec.clear();
@@ -387,6 +387,30 @@ public:
     }
 
 private:
+    // weakly_canonical() keeps a link whose target does not exist, but a write
+    // follows it and creates that target. The scope checks must see the target.
+    static std::filesystem::path follow_missing_links(std::filesystem::path path) {
+        constexpr int kMaxLinks = 40;
+        std::error_code ec;
+        for (int links = 0; links < kMaxLinks && !std::filesystem::exists(path, ec); ++links) {
+            std::filesystem::path next;
+            std::filesystem::path prefix;
+            for (auto part = path.begin(); part != path.end(); ++part) {
+                prefix /= *part;
+                if (!next.empty()) {
+                    next /= *part;
+                } else if (std::filesystem::is_symlink(prefix, ec)) {
+                    next = prefix.parent_path() / std::filesystem::read_symlink(prefix, ec);
+                }
+            }
+            if (next.empty()) break;
+            next = std::filesystem::weakly_canonical(next, ec);
+            if (ec) break;
+            path = next.lexically_normal();
+        }
+        return path;
+    }
+
     // Keeps attached_files a duplicate-free subset of additional, so every
     // path that stops being a root also stops being an attachment.
     static void prune_attached_files(WorkspaceSnapshot& snapshot) {

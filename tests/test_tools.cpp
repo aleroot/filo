@@ -906,6 +906,53 @@ TEST_CASE("Scratch symlinks cannot escape into non-scratch targets",
     std::filesystem::remove(temp_link, ec);
 }
 
+TEST_CASE("A link to a missing file is judged by the file a write would create",
+          "[tools][workspace]") {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path()
+        / ("filo_missing_link_" + std::to_string(getpid()));
+    fs::remove_all(base);
+    fs::create_directories(base / "project");
+    fs::create_directories(base / "outside");
+    // No scratch scope: the host temp directory holding this test is not writable by itself.
+    const auto context = test_support::make_session_context(
+        core::workspace::WorkspaceSnapshot{
+            .primary = fs::canonical(base / "project"),
+            .additional = {},
+            .enforce = true,
+            .version = 51,
+        },
+        core::context::SessionTransport::cli,
+        "missing-link");
+    const auto write = [&](const std::string& name) {
+        const auto file = (base / "project" / name).string();
+        WriteFileTool tool;
+        return (tool.execute)(R"({"file_path":")" + file + R"(","content":"x"})", context);
+    };
+
+    std::error_code ec;
+    fs::create_symlink(base / "outside/new.txt", base / "project/absolute", ec);
+    if (ec) {
+        fs::remove_all(base);
+        SKIP("Filesystem does not permit symlink creation in this environment.");
+    }
+    fs::create_symlink("../outside/new.txt", base / "project/relative");
+    fs::create_symlink("relative", base / "project/chain");
+    fs::create_symlink("../outside/folder", base / "project/folder");
+    fs::create_symlink("inside.txt", base / "project/local");
+
+    for (const std::string name : {"absolute", "relative", "chain", "folder/new.txt"}) {
+        CAPTURE(name);
+        CHECK_THAT(write(name), Catch::Matchers::ContainsSubstring("Access denied"));
+    }
+    CHECK(fs::is_empty(base / "outside"));
+
+    CHECK_THAT(write("local"), !Catch::Matchers::ContainsSubstring("error"));
+    CHECK(fs::exists(base / "project/inside.txt"));
+    CHECK(fs::is_symlink(base / "project/local"));
+    fs::remove_all(base);
+}
+
 TEST_CASE("An empty scratch scope denies temp paths to every tool",
           "[tools][workspace][temp]") {
     // Models the sandboxed posture, where the host temp directories are
