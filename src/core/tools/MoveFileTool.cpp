@@ -13,10 +13,10 @@ ToolDefinition MoveFileTool::get_definition() const {
         .name  = std::string(names::kMoveFile),
         .title = "Move",
         .description =
-            "Move or rename a file or directory, creating destination parents as needed.",
+            "Move or rename a file or directory. Creates destination parents.",
         .parameters = {
-            {"source",      "string", "Existing path.", true},
-            {"destination", "string", "New path.",      true}
+            {"source",      "string", "", true},
+            {"destination", "string", "",      true}
         },
         .output_schema =
             R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the move completed successfully."},"from":{"type":"string","description":"The original source path."},"to":{"type":"string","description":"The final destination path."}},"required":["success","from","to"],"additionalProperties":false})",

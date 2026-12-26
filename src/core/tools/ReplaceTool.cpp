@@ -18,12 +18,11 @@ ToolDefinition ReplaceTool::get_definition() const {
         .name  = std::string(names::kReplace),
         .title = "Replace",
         .description =
-            "Replace one unique exact-text occurrence in a file and return a bounded diff. "
-            "Prefer this tool for a single edit; use search_replace for ordered batches.",
+            "Replace one unique exact text in a file. Use it for a single edit; use search_replace for several.",
         .parameters = {
-            {"file_path",  "string", "File path.", true},
-            {"old_string", "string", "Unique verbatim text to replace.", true},
-            {"new_string", "string", "Replacement text.", true}
+            {"file_path",  "string", "", true},
+            {"old_string", "string", "Verbatim text that occurs once.", true},
+            {"new_string", "string", "", true}
         },
         .output_schema =
             R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the replacement completed successfully."},"file_path":{"type":"string","description":"The modified file path."},"replaced_at_line":{"type":"integer","description":"1-based line number where the replacement began."},"diff":{"type":"string","description":"Minimal contextual unified diff. Omitted for oversized, binary-like, or computationally expensive changes."},"diff_omitted":{"type":"string","description":"Why a change was applied without a diff."}},"required":["success","file_path","replaced_at_line"],"additionalProperties":false})",

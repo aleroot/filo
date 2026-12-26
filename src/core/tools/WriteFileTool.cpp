@@ -22,11 +22,10 @@ ToolDefinition WriteFileTool::get_definition() const {
         .name  = std::string(names::kWriteFile),
         .title = "Write",
         .description =
-            "Write complete file content, creating parents. Overwrites existing content and "
-            "returns bounded previous_content for diff display.",
+            "Create a file, or overwrite it, with complete content. Creates parent directories.",
         .parameters = {
-            {"file_path", "string", "File path.", true},
-            {"content",   "string", "Complete new content.", true}
+            {"file_path", "string", "", true},
+            {"content",   "string", "", true}
         },
         .output_schema =
             R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the write completed successfully."},"file_path":{"type":"string","description":"The path that was written."},"created":{"type":"boolean","description":"True if the file did not exist before this write."},"bytes_written":{"type":"integer","description":"Number of bytes written to disk."},"previous_content":{"type":"string","description":"The prior file content, capped for diff display."},"previous_content_truncated":{"type":"boolean","description":"True when previous_content is not the full prior file."}},"required":["success","file_path","created","bytes_written","previous_content","previous_content_truncated"],"additionalProperties":false})",

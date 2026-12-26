@@ -15,10 +15,10 @@ ToolDefinition DeleteFileTool::get_definition() const {
         .name  = std::string(names::kDeleteFile),
         .title = "Delete",
         .description =
-            "Permanently delete a file or directory; nonempty directories require recursive=true.",
+            "Permanently delete a file or directory. A nonempty directory requires recursive=true.",
         .parameters = {
-            {"file_path", "string", "Path to delete.", true},
-            {"recursive", "boolean", "Delete contents (default false).", false}
+            {"file_path", "string", "", true},
+            {"recursive", "boolean", "", false}
         },
         .output_schema =
             R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the deletion completed successfully."},"deleted":{"type":"string","description":"The path that was removed."}},"required":["success","deleted"],"additionalProperties":false})",

@@ -122,18 +122,14 @@ ToolDefinition VerificationTool::get_definition() const {
   return {
       .name = std::string(names::kRunVerification),
       .title = "Verify",
-      .description = "Run a deterministic build, test, lint, type-check, or "
-                     "format check and return "
-                     "a typed verification receipt. Use recipe_id only for "
-                     "checks listed in a repository verification catalog when "
-                     "the environment provides one; otherwise provide kind, "
-                     "executable, and an argv arguments array. This tool does "
-                     "not invoke a caller-supplied "
-                     "shell string, so shell operators cannot mask failures.",
+      .description = "Run one build, test, lint, type or format check without "
+                     "a shell and return a typed receipt. Give recipe_id for a "
+                     "check listed in a repository verification catalog; "
+                     "otherwise kind, executable and arguments.",
       .parameters =
           {
               {"recipe_id", "string",
-               "Repository recipe id shown in the verification catalog.",
+               "Id from the verification catalog.",
                false},
               {"kind", "string",
                "Required for a custom check: build, test, lint, typecheck, "
@@ -141,22 +137,19 @@ ToolDefinition VerificationTool::get_definition() const {
                false,
                R"({"type":"string","enum":["build","test","lint","typecheck","format","workflow","custom"]})"},
               {"executable", "string",
-               "Required for a custom check. A single executable token, not a "
-               "shell command.",
+               "One program, not a shell command.",
                false},
               {"arguments",
                "array",
-               "Arguments for a custom executable. Each item is passed as one "
-               "quoted argv token.",
+               "One argv token per item.",
                false,
                {},
                R"({"type":"string"})"},
               {"working_dir", "string",
-               "Custom check directory relative to the workspace root; "
-               "defaults to the root.",
+               "Relative to the workspace root, which is the default.",
                false},
               {"timeout_seconds", "integer",
-               "Custom check timeout from 1 to 3600 seconds; defaults to 600.",
+               "Default 600, max 3600.",
                false},
           },
       .output_schema =

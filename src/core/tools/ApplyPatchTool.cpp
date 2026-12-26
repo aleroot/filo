@@ -436,13 +436,12 @@ ToolDefinition ApplyPatchTool::get_definition() const {
         .name  = std::string(names::kApplyPatch),
         .title = "Patch",
         .description =
-            "Apply a patch in the workspace. The text may be a unified diff, or an envelope "
-            "that starts with *** Begin Patch and uses *** Update File, *** Add File, "
-            "*** Delete File, *** Move to, and *** End Patch. working_dir defaults to the active workspace.",
+            "Apply a unified diff, or an envelope: *** Begin Patch, then *** Update File: path, "
+            "*** Add File: path, *** Delete File: path or *** Move to: path, then *** End Patch.",
         .parameters = {
-            {"patch",       "string", "Unified diff, or a *** Begin Patch envelope.", true},
+            {"patch",       "string", "", true},
             {"working_dir", "string",
-             "Directory in which to apply the patch; defaults to the workspace.", false}
+             "Defaults to the workspace.", false}
         },
         .output_schema =
             R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the patch applied successfully."},"output":{"type":"string","description":"Combined stdout and stderr from the patch command."},"diff":{"type":"string","description":"Unified diff of each file the patch modified, as written to disk."},"diff_omitted":{"type":"string","description":"Files modified without a diff shown: too large, binary, or changed too much."}},"required":["success","output"],"additionalProperties":false})",

@@ -172,6 +172,10 @@ TEST_CASE("AskUserQuestion declares an items schema for its questions array",
     // `items` — `INVALID_ARGUMENT: …properties[questions].items: missing
     // field` — which failed every request offering this tool.
     core::tools::AskUserQuestionTool tool;
+    // The dialog opens in Filo, so an MCP client must not see the tool even
+    // when the daemon shares the TUI's registry.
+    CHECK_FALSE(core::tools::tool_allows_transport(
+        tool.get_definition(), core::context::SessionTransport::mcp_http));
     const std::string schema =
         core::tools::schema::canonical_input_schema(tool.get_definition());
 

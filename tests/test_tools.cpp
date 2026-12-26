@@ -3082,7 +3082,10 @@ TEST_CASE("GrepSearchTool advertises ECMAScript-only regex and ignore_case", "[t
     GrepSearchTool tool;
     const auto definition = tool.get_definition();
 
-    REQUIRE_THAT(definition.description, Catch::Matchers::ContainsSubstring("ECMAScript only"));
+    const auto pattern = std::ranges::find(
+        definition.parameters, std::string{"pattern"}, &ToolParameter::name);
+    REQUIRE(pattern != definition.parameters.end());
+    REQUIRE_THAT(pattern->description, Catch::Matchers::ContainsSubstring("ECMAScript"));
     const auto ignore_case = std::ranges::find_if(
         definition.parameters,
         [](const ToolParameter& parameter) { return parameter.name == "ignore_case"; });

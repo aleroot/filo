@@ -133,19 +133,17 @@ ToolDefinition ShellTool::get_definition() const {
         .name  = std::string(names::kRunTerminalCommand),
         .title = "Run",
         .description =
-            "Run a local command in persistent bash. stdout and stderr are merged; check exit_code. "
-            "working_dir uses a per-call subshell. Timeout defaults to 600 seconds; a timeout "
-            "stops only that command and keeps the session. Start servers in the background: "
-            "cmd > out.log 2>&1 &. Run finite work that may take minutes (test suites, "
-            "xcodebuild, CI waits) as (cmd; echo \"exit=$?\") > out.log 2>&1 & and poll with "
-            "short calls (sleep 60; tail -5 out.log) until the exit line appears: the user "
-            "sees no output until a call returns.",
+            "Run a shell command (git, builds, tests) in persistent bash; check exit_code. "
+            "The user sees no output until a call returns. Start servers in the background: "
+            "cmd > out.log 2>&1 &. Run work that may take minutes as "
+            "(cmd; echo \"exit=$?\") > out.log 2>&1 & and poll with short calls "
+            "(sleep 60; tail -5 out.log) until the exit line appears.",
         .parameters = {
-            {"command",          "string", "Bash command.", true},
+            {"command",          "string", "", true},
             {"working_dir",      "string",
-             "Per-call directory; defaults to the persistent session directory.", false},
+             "Directory for this call only; defaults to the session directory.", false},
             {"timeout_seconds",  "integer",
-             "Timeout in seconds, capped at 3600.", false},
+             "Timeout in seconds; default 600, max 3600.", false},
         },
         .output_schema =
             R"({"type":"object","properties":{"output":{"type":"string","description":"Combined stdout and stderr from the command."},"exit_code":{"type":"integer","description":"The command's process exit status."}},"required":["output","exit_code"],"additionalProperties":false})",

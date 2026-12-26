@@ -92,15 +92,9 @@ constexpr int64_t kDerivedListTtlMs   = 60'000;    ///< 1 minute — workspace/d
 
 /// Human-readable instructions returned by discovery and legacy initialize.
 constexpr std::string_view kServerInstructions =
-    "filo-mcp provides local coding tools in the configured workspace. "
-    "Paths may be absolute or relative to the active workspace. "
-    "Prefer file_search or grep_search before read, and use line slices for large files. "
-    "read.question asks the configured reader worker for cited evidence; use exact reads before editing. "
-    "Prefer search_replace for exact edits or apply_patch for diffs; write_file replaces a whole file. "
-    "Check run_terminal_command.exit_code after shell calls. "
-    "write_file.previous_content supports diff display without another read. "
-    "delegate_task start/resume run in the background: task-capable clients receive an MCP "
-    "task handle; other clients receive the completed tool result.";
+    "Local coding tools for the workspace. Paths may be absolute or relative to it. "
+    "If you do not know a path, use file_search for names or grep_search for text. "
+    "Read large files in parts, and read the exact text before you edit it.";
 
 namespace {
 
@@ -965,30 +959,25 @@ struct ParsedPromptGetRequest {
         std::string dynamic_instructions = std::string(kServerInstructions);
 
         if (workspace.enforce()) {
-            dynamic_instructions += "\n\nALLOWED WORKSPACE FOLDERS (strict enforcement enabled):\n";
-            dynamic_instructions += "- Primary: " + workspace.primary().string() + "\n";
+            dynamic_instructions += "\n\nAllowed folders:\n";
+            dynamic_instructions += "- Workspace: " + workspace.primary().string() + "\n";
             for (const auto& add : workspace.additional()) {
                 dynamic_instructions += "- Additional: " + add.string() + "\n";
             }
             const auto& scratch = workspace.scratch();
             if (!scratch.empty()) {
-                dynamic_instructions +=
-                    "\nSCRATCH DIRECTORIES (in scope for every filesystem tool):\n";
                 for (const auto& scratch_root : scratch.readable_roots()) {
                     const bool writable = scratch.allows_write(scratch_root);
-                    dynamic_instructions += "- " + scratch_root.string()
-                        + (writable ? " (read/write)\n" : " (read-only)\n");
+                    dynamic_instructions += "- Scratch: " + scratch_root.string()
+                        + (writable ? "\n" : " (read-only)\n");
                 }
             }
             if (const auto& extensions = workspace.extensions(); !extensions.empty()) {
-                dynamic_instructions += "\nSKILL AND PLUGIN DIRECTORIES (read-only):\n";
                 for (const auto& extension_root : extensions.readable_roots()) {
-                    dynamic_instructions += "- " + extension_root.string() + "\n";
+                    dynamic_instructions += "- Skills (read-only): " + extension_root.string() + "\n";
                 }
             }
-            dynamic_instructions += "\nUse filesystem tools for strict path-bounded operations. "
-                                    "run_terminal_command remains open-world and can access paths "
-                                    "outside these folders if the invoked command does so.";
+            dynamic_instructions += "Only run_terminal_command is not confined to these folders.";
         } else {
             dynamic_instructions += "\n\nWORKSPACE: Working directory is " + workspace.primary().string()
                 + " (enforcement disabled; system-wide path access is allowed).";

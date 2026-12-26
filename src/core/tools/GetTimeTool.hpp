@@ -18,10 +18,8 @@ public:
             .name        = std::string(names::kGetCurrentTime),
             .title       = "Time",
             .description =
-                "Returns the user's current local date, time, and UTC offset. Use it "
-                "only when a task depends on the current clock or calendar context. "
-                "Fields: 'time' is HH:MM:SS.microseconds, 'date' is YYYY-MM-DD, and "
-                "'timezone' is a numeric offset such as +0400.",
+                "Return the user's current local date, time and UTC offset. Use it only when "
+                "the task depends on them.",
             .output_schema =
                 R"({"type":"object","properties":{"time":{"type":"string","description":"Local time formatted as HH:MM:SS.microseconds."},"date":{"type":"string","description":"Local date formatted as YYYY-MM-DD."},"timezone":{"type":"string","description":"Local UTC offset formatted as +HHMM or -HHMM."}},"required":["time","date","timezone"],"additionalProperties":false})",
             .annotations = { .read_only_hint = true, .idempotent_hint = false },

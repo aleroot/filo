@@ -14,20 +14,13 @@ ToolDefinition PythonInterpreterTool::get_definition() const {
         .name  = std::string(names::kPython),
         .title = "Python",
         .description =
-            "Execute Python code in a persistent embedded interpreter. "
-            "State persists within this conversation: variables, imports, and "
-            "function definitions from earlier calls are available in later ones. "
-            "Set reset to true to start from an empty namespace and free what earlier "
-            "calls kept in memory. "
-            "Stdout and stderr are captured and returned. "
-            "Useful for calculations, data processing, file manipulation, and any "
-            "task that benefits from a scripting environment. "
-            "To keep installed packages separate from the system Python, point the "
-            "FILO_PYTHON_VENV environment variable to a venv directory before starting filo.",
+            "Execute Python code in a persistent interpreter, for calculations and data processing. "
+            "Variables, imports and functions stay for later calls. Set reset=true to clear them. "
+            "Returns what the code prints.",
         .parameters = {
-            {"code", "string", "Python source code to execute. Required unless reset is true.", false},
+            {"code", "string", "Python source code. Required unless reset is true.", false},
             {"reset", "boolean",
-             "Clear this conversation's namespace before running code, or on its own. Defaults to false.", false}
+             "Clear the namespace before the code, or without code.", false}
         },
         .annotations = {
             .destructive_hint = true,  // can modify files, make network calls, etc.

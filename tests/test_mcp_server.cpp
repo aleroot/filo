@@ -921,16 +921,14 @@ TEST_CASE("MCP tools/list grep_search advertises ECMAScript-only regex and ignor
 
         found = true;
 
-        std::string_view description;
         std::string_view pattern_description;
         std::string_view ignore_case_type;
-        REQUIRE(tool["description"].get(description) == simdjson::SUCCESS);
         REQUIRE(tool["inputSchema"]["properties"]["pattern"]["description"]
                     .get(pattern_description) == simdjson::SUCCESS);
         REQUIRE(tool["inputSchema"]["properties"]["ignore_case"]["type"]
                     .get(ignore_case_type) == simdjson::SUCCESS);
 
-        REQUIRE_THAT(std::string(description), ContainsSubstring("C++ ECMAScript only"));
+        REQUIRE_THAT(std::string(pattern_description), ContainsSubstring("C++ ECMAScript"));
         REQUIRE_THAT(std::string(pattern_description), ContainsSubstring("(?i)"));
         REQUIRE(ignore_case_type == "boolean");
         break;

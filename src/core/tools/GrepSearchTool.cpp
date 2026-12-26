@@ -690,18 +690,17 @@ ToolDefinition GrepSearchTool::get_definition() const {
         .name  = std::string(names::kGrepSearch),
         .title = "Search",
         .description =
-            "Find up to 100 matching lines recursively, skipping generated and VCS directories. "
-            "Regex syntax is C++ ECMAScript only; inline flags such as (?i) are unsupported.",
+            "Search the text inside files recursively (up to 100 lines), skipping generated and VCS directories.",
         .parameters = {
             {"pattern",         "string",
-             "Literal text or C++ ECMAScript-only regular expression. Use ignore_case instead of inline flags such as (?i).",
+             "Literal text or C++ ECMAScript regex; for any letter case set ignore_case, not (?i).",
              true},
-            {"path",            "string", "File or search root; defaults to the workspace.", false},
+            {"path",            "string", "File or folder; defaults to the workspace.", false},
             {"include_pattern", "string",
-             "Optional file glob such as '*.cpp' or '**/tests/*.swift'.",
+             "File glob such as '*.cpp'.",
              false},
             {"ignore_case",     "boolean",
-             "Case-insensitive matching; defaults to false.",
+             "",
              false}
         },
         .output_schema =

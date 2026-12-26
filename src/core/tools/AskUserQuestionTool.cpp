@@ -119,6 +119,8 @@ Guidelines:
         .read_only_hint = true,  // renders a dialog and returns the answer
         .idempotent_hint = true,
     };
+    // The dialog opens in Filo. An MCP client's user is elsewhere, so the call would wait for no one.
+    def.agent_only = true;
 
     return def;
 }

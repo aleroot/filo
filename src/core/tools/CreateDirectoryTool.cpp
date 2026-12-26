@@ -13,9 +13,9 @@ ToolDefinition CreateDirectoryTool::get_definition() const {
         .name  = std::string(names::kCreateDirectory),
         .title = "Create",
         .description =
-            "Create a directory and missing parents. Existing directories succeed unchanged.",
+            "Create a directory and its missing parents.",
         .parameters = {
-            {"dir_path", "string", "Directory path.", true}
+            {"dir_path", "string", "", true}
         },
         .output_schema =
             R"({"type":"object","properties":{"success":{"type":"boolean","description":"Whether the directory exists after the call."},"path":{"type":"string","description":"The created directory path."}},"required":["success","path"],"additionalProperties":false})",

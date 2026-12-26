@@ -99,30 +99,27 @@ static ApplyResult apply_blocks(
 // JSON Schema for each element of the "edits" array.
 // Emitted verbatim as the "items" value in the serialized tool schema.
 static constexpr std::string_view kEditsItemsSchema =
-    R"({"type":"object","properties":{"old_string":{"type":"string","description":"Unique verbatim text to replace."},"new_string":{"type":"string","description":"Replacement text."}},"required":["old_string","new_string"],"additionalProperties":false})";
+    R"({"type":"object","properties":{"old_string":{"type":"string","description":"Verbatim text that occurs once."},"new_string":{"type":"string"}},"required":["old_string","new_string"],"additionalProperties":false})";
 
 ToolDefinition SearchReplaceTool::get_definition() const {
     return {
         .name  = std::string(names::kSearchReplace),
         .title = "Edit",
         .description =
-            "Apply ordered exact-text edits to one file. Copy old_string verbatim with enough "
-            "context to be unique; later edits see earlier edits. Prefer replace for a single "
-            "edit. Returns a bounded diff.",
+            "Apply several exact-text edits to one file, in order; later edits see earlier ones. "
+            "For one edit use replace.",
         .parameters = {
             {
                 .name = "file_path",
                 .type = "string",
-                .description = "File path.",
+                .description = "",
                 .required = true,
             },
             {
                 .name = "edits",
                 .type = "array",
                 .description =
-                    R"(Ordered edits, e.g. [{"old_string":"before","new_string":"after"}]. )"
-                    "Keep both fields inside each item. Send a JSON array, never a string "
-                    "containing JSON; split large edits across smaller calls.",
+                    "A JSON array, never a string containing JSON. Split large edits across calls.",
                 .required = true,
                 .items_schema = std::string{kEditsItemsSchema},
             },

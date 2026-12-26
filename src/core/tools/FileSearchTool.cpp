@@ -56,9 +56,9 @@ ToolDefinition FileSearchTool::get_definition() const {
         .name  = std::string(names::kFileSearch),
         .title = "Find",
         .description =
-            "Find up to 100 files recursively by glob, skipping generated and VCS directories.",
+            "Find files by glob, recursively (up to 100), skipping generated and VCS directories.",
         .parameters = {
-            {"pattern", "string", "Glob such as '*.cpp' or '**/tests/*.swift'.", true},
+            {"pattern", "string", "Such as '*.cpp' or '**/tests/*.swift'.", true},
             {"path",    "string", "Search root; defaults to the workspace.", false}
         },
         .output_schema =

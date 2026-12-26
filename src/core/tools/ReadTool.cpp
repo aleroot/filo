@@ -128,10 +128,12 @@ ToolDefinition ReadTool::get_definition() const {
     return {
         .name = std::string(names::kRead),
         .title = "Read",
-        .description = reader
-            ? "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), videos (MP4/MOV/WebM, attached as video input), audio (WAV/MP3/M4A/OGG/FLAC, attached as audio input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views; question answers via a reader model with validated citations. Recover evidence with exact, line ranges and select."
-            : "Read files, notebooks, images (PNG/JPEG/GIF/WebP, attached as image input), videos (MP4/MOV/WebM, attached as video input), audio (WAV/MP3/M4A/OGG/FLAC, attached as audio input), HTTP(S), result://. Text defaults stay exact (1 MiB). Use auto for directories/compact views. Recover evidence with exact, line ranges and select.",
-        .input_schema = std::string(R"({"type":"object","properties":{"path":{"description":"A non-empty local path, HTTP(S) URL, or result:// reference.","oneOf":[{"type":"string","minLength":1,"maxLength":1024},{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":8}]},"view":{"type":"string","enum":["exact","auto","outline"]},)")
+        .description = std::string(
+            "Read text files, notebooks, and images, video or audio (attached as input). Text is "
+            "exact by default; use offset_line and limit_lines for part of it, view=outline for its "
+            "structure, view=auto for a directory or compact view.")
+            + (reader ? " question gets a cited answer from a reader model." : ""),
+        .input_schema = std::string(R"({"type":"object","properties":{"path":{"description":"File path, HTTP(S) URL or result:// reference, or an array of them.","oneOf":[{"type":"string","minLength":1,"maxLength":1024},{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":8}]},"view":{"type":"string","enum":["exact","auto","outline"]},)")
             + (reader ? R"("question":{"type":"string","maxLength":8192},)" : "")
             + R"("offset_line":{"type":"integer","minimum":1},"limit_lines":{"type":"integer","minimum":1,"maximum":10000},"select":{"type":"object","maxProperties":1,"properties":{"cell":{"type":"string"}},"additionalProperties":false},"expected_digest":{"type":"string"}},"required":["path"],"additionalProperties":false})",
         .annotations = {

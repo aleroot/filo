@@ -52,12 +52,12 @@ ToolDefinition WebFetchTool::get_definition() const {
         .name = std::string(names::kFetchUrl),
         .title = "Fetch",
         .description =
-            "Fetch a known HTTP(S) URL as bounded extracted text. Use web_search to find URLs.",
+            "Fetch the text of a known HTTP(S) URL.",
         .parameters = {
             {
                 .name = "url",
                 .type = "string",
-                .description = "HTTP(S) URL without embedded credentials.",
+                .description = "",
                 .required = true,
             },
         },
