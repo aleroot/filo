@@ -788,7 +788,6 @@ private:
         // IDs match the frozen prompt plan for this turn, even if memory is
         // refreshed while tool calls are in flight.
         std::vector<std::string> memory_entry_ids;
-        std::string workflow_hint;
         // Destructive history replacement invalidates callbacks from every
         // older turn. Ordinary appends and in-turn compaction keep this stable.
         std::uint64_t conversation_generation = 0;

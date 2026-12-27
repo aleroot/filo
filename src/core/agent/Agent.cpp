@@ -2652,7 +2652,16 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
         ensure_system_prompt();
         if (!workflow_hints_.empty() && !conversation_.messages().back().synthetic
             && core::context::allows_memory_prompt(session_context_)) {
-            prompt.turn_state->workflow_hint = workflow_hints_.for_turn(conversation_.messages().back().content);
+            // Beside the prompt it applies to: in the system prompt it would
+            // cost the cached conversation each time it came or went.
+            const auto hint = workflow_hints_.for_turn(conversation_.messages().back().content);
+            if (!hint.empty()) {
+                append_unlocked(core::llm::Message{
+                    .role = "user",
+                    .content = core::utils::str::trim_ascii_copy(hint),
+                    .synthetic = true,
+                });
+            }
         }
         refresh_context_window_snapshot_unlocked();
         loop_breaker_.reset();  // new user input
@@ -2953,12 +2962,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             microcompact_history_unlocked(offer_result_reader && !final_handoff, turn_callbacks.on_status_log);
             step = step_scope_unlocked();
             request.messages = conversation_.messages();
-            // Legacy providers and the journal read the system message. Mirror
-            // the plan's turn-only layer on the request copy, never in history.
-            if (!turn_state->workflow_hint.empty() && !request.messages.empty()
-                && request.messages.front().role == "system") {
-                request.messages.front().content += turn_state->workflow_hint;
-            }
             request_history_size = conversation_.messages().size();
             if (turn_state->plan_handoff) turn_state->model = turn_state->plan_handoff->model();
             request.model = turn_state->model;
@@ -3030,12 +3033,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                     .stability = core::context::PromptStability::Dynamic,
                     .name = "conversation_state",
                     .content = std::move(task_state_prompt),
-                });
-                plan.append(core::context::ContextLayer{
-                    .kind = core::context::ContextLayerKind::Memory,
-                    .stability = core::context::PromptStability::Dynamic,
-                    .name = "workflow_checks",
-                    .content = turn_state->workflow_hint,
                 });
                 turn_state->prompt_plan = std::move(plan);
                 // A conversation not told about its settings yet is told by

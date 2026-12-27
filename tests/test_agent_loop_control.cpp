@@ -5239,31 +5239,41 @@ TEST_CASE("Insights settings reach provider requests and corrections replace the
     CHECK_FALSE(first.contains("then push"));
     const auto turn = [&](std::string prompt) {
         send_and_wait(agent, std::move(prompt));
-        return provider->requests_snapshot().back().prompt_plan;
+        return provider->requests_snapshot().back();
+    };
+    // The checks follow the prompt they apply to, so the system prompt, and
+    // with it the cached conversation, stays as it was.
+    const auto checks = [](const core::llm::ChatRequest& sent) {
+        const auto& last = sent.messages.back();
+        return last.synthetic ? last.content : std::string{};
     };
     const auto commit = turn("Commit the changes, but don't push.");
-    CHECK(provider->requests_snapshot().back().messages.front().content.contains("performance against baseline"));
+    CHECK(checks(commit).starts_with("[Insights]\n"));
+    CHECK(checks(commit).contains("performance against baseline"));
+    CHECK_FALSE(checks(commit).contains("backward compatibility"));
     const auto push = turn("Now push.");
-    CHECK_FALSE(provider->requests_snapshot().back().messages.front().content.contains("performance against baseline"));
-    CHECK_FALSE(first.contains("performance against baseline"));
-    CHECK(commit.render().contains("performance against baseline"));
-    CHECK_FALSE(commit.render().contains("backward compatibility"));
-    CHECK(push.render().contains("backward compatibility"));
-    CHECK_FALSE(push.render().contains("performance against baseline"));
-    CHECK(commit.render_through(core::context::PromptStability::Session)
-          == push.render_through(core::context::PromptStability::Session));
-    CHECK_FALSE(request().contains("Before a requested push"));
+    CHECK(checks(push).contains("backward compatibility"));
+    CHECK_FALSE(checks(push).contains("performance against baseline"));
+    const auto review = turn("Review this change.");
+    CHECK(checks(review).empty());
+    for (const auto* sent : {&commit, &push, &review}) {
+        CHECK(sent->prompt_plan.render() == first);
+        CHECK(sent->messages.front().content == commit.messages.front().content);
+    }
+    REQUIRE(push.messages.size() > commit.messages.size());
+    CHECK(std::ranges::equal(commit.messages, push.messages | std::views::take(commit.messages.size()),
+                             {}, &core::llm::Message::content, &core::llm::Message::content));
     run("/memory insights hide before-commit-benchmark");
-    CHECK_FALSE(turn("Commit.").render().contains("performance against baseline"));
+    CHECK_FALSE(checks(turn("Commit.")).contains("performance against baseline"));
     run("/memory insights restore before-commit-benchmark");
-    CHECK(turn("Commit.").render().contains("performance against baseline"));
+    CHECK(checks(turn("Commit.")).contains("performance against baseline"));
     run("/memory insights hide tests");
     CHECK_FALSE(request().contains("[Insights]"));
     run("/memory insights restore tests");
     CHECK(request().contains("[Insights]"));
     run("/memory insights off");
     CHECK_FALSE(request().contains("[Insights]"));
-    CHECK_FALSE(turn("Commit and push.").render().contains("[Insights]"));
+    CHECK(checks(turn("Commit and push.")).empty());
     CHECK_FALSE(store.settings().insights);
 }
 
