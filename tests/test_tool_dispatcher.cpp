@@ -194,7 +194,7 @@ TEST_CASE("A registry tool runs with its call's context", "[tool-dispatcher]") {
     DispatcherFixture fixture(registry.tools);
     const auto result = fixture.dispatcher.dispatch(
         call("echo", "{}"), ToolCallScope{.session_context = context(), .model = "kimi-k3"});
-    CHECK(result == R"({"call":"call_7","model":"kimi-k3","arguments":{}})");
+    CHECK(result.output == R"({"call":"call_7","model":"kimi-k3","arguments":{}})");
 }
 
 TEST_CASE("The conversation's own tools have contracts", "[tool-dispatcher]") {
@@ -225,7 +225,26 @@ TEST_CASE("`wait` is the script harness only while no real tool has the name", "
     Registry registry(wait, {});
     DispatcherFixture real(registry.tools);
     CHECK_FALSE(real.dispatcher.is_script_harness(wait));
+    CHECK_FALSE(real.dispatcher.dispatch(call(wait, "{}"), scope()).completed_script);
 }
+
+#ifdef FILO_ENABLE_JAVASCRIPT
+TEST_CASE("Script images and completion stay with the call that produced them", "[tool-dispatcher]") {
+    core::tools::ToolManager registry;
+    DispatcherFixture fixture(registry);
+    auto step = scope();
+    step.request = std::make_shared<core::llm::ChatRequest>();
+    const auto first = fixture.dispatcher.dispatch(call("exec", core::tools::arguments_for_source(
+        R"(image("data:image/png;base64,iVBORw0KGgo=");)")), step);
+    const auto second = fixture.dispatcher.dispatch(call("exec", core::tools::arguments_for_source(
+        R"(text("Script completed"); throw Error("failed");)")), step);
+    CHECK(first.completed_script);
+    REQUIRE(first.images.size() == 1);
+    CHECK(first.images.front().mime_type == "image/png");
+    CHECK_FALSE(second.completed_script);
+    CHECK(second.images.empty());
+}
+#endif
 
 TEST_CASE("A sleep ends when the conversation needs the model", "[tool-dispatcher]") {
     core::tools::ToolManager registry;
@@ -235,7 +254,7 @@ TEST_CASE("A sleep ends when the conversation needs the model", "[tool-dispatche
     const auto result = fixture.dispatcher.dispatch(
         call(std::string(core::tools::names::kSleep), R"({"duration_ms":60000})"), scope());
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
-    CHECK_FALSE(core::tools::is_tool_error(result));
+    CHECK_FALSE(core::tools::is_tool_error(result.output));
 }
 
 TEST_CASE("A message to the user is shown in the transcript", "[tool-dispatcher]") {
@@ -246,7 +265,7 @@ TEST_CASE("A message to the user is shown in the transcript", "[tool-dispatcher]
         call(std::string(core::tools::names::kSendMessageToUserAsync), R"({"message":"Halfway there."})"),
         ToolCallScope{.session_context = context(), .show_user = [&](const std::string& text) { shown += text; }});
     CHECK(shown == "\n\nHalfway there.\n\n");
-    CHECK_FALSE(core::tools::is_tool_error(result));
+    CHECK_FALSE(core::tools::is_tool_error(result.output));
 }
 
 TEST_CASE("Conversation tools route to what serves them", "[tool-dispatcher]") {
@@ -254,13 +273,13 @@ TEST_CASE("Conversation tools route to what serves them", "[tool-dispatcher]") {
     DispatcherFixture fixture(registry);
     namespace names = core::tools::names;
 
-    CHECK(fixture.dispatcher.dispatch(call(std::string(names::kReview), R"({"target":"staged"})"), scope())
+    CHECK(fixture.dispatcher.dispatch(call(std::string(names::kReview), R"({"target":"staged"})"), scope()).output
           == R"({"status":"reviewed"})");
     CHECK(fixture.conversation.reviewed == R"({"target":"staged"})");
 
     // Without a plan handoff, the handoff tools say why they cannot run.
     CHECK(core::tools::is_tool_error(
-        fixture.dispatcher.dispatch(call(std::string(names::kExitPlanMode), "{}"), scope())));
+        fixture.dispatcher.dispatch(call(std::string(names::kExitPlanMode), "{}"), scope()).output));
     CHECK(core::tools::is_tool_error(
-        fixture.dispatcher.dispatch(call(std::string(names::kWebRun), "{}"), scope())));
+        fixture.dispatcher.dispatch(call(std::string(names::kWebRun), "{}"), scope()).output));
 }

@@ -1,4 +1,5 @@
 #include "core/agent/HistoryMicrocompaction.hpp"
+#include "core/agent/ToolResultStore.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -387,4 +388,61 @@ TEST_CASE("Microcompaction idle trigger reclaims media of cleared and non-compac
     CHECK(tool_result(history, "delivery").content_parts.empty());
     CHECK(tool_result(history, "delivery").content
           == "worker report\n[Old inline media cleared: image/png]");
+}
+
+TEST_CASE("Microcompaction keeps the reference and reminders after a saved preview", "[microcompact]") {
+    using core::agent::ToolResultStore;
+    const core::agent::StoredToolResult saved{.reference = "s/a.result", .original_bytes = 9000};
+    std::vector<Message> history;
+    append_tool_turn(history, "read", "read", R"({"text":"example"})");
+    ToolResultStore::attach_reference(history.back(), saved);
+    history.back().content += "\nReminder";
+    append_tool_turn(history, "page", "fetch_url", "quoted \"text\"");
+    ToolResultStore::attach_reference(history.back(), saved);
+    for (const auto* script : {"exec", "wait"}) {
+        append_tool_turn(history, script, script, "output");
+        ToolResultStore::attach_plain_reference(history.back(), saved);
+    }
+    append_tool_turn(history, "unsaved", "exec", "only copy");
+    append_tool_turn(history, "recent", "read", R"({"text":"recent"})");
+    ToolResultStore::attach_reference(history.back(), saved);
+    append_tool_turn(history, "pending", "wait", "pending");
+    ToolResultStore::attach_plain_reference(history.back(), saved);
+
+    const auto now = Clock::now();
+    const auto last = now - std::chrono::hours(2);
+    const Settings restricted{.keep_recent = 1, .can_read_saved_results = false};
+    CHECK_FALSE(microcompact(history, last, now, restricted).changed());
+    const Settings settings{.keep_recent = 1};
+    const auto report = microcompact(history, last, now, settings);
+    CHECK(report.tools_cleared == 4);
+    CHECK(report.reads_cleared == 1);
+    Message stub{.content = "{}"};
+    ToolResultStore::attach_reference(stub, saved);
+    CHECK(tool_result(history, "read").content == stub.content + "\nReminder");
+    CHECK(tool_result(history, "page").content ==
+          R"({"offloaded":true,"reference":"s/a.result","reader":"read_tool_result"})");
+    for (const auto* script : {"exec", "wait"}) {
+        const auto& result = tool_result(history, script);
+        CHECK(result.content.starts_with("[The full output"));
+        CHECK(result.content.contains(saved.reference));
+        CHECK(result.tool_preview.length == 0);
+    }
+    CHECK(tool_result(history, "unsaved").content == "only copy");
+    CHECK(tool_result(history, "recent").content.contains("recent"));
+    CHECK(tool_result(history, "pending").content.starts_with("pending"));
+    CHECK_FALSE(microcompact(history, last, now, settings).changed());
+}
+
+TEST_CASE("The size watermark counts the bytes retained for recovery", "[microcompact]") {
+    std::vector<Message> history;
+    for (int i = 0; i < 10; ++i) {
+        append_tool_turn(history, std::to_string(i), "read", std::string(500, 'x'));
+        core::agent::ToolResultStore::attach_reference(history.back(), {.reference = "s/a.result"});
+    }
+    const Settings settings{.tool_results_total_chars_threshold = 5000, .keep_recent = 1};
+    const auto report = microcompact(history, std::nullopt, Clock::now(), settings);
+    CHECK(report.tool_chars_after == live_result_chars(history));
+    CHECK(report.tool_chars_after <= 2500);
+    CHECK_FALSE(microcompact(history, std::nullopt, Clock::now(), settings).changed());
 }

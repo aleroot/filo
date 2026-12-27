@@ -465,14 +465,16 @@ core::llm::Message Agent::ToolBatchRunner::run_approved(const core::llm::ToolCal
         return agent->is_stop_requested() || running->interrupted.load(std::memory_order_acquire);
     };
     call_scope.nested = nested_gates(call.id, scope.parent_mode);
-    std::string result;
+    ToolDispatcher::Result dispatched;
     {
         const Registration registration(agent, running);
         if (batch_.turn_callbacks.on_tool_running) batch_.turn_callbacks.on_tool_running(call);
         batch_.tool_callback(call.function.name, call.function.arguments);
-        result = agent.tool_dispatcher_.dispatch(call, call_scope);
+        dispatched = agent.tool_dispatcher_.dispatch(call, call_scope);
     }
-    if (running->interrupted.load(std::memory_order_acquire)) {
+    auto& result = dispatched.output;
+    const bool interrupted = running->interrupted.load(std::memory_order_acquire);
+    if (interrupted) {
         result = annotate_user_interrupt(std::move(result));
     }
 
@@ -482,14 +484,15 @@ core::llm::Message Agent::ToolBatchRunner::run_approved(const core::llm::ToolCal
     agent.journal_tool_event(
         "tool_result", core::llm::Message{.role = "tool", .content = result, .tool_call_id = call.id});
     agent.note_tool_result(call, verdict.definition, result, turn);
+    const bool failed = recovery::result_indicates_error(result);
     if (verdict.definition) {
         agent.apply_tool_recovery_outcome(
-            call, *verdict.definition, turn, !recovery::result_indicates_error(result), result);
+            call, *verdict.definition, turn, !failed, result);
     }
-    auto message = tool_message(call, condense(call, std::move(result), task));
+    auto message = condense(call, std::move(result), task, dispatched.completed_script);
+    if (interrupted || failed) message.tool_preview = {};
     std::ranges::move(media, std::back_inserter(message.content_parts));
-    std::ranges::move(agent.tool_dispatcher_.take_script_media(call.id),
-                      std::back_inserter(message.content_parts));
+    std::ranges::move(dispatched.images, std::back_inserter(message.content_parts));
     return message;
 }
 
@@ -523,9 +526,10 @@ NestedCallGates Agent::ToolBatchRunner::nested_gates(std::string parent_call_id,
     };
 }
 
-std::string Agent::ToolBatchRunner::condense(const core::llm::ToolCall& call,
-                                             std::string result,
-                                             std::string_view task) {
+core::llm::Message Agent::ToolBatchRunner::condense(const core::llm::ToolCall& call,
+                                                    std::string result,
+                                                    std::string_view task,
+                                                    bool completed_script) {
     const auto& config = core::config::ConfigManager::get_instance().get_config();
     const auto& session_id = batch_.session_context.session_id;
     const auto limits = tool_output_history::limits_for_tool(
@@ -541,18 +545,23 @@ std::string Agent::ToolBatchRunner::condense(const core::llm::ToolCall& call,
             .session_id = session_id,
             .task = task,
         });
-    if (!condensed.needs_recovery) return std::move(condensed.content);
+    auto message = tool_message(call, std::move(condensed.content));
+    if (!condensed.needs_recovery) return message;
 
     auto stored = agent_->tool_result_store_.store(session_id, call.id, result);
     if (!stored) {
         core::logging::warn("[Agent] Could not offload {} result; preserving original: {}",
                             call.function.name,
                             stored.error());
-        return result;
+        return tool_message(call, std::move(result));
     }
-    return condensed.plain_text
-        ? ToolResultStore::attach_plain_reference(std::move(condensed.content), *stored)
-        : ToolResultStore::attach_reference(std::move(condensed.content), *stored);
+    if (condensed.plain_text) {
+        ToolResultStore::attach_plain_reference(message, *stored);
+        if (!completed_script) message.tool_preview = {};
+    } else {
+        ToolResultStore::attach_reference(message, *stored);
+    }
+    return message;
 }
 
 std::optional<ToolBatchTally> Agent::ToolBatchRunner::record(
@@ -596,6 +605,7 @@ std::optional<ToolBatchTally> Agent::ToolBatchRunner::record(
         if (!agent.apply_to_history_if_turn_current(
                 batch_.turn_state,
                 [&](std::vector<core::llm::Message>& history) {
+                    if (session_id != agent.session_context_.session_id) results[i].tool_preview = {};
                     history.push_back(std::move(results[i]));
                 })) {
             return std::nullopt;

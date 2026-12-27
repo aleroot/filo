@@ -25,11 +25,9 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace core::budget {
@@ -174,15 +172,17 @@ public:
     /// script model is shown instead of the tools its script calls.
     [[nodiscard]] bool is_script_harness(const std::string& name) const;
 
+    struct Result {
+        std::string output;
+        std::vector<core::llm::ContentPart> images;
+        bool completed_script = false;
+    };
+
     /// Runs @p call and notes the files it used when it succeeded. Every call
     /// passes here, a script's own calls included.
-    [[nodiscard]] std::string dispatch(const core::llm::ToolCall& call, const ToolCallScope& scope);
+    [[nodiscard]] Result dispatch(const core::llm::ToolCall& call, const ToolCallScope& scope);
 
-    /// The images @p call_id's script attached, handed over once.
-    [[nodiscard]] std::vector<core::llm::ContentPart> take_script_media(const std::string& call_id);
-    /// The conversation was replaced: images no result took are dropped and,
-    /// with @p forget_script_values, what its scripts stored.
-    void conversation_replaced(bool forget_script_values);
+    void clear_scripts();
 
 private:
     [[nodiscard]] std::string execute(const core::llm::ToolCall& call, const ToolCallScope& scope);
@@ -191,11 +191,9 @@ private:
     [[nodiscard]] std::string message_user(const core::llm::ToolCall& call, const ToolCallScope& scope);
     [[nodiscard]] std::string consult_advisor(const core::llm::ToolCall& call, const ToolCallScope& scope);
     [[nodiscard]] std::string run_web_run(const core::llm::ToolCall& call, const ToolCallScope& scope);
-    [[nodiscard]] std::string run_script(const core::llm::ToolCall& call, const ToolCallScope& scope);
-    [[nodiscard]] std::string resume_script(const core::llm::ToolCall& call, const ToolCallScope& scope);
+    [[nodiscard]] core::tools::ToolScriptOutcome run_script(
+        const core::llm::ToolCall& call, const ToolCallScope& scope);
     [[nodiscard]] ScriptToolHost script_host(const ToolCallScope& scope);
-    [[nodiscard]] std::string keep_script_media(const core::llm::ToolCall& call,
-                                                core::tools::ToolScriptOutcome outcome);
     [[nodiscard]] core::tools::ToolInvocationContext invocation_context(
         const core::llm::ToolCall& call, const ToolCallScope& scope) const;
 
@@ -204,9 +202,6 @@ private:
     /// Running exec cells, and what `store()` keeps between this
     /// conversation's scripts.
     core::tools::ToolScriptSession scripts_;
-    /// Images a script attached, until its call's result message takes them.
-    std::mutex script_media_mutex_;
-    std::unordered_map<std::string, std::vector<core::llm::ContentPart>> script_media_;
 };
 
 } // namespace core::agent

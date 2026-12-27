@@ -83,37 +83,33 @@ bool ToolDispatcher::is_script_harness(const std::string& name) const {
     return name == names::kWait && !services_.registry.get_tool_definition(name);
 }
 
-std::string ToolDispatcher::dispatch(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    auto result = execute(call, scope);
-    if (!core::tools::is_tool_error(result)) services_.recent_files.note(call, scope.session_context);
-    return result;
-}
-
-std::vector<core::llm::ContentPart> ToolDispatcher::take_script_media(const std::string& call_id) {
-    std::lock_guard lock(script_media_mutex_);
-    const auto found = script_media_.find(call_id);
-    if (found == script_media_.end()) return {};
-    auto media = std::move(found->second);
-    script_media_.erase(found);
-    return media;
-}
-
-void ToolDispatcher::conversation_replaced(bool forget_script_values) {
-    if (forget_script_values) scripts_.clear();
-    std::lock_guard lock(script_media_mutex_);
-    script_media_.clear();
-}
-
-std::string ToolDispatcher::execute(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    const std::string& name = call.function.name;
-    const std::string& arguments = call.function.arguments;
+ToolDispatcher::Result ToolDispatcher::dispatch(const core::llm::ToolCall& call,
+                                                  const ToolCallScope& scope) {
     // A running tool keeps the computer awake for its turn unless it blocks on
     // the user (AskUserQuestion). A subagent works under a hold of its own, so
     // the thread that waits for one, an exec script's included, waits too:
     // when the subagent asks the user, the turn behind it stands down with it.
     const core::power::WorkingFor working(scope.wake);
-    if (name == names::kExec) return run_script(call, scope);
-    if (name == names::kWait && is_script_harness(name)) return resume_script(call, scope);
+    Result result;
+    if (is_script_harness(call.function.name)) {
+        auto script = run_script(call, scope);
+        result.output = std::move(script.output);
+        result.images = std::move(script.images);
+        result.completed_script = script.completed;
+    } else {
+        result.output = execute(call, scope);
+    }
+    if (!core::tools::is_tool_error(result.output)) services_.recent_files.note(call, scope.session_context);
+    return result;
+}
+
+void ToolDispatcher::clear_scripts() {
+    scripts_.clear();
+}
+
+std::string ToolDispatcher::execute(const core::llm::ToolCall& call, const ToolCallScope& scope) {
+    const std::string& name = call.function.name;
+    const std::string& arguments = call.function.arguments;
     if (name == SubagentOrchestrator::kTaskToolName) {
         const core::power::Waiting delegating(core::power::WaitingOn::Delegates);
         return delegate(call, scope);
@@ -257,20 +253,18 @@ std::string ToolDispatcher::run_web_run(const core::llm::ToolCall& call, const T
                                         conversation_.web_run_input(), offer->literature_search);
 }
 
-std::string ToolDispatcher::run_script(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    const auto source = core::tools::source_from_arguments(call.function.arguments);
-    if (!source) return R"({"error":"exec needs a script."})";
+core::tools::ToolScriptOutcome ToolDispatcher::run_script(
+    const core::llm::ToolCall& call, const ToolCallScope& scope) {
+    if (!scope.request) return {.output = R"({"error":"Scripts run only inside a turn."})"};
     auto host = script_host(scope);
+    if (call.function.name == names::kWait) return scripts_.resume(call.function.arguments, host);
+    const auto source = core::tools::source_from_arguments(call.function.arguments);
+    if (!source) return {.output = R"({"error":"exec needs a script."})"};
     // A script may call the tools the step withheld: they are listed in
     // ALL_TOOLS, though the exec description leaves them out.
     auto tools = scope.request->tools;
     tools.insert(tools.end(), scope.request->withheld_tools.begin(), scope.request->withheld_tools.end());
-    return keep_script_media(call, scripts_.execute(*source, tools, host));
-}
-
-std::string ToolDispatcher::resume_script(const core::llm::ToolCall& call, const ToolCallScope& scope) {
-    auto host = script_host(scope);
-    return keep_script_media(call, scripts_.resume(call.function.arguments, host));
+    return scripts_.execute(*source, tools, host);
 }
 
 ScriptToolHost ToolDispatcher::script_host(const ToolCallScope& scope) {
@@ -286,7 +280,7 @@ ScriptToolHost ToolDispatcher::script_host(const ToolCallScope& scope) {
             if (scope.nested.on_running) scope.nested.on_running(nested);
             core::llm::Message message{
                 .role = "tool",
-                .content = dispatch(nested, scope),
+                .content = dispatch(nested, scope).output,
                 .name = nested.function.name,
                 .tool_call_id = nested.id,
             };
@@ -297,15 +291,6 @@ ScriptToolHost ToolDispatcher::script_host(const ToolCallScope& scope) {
         .on_finish = gates.on_finish,
         .cancelled = scope.cancelled,
     });
-}
-
-std::string ToolDispatcher::keep_script_media(const core::llm::ToolCall& call,
-                                              core::tools::ToolScriptOutcome outcome) {
-    if (!outcome.images.empty()) {
-        std::lock_guard lock(script_media_mutex_);
-        script_media_[call.id] = std::move(outcome.images);
-    }
-    return std::move(outcome.output);
 }
 
 core::tools::ToolInvocationContext ToolDispatcher::invocation_context(

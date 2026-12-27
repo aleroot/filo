@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/agent/Agent.hpp"
+#include "core/agent/HistoryMicrocompaction.hpp"
 #include "core/agent/ToolOutputHistory.hpp"
 #include "core/agent/ToolResultStore.hpp"
 #include "core/agent/TruncatedToolOutput.hpp"
@@ -9,6 +10,7 @@
 #include "core/config/ConfigManager.hpp"
 #include "core/llm/LLMProvider.hpp"
 #include "core/llm/Models.hpp"
+#include "core/tools/ExecTool.hpp"
 #include "core/tools/Tool.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "core/utils/JsonUtils.hpp"
@@ -17,6 +19,7 @@
 
 #include <simdjson.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -135,8 +138,8 @@ private:
 
 class ToolThenFinalProvider final : public core::llm::LLMProvider {
 public:
-    explicit ToolThenFinalProvider(std::string tool_name)
-        : tool_name_(std::move(tool_name)) {}
+    explicit ToolThenFinalProvider(std::string tool_name, std::string arguments = "{}")
+        : tool_name_(std::move(tool_name)), arguments_(std::move(arguments)) {}
 
     void stream_response(
         const core::llm::ChatRequest&,
@@ -148,7 +151,7 @@ public:
             tc.id = "tc-1";
             tc.type = "function";
             tc.function.name = tool_name_;
-            tc.function.arguments = "{}";
+            tc.function.arguments = arguments_;
 
             core::llm::StreamChunk chunk;
             chunk.tools = {tc};
@@ -163,6 +166,7 @@ public:
 
 private:
     std::string tool_name_;
+    std::string arguments_;
     int calls_ = 0;
 };
 
@@ -305,9 +309,10 @@ TEST_CASE("Code-mode results stay plain text and are cut the way Codex cuts them
     CHECK_THAT(cut.content, !Catch::Matchers::ContainsSubstring(R"("truncated":true)"));
     CHECK(cut.content.size() < 48'000 + 200);
 
-    const auto referenced = core::agent::ToolResultStore::attach_plain_reference(
-        cut.content, {.reference = "s/call-1.result", .original_bytes = huge.size()});
-    CHECK_THAT(referenced, Catch::Matchers::EndsWith(std::format(
+    core::llm::Message referenced{.content = cut.content};
+    core::agent::ToolResultStore::attach_plain_reference(
+        referenced, {.reference = "s/call-1.result", .original_bytes = huge.size()});
+    CHECK_THAT(referenced.content, Catch::Matchers::EndsWith(std::format(
         "\n\n[The full output ({} bytes) is saved: read_tool_result with reference "
         "\"s/call-1.result\" returns it, paged by offset and limit.]", huge.size())));
 }
@@ -1429,6 +1434,7 @@ TEST_CASE("Agent stores oversized tool output in compact history format", "[agen
     for (const auto& msg : history) {
         if (msg.role == "tool" && msg.name == kLargeOutputToolName) {
             found = true;
+            CHECK(msg.tool_preview.length > 0);
             CHECK(msg.content.size() < 40 * 1024);
             CHECK_THAT(msg.content, Catch::Matchers::ContainsSubstring(R"("truncated":true)"));
             CHECK_THAT(msg.content, Catch::Matchers::ContainsSubstring(R"("original_chars":)"));
@@ -1499,7 +1505,24 @@ TEST_CASE("Agent makes below-limit ultra compression recoverable", "[agent][tool
     const std::string expected = std::string(R"({"content":")") + std::string(6000, 'a') + R"("})";
     REQUIRE(expected.size() < core::agent::tool_output_history::limits_for_tool("read").max_chars);
     bool found = false;
-    for (const auto& msg : agent->get_history()) {
+    auto history = agent->get_history();
+    const auto now = std::chrono::system_clock::now();
+    const auto last = now - std::chrono::hours(2);
+    agent->set_session_id("other-session");
+    auto switched = agent->get_history();
+    agent->load_history(history, {}, "default");
+    auto inherited = agent->get_history();
+    for (auto* snapshot : {&switched, &inherited}) {
+        const auto result = std::ranges::find(*snapshot, "tool", &core::llm::Message::role);
+        REQUIRE(result != snapshot->end());
+        CHECK(result->tool_preview.length == 0);
+        CHECK_FALSE(core::agent::history_microcompaction::microcompact(
+            *snapshot, last, now, {.keep_recent = 0}).changed());
+    }
+    const auto report = core::agent::history_microcompaction::microcompact(
+        history, last, now, {.keep_recent = 0});
+    REQUIRE(report.reads_cleared == 1);
+    for (const auto& msg : history) {
         if (msg.role != "tool" || msg.name != "read") continue;
         found = true;
         simdjson::dom::parser parser;
@@ -1542,6 +1565,7 @@ TEST_CASE("Agent keeps error marker when compacting oversized error payloads", "
     for (const auto& msg : history) {
         if (msg.role == "tool" && msg.name == kLargeErrorToolName) {
             found = true;
+            CHECK(msg.tool_preview.length == 0);
             CHECK(msg.content.size() < 40 * 1024);
             CHECK_THAT(msg.content, Catch::Matchers::ContainsSubstring(R"("error":"Tool output truncated for history)"));
             CHECK_THAT(msg.content, Catch::Matchers::ContainsSubstring(R"("offload":)"));
@@ -1549,3 +1573,31 @@ TEST_CASE("Agent keeps error marker when compacting oversized error payloads", "
     }
     REQUIRE(found);
 }
+
+#ifdef FILO_ENABLE_JAVASCRIPT
+TEST_CASE("Only completed scripts can give up a saved preview", "[agent][tool-history]") {
+    for (const std::string ending : {
+             "", "yield_control(); await new Promise(resolve => setTimeout(resolve, 0))",
+             "throw Error('failed')"}) {
+        CAPTURE(ending);
+        TempDir root;
+        core::tools::ToolManager tools;
+        auto provider = std::make_shared<ToolThenFinalProvider>("exec",
+            core::tools::arguments_for_source("notify('a'.repeat(60000));" + ending));
+        auto agent = std::make_shared<core::agent::Agent>(
+            provider, tools, test_support::make_workspace_session_context(), root.path());
+        send_and_wait(agent, "Run the script");
+        auto history = agent->get_history();
+        const auto now = std::chrono::system_clock::now();
+        const auto report = core::agent::history_microcompaction::microcompact(
+            history, now - std::chrono::hours(2), now, {.keep_recent = 0});
+        CHECK(report.changed() == ending.empty());
+        const auto result = std::ranges::find(history, "tool", &core::llm::Message::role);
+        REQUIRE(result != history.end());
+        CHECK(result->content.contains("read_tool_result"));
+        CHECK(result->content.contains("aaaaaa") == !ending.empty());
+        if (ending.starts_with("yield")) CHECK(result->content.contains("Script running with cell ID"));
+        if (ending.starts_with("throw")) CHECK(result->content.contains("Script failed"));
+    }
+}
+#endif

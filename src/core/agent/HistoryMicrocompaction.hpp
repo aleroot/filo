@@ -27,6 +27,8 @@ struct Settings {
     std::size_t keep_recent = 5;
     /// Idle gap that arms the time trigger; 0 disables it.
     std::chrono::minutes idle_threshold{60};
+    /// A preview must stay when this step cannot call read_tool_result.
+    bool can_read_saved_results = true;
 };
 
 struct Report {
@@ -51,7 +53,7 @@ struct Report {
 /// from @p history in place, keeping the conversation's recent working set.
 ///
 /// Size trigger: when the tool results together exceed the threshold, the
-/// oldest clearable ones are replaced with kClearedToolResult down to HALF the
+/// oldest results lose their saved previews or become kClearedToolResult down to HALF the
 /// threshold — not just below it. Stopping at the threshold would re-trigger
 /// and rewrite one more result on every following turn, breaking the provider
 /// prompt-cache prefix each time (Qwen Code's own rationale).
@@ -62,8 +64,8 @@ struct Report {
 /// in its content, as degrade_tool_result_media does.
 ///
 /// Never cleared: error results, empty results, already-cleared placeholders,
-/// results carrying an offload reference (the reference is the only path back
-/// to the saved bytes) or skill instructions, tools outside the compactable
+/// offload references (only the preview can go), skill instructions,
+/// unsaved script output, tools outside the compactable
 /// set (subagent and fork deliveries, conversation reads, question answers,
 /// skill activations, ...), and the pending
 /// region — everything after the last assistant message, which the model has

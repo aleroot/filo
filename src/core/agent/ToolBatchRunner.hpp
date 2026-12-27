@@ -84,9 +84,10 @@ private:
     [[nodiscard]] NestedCallGates nested_gates(std::string parent_call_id, std::string mode);
     /// A result fit for history: condensed, and kept whole in the tool result
     /// store when condensing lost what the model may need.
-    [[nodiscard]] std::string condense(const core::llm::ToolCall& call,
-                                       std::string result,
-                                       std::string_view task);
+    [[nodiscard]] core::llm::Message condense(const core::llm::ToolCall& call,
+                                              std::string result,
+                                              std::string_view task,
+                                              bool completed_script);
     /// Records what each result cost and appends them to history; empty when
     /// the turn moved on.
     [[nodiscard]] std::optional<ToolBatchTally> record(std::vector<core::llm::Message> results);

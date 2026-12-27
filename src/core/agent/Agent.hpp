@@ -1141,6 +1141,7 @@ private:
     /// the history before a request is built, so a long tool loop does not
     /// re-send every old output on every step. No-op below the triggers.
     void microcompact_history_unlocked(
+        bool can_read_saved_results,
         const std::function<void(const std::string&)>& status_log = {});
     /// The conversation as the active provider last read it plus what has
     /// answered it since, for a native compaction; null when the provider

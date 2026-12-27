@@ -721,6 +721,12 @@ struct Message {
     // Context record: what the provider measured. Persisted so a resumed
     // session counts its context from a measurement, never sent upstream.
     ReportedPromptSize reported_prompt = {};
+    // Live history only. Removing these bytes leaves the saved result's
+    // reference and any reminders appended after the preview.
+    struct ToolPreview {
+        std::size_t offset = 0;
+        std::size_t length = 0;
+    } tool_preview = {};
 };
 
 struct ChatRequest {

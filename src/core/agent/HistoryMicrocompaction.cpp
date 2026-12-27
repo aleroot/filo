@@ -1,6 +1,7 @@
 #include "HistoryMicrocompaction.hpp"
 
 #include "ToolRecovery.hpp"
+#include "../tools/ExecTool.hpp"
 #include "../tools/ToolNames.hpp"
 
 #include <algorithm>
@@ -39,9 +40,8 @@ using core::llm::Message;
         || canonical == names::kMemory;
 }
 
-/// An offloaded result keeps the reference to its saved bytes: clearing it
-/// would destroy the only path back to the full output (Qwen Code never
-/// clears its persisted-output stubs either). The markers are the exact
+/// Resumed results and stubs have no removable preview. Keep the only
+/// path back to the full output. The markers are the exact
 /// shapes ToolResultStore writes; hooks and reminders may follow them, so
 /// they are searched for rather than anchored at the end.
 [[nodiscard]] bool carries_offload_reference(std::string_view content) noexcept {
@@ -62,8 +62,7 @@ using core::llm::Message;
 
 struct ToolRef {
     std::size_t index = 0;
-    std::size_t chars = 0;
-    bool spendable = false; ///< no error, offload reference or skill content
+    bool spendable = false; ///< can clear the result or its saved preview
     bool pending = false;   ///< the model has not read it yet
     bool read = false;      ///< a read-tool result (feeds the cached-read stub)
 };
@@ -87,8 +86,17 @@ struct MediaRef {
     return type == ContentPartType::Video ? 32768 : 4096;
 }
 
-void clear_tool_result(Message& message) {
-    message.content = std::string(kClearedToolResult);
+std::size_t clear_tool_result(Message& message) {
+    const auto preview = message.tool_preview;
+    if (preview.length == 0) {
+        const auto chars = message.content.size();
+        message.content = std::string(kClearedToolResult);
+        return chars;
+    }
+    message.content.erase(preview.offset, preview.length);
+    message.content.shrink_to_fit();
+    message.tool_preview = {};
+    return preview.length;
 }
 
 } // namespace
@@ -98,8 +106,23 @@ Report microcompact(
     std::optional<std::chrono::system_clock::time_point> last_exchange_at,
     std::chrono::system_clock::time_point now,
     const Settings& settings) {
+    const bool idle = settings.idle_threshold.count() > 0
+        && last_exchange_at.has_value()
+        && now - *last_exchange_at >= settings.idle_threshold;
+    // All tool text bounds the reclaimable subset. Most requests can
+    // skip indexing calls and collecting media entirely.
+    if (!idle) {
+        if (settings.tool_results_total_chars_threshold == 0) return {};
+        std::size_t bytes = 0;
+        for (const auto& message : history) {
+            if (message.role == "tool") bytes += message.content.size();
+            if (bytes > settings.tool_results_total_chars_threshold) break;
+        }
+        if (bytes <= settings.tool_results_total_chars_threshold) return {};
+    }
+
     // Which tool each result answers: the assistant turn that called it.
-    std::unordered_map<std::string, std::string> tool_names;
+    std::unordered_map<std::string_view, std::string_view> tool_names;
     for (const auto& message : history) {
         for (const auto& call : message.tool_calls) {
             tool_names[call.id] = call.function.name;
@@ -135,31 +158,33 @@ Report microcompact(
         }
         if (message.role != "tool") continue;
         const auto it = tool_names.find(message.tool_call_id);
-        if (it == tool_names.end() || !is_compactable_tool(it->second)) continue;
+        if (it == tool_names.end()) continue;
+        const auto preview = message.tool_preview;
+        if (preview.length && !settings.can_read_saved_results) continue;
+        if (!is_compactable_tool(it->second)
+            && !(preview.length && core::tools::is_tool_script_result(it->second))) continue;
+        if (preview.offset > message.content.size()
+            || preview.length > message.content.size() - preview.offset) continue;
         if (is_cleared_placeholder(message.content)) continue;
         const std::size_t chars = message.content.size();
         if (chars == 0) continue;
-        tools.push_back({.index = i, .chars = chars, .spendable = false,
+        tools.push_back({.index = i, .spendable = false,
                          .pending = i >= pending_start,
                          .read = names::is_read_tool(names::canonical_alias(it->second))});
         total_chars += chars;
     }
 
-    const bool idle = settings.idle_threshold.count() > 0
-        && last_exchange_at.has_value()
-        && now - *last_exchange_at >= settings.idle_threshold;
-    const bool size = !idle
-        && settings.tool_results_total_chars_threshold > 0
-        && total_chars > settings.tool_results_total_chars_threshold;
-    if (!idle && !size) return {};
+    if (!idle && total_chars <= settings.tool_results_total_chars_threshold) return {};
 
     // Only now is it worth reading every result: this runs before each
     // request, and usually neither trigger fires.
     for (auto& tool : tools) {
-        const auto& content = history[tool.index].content;
-        tool.spendable = !carries_offload_reference(content)
-            && !carries_skill_content(content)
-            && !recovery::result_indicates_error(content);
+        const auto& message = history[tool.index];
+        const auto& content = message.content;
+        if (!message.continuation_items.empty() || carries_skill_content(content)) continue;
+        // The runner marks only successful, uninterrupted previews.
+        tool.spendable = message.tool_preview.length != 0
+            || (!carries_offload_reference(content) && !recovery::result_indicates_error(content));
     }
 
     // Each kind protects its own most-recent budget of spendable committed
@@ -193,9 +218,9 @@ Report microcompact(
     for (std::size_t i = 0; i < tools.size(); ++i) {
         if (tool_protected[i] || !tools[i].spendable || tools[i].pending) continue;
         if (!idle && remaining <= low_watermark) break;
-        clear_tool_result(history[tools[i].index]);
-        remaining -= tools[i].chars;
-        report.tokens_saved += tools[i].chars / 3;
+        const auto reclaimed = clear_tool_result(history[tools[i].index]);
+        remaining -= reclaimed;
+        report.tokens_saved += reclaimed / 3;
         ++report.tools_cleared;
         if (tools[i].read) ++report.reads_cleared;
     }

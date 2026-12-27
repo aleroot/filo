@@ -1088,7 +1088,10 @@ void Agent::set_session_id(std::string session_id) {
     if (session_context_.session_id != session_id) {
         session_context_.session_id = std::move(session_id);
         mark_stable_prompt_prefix_dirty();
-        conversation_.invalidate();
+        // The new session cannot read the previous session's stored results.
+        conversation_.edit([](Conversation::Messages& messages) {
+            for (auto& message : messages) message.tool_preview = {};
+        });
     }
 }
 
@@ -1728,7 +1731,7 @@ void Agent::clear_history() {
         std::lock_guard lock(conversation_mutex_);
         journal_unlocked("clear", "{}");
         conversation_.replace();
-        tool_dispatcher_.conversation_replaced(/*forget_script_values=*/true);
+        tool_dispatcher_.clear_scripts();
         recent_files_.clear();
         forget_announced_context_unlocked();
         loop_breaker_.reset();
@@ -1843,6 +1846,7 @@ void Agent::apply_compaction_unlocked(
 }
 
 void Agent::microcompact_history_unlocked(
+    bool can_read_saved_results,
     const std::function<void(const std::string&)>& status_log) {
     std::optional<std::chrono::system_clock::time_point> last_exchange;
     if (const auto visit = prompt_cache_.visit(active_provider_name_, active_model_)) {
@@ -1850,7 +1854,8 @@ void Agent::microcompact_history_unlocked(
     }
     const auto report = conversation_.edit([&](Conversation::Messages& messages) {
         return history_microcompaction::microcompact(
-            messages, last_exchange, std::chrono::system_clock::now());
+            messages, last_exchange, std::chrono::system_clock::now(),
+            {.can_read_saved_results = can_read_saved_results});
     });
     if (!report.changed()) return;
     // A full re-read of a file whose earlier read was just cleared must
@@ -2912,6 +2917,15 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         return;
     }
     ++turn_state->steps_taken;
+    auto budget_notice = turn_callbacks.reserve_final_step
+        ? step_budget::notice(turn_state->steps_taken, turn_state->max_steps,
+                              turn_callbacks.final_step_instruction)
+        : std::nullopt;
+    const bool final_handoff = budget_notice && budget_notice->final_handoff;
+    const bool supports_tools = turn_state->provider
+        && turn_state->provider->capabilities().supports_tool_calls;
+    const bool offer_result_reader = supports_tools
+        && turn_callbacks.allows_tool(core::tools::names::kReadToolResult);
 
     auto self = shared_from_this();
     // Taken with the request, under one lock: the update the model reads,
@@ -2936,7 +2950,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         } else {
             // Stale tool results leave the history before the request freezes
             // it, so every later step of the loop reads the smaller prefix.
-            microcompact_history_unlocked(turn_callbacks.on_status_log);
+            microcompact_history_unlocked(offer_result_reader && !final_handoff, turn_callbacks.on_status_log);
             step = step_scope_unlocked();
             request.messages = conversation_.messages();
             // Legacy providers and the journal read the system message. Mirror
@@ -3098,7 +3112,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
         request.messages = std::move(edited.messages);
     }
-    if (provider->capabilities().supports_tool_calls) {
+    if (supports_tools) {
         request.tools = skill_manager_.get_all_tools(session_context_snapshot().transport);
         // The turn's advisor, in the shape its host runs it. A tool it adds
         // goes through the turn's tool filter like every other.
@@ -3117,7 +3131,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 .function = todo_tool_.get_definition(),
             });
         }
-        if (turn_callbacks.allows_tool(core::tools::names::kReadToolResult)) {
+        if (offer_result_reader) {
             request.tools.push_back(core::llm::Tool{
                 .function = read_tool_result_tool_.get_definition(),
             });
@@ -3168,11 +3182,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         });
     }
 
-    auto budget_notice = turn_callbacks.reserve_final_step
-        ? step_budget::notice(turn_state->steps_taken, turn_state->max_steps,
-                              turn_callbacks.final_step_instruction)
-        : std::nullopt;
-    const bool final_handoff = budget_notice && budget_notice->final_handoff;
     if (budget_notice) {
         request.messages.push_back(core::llm::Message{
             .role = "user", .content = std::move(budget_notice->text), .synthetic = true});
@@ -3343,6 +3352,7 @@ std::vector<core::llm::Message> Agent::get_history() const {
 }
 
 bool Agent::append_history_message(core::llm::Message message) {
+    message.tool_preview = {};
     sanitize_tool_arguments(message);
     if (message.role == "assistant") {
         const auto discarded = core::llm::discard_non_replayable_tool_calls(
@@ -3396,7 +3406,11 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
   }
   // Normalize the caller-owned snapshot before taking the history lock. The
   // input is local to this call, so JSON parsing does not need shared state.
-  for (auto& message : messages) sanitize_tool_arguments(message);
+  for (auto& message : messages) {
+    sanitize_tool_arguments(message);
+    // A fork can inherit the parent's messages but not its result store.
+    if (kind == HistoryLoad::Resume) message.tool_preview = {};
+  }
   const auto repair = core::llm::repair_tool_transcript(messages);
   if (repair.removed_calls > 0) {
     core::logging::warn(
@@ -3410,7 +3424,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
   {
     std::lock_guard lock(conversation_mutex_);
     // A set-aside conversation comes back with the values its scripts stored.
-    tool_dispatcher_.conversation_replaced(kind == HistoryLoad::Resume);
+    if (kind == HistoryLoad::Resume) tool_dispatcher_.clear_scripts();
     current_mode_ = agent_mode_from_string(mode);
     recent_files_.reset(messages, session_context_);
     forget_announced_context_unlocked();

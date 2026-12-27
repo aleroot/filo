@@ -1,5 +1,6 @@
 #include "ToolResultStore.hpp"
 
+#include "../llm/Models.hpp"
 #include "../session/SessionStore.hpp"
 #include "../utils/JsonWriter.hpp"
 
@@ -57,6 +58,8 @@ std::expected<StoredToolResult, std::string> ToolResultStore::store(
     const std::string call = sanitize_component(tool_call_id, "unknown-call");
     const std::string digest = std::format("{:016x}", fnv1a64(content));
     const std::string filename = std::format("{}-{}.result", call, digest);
+    auto reference = session + "/" + filename;
+    if (!valid_reference(reference)) return std::unexpected("Invalid tool-result reference.");
     const std::filesystem::path directory = root_ / session;
     const std::filesystem::path destination = directory / filename;
 
@@ -138,7 +141,7 @@ std::expected<StoredToolResult, std::string> ToolResultStore::store(
     }
 
     return StoredToolResult{
-        .reference = session + "/" + filename,
+        .reference = std::move(reference),
         .digest = digest,
         .original_bytes = content.size(),
     };
@@ -214,8 +217,8 @@ std::expected<ToolResultChunk, std::string> ToolResultStore::read(
     };
 }
 
-std::string ToolResultStore::attach_reference(
-    std::string compact_payload,
+void ToolResultStore::attach_reference(
+    core::llm::Message& message,
     const StoredToolResult& stored) {
     core::utils::JsonWriter annotation(192 + stored.reference.size());
     {
@@ -227,6 +230,7 @@ std::string ToolResultStore::attach_reference(
     }
     std::string annotation_json = std::move(annotation).take();
 
+    auto& compact_payload = message.content;
     const std::size_t open = first_non_space_after(compact_payload, 0);
     const std::size_t close = compact_payload.find_last_not_of(" \t\r\n");
     if (open < compact_payload.size() && compact_payload[open] == '{'
@@ -234,11 +238,14 @@ std::string ToolResultStore::attach_reference(
         const std::size_t first_value = first_non_space_after(compact_payload, open + 1);
         std::string fragment;
         fragment.reserve(annotation_json.size() + 12);
-        if (first_value < close) fragment += ',';
+        if (first_value < close) {
+            fragment += ',';
+            message.tool_preview = {open + 1, close - open}; // Include the comma.
+        }
         fragment += R"("offload":)";
         fragment += annotation_json;
         compact_payload.insert(close, fragment);
-        return compact_payload;
+        return;
     }
 
     core::utils::JsonWriter fallback(256 + compact_payload.size() + annotation_json.size());
@@ -246,20 +253,23 @@ std::string ToolResultStore::attach_reference(
         auto object = fallback.object();
         fallback.kv_bool("offloaded", true).comma()
                 .kv_str("reference", stored.reference).comma()
-                .kv_str("reader", "read_tool_result").comma()
-                .kv_str("preview", compact_payload);
+                .kv_str("reader", "read_tool_result");
+        const auto start = fallback.view().size();
+        fallback.comma().kv_str("preview", compact_payload);
+        message.tool_preview = {start, fallback.view().size() - start};
     }
-    return std::move(fallback).take();
+    message.content = std::move(fallback).take();
 }
 
-std::string ToolResultStore::attach_plain_reference(
-    std::string text,
+void ToolResultStore::attach_plain_reference(
+    core::llm::Message& message,
     const StoredToolResult& stored) {
-    text += std::format(
-        "\n\n[The full output ({} bytes) is saved: read_tool_result with reference \"{}\" "
+    message.content += "\n\n";
+    message.tool_preview = {0, message.content.size()};
+    message.content += std::format(
+        "[The full output ({} bytes) is saved: read_tool_result with reference \"{}\" "
         "returns it, paged by offset and limit.]",
         stored.original_bytes, stored.reference);
-    return text;
 }
 
 std::string ToolResultStore::sanitize_component(

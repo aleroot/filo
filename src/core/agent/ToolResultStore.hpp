@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 
+namespace core::llm { struct Message; }
+
 namespace core::agent {
 
 struct StoredToolResult {
@@ -43,14 +45,14 @@ public:
 
     [[nodiscard]] static std::filesystem::path default_root();
 
-    [[nodiscard]] static std::string attach_reference(
-        std::string compact_payload,
+    static void attach_reference(
+        core::llm::Message& message,
         const StoredToolResult& stored);
 
     /// attach_reference for a plain-text payload: a closing line that names
     /// the reference, so the text is not re-escaped inside a JSON object.
-    [[nodiscard]] static std::string attach_plain_reference(
-        std::string text,
+    static void attach_plain_reference(
+        core::llm::Message& message,
         const StoredToolResult& stored);
 
 private:
