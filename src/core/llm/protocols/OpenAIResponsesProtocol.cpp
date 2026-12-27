@@ -2688,6 +2688,9 @@ void CodexResponsesProtocol::prepare_request(ChatRequest& request) {
 
 PromptCacheProfile CodexResponsesProtocol::prompt_cache_profile(std::string_view model) const noexcept {
     auto profile = OfficialOpenAIResponsesProtocol::prompt_cache_profile(model);
+    // Every request replays its input under the conversation's cache key. Both
+    // the summary and the native checkpoint continue the last one.
+    profile.continuation_reads = true;
     profile.tool_changes_in_conversation = true;
     return profile;
 }

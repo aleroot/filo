@@ -334,6 +334,7 @@ TEST_CASE("Each protocol reports the cache it asks for", "[prompt-cache][protoco
     // The ChatGPT backend takes Responses Lite tool changes as items; its
     // catalog says which models are Lite.
     auto codex = openai;
+    codex.continuation_reads = true;
     codex.tool_changes_in_conversation = true;
     CHECK(CodexResponsesProtocol{}.prompt_cache_profile("gpt-5-codex") == codex);
     CHECK_FALSE(PromptCacheGuard::can_keep_warm(openai));
@@ -817,8 +818,10 @@ public:
         std::vector<core::llm::ChatRequest> requests;
     };
 
-    explicit CheckpointingProvider(bool native, std::shared_ptr<Log> log = std::make_shared<Log>())
-        : native_(native), log_(std::move(log)) {}
+    explicit CheckpointingProvider(bool native,
+                                   PromptCacheProfile profile = PromptCacheProfile::documented(5min, true),
+                                   std::shared_ptr<Log> log = std::make_shared<Log>())
+        : native_(native), profile_(profile), log_(std::move(log)) {}
 
     void stream_response(const core::llm::ChatRequest& request,
                          std::function<void(const core::llm::StreamChunk&)> callback) override {
@@ -844,10 +847,10 @@ public:
         return {.supports_parallel_requests = true, .supports_native_compaction = native_};
     }
     [[nodiscard]] PromptCacheProfile prompt_cache_profile(std::string_view) const noexcept override {
-        return PromptCacheProfile::documented(5min, true);
+        return profile_;
     }
     [[nodiscard]] std::shared_ptr<core::llm::LLMProvider> fork_for_parallel_request() const override {
-        return std::make_shared<CheckpointingProvider>(native_, log_);
+        return std::make_shared<CheckpointingProvider>(native_, profile_, log_);
     }
     [[nodiscard]] std::vector<core::llm::ChatRequest> requests() const {
         std::lock_guard lock(log_->mutex);
@@ -856,6 +859,7 @@ public:
 
 private:
     bool native_;
+    PromptCacheProfile profile_;
     std::shared_ptr<Log> log_;
 };
 
@@ -874,9 +878,13 @@ private:
 TEST_CASE("Compaction keeps the provider's own checkpoint beside the portable summary",
           "[agent][compaction][native-checkpoint]") {
     bool native = true;
+    auto profile = PromptCacheProfile::documented(5min, true);
     SECTION("provider compacts natively") {}
+    SECTION("provider is the ChatGPT backend") {
+        profile = core::llm::protocols::CodexResponsesProtocol{}.prompt_cache_profile("gpt-6.3-astra");
+    }
     SECTION("provider cannot compact natively") { native = false; }
-    auto provider = std::make_shared<CheckpointingProvider>(native);
+    auto provider = std::make_shared<CheckpointingProvider>(native, profile);
     auto agent = test_support::make_prompt_cache_agent(provider);
     test_support::send_prompt_and_wait(agent, "hello");
 
