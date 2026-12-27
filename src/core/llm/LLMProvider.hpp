@@ -313,6 +313,14 @@ public:
         return true;
     }
 
+    /// Whether a request for @p model sends @p message's plain reasoning text
+    /// back when no replayed item carries it.
+    [[nodiscard]] virtual bool replays_reasoning_text(
+        [[maybe_unused]] const Message& message,
+        [[maybe_unused]] std::string_view model) const noexcept {
+        return true;
+    }
+
     /// Characters @p item, which a request for @p model replays, adds to its
     /// prompt, for a chars/4 estimate. @p before_turn: the item precedes the
     /// latest user message, which some models drop opaque state before.

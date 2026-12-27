@@ -19,6 +19,8 @@ namespace core::context {
 struct ContextMeasurement {
     std::size_t prompt_tokens = 0;     ///< As reported (cached and uncached input).
     std::size_t estimated_tokens = 0;  ///< Filo's estimate of the history it sent.
+    /// Filo's estimate of the tools it offered; nullopt when not recorded.
+    std::optional<std::size_t> tool_tokens;
     core::llm::conversation::Anchor anchor; ///< The history it sent.
 };
 
@@ -31,10 +33,12 @@ struct ContextMeasurement {
 /// turns: when the conversation returns to it, the measurement still covers
 /// the part of the history it saw, and only what was added since is estimated.
 /// A history that no longer begins with the measured one (compacted, rewound,
-/// edited) falls back to the plain estimate until the target reports again.
+/// edited) is estimated until the target reports again, scaled by how far
+/// the estimate was from the last size that target reported.
 class ContextCalibration {
 public:
     static constexpr std::size_t kMaxTargets = 16;
+    static constexpr std::size_t kMinScalingTokens = 1024;
 
     void record(std::string key, ContextMeasurement measurement);
 
@@ -52,12 +56,17 @@ public:
         std::span<const core::llm::Message> history,
         const std::function<std::size_t(std::span<const core::llm::Message>)>& estimate_of);
 
-    /// Tokens @p history takes for @p key, given Filo's @p estimate of it;
-    /// nullopt when @p key has no measurement that covers @p history.
+    /// Tokens a request takes for @p key, given Filo's @p estimate of its
+    /// @p history and @p tool_tokens of its tools; nullopt when no
+    /// measurement of @p key says anything about it.
     [[nodiscard]] std::optional<std::size_t> calibrated(
         std::string_view key,
         const std::vector<core::llm::Message>& history,
-        std::size_t estimate) const;
+        std::size_t estimate,
+        std::size_t tool_tokens = 0) const;
+
+    /// The tools estimate measured for @p key, when there is one.
+    [[nodiscard]] std::optional<std::size_t> tool_tokens(std::string_view key) const;
 
     void clear() noexcept { targets_.clear(); }
     [[nodiscard]] bool empty() const noexcept { return targets_.empty(); }

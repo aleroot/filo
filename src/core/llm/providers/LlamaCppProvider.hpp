@@ -28,6 +28,9 @@ public:
 
     [[nodiscard]] std::string get_last_model() const override;
     [[nodiscard]] ProviderCapabilities capabilities() const override;
+    /// The chat template renders content only.
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message&, std::string_view) const noexcept override { return false; }
     [[nodiscard]] bool should_estimate_cost() const override;
 
     // Exposed for testing: builds the JSON Schema object for a tool's parameters.

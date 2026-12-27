@@ -1131,6 +1131,8 @@ private:
     /// The calibration for the current target, first restored from the
     /// measurement the history carries after a resume or a target change.
     [[nodiscard]] const core::context::ContextCalibration* context_calibration_unlocked() noexcept;
+    /// What the offered tools take in a request for @p model.
+    [[nodiscard]] std::size_t offered_tool_tokens_unlocked(std::string_view model) const noexcept;
     void apply_compaction_unlocked(
         std::string summary,
         HistoryCompactionPlan plan,
@@ -1310,6 +1312,10 @@ private:
     /// so a switch or a turn served elsewhere never borrows another
     /// tokenizer's numbers. Guarded by conversation_mutex_.
     core::context::ContextCalibration context_calibration_;
+    /// Characters the tools the last request offered take
+    /// (ContextWindowTracker::tool_chars); after a resume, from what the
+    /// history recorded. Guarded by conversation_mutex_.
+    std::size_t offered_tool_chars_ = 0;
     /// The history or its target changed since the calibration was restored.
     bool calibration_restore_pending_ = true;
     core::session::SessionEfficiencyController efficiency_controller_;

@@ -271,6 +271,11 @@ bool HttpLLMProvider::replays(const ContinuationItem& item, std::string_view mod
                                          protocol_->accepts_legacy_continuation());
 }
 
+bool HttpLLMProvider::replays_reasoning_text(const Message& message,
+                                             std::string_view model) const noexcept {
+    return !protocol_ || protocol_->replays_reasoning_text(message, cards_.card_model(model));
+}
+
 std::size_t HttpLLMProvider::context_chars(const ContinuationItem& item, std::string_view,
                                            bool before_turn) const noexcept {
     return protocol_ ? protocol_->continuation_context_chars(item, before_turn)

@@ -2,6 +2,8 @@
 
 #include "../llm/ModelRegistry.hpp"
 #include "../llm/ContextTokenEstimator.hpp"
+#include "../tools/ToolSchema.hpp"
+#include "../utils/StringUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,26 +11,35 @@
 
 namespace core::context {
 namespace {
-enum Part { Instructions, Prompts, Replies, ToolCalls, ToolResults, kPartCount };
+enum Part { Instructions, Tools, Prompts, Replies, ToolCalls, ToolResults, kPartCount };
+
+/// What an image takes until the provider reports the request that carried it:
+/// the middle of what Claude, GPT and Gemini reported for screenshots (about
+/// 340 to 2,300 tokens each).
+constexpr std::size_t kImageTokens = 1'500;
 
 /// Kinds of continuation state that carry a turn's reasoning as the model
 /// wrote it. `Message::reasoning_content` is a display copy of that same
 /// thinking (AnthropicProtocol mirrors it), so a request pays for it once:
-/// from the item when this target replays the item, else from the copy.
+/// from the item when this target replays the item, else from the copy when
+/// this target sends that (LLMProvider::replays_reasoning_text).
 [[nodiscard]] bool carries_reasoning(std::string_view kind) noexcept {
     return kind == "thinking" || kind == "redacted_thinking" || kind == "reasoning";
 }
 
 /// What each message weighs, shared out over the kinds of text it carries.
 /// The same accounting the estimate does, so a snapshot's total and its
-/// breakdown never disagree about what the request would carry. A recording
-/// costs tokens by its length, not by any text it carries: it weighs its
-/// token count as chars.
+/// breakdown never disagree about what the request would carry. Images and
+/// recordings cost tokens, not text: they weigh their token count as chars.
 [[nodiscard]] std::array<std::size_t, kPartCount> message_weights(
     const std::vector<core::llm::Message>& history,
     const core::llm::LLMProvider* provider,
     std::string_view model) noexcept {
     std::array<std::size_t, kPartCount> chars{};
+    const double token_chars = ContextWindowTracker::chars_per_token(model);
+    const auto media_chars = [token_chars](std::size_t tokens) {
+        return static_cast<std::size_t>(static_cast<double>(tokens) * token_chars);
+    };
     // Where the latest user message starts the current turn: some models
     // drop opaque state from before it (LLMProvider::context_chars).
     std::size_t turn_start = 0;
@@ -57,13 +68,16 @@ enum Part { Instructions, Prompts, Replies, ToolCalls, ToolResults, kPartCount }
                 : item.payload.size();
         }
         // A replayed item already carries the reasoning it mirrors.
-        if (!replayed_reasoning) text += msg.reasoning_content.size();
+        if (!replayed_reasoning
+            && (!provider || provider->replays_reasoning_text(msg, model))) text += msg.reasoning_content.size();
         // Serializers send a message's text parts in place of its content
         // once it has any, so a part weighs only text its content does not
         // already hold (as the providers' own budgets count it).
         for (const auto& content : msg.content_parts) {
             if (content.type == core::llm::ContentPartType::Audio) {
-                chars[part] += core::llm::estimated_audio_tokens(content) * 4;
+                chars[part] += media_chars(core::llm::estimated_audio_tokens(content));
+            } else if (content.type == core::llm::ContentPartType::Image) {
+                chars[part] += media_chars(kImageTokens);
             } else if (content.type == core::llm::ContentPartType::Text
                        && msg.content.find(content.text) == std::string::npos) {
                 text += content.text.size();
@@ -77,18 +91,37 @@ enum Part { Instructions, Prompts, Replies, ToolCalls, ToolResults, kPartCount }
     return chars;
 }
 
-/// The chars/4 estimate the weights add up to.
+/// The estimate the weights add up to.
 [[nodiscard]] std::size_t weights_estimate(
-    const std::array<std::size_t, kPartCount>& chars) noexcept {
+    const std::array<std::size_t, kPartCount>& chars, std::string_view model) noexcept {
     std::size_t total_chars = 0;
     for (const auto count : chars) total_chars += count;
-    return total_chars / 4 + 1;
+    return static_cast<std::size_t>(
+        static_cast<double>(total_chars) / ContextWindowTracker::chars_per_token(model)) + 1;
 }
 } // namespace
 
+double ContextWindowTracker::chars_per_token(std::string_view model) noexcept {
+    const std::string id = core::utils::str::to_lower_ascii_copy(model);
+    const auto any = [&id](auto... names) { return (id.contains(names) || ...); };
+    if (!any("claude", "opus", "sonnet", "haiku", "fable")) return 4.0;
+    // Measured on whole agent requests (prompt, tools and code): Claude 5
+    // packs about 2.7 characters into a token, Claude 4 about 3.5.
+    return any("claude-3", "opus-4", "sonnet-4", "haiku-4") ? 3.5 : 2.7;
+}
+
+std::size_t ContextWindowTracker::tool_chars(std::span<const core::llm::Tool> tools) {
+    std::size_t chars = 0;
+    for (const auto& tool : tools) {
+        chars += tool.function.name.size() + tool.function.description.size()
+            + core::tools::schema::canonical_input_schema(tool.function).size();
+    }
+    return chars;
+}
+
 std::size_t ContextWindowTracker::estimate_tokens(
     const std::vector<core::llm::Message>& history) noexcept {
-    return weights_estimate(message_weights(history, nullptr, {}));
+    return weights_estimate(message_weights(history, nullptr, {}), {});
 }
 
 std::size_t ContextWindowTracker::estimate_for(
@@ -98,18 +131,21 @@ std::size_t ContextWindowTracker::estimate_for(
     if (const auto* estimator = dynamic_cast<const core::llm::ContextTokenEstimator*>(provider.get())) {
         return estimator->estimate_context_tokens(history, model);
     }
-    return weights_estimate(message_weights(history, provider.get(), model));
+    return weights_estimate(message_weights(history, provider.get(), model), model);
 }
 
 std::size_t ContextWindowTracker::context_tokens(
     const std::vector<core::llm::Message>& history,
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model,
-    const ContextCalibration* calibration) noexcept {
-    const std::size_t estimate = estimate_for(history, provider, model);
+    const ContextCalibration* calibration,
+    std::size_t tool_tokens) noexcept {
+    const std::size_t history_tokens = estimate_for(history, provider, model);
+    const std::size_t estimate = history_tokens + tool_tokens;
     if (!calibration || calibration->empty() || !provider) return estimate;
     try {
-        return calibration->calibrated(provider->context_key(model), history, estimate)
+        return calibration->calibrated(provider->context_key(model), history,
+                                       history_tokens, tool_tokens)
             .value_or(estimate);
     } catch (...) {
         return estimate;
@@ -141,7 +177,8 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
     const std::vector<core::llm::Message>& history,
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model,
-    const ContextCalibration* calibration) noexcept {
+    const ContextCalibration* calibration,
+    std::size_t tool_tokens) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
     // A prepared system prompt only occupies context once a conversation starts.
@@ -150,7 +187,7 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
         return message.role == "system";
     });
     const std::size_t estimated_context_tokens =
-        fresh ? 0 : context_tokens(history, provider, model, calibration);
+        fresh ? 0 : context_tokens(history, provider, model, calibration, tool_tokens);
     const int percent = provider ? std::clamp(provider->usable_context_percent(model), 1, 100) : 100;
     const auto usable_context_tokens = static_cast<int32_t>(
         static_cast<std::int64_t>(max_context_tokens) * percent / 100);
@@ -171,7 +208,7 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
         .usable_context_tokens = usable_context_tokens,
         .remaining_pct = remaining_pct,
         .composition = composition(history, estimated_context_tokens,
-                                   provider.get(), model),
+                                   provider.get(), model, tool_tokens),
     };
 }
 
@@ -214,8 +251,11 @@ ContextComposition ContextWindowTracker::composition(
     const std::vector<core::llm::Message>& history,
     std::size_t total_tokens,
     const core::llm::LLMProvider* provider,
-    std::string_view model) noexcept {
-    const auto chars = message_weights(history, provider, model);
+    std::string_view model,
+    std::size_t tool_tokens) noexcept {
+    auto chars = message_weights(history, provider, model);
+    chars[Tools] = static_cast<std::size_t>(
+        static_cast<double>(tool_tokens) * chars_per_token(model));
     std::size_t all_chars = 0;
     for (const auto count : chars) all_chars += count;
     std::array<std::size_t, kPartCount> tokens{};
@@ -239,6 +279,7 @@ ContextComposition ContextWindowTracker::composition(
     }
     return ContextComposition{
         .instructions = tokens[Instructions],
+        .tools = tokens[Tools],
         .prompts = tokens[Prompts],
         .replies = tokens[Replies],
         .tool_calls = tokens[ToolCalls],
@@ -252,11 +293,12 @@ CompactionDecision ContextWindowTracker::compaction_decision(
     std::string_view model,
     const CompactionTriggerPolicy& policy,
     const ContextCalibration* calibration,
-    std::size_t incoming_tokens) noexcept {
+    std::size_t incoming_tokens,
+    std::size_t tool_tokens) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
     const std::size_t estimated_context_tokens =
-        context_tokens(history, provider, model, calibration);
+        context_tokens(history, provider, model, calibration, tool_tokens);
     const int effective_threshold =
         compaction_threshold(policy, provider, model, max_context_tokens);
 

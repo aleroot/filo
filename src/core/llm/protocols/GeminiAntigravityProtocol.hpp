@@ -5,6 +5,8 @@
 #include "../../auth/GoogleAntigravityIdentity.hpp"
 #include "../AntigravityUsageClient.hpp"
 
+#include <algorithm>
+
 namespace core::llm::protocols {
 
 /// Cloud Code Assist host the real Antigravity client uses; single source of
@@ -145,6 +147,13 @@ public:
                          const std::function<bool()>& cancelled,
                          const ProtocolRequester& requester) override;
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
+    /// Only for the hub's non-Gemini models (GeminiRequestExtras::replay_signed_thoughts).
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message& message, std::string_view model) const noexcept override {
+        return !model.starts_with("gemini-") && message.reasoning_protocol == "gemini"
+            && std::ranges::contains(message.continuation_items,
+                                     kThoughtSignatureContinuationKind, &ContinuationItem::kind);
+    }
     /// The hub sends a tool's image inside its `functionResponse.parts`, for
     /// Gemini and Claude models alike, not as a following user message.
     [[nodiscard]] ToolResultMediaPlacement tool_result_media() const noexcept override {

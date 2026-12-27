@@ -18,7 +18,9 @@ namespace {
 }
 
 } // namespace
-std::size_t QwenRequestBudget::estimate_history(std::span<const Message> messages) noexcept {
+std::size_t QwenRequestBudget::estimate_history(
+    std::span<const Message> messages,
+    const std::function<bool(const Message&)>& replays_reasoning) noexcept {
     // A conservative fallback, not a tokenizer: UTF-8 and code/tool-heavy
     // text need more headroom than chars/4. Never count base64 bytes as text.
     const auto text_tokens = [](std::string_view text) {
@@ -29,9 +31,12 @@ std::size_t QwenRequestBudget::estimate_history(std::span<const Message> message
         }
         return (ascii + 2) / 3 + (non_ascii + 1) / 2;
     };
-    std::size_t tokens = 4096; // Framing plus schemas unavailable to compaction.
+    std::size_t tokens = kEnvelopeTokens;
     for (const auto& message : messages) {
-        tokens += 8 + text_tokens(message.content) + text_tokens(message.reasoning_content);
+        tokens += 8 + text_tokens(message.content);
+        if (!replays_reasoning || replays_reasoning(message)) {
+            tokens += text_tokens(message.reasoning_content);
+        }
         for (const auto& tool : message.tool_calls) {
             tokens += 16 + text_tokens(tool.function.name) + text_tokens(tool.function.arguments);
         }
@@ -54,11 +59,11 @@ std::size_t QwenRequestBudget::estimate_request(const ChatRequest& request) {
     if (!request.prompt_plan.empty()) {
         for (const auto& message : request.messages) {
             if (message.role != "system") continue;
-            tokens -= std::min(tokens, estimate_history(std::span(&message, 1)) - 4096);
+            tokens -= std::min(tokens, estimate_history(std::span(&message, 1)) - kEnvelopeTokens);
         }
         for (const auto& layer : request.prompt_plan.layers()) {
             const Message system{.role = "system", .content = layer.content};
-            tokens += estimate_history(std::span(&system, 1)) - 4096;
+            tokens += estimate_history(std::span(&system, 1)) - kEnvelopeTokens;
         }
     }
     for (const auto& tool : request.tools) {

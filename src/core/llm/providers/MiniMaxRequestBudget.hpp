@@ -13,8 +13,11 @@ struct MiniMaxRequestBudget {
     /// (larger ones are counted exactly), and code and JSON tokenize denser
     /// than prose.
     static std::size_t estimate_text(std::string_view utf8) noexcept;
+    /// Reserved in every estimate for framing.
+    static constexpr std::size_t kEnvelopeTokens = 4096;
     /// @p carried, when given, says which continuation items the request
-    /// carries; a request never carries another provider's opaque state.
+    /// carries; a request never carries another provider's opaque state, nor
+    /// reasoning text outside such an item.
     static std::size_t estimate_history(
         std::span<const Message> messages,
         const std::function<bool(const ContinuationItem&)>& carried = {}) noexcept;

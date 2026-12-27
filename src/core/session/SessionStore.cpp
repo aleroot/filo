@@ -468,8 +468,10 @@ void append_message_json(std::string& out, const core::llm::Message& msg) {
         // The digest is a string: a JSON number loses 64-bit precision.
         out += ",\"reported_prompt\":{\"target\":\"";
         core::utils::append_escaped(out, reported.target);
-        out += std::format("\",\"prompt_tokens\":{},\"digest\":\"{:x}\"}}",
+        out += std::format("\",\"prompt_tokens\":{},\"digest\":\"{:x}\"",
                            reported.prompt_tokens, reported.digest);
+        if (reported.tool_tokens) out += std::format(",\"tool_tokens\":{}", *reported.tool_tokens);
+        out += '}';
     }
     if (!msg.display_sections.empty()) {
         out += ",\"display_sections\":[";
@@ -671,6 +673,9 @@ void append_goal_graph_json(std::string& out,
                                reported.digest, 16).ec == std::errc{}) {
             reported.target = std::string(sv);
             reported.prompt_tokens = static_cast<std::size_t>(tokens);
+            if (reported_obj["tool_tokens"].get(tokens) == simdjson::SUCCESS) {
+                reported.tool_tokens = static_cast<std::size_t>(tokens);
+            }
             msg.reported_prompt = std::move(reported);
         }
     }

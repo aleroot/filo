@@ -888,7 +888,8 @@ TEST_CASE("MiniMax context configuration survives forks and supplies compaction 
     CHECK(fork->max_context_size() == 1000000);
     const auto estimator = dynamic_cast<const ContextTokenEstimator*>(fork.get()); REQUIRE(estimator);
     CHECK(estimator->estimate_context_tokens(request().messages, "MiniMax-M3")
-        == providers::MiniMaxRequestBudget::estimate_history(request().messages));
+        == providers::MiniMaxRequestBudget::estimate_history(request().messages)
+            - providers::MiniMaxRequestBudget::kEnvelopeTokens);
     CHECK(core::budget::context_window_for_model("MiniMax-M3.1-Flash") == kMiniMaxContextWindow);
     CHECK(core::budget::context_window_for_model("MiniMax-M3") == kMiniMaxConservativeContextWindow);
     core::config::ProviderConfig m3_config;

@@ -253,11 +253,12 @@ public:
             ? std::max(agent_.auto_compact_policy_.configured_token_threshold, 1)
             : agent_.auto_compact_policy_.configured_token_threshold;
         if (threshold <= 0) return std::nullopt;
+        const auto* calibration = agent_.context_calibration_unlocked();
         const bool due = trigger == CompactionTrigger::Now
             || core::context::ContextWindowTracker::compaction_decision(
                    agent_.conversation_.messages(), agent_.provider_, agent_.active_model_,
-                   agent_.auto_compact_policy_, agent_.context_calibration_unlocked(),
-                   incoming_tokens)
+                   agent_.auto_compact_policy_, calibration, incoming_tokens,
+                   agent_.offered_tool_tokens_unlocked(agent_.active_model_))
                    .should_compact;
         if (!due) return std::nullopt;
         auto draft = agent_.draft_compaction_unlocked();
@@ -1654,11 +1655,13 @@ void Agent::ensure_system_prompt() {
 void Agent::refresh_context_window_snapshot_unlocked() noexcept {
     // The whole prompt counts: the system prompt and tools take the same
     // window the conversation does.
+    const auto* calibration = context_calibration_unlocked();
     context_window_snapshot_ = core::context::ContextWindowTracker::snapshot(
         conversation_.messages(),
         provider_,
         active_model_,
-        context_calibration_unlocked());
+        calibration,
+        offered_tool_tokens_unlocked(active_model_));
     context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
 }
 
@@ -1697,10 +1700,22 @@ const core::context::ContextCalibration* Agent::context_calibration_unlocked() n
                 return core::context::ContextWindowTracker::estimate_for(
                     std::vector(measured.begin(), measured.end()), provider_, active_model_);
             });
+        const auto tools = context_calibration_.tool_tokens(provider_->context_key(active_model_));
+        if (offered_tool_chars_ == 0 && tools) {
+            offered_tool_chars_ = static_cast<std::size_t>(
+                static_cast<double>(*tools)
+                * core::context::ContextWindowTracker::chars_per_token(active_model_));
+        }
     } catch (...) {
         // Restoring is best effort: the estimate stands until the next reply.
     }
     return &context_calibration_;
+}
+
+std::size_t Agent::offered_tool_tokens_unlocked(std::string_view model) const noexcept {
+    return static_cast<std::size_t>(
+        static_cast<double>(offered_tool_chars_)
+        / core::context::ContextWindowTracker::chars_per_token(model));
 }
 
 // ---------------------------------------------------------------------------
@@ -3090,7 +3105,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         request.messages, provider, request.model);
     // What this request carries, so the prompt size its response reports
     // calibrates later estimates for the same target.
-    const core::context::ContextMeasurement request_measurement{
+    core::context::ContextMeasurement request_measurement{
         .estimated_tokens = context_before_edit.estimated_context_tokens,
         .anchor = core::llm::conversation::Anchor::of(request.messages),
     };
@@ -3220,6 +3235,11 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             offered_tool_names_.clear();
             for (const auto& tool : request.tools) offered_tool_names_.push_back(tool.function.name);
         }
+        // The gauge counts the tools from the request that offers them, not
+        // from the first reply on.
+        offered_tool_chars_ = core::context::ContextWindowTracker::tool_chars(request.tools);
+        request_measurement.tool_tokens = offered_tool_tokens_unlocked(request.model);
+        refresh_context_window_snapshot_unlocked();
         if (execution_journal_) {
             core::llm::ChatRequest context;
             context.model = request.model;

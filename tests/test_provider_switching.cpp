@@ -182,6 +182,9 @@ TEST_CASE("A resumed conversation counts its context from the last measurement",
     REQUIRE(loaded->messages.size() == history.size());
     CHECK(loaded->messages[measured].reported_prompt.target == "gpt");
     CHECK(loaded->messages[measured].reported_prompt.prompt_tokens == 200'000);
+    CHECK(loaded->messages[measured].reported_prompt.tool_tokens.has_value());
+    CHECK(loaded->messages[measured].reported_prompt.tool_tokens
+          == history[measured].reported_prompt.tool_tokens);
     CHECK(loaded->messages[measured].reported_prompt.digest
           == history[measured].reported_prompt.digest);
 
@@ -397,6 +400,49 @@ TEST_CASE("Context calibration is kept per target and survives turns served else
     const std::vector<Message> compacted{user_message("summary"), user_message("question three")};
     CHECK_FALSE(calibration.calibrated("qwen", compacted, 300).has_value());
     CHECK_FALSE(calibration.calibrated("gpt", compacted, 300).has_value());
+}
+
+TEST_CASE("A rewritten history keeps the target's measured density",
+          "[provider-switching][calibration]") {
+    core::context::ContextCalibration calibration;
+    const std::vector<Message> history{user_message("question")};
+    const std::vector<Message> compacted{user_message("summary")};
+    calibration.record("gemini", {.prompt_tokens = 30'000, .estimated_tokens = 15'000,
+                                  .tool_tokens = 5'000,
+                                  .anchor = conversation::Anchor::of(history)});
+    // Covered: exact, plus what changed in the history and in the tools.
+    CHECK(calibration.calibrated("gemini", history, 15'000, 5'000) == 30'000u);
+    CHECK(calibration.calibrated("gemini", history, 15'500, 6'000) == 31'500u);
+    // Not covered: the estimate, scaled by 30k reported over 20k estimated.
+    CHECK(calibration.calibrated("gemini", compacted, 1'000, 5'000) == 9'000u);
+    CHECK_FALSE(calibration.calibrated("gpt", compacted, 1'000, 5'000).has_value());
+
+    // A record without its tools (an older session) never counts them twice.
+    calibration.record("gemini", {.prompt_tokens = 30'000, .estimated_tokens = 15'000,
+                                  .anchor = conversation::Anchor::of(history)});
+    CHECK(calibration.calibrated("gemini", history, 15'000, 5'000) == 30'000u);
+    CHECK_FALSE(calibration.calibrated("gemini", compacted, 1'000, 5'000).has_value());
+}
+
+TEST_CASE("Reasoning text counts only for the wire that sends it back",
+          "[provider-switching][context][window]") {
+    using core::context::ContextWindowTracker;
+    core::config::ProviderConfig config;
+    config.api_key = "fixture";
+    config.model = "fixture-model";
+    const auto growth = [&](std::string_view name, std::string protocol) {
+        const auto provider = ProviderFactory::create_provider(std::string(name), config);
+        REQUIRE(provider);
+        std::vector<Message> history{user_message("q"), assistant_message("a")};
+        const auto before = ContextWindowTracker::estimate_for(history, provider, config.model);
+        history.back().reasoning_content = std::string(12'000, 'r');
+        history.back().reasoning_protocol = std::move(protocol);
+        return ContextWindowTracker::estimate_for(history, provider, config.model) - before;
+    };
+    CHECK(growth("claude", "kimi") == 0);
+    CHECK(growth("openai", "anthropic") == 0);
+    CHECK(growth("kimi", "anthropic") == 0);
+    CHECK(growth("kimi", "kimi") == 3'000);
 }
 
 TEST_CASE("Every built-in provider starts empty and counts its first request",

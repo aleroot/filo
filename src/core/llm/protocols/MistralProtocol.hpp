@@ -46,6 +46,10 @@ public:
     [[nodiscard]] std::string serialize(const ChatRequest& req) const override;
     [[nodiscard]] ParseResult parse_event(std::string_view raw_event) override;
     [[nodiscard]] std::string_view name() const noexcept override { return "mistral"; }
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message& message, std::string_view model) const noexcept override {
+        return owns_reasoning(message) && !reasoning_capabilities(model).empty();
+    }
     /// "Tool call id ... must be a-z, A-Z, 0-9, with a length of 9".
     [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
         return {.exact_length = 9, .alphanumeric = true};

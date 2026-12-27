@@ -112,6 +112,10 @@ public:
         , tool_stream_(tool_stream) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "dashscope"; }
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message& message, std::string_view) const noexcept override {
+        return owns_reasoning(message);
+    }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
     /// Qwen-Omni's compatible-mode audio part is unverified here, so no
@@ -311,6 +315,10 @@ public:
     void prepare_request(ChatRequest& request) override;
     [[nodiscard]] bool requires_terminal_event() const noexcept override {
         return delegate_->requires_terminal_event();
+    }
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message& message, std::string_view model) const noexcept override {
+        return delegate_->replays_reasoning_text(message, model);
     }
     [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
         return delegate_->tool_id_format();

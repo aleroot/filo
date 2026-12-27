@@ -148,6 +148,8 @@ public:
     [[nodiscard]] int max_context_size_for(std::string_view model) const noexcept override;
     [[nodiscard]] bool replays(
         const ContinuationItem& item, std::string_view model) const noexcept override;
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message& message, std::string_view model) const noexcept override;
     /// The wire's own rules (ApiProtocol::continuation_context_chars).
     [[nodiscard]] std::size_t context_chars(
         const ContinuationItem& item, std::string_view model, bool before_turn) const noexcept override;

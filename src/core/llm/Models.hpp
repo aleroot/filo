@@ -691,6 +691,8 @@ struct ReportedPromptSize {
     std::string target;             ///< LLMProvider::context_key of the request.
     std::size_t prompt_tokens = 0;  ///< 0: nothing was reported.
     std::uint64_t digest = 0;       ///< conversation::Anchor digest of that history.
+    /// Filo's estimate of the tools the request offered; nullopt when not recorded.
+    std::optional<std::size_t> tool_tokens = {};
 };
 
 struct Message {

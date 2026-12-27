@@ -15739,10 +15739,10 @@ RunResult run(RunOptions opts) {
                                          &status_quick_pick_row_boxes,
                                          ui_show_spinner.load(std::memory_order_relaxed), tick,
                                          context_report
-                                             // The breakdown's 6 rows need a tall
+                                             // The breakdown's 7 rows need a tall
                                              // terminal; the rest fits a short one.
                                              ? render_context_window_summary(
-                                                   context_window, Terminal::Size().dimy >= 26)
+                                                   context_window, Terminal::Size().dimy >= 27)
                                              : nullptr),
                 anchor,
                 // The context label sits at the right end of the bar.

@@ -7,7 +7,6 @@
 
 namespace core::llm::providers {
 namespace {
-constexpr std::size_t kEnvelopeMargin = 4096;
 constexpr std::size_t kImageTokenEstimate = 15000;
 constexpr std::size_t kMessageOverhead = 8;
 constexpr std::size_t kToolCallOverhead = 16;
@@ -96,7 +95,11 @@ std::size_t MiniMaxRequestBudget::estimate_history(
     std::size_t tokens = 0;
     std::size_t media = 0;
     for (const auto& message : messages) {
-        if (message.role == "assistant") {
+        const bool foreign_native = carried
+            && std::ranges::any_of(message.continuation_items, [&](const ContinuationItem& item) {
+                   return item.kind == "assistant_content" && !carried(item);
+               });
+        if (message.role == "assistant" && !foreign_native) {
             if (const auto native = estimate_native_assistant(message)) {
                 tokens += *native + kMessageOverhead;
                 continue;
@@ -110,7 +113,7 @@ std::size_t MiniMaxRequestBudget::estimate_history(
                 tokens += estimate_continuation(item);
             }
         }
-        if (!replayed_reasoning) tokens += estimate_text(message.reasoning_content);
+        if (!replayed_reasoning && !carried) tokens += estimate_text(message.reasoning_content);
         for (const auto& tool : message.tool_calls) {
             tokens += estimate_text(tool.function.name) + estimate_text(tool.function.arguments) + kToolCallOverhead;
         }
@@ -123,7 +126,7 @@ std::size_t MiniMaxRequestBudget::estimate_history(
             }
         }
     }
-    return tokens + media + kEnvelopeMargin;
+    return tokens + media + kEnvelopeTokens;
 }
 
 std::size_t MiniMaxRequestBudget::estimate_request(const ChatRequest& request) {

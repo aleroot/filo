@@ -525,6 +525,12 @@ public:
     [[nodiscard]] virtual std::string_view
     name() const noexcept = 0;
 
+    /// Whether @p message's reasoning text came from this wire, or from a
+    /// session that did not record its origin (Serializer replays both).
+    [[nodiscard]] bool owns_reasoning(const Message& message) const noexcept {
+        return message.reasoning_protocol.empty() || message.reasoning_protocol == name();
+    }
+
     /**
      * @brief Resolve protocol-specific model aliases to a canonical model ID.
      *
@@ -854,6 +860,14 @@ public:
     [[nodiscard]] virtual std::size_t continuation_context_chars(
         const ContinuationItem& item, [[maybe_unused]] bool before_turn) const noexcept {
         return item.payload.size();
+    }
+    /// Whether a request for @p model sends @p message's plain reasoning
+    /// text back. Wires that replay reasoning as continuation items, or not
+    /// at all, never do.
+    [[nodiscard]] virtual bool replays_reasoning_text(
+        [[maybe_unused]] const Message& message,
+        [[maybe_unused]] std::string_view model) const noexcept {
+        return false;
     }
     /// Share (1-100) of a model's window a prompt can fill on this wire.
     [[nodiscard]] virtual int usable_context_percent() const noexcept { return 100; }

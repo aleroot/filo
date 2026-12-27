@@ -519,6 +519,43 @@ TEST_CASE("Opaque state from before the current turn weighs what the target send
     CHECK(parts.prompts == 100);
 }
 
+TEST_CASE("Images and offered tools count before the provider reports", "[context][window]") {
+    using core::context::ContextWindowTracker;
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 100'000;
+    core::llm::Message look{.role = "user", .content = std::string(400, 'u')};
+    core::llm::ContentPart image;
+    image.type = core::llm::ContentPartType::Image;
+    look.content_parts.push_back(image);
+    const std::vector<core::llm::Message> history{look};
+
+    const auto snapshot =
+        ContextWindowTracker::snapshot(history, provider, "model", nullptr, 5'000);
+    CHECK(snapshot.estimated_context_tokens == 100 + 1'500 + 1 + 5'000);
+    // The rounding token goes to the largest part.
+    CHECK(snapshot.composition.tools == 5'001);
+    CHECK(snapshot.composition.prompts == 1'600);
+    // The tools bring compaction closer as well.
+    CHECK(ContextWindowTracker::compaction_decision(
+              history, provider, "model", {.configured_token_threshold = 6'000}, nullptr, 0, 5'000)
+              .should_compact);
+
+    core::llm::Tool tool;
+    tool.function.name = "read";
+    tool.function.description = std::string(100, 'd');
+    CHECK(ContextWindowTracker::tool_chars(std::span(&tool, 1)) > 104);
+}
+
+TEST_CASE("Claude packs fewer characters into a token", "[context][window]") {
+    using core::context::ContextWindowTracker;
+    CHECK(ContextWindowTracker::chars_per_token("gpt-6.3-astra") == 4.0);
+    CHECK(ContextWindowTracker::chars_per_token("claude-opus-5-5") == 2.7);
+    CHECK(ContextWindowTracker::chars_per_token("anthropic/Claude-Sonnet-5.5") == 2.7);
+    CHECK(ContextWindowTracker::chars_per_token("claude-sonnet-4-6") == 3.5);
+    CHECK(ContextWindowTracker::estimate_for({message_with_chars(27'000)}, nullptr, "claude-opus-5-5")
+          == 10'001);
+}
+
 TEST_CASE("Text a message carries only in its parts weighs as much as content",
           "[context][window]") {
     using core::context::ContextWindowTracker;

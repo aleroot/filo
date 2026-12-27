@@ -485,7 +485,8 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
         // Calibrated by the usage just recorded: an estimate can still be
         // far from what the provider counts.
         const auto context_window = core::context::ContextWindowTracker::snapshot(
-            agent.conversation_.messages(), provider, turn.model, &agent.context_calibration_);
+            agent.conversation_.messages(), provider, turn.model, &agent.context_calibration_,
+            agent.offered_tool_tokens_unlocked(turn.model));
         agent.efficiency_controller_.record_turn({
             .prompt_tokens = usage.prompt_tokens,
             .completion_tokens = usage.completion_tokens,

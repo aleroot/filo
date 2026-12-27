@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -14,6 +15,7 @@ namespace core::context {
 /// text each message carries, so the parts add up to the whole.
 struct ContextComposition {
     std::size_t instructions = 0;  ///< system prompt and context records
+    std::size_t tools = 0;         ///< declarations of the tools offered
     std::size_t prompts = 0;       ///< the user's messages
     std::size_t replies = 0;       ///< assistant text, reasoning, provider state
     std::size_t tool_calls = 0;    ///< tool call names and arguments
@@ -83,25 +85,33 @@ struct CompactionDecision {
 
 class ContextWindowTracker {
 public:
+    /// Characters of text one token of @p model holds, on average.
+    [[nodiscard]] static double chars_per_token(std::string_view model) noexcept;
+
+    /// Characters the declarations of @p tools take: names, descriptions and
+    /// input schemas.
+    [[nodiscard]] static std::size_t tool_chars(std::span<const core::llm::Tool> tools);
+
     [[nodiscard]] static std::size_t estimate_tokens(
         const std::vector<core::llm::Message>& history) noexcept;
 
     /// Tokens @p history would take in a request for @p model on
     /// @p provider: the provider's own estimator when it has one, else a
     /// generic estimate that skips opaque state the request would not carry.
-    /// Uncalibrated.
+    /// Uncalibrated, and without the tools the request offers.
     [[nodiscard]] static std::size_t estimate_for(
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model) noexcept;
 
-    /// estimate_for, calibrated by what the same target reported
-    /// when @p calibration covers the history.
+    /// estimate_for plus @p tool_tokens, what the offered tools take,
+    /// calibrated by what the same target reported.
     [[nodiscard]] static std::size_t context_tokens(
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model,
-        const ContextCalibration* calibration) noexcept;
+        const ContextCalibration* calibration,
+        std::size_t tool_tokens = 0) noexcept;
 
     [[nodiscard]] static int32_t resolve_max_context_tokens(
         const std::shared_ptr<core::llm::LLMProvider>& provider,
@@ -111,7 +121,8 @@ public:
         const std::vector<core::llm::Message>& history,
         const std::shared_ptr<core::llm::LLMProvider>& provider,
         std::string_view model,
-        const ContextCalibration* calibration = nullptr) noexcept;
+        const ContextCalibration* calibration = nullptr,
+        std::size_t tool_tokens = 0) noexcept;
 
     [[nodiscard]] static int effective_compaction_threshold(
         const CompactionTriggerPolicy& policy,
@@ -134,7 +145,8 @@ public:
         const std::vector<core::llm::Message>& history,
         std::size_t total_tokens,
         const core::llm::LLMProvider* provider = nullptr,
-        std::string_view model = {}) noexcept;
+        std::string_view model = {},
+        std::size_t tool_tokens = 0) noexcept;
 
     /// Whether @p history is due for compaction. @p incoming_tokens is a
     /// prompt about to join it: it counts toward the threshold unless it alone
@@ -145,7 +157,8 @@ public:
         std::string_view model,
         const CompactionTriggerPolicy& policy,
         const ContextCalibration* calibration = nullptr,
-        std::size_t incoming_tokens = 0) noexcept;
+        std::size_t incoming_tokens = 0,
+        std::size_t tool_tokens = 0) noexcept;
 };
 
 } // namespace core::context

@@ -805,6 +805,12 @@ bool RouterProvider::replays(const ContinuationItem& item, std::string_view) con
     return !provider || provider->replays(item, model);
 }
 
+bool RouterProvider::replays_reasoning_text(const Message& message,
+                                            std::string_view) const noexcept {
+    const auto [provider, model] = last_route();
+    return !provider || provider->replays_reasoning_text(message, model);
+}
+
 std::size_t RouterProvider::context_chars(const ContinuationItem& item, std::string_view,
                                           bool before_turn) const noexcept {
     const auto [provider, model] = last_route();

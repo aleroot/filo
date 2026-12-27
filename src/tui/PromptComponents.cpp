@@ -998,8 +998,9 @@ Element render_context_window_summary(const core::context::ContextWindowSnapshot
     // What fills it, each part against the whole.
     if (detailed) {
         const auto& parts = snapshot.composition;
-        const std::array<std::pair<std::string_view, std::size_t>, 5> rows{{
+        const std::array<std::pair<std::string_view, std::size_t>, 6> rows{{
             {"Instructions", parts.instructions},
+            {"Tools", parts.tools},
             {"Your prompts", parts.prompts},
             {"Replies", parts.replies},
             {"Tool calls", parts.tool_calls},

@@ -30,6 +30,10 @@ public:
         : OpenAIProtocol(/*stream_usage=*/true) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "qwen_subscription"; }
+    [[nodiscard]] bool replays_reasoning_text(
+        const Message& message, std::string_view) const noexcept override {
+        return owns_reasoning(message);
+    }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
     /// The subscription endpoint's audio part is unverified, so no
