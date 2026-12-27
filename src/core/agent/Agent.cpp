@@ -25,7 +25,6 @@
 #include "../session/SessionId.hpp"
 #include "../session/SessionStats.hpp"
 #include "../session/SessionStore.hpp"
-#include "../memory/MemoryRelevance.hpp"
 #include "../permissions/ManagedPermissionPolicy.hpp"
 #include "../tools/CodexWebRun.hpp"
 #include "../tools/ToolNames.hpp"
@@ -184,8 +183,8 @@ public:
     [[nodiscard]] std::string root_turn_id() const override { return agent_.root_turn_id(); }
     [[nodiscard]] std::optional<WebRunOffer> web_run_offer() const override {
         std::lock_guard lock(agent_.conversation_mutex_);
-        const auto web = agent_.prompt_framing_ ? agent_.prompt_framing_->standalone_web_search()
-                                                : std::nullopt;
+        const auto& framing = agent_.prompt_.framing();
+        const auto web = framing ? framing->standalone_web_search() : std::nullopt;
         if (!web) return std::nullopt;
         return WebRunOffer{.model = agent_.active_model_, .literature_search = web->literature_search};
     }
@@ -975,7 +974,7 @@ void Agent::set_mode(const std::string &mode) {
     current_mode_ = parsed;
     // The prompt states the mode whatever its framing, so it is rebuilt even
     // when the framing stays the same (retarget then leaves it alone).
-    mark_stable_prompt_prefix_dirty();
+    prompt_.invalidate();
     retarget_prompt_unlocked(active_model_);
     refresh_stable_prompt_state_unlocked();
   }
@@ -985,7 +984,7 @@ void Agent::set_session_id(std::string session_id) {
     std::lock_guard lock(conversation_mutex_);
     if (session_context_.session_id != session_id) {
         session_context_.session_id = std::move(session_id);
-        mark_stable_prompt_prefix_dirty();
+        prompt_.invalidate();
         // The new session cannot read the previous session's stored results.
         conversation_.edit([](Conversation::Messages& messages) {
             for (auto& message : messages) message.tool_preview = {};
@@ -1028,38 +1027,10 @@ bool Agent::change_workspace_root(const std::filesystem::path& new_primary) {
     return changed;
 }
 
-SessionSettings Agent::session_settings_unlocked() const {
-    return SessionSettings{
-        .workspace = core::context::workspace_scope(session_context_.workspace_view()),
-        .mode = current_mode_,
-    };
-}
-
 void Agent::append_session_update_unlocked() {
-    if (!announced_settings_.has_value()) {
-        return;
+    if (auto update = prompt_.session_update(session_context_, current_mode_)) {
+        append_unlocked(std::move(*update));
     }
-    auto now = session_settings_unlocked();
-    if (now == *announced_settings_) {
-        return;
-    }
-    auto content = render_session_update(*announced_settings_, now);
-    announced_settings_ = std::move(now);
-    if (content.empty()) {
-        return;
-    }
-    append_unlocked(core::llm::Message{
-        .role = "user",
-        .content = std::move(content),
-        .synthetic = true,
-    });
-}
-
-void Agent::forget_announced_context_unlocked() noexcept {
-    project_facts_snapshot_.reset();
-    announced_settings_.reset();
-    prompt_task_state_.reset();
-    announced_task_state_.clear();
 }
 
 Agent::StepScope Agent::step_scope_unlocked() {
@@ -1273,39 +1244,19 @@ Agent::PromptSeed Agent::prompt_seed() {
     // The plan last built is the one the conversation's requests carry; a
     // rebuild here would re-rank the memory block and describe a prompt the
     // provider never saw. Only a conversation without one builds it.
-    if (stable_prompt_prefix_.empty()) refresh_stable_prompt_prefix_unlocked();
-    return PromptSeed{
-        .framing = prompt_framing_,
-        .plan = stable_prompt_plan_,
-        .prefix = stable_prompt_prefix_,
-        .memory_entry_ids = stable_memory_entry_ids_,
-        .workflows = workflow_hints_,
-        .settings = prompt_settings_,
-        .announced_settings = announced_settings_,
-        .task_state = prompt_task_state_,
-        .announced_task_state = announced_task_state_,
-    };
+    if (!prompt_.written()) refresh_stable_prompt_prefix_unlocked();
+    return prompt_.seed();
 }
 
 void Agent::adopt_prompt_seed(PromptSeed seed) {
     std::lock_guard lock(conversation_mutex_);
-    prompt_framing_ = std::move(seed.framing);
-    stable_prompt_plan_ = std::move(seed.plan);
-    stable_prompt_prefix_ = std::move(seed.prefix);
-    stable_memory_entry_ids_ = std::move(seed.memory_entry_ids);
-    workflow_hints_ = std::move(seed.workflows);
-    prompt_settings_ = std::move(seed.settings);
-    announced_settings_ = std::move(seed.announced_settings);
-    prompt_task_state_ = std::move(seed.task_state);
-    announced_task_state_ = std::move(seed.announced_task_state);
-    stable_prompt_prefix_dirty_ = false;
-    awaiting_insights_ = false;
+    prompt_.adopt(std::move(seed));
     ensure_system_prompt();
     refresh_context_window_snapshot_unlocked();
 }
 
 void Agent::refresh_stable_prompt_state_unlocked() {
-    mark_stable_prompt_prefix_dirty();
+    prompt_.invalidate();
     ensure_system_prompt();
     refresh_context_window_snapshot_unlocked();
 }
@@ -1359,9 +1310,7 @@ void Agent::retarget_prompt_unlocked(std::string_view model) {
     const auto card = provider_ ? provider_->catalog_card(model) : std::nullopt;
     auto framing = core::context::prompt_framing_for(
         model, to_string(current_mode_), card ? &*card : nullptr);
-    if (prompt_framing_ && prompt_framing_->same_as(*framing)) return;
-    prompt_framing_ = std::move(framing);
-    refresh_stable_prompt_state_unlocked();
+    if (prompt_.reframe(std::move(framing))) refresh_stable_prompt_state_unlocked();
 }
 
 core::context::SessionContext Agent::session_context_snapshot() const {
@@ -1429,120 +1378,38 @@ std::string Agent::build_task_state_prompt() const {
     return block;
 }
 
-const std::string& Agent::prompt_task_state_unlocked() {
-    if (!prompt_task_state_.has_value()) {
-        prompt_task_state_ = build_task_state_prompt();
-        announced_task_state_ = *prompt_task_state_;
-    }
-    return *prompt_task_state_;
-}
-
 void Agent::append_task_state_update_unlocked() {
-    if (!prompt_task_state_.has_value()) {
-        return;
+    if (auto update = prompt_.task_state_update([this] { return build_task_state_prompt(); })) {
+        append_unlocked(std::move(*update));
     }
-    auto now = build_task_state_prompt();
-    if (now == announced_task_state_) {
-        return;
-    }
-    const auto state = core::utils::str::trim_ascii_view(now);
-    std::string content(kTaskStateUpdateHeader);
-    content +=
-        "The session's goal or task plan changed. This is information, not a new "
-        "instruction. It supersedes the task state in the system prompt and in "
-        "earlier updates.\n";
-    content += state.empty() ? std::string_view("No goal or task plan is active.") : state;
-    announced_task_state_ = std::move(now);
-    append_unlocked(core::llm::Message{
-        .role = "user",
-        .content = std::move(content),
-        .synthetic = true,
-    });
 }
 
 void Agent::append_project_facts_update_unlocked(
     std::optional<core::context::ProjectFactsSnapshot> current) {
-    if (!current.has_value()) {
-        return;
-    }
-
-    std::string content;
-    if (!project_facts_snapshot_.has_value()) {
-        content = core::context::render_project_facts(*current);
-        if (!content.empty()) {
-            content.insert(
-                0,
-                "Repository snapshot captured at the start of this turn. Later "
-                "[Project Context Update] messages supersede only the sections they include.");
-        }
-    } else {
-        content = core::context::render_project_facts_update(
-            *project_facts_snapshot_, *current);
-    }
-    project_facts_snapshot_ = std::move(current);
-
-    if (!content.empty()) {
-        // Only the latest snapshot carries the state a resumed session
-        // restores.
-        conversation_.edit([](Conversation::Messages& messages) {
-            const auto latest = std::ranges::find_if(messages | std::views::reverse,
-                                                     is_repository_context_message);
-            if (latest != messages.rend()) latest->input_text.clear();
-        });
-        append_unlocked(core::llm::Message{
-            .role = "user",
-            .content = std::move(content),
-            .name = std::string(kRepositoryContextMessageName),
-            .input_text = encode_repository_context_state(
-                project_facts_snapshot_->status,
-                project_facts_snapshot_->tree),
-            .synthetic = true,
-        });
-    }
+    auto update = prompt_.project_facts_update(std::move(current));
+    if (!update) return;
+    // Only the latest snapshot carries the state a resumed session restores.
+    conversation_.edit([](Conversation::Messages& messages) {
+        const auto latest = std::ranges::find_if(messages | std::views::reverse,
+                                                 is_repository_context_message);
+        if (latest != messages.rend()) latest->input_text.clear();
+    });
+    append_unlocked(std::move(*update));
 }
 
 void Agent::refresh_stable_prompt_prefix_unlocked() {
-    if (!stable_prompt_prefix_dirty_ && !stable_prompt_prefix_.empty()) {
-        return;
-    }
-    // The memory layer owns what its block is ranked against; the Agent only
-    // hands over the conversation it owns.
-    auto memory_projection = memory_system_->semantic_prompt_projection(
-        session_context_,
-        core::memory::PromptProjection{
-            .relevance_query = core::memory::conversation_relevance_query(conversation_.messages()),
-            .tools = {
-                .memory = tool_selection_.offers(core::tools::names::kMemory),
-                .conversation = tool_selection_.offers(core::tools::names::kConversation),
-            },
-        });
-    awaiting_insights_ = memory_projection.awaiting_insights;
-    workflow_hints_ = std::move(memory_projection.workflows);
-    stable_prompt_plan_ =
-        core::context::ContextBuilder(session_context_)
-            .with_mode(to_string(current_mode_))
-            .with_framing(prompt_framing_)
-            .with_tool_selection(tool_selection_)
-            .with_memory_prompt(std::move(memory_projection.block))
-            .include_project_context(session_context_.include_project_context)
-            .include_project_facts(false)
-            .build_plan();
-    const bool memory_layer_included = std::ranges::any_of(
-        stable_prompt_plan_.layers(), [](const auto& layer) {
-            return layer.kind == core::context::ContextLayerKind::Memory
-                && !layer.content.empty();
-        });
-    stable_memory_entry_ids_ = memory_layer_included
-        ? std::move(memory_projection.recalled_entry_ids)
-        : std::vector<std::string>{};
-    stable_prompt_prefix_ = stable_prompt_plan_.render();
-    prompt_settings_ = session_settings_unlocked();
-    stable_prompt_prefix_dirty_ = false;
+    prompt_.refresh({
+        .session = session_context_,
+        .mode = current_mode_,
+        .tools = tool_selection_,
+        .conversation = conversation_.messages(),
+        .memory = *memory_system_,
+    });
 }
 
 void Agent::ensure_system_prompt() {
     refresh_stable_prompt_prefix_unlocked();
-    std::string prompt = stable_prompt_prefix_;
+    std::string prompt = prompt_.seed().prefix;
     prompt += build_session_state_prompt();
     prompt += build_task_state_prompt();
 
@@ -1574,7 +1441,7 @@ void Agent::offer_tools(core::llm::ChatRequest& request, const TurnState& turn_s
     std::shared_ptr<const core::context::PromptFraming> framing;
     {
         std::lock_guard lock(conversation_mutex_);
-        framing = prompt_framing_;
+        framing = prompt_.framing();
     }
     tool_offer_.declare(request, {
         .session = scope.session,
@@ -1635,7 +1502,7 @@ void Agent::clear_history() {
         conversation_.replace();
         tool_dispatcher_.clear_scripts();
         recent_files_.clear();
-        forget_announced_context_unlocked();
+        prompt_.forget_announced();
         loop_breaker_.reset();
         orchestrator_.clear_sessions();
         reset_efficiency_tracking_unlocked();
@@ -1701,7 +1568,7 @@ void Agent::apply_compaction_unlocked(
                                                   : std::string_view{},
         .current_files = current_files,
     }));
-    forget_announced_context_unlocked();
+    prompt_.forget_announced();
     // Efficiency samples describe the old prompt shape and must start a fresh
     // baseline. Execution-owned state (loop breaker, todos, goals, resumable
     // subagents, and tool-result storage) deliberately survives compaction.
@@ -2087,7 +1954,7 @@ void Agent::undo_last() {
     conversation_.rewind_to(static_cast<std::size_t>(std::distance(messages.begin(), erase_from)));
     // The rewound turn may have carried a session update; the next frozen
     // prompt describes the settings instead.
-    announced_settings_.reset();
+    prompt_.forget_announced_settings();
     refresh_context_window_snapshot_unlocked();
 }
 
@@ -2471,19 +2338,19 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
         const bool opens_conversation = !continues_conversation_unlocked();
         journal_.turn_started(prompt.turn_state->provider_name, prompt.turn_state->model, mode_snapshot);
         append_unlocked(std::move(prompt.message));
-        steerable = prompt_framing_ && prompt_framing_->describes_mid_turn_messages();
+        steerable = prompt_.framing() && prompt_.framing()->describes_mid_turn_messages();
         // After the prompt joins history: the memory block in the stable prefix
         // is ranked against the conversation, and this prompt is the one that
         // opens it. Everything above reads history as it stood before the turn.
-        if (opens_conversation || (awaiting_insights_ && memory_system_->insights_ready())) {
-            mark_stable_prompt_prefix_dirty();
+        if (opens_conversation || (prompt_.awaiting_insights() && memory_system_->insights_ready())) {
+            prompt_.invalidate();
         }
         ensure_system_prompt();
-        if (!workflow_hints_.empty() && !conversation_.messages().back().synthetic
+        if (!prompt_.seed().workflows.empty() && !conversation_.messages().back().synthetic
             && core::context::allows_memory_prompt(session_context_)) {
             // Beside the prompt it applies to: in the system prompt it would
             // cost the cached conversation each time it came or went.
-            const auto hint = workflow_hints_.for_turn(conversation_.messages().back().content);
+            const auto hint = prompt_.seed().workflows.for_turn(conversation_.messages().back().content);
             if (!hint.empty()) {
                 append_unlocked(core::llm::Message{
                     .role = "user",
@@ -2834,36 +2701,16 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
             // The turn's own provider and model decide whether the
             // checkpoint stands in for the summary.
             session_state_prompt = build_session_state_prompt(turn_state->provider, turn_state->model);
-            task_state_prompt = prompt_task_state_unlocked();
+            task_state_prompt = prompt_.task_state([this] { return build_task_state_prompt(); });
             if (turn_state->auto_turn) {
               task_state_prompt +=
                   self->auto_turn_coordinator_.prompt_suffix(
                       *turn_state->auto_turn);
             }
             if (!turn_state->prompt_plan.has_value()) {
-                auto plan = stable_prompt_plan_;
-                turn_state->memory_entry_ids = stable_memory_entry_ids_;
-                // Ordered stable -> dynamic (PromptPlan::append enforces it).
-                // The summary precedes live task state so each protocol can
-                // place its cache boundary without changing the plan itself.
-                plan.append(core::context::ContextLayer{
-                    .kind = core::context::ContextLayerKind::ConversationSummary,
-                    .stability = core::context::PromptStability::Session,
-                    .name = "conversation_summary",
-                    .content = std::move(session_state_prompt),
-                });
-                plan.append(core::context::ContextLayer{
-                    .kind = core::context::ContextLayerKind::ConversationState,
-                    .stability = core::context::PromptStability::Dynamic,
-                    .name = "conversation_state",
-                    .content = std::move(task_state_prompt),
-                });
-                turn_state->prompt_plan = std::move(plan);
-                // A conversation not told about its settings yet is told by
-                // this prompt; later changes arrive as session updates.
-                if (!announced_settings_.has_value()) {
-                    announced_settings_ = prompt_settings_;
-                }
+                turn_state->memory_entry_ids = prompt_.seed().memory_entry_ids;
+                turn_state->prompt_plan = prompt_.open_request_plan(
+                    std::move(session_state_prompt), std::move(task_state_prompt));
             }
             request_memory_entry_ids = turn_state->memory_entry_ids;
             request.prompt_plan = *turn_state->prompt_plan;
@@ -3094,7 +2941,7 @@ bool Agent::append_history_message(core::llm::Message message) {
         message.role = "user";
     }
     append_unlocked(std::move(message));
-    mark_stable_prompt_prefix_dirty();
+    prompt_.invalidate();
     refresh_context_window_snapshot_unlocked();
     return true;
 }
@@ -3147,18 +2994,8 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
     if (kind == HistoryLoad::Resume) tool_dispatcher_.clear_scripts();
     current_mode_ = agent_mode_from_string(mode);
     recent_files_.reset(messages, session_context_);
-    forget_announced_context_unlocked();
-    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
-      if (!is_repository_context_message(*it))
-        continue;
-      if (const auto state = decode_repository_context_state(it->input_text)) {
-        project_facts_snapshot_ = core::context::ProjectFactsSnapshot{
-            .status = state->first,
-            .tree = state->second,
-        };
-      }
-      break;
-    }
+    prompt_.forget_announced();
+    prompt_.restore_project_facts(messages);
     loop_breaker_.reset();
     orchestrator_.clear_sessions();
     reset_efficiency_tracking_unlocked();
@@ -3223,7 +3060,7 @@ void Agent::set_tool_selection(core::tools::ToolSelection selection) {
     if (selection == tool_selection_) return;
     tool_selection_ = std::move(selection);
     // The prompt names tools (subagents, memory, the shell rule).
-    stable_prompt_prefix_dirty_ = true;
+    prompt_.invalidate();
 }
 
 void Agent::apply_tool_setting(const core::config::AppConfig& app_config) {
@@ -3481,7 +3318,7 @@ void Agent::update_session_context(std::function<void(core::context::SessionCont
     }
     std::lock_guard lock(conversation_mutex_);
     modifier(session_context_);
-    mark_stable_prompt_prefix_dirty();
+    prompt_.invalidate();
 }
 
 } // namespace core::agent

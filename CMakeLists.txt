@@ -544,6 +544,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/SessionUpdate.cpp
     src/core/agent/PlanHandoff.cpp
     src/core/agent/PromptCacheTracker.cpp
+    src/core/agent/PromptState.cpp
     src/core/agent/TurnCacheKeeper.cpp
     src/core/agent/RequestFingerprint.cpp
     src/core/agent/HistoryCompactionPlanner.cpp
@@ -1038,6 +1039,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_compaction_coordinator.cpp
     tests/test_loop_breaker.cpp
     tests/test_agent_conversation.cpp
+    tests/test_prompt_state.cpp
     tests/test_worker_completion.cpp
     tests/test_sleep_tool.cpp
     tests/test_response_item_ids.cpp

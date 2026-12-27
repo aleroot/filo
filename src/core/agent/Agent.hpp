@@ -5,7 +5,6 @@
 #include "../context/PromptFraming.hpp"
 #include "../context/ContextGauge.hpp"
 #include "../context/SessionContext.hpp"
-#include "SessionUpdate.hpp"
 #include "../hooks/HookManager.hpp"
 #include "../llm/Advisor.hpp"
 #include "../llm/advisor/ConversationAdvisor.hpp"
@@ -40,6 +39,7 @@
 #include "HistoryCompactor.hpp"
 #include "PermissionGate.hpp"
 #include "PlanHandoff.hpp"
+#include "PromptState.hpp"
 #include "PromptCacheGuard.hpp"
 #include "PromptCacheRenewal.hpp"
 #include "PromptCacheTracker.hpp"
@@ -335,19 +335,7 @@ public:
     /// same directory adopts it, so its first request starts with the bytes
     /// this conversation's prompt cache holds instead of a prompt rebuilt
     /// from a memory store that has changed since.
-    struct PromptSeed {
-        /// How the plan is written for the model; a fork on another model
-        /// writes its own prompt.
-        std::shared_ptr<const core::context::PromptFraming> framing;
-        core::context::PromptPlan plan;
-        std::string prefix;
-        std::vector<std::string> memory_entry_ids;
-        core::session::WorkflowHints workflows;
-        SessionSettings settings;
-        std::optional<SessionSettings> announced_settings;
-        std::optional<std::string> task_state;
-        std::string announced_task_state;
-    };
+    using PromptSeed = PromptState::Seed;
     [[nodiscard]] PromptSeed prompt_seed();
     /// Takes @p seed as this conversation's prompt until something changes
     /// it (mode, model framing, workspace...). Call it after load_history,
@@ -1068,13 +1056,6 @@ private:
         const std::shared_ptr<core::llm::LLMProvider>& provider, std::string_view model) const;
     /// Live task state (goal, DAG, todos), rendered for the prompt.
     [[nodiscard]] std::string build_task_state_prompt() const;
-    /// The task state the conversation's prompt carries: the live state when
-    /// its first request is built, then frozen until the conversation is
-    /// replaced, compacted or rewound. The prompt is cached ahead of the whole
-    /// conversation, so re-rendering it on every change would re-write the
-    /// entire conversation to the provider's cache; later changes arrive as
-    /// [Task State Update] messages instead.
-    [[nodiscard]] const std::string& prompt_task_state_unlocked();
     void append_project_facts_update_unlocked(
         std::optional<core::context::ProjectFactsSnapshot> current);
     /// Tells the model, in a [Session Update] message, how the session
@@ -1085,12 +1066,7 @@ private:
     /// replaced the one it was last told about. Nothing before the
     /// conversation's first request: its system prompt tells it.
     void append_task_state_update_unlocked();
-    [[nodiscard]] SessionSettings session_settings_unlocked() const;
-    /// What the model was told about the repository and the session belongs
-    /// to the conversation that told it; a replaced one is told afresh.
-    void forget_announced_context_unlocked() noexcept;
     void refresh_stable_prompt_prefix_unlocked();
-    void mark_stable_prompt_prefix_dirty() noexcept { stable_prompt_prefix_dirty_ = true; }
     void refresh_context_window_snapshot_unlocked() noexcept;
     [[nodiscard]] core::context::ContextTarget context_target_unlocked() const noexcept {
         return {.provider = provider_, .model = active_model_};
@@ -1235,31 +1211,10 @@ private:
     bool holds_user_conversation_ = true;
     std::optional<core::session::SessionGoal> session_goal_;
     std::function<std::string()> goal_graph_context_fn_;
-    std::optional<core::context::ProjectFactsSnapshot> project_facts_snapshot_;
-    /// The session settings the model was last told about: by the system
-    /// prompt of the first request it saw, then by [Session Update]
-    /// messages. Unset until that request, and again once the conversation is
-    /// replaced, compacted or rewound, when the next frozen prompt tells it.
-    std::optional<SessionSettings> announced_settings_;
-    /// prompt_task_state_unlocked's frozen state; unset like announced_settings_.
-    std::optional<std::string> prompt_task_state_;
-    /// The task state the model was last told about, by the prompt or by the
-    /// latest [Task State Update].
-    std::string announced_task_state_;
-    /// The session settings stable_prompt_plan_ describes.
-    SessionSettings prompt_settings_;
-    core::context::PromptPlan stable_prompt_plan_;
-    std::string stable_prompt_prefix_;
-    std::vector<std::string> stable_memory_entry_ids_;
-    bool stable_prompt_prefix_dirty_ = true;
-    /// Rebuild once at a turn boundary when a cold Insights scan finishes.
-    bool awaiting_insights_ = false;
-    core::session::WorkflowHints workflow_hints_;
+    /// Guarded by conversation_mutex_.
+    PromptState prompt_;
     /// Guarded by conversation_mutex_.
     core::tools::ToolSelection tool_selection_;
-    /// How the stable prompt is written for the current model and mode
-    /// (context::prompt_framing_for).
-    std::shared_ptr<const core::context::PromptFraming> prompt_framing_;
     /// Messages sent while a turn runs (steer()), whether a turn takes any,
     /// and whether it takes the user's too. Guarded by steering_mutex_.
     std::mutex steering_mutex_;
