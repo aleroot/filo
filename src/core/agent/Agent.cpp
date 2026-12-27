@@ -13,7 +13,6 @@
 #include "../llm/ModelRegistry.hpp"
 #include "../llm/ToolCallAssembly.hpp"
 #include "../llm/ToolDeclarations.hpp"
-#include "../tools/SelectTools.hpp"
 #include "../llm/ToolTranscript.hpp"
 #include "../llm/OneShotCompletion.hpp"
 #include "../llm/ReasoningEffortResolution.hpp"
@@ -377,6 +376,7 @@ Agent::Agent(std::shared_ptr<core::llm::LLMProvider> provider,
                            .budget_tracker = budget_tracker_,
                        },
                        *tool_conversation_)
+    , tool_offer_(skill_manager_, orchestrator_, tool_dispatcher_, advisor_)
     , compaction_host_(std::make_unique<CompactionHostView>(*this))
     , compaction_(*compaction_host_, [this] { return std::shared_ptr<void>(weak_from_this().lock()); }) {
     loop_limits_.max_steps_per_turn = sanitize_max_steps_per_turn(loop_limits_.max_steps_per_turn);
@@ -1664,79 +1664,25 @@ void Agent::append_steering_unlocked(std::vector<core::llm::Message> messages) {
 // ---------------------------------------------------------------------------
 
 void Agent::offer_tools(core::llm::ChatRequest& request, const TurnState& turn_state,
-                        const TurnCallbacks& turn_callbacks, const StepScope& scope) {
+                        const TurnCallbacks& turn_callbacks, const StepScope& scope) const {
     if (!turn_state.provider || !turn_state.provider->capabilities().supports_tool_calls) return;
-    request.tools = skill_manager_.get_all_tools(scope.session.transport);
-    // The turn's advisor, in the shape its host runs it: one for all of the
-    // turn's steps, so its tool list does not change under it. A tool it adds
-    // goes through the turn's tool filter like every other.
-    advisor_.declare(request, turn_state.advisor);
-    std::erase_if(request.tools, [&](const core::llm::Tool& tool) {
-        return !turn_callbacks.allows_tool(tool.function.name)
-            || (turn_state.memory_disabled_for_turn
-                && tool.function.name == core::tools::names::kMemory);
-    });
-    if (turn_callbacks.allows_tool(SubagentOrchestrator::kTaskToolName)) {
-        request.tools.push_back(orchestrator_.task_tool_definition(
-            scope.session.workspace_view().ordered_roots()));
-    }
-    if (turn_callbacks.allows_tool(core::tools::names::kWriteTodos)) {
-        request.tools.push_back(core::llm::Tool{
-            .function = todo_tool_.get_definition(),
-        });
-    }
-    if (turn_callbacks.allows_tool(core::tools::names::kReadToolResult)) {
-        request.tools.push_back(core::llm::Tool{
-            .function = read_tool_result_tool_.get_definition(),
-        });
-    }
-    if (turn_callbacks.allows_tool(core::tools::names::kReview)) {
-        request.tools.push_back(core::llm::Tool{
-            .function = core::tools::review_tool_definition(),
-        });
-    }
-    if (turn_state.plan_handoff
-        && turn_callbacks.allows_tool(core::tools::names::kExitPlanMode)
-        && turn_callbacks.allows_tool(core::tools::names::kEnterPlanMode)) {
-        request.tools.push_back(core::llm::Tool{.function = PlanHandoff::exit_definition()});
-        request.tools.push_back(core::llm::Tool{.function = PlanHandoff::enter_definition()});
-    }
     std::shared_ptr<const core::context::PromptFraming> framing;
     {
         std::lock_guard lock(conversation_mutex_);
         framing = prompt_framing_;
     }
-    // The framing decides which of these its prompt makes sense of.
-    const auto harness_tools = framing ? framing->harness_tools() : std::vector<std::string>{};
-    for (const auto& name : harness_tools) {
-        if (!turn_callbacks.allows_tool(name)) continue;
-        if (auto definition = tool_dispatcher_.definition(name)) {
-            request.tools.push_back(core::llm::Tool{.function = std::move(*definition)});
-        }
-    }
-    // Codex's web.run takes web_search's place where the model was
-    // trained on it; turning web_search off turns it off too.
-    if (const auto web = framing ? framing->standalone_web_search() : std::nullopt) {
-        for (auto& tool : request.tools) {
-            if (tool.function.name != core::tools::names::kWebSearch) continue;
-            tool.function = core::tools::web_run_definition(turn_state.model, web->literature_search);
-        }
-    }
-
-    // In PLAN/RESEARCH mode strip write-destructive tools, and the handoff to a
-    // model that would use them.
-    if (is_read_only_mode(scope.mode)) {
-      std::erase_if(request.tools, [](const core::llm::Tool &t) {
-        return is_withheld_when_read_only(t.function.name);
-      });
-    }
-    // After every filter, so select_tools lists only tools this request may offer.
-    core::tools::offer_deferred_tools(
-        request,
-        turn_callbacks.allows_tool(core::tools::names::kSelectTools),
-        static_cast<std::size_t>(std::max(
+    tool_offer_.declare(request, {
+        .session = scope.session,
+        .context_window_tokens = static_cast<std::size_t>(std::max(
             0, core::context::ContextWindowTracker::resolve_max_context_tokens(
-                   turn_state.provider, request.model))));
+                   turn_state.provider, request.model))),
+        .read_only = is_read_only_mode(scope.mode),
+        .allows = [&](std::string_view name) { return turn_callbacks.allows_tool(name); },
+        .without_memory = turn_state.memory_disabled_for_turn,
+        .plan_handoff = turn_state.plan_handoff != nullptr,
+        .advisor = turn_state.advisor,
+        .framing = std::move(framing),
+    });
 }
 
 void Agent::weigh_unknown_tools(const TurnCallbacks& turn_callbacks) {
@@ -1748,7 +1694,6 @@ void Agent::weigh_unknown_tools(const TurnCallbacks& turn_callbacks) {
         // A measurement the history carries may say what they take.
         if (context_gauge_.knows_offered_tools(conversation_.messages(), context_target_unlocked())) return;
         turn_state.provider = provider_;
-        turn_state.model = active_model_;
         request.model = active_model_;
         request.messages = conversation_.messages();
         scope = StepScope{.session = session_context_, .mode = current_mode_};

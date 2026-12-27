@@ -527,6 +527,7 @@ set(FILO_CORE_SOURCES
     src/core/agent/ReplyStream.cpp
     src/core/agent/ToolPermissions.cpp
     src/core/agent/ToolDispatcher.cpp
+    src/core/agent/ToolOffer.cpp
     src/core/agent/CompactionSummary.cpp
     src/core/agent/CacheContinuation.cpp
     src/core/agent/PromptCacheRenewal.cpp

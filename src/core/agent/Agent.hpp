@@ -48,6 +48,7 @@
 #include "SubagentOrchestrator.hpp"
 #include "ToolApproval.hpp"
 #include "ToolDispatcher.hpp"
+#include "ToolOffer.hpp"
 #include "ToolPermissions.hpp"
 #include "ToolCallDeduplicator.hpp"
 #include "ToolResultStore.hpp"
@@ -962,10 +963,10 @@ private:
     void capture_turn_provider_snapshot_unlocked(
         TurnState& turn_state, const TurnCallbacks& turn_callbacks);
 
-    /// Fills @p request with the tools a step of this turn offers: what the
-    /// turn, its mode and its provider allow, less the ones select_tools loads.
+    /// Fills @p request with the tools a step of this turn offers (ToolOffer),
+    /// none when its provider takes none.
     void offer_tools(core::llm::ChatRequest& request, const TurnState& turn_state,
-                     const TurnCallbacks& turn_callbacks, const StepScope& scope);
+                     const TurnCallbacks& turn_callbacks, const StepScope& scope) const;
 
     /// Counts the tools the next request will offer when no request has said
     /// yet (a resumed conversation), so the compaction check before it counts
@@ -1237,6 +1238,7 @@ private:
     std::unique_ptr<ToolConversationView> tool_conversation_;
     /// Runs the calls that cleared every gate.
     ToolDispatcher tool_dispatcher_;
+    ToolOffer tool_offer_;
     std::unique_ptr<CompactionHostView> compaction_host_;
     /// Runs one compaction at a time, and the summary written ahead.
     CompactionCoordinator compaction_;

@@ -3,6 +3,9 @@
 #include "core/agent/CompactionFiles.hpp"
 #include "core/agent/SubagentOrchestrator.hpp"
 #include "core/agent/ToolDispatcher.hpp"
+#include "core/agent/ToolOffer.hpp"
+#include "core/context/PromptFraming.hpp"
+#include "core/llm/advisor/ConversationAdvisor.hpp"
 #include "core/agent/ToolPermissions.hpp"
 #include "core/agent/ToolResultStore.hpp"
 #include "core/session/TodoManager.hpp"
@@ -12,6 +15,7 @@
 #include "core/tools/ToolNames.hpp"
 #include "TestSessionContext.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -282,4 +286,112 @@ TEST_CASE("Conversation tools route to what serves them", "[tool-dispatcher]") {
         fixture.dispatcher.dispatch(call(std::string(names::kExitPlanMode), "{}"), scope()).output));
     CHECK(core::tools::is_tool_error(
         fixture.dispatcher.dispatch(call(std::string(names::kWebRun), "{}"), scope()).output));
+}
+
+namespace {
+
+/// A framing that offers `sleep`, and web.run in web_search's place.
+class HarnessFraming final : public core::context::PromptFraming {
+public:
+    std::string runtime(std::string_view, const core::tools::ToolSelection&) const override { return {}; }
+    std::string workspace(const core::context::SessionContext&) const override { return {}; }
+    std::string steering(const core::context::SteeringLoadResult&, std::string_view) const override {
+        return {};
+    }
+    std::string skills(const std::vector<std::filesystem::path>&) const override { return {}; }
+    std::vector<std::string> harness_tools() const override {
+        return {std::string(core::tools::names::kSleep)};
+    }
+    std::optional<StandaloneWebSearch> standalone_web_search() const override {
+        return StandaloneWebSearch{};
+    }
+    bool same_as(const PromptFraming&) const noexcept override { return false; }
+};
+
+struct OfferFixture : DispatcherFixture {
+    core::llm::advisor::ConversationAdvisor advisor;
+    ToolOffer offer{registry, orchestrator, dispatcher, advisor};
+    std::vector<std::string> refused;
+
+    using DispatcherFixture::DispatcherFixture;
+
+    ToolOfferScope scope() {
+        return {.session = context(),
+                .context_window_tokens = 200'000,
+                .allows = [this](std::string_view name) {
+                    return !std::ranges::contains(refused, name);
+                }};
+    }
+    std::vector<std::string> names(const ToolOfferScope& scope) const {
+        core::llm::ChatRequest request;
+        request.model = "model";
+        offer.declare(request, scope);
+        std::vector<std::string> declared;
+        for (const auto& tool : request.tools) declared.push_back(tool.function.name);
+        return declared;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A request offers the registry and the conversation's own tools", "[tool-offer]") {
+    namespace names = core::tools::names;
+    Registry registry("lookup", {.read_only_hint = true});
+    OfferFixture fixture(registry.tools);
+    const std::vector<std::string> standard{
+        "lookup", std::string(SubagentOrchestrator::kTaskToolName), std::string(names::kWriteTodos),
+        std::string(names::kReadToolResult), std::string(names::kReview)};
+    CHECK(fixture.names(fixture.scope()) == standard);
+
+    fixture.refused = {"lookup", std::string(names::kReview)};
+    CHECK(fixture.names(fixture.scope())
+          == std::vector<std::string>(standard.begin() + 1, standard.end() - 1));
+}
+
+TEST_CASE("The plan handoff is offered whole, and never in a read-only mode", "[tool-offer]") {
+    namespace names = core::tools::names;
+    Registry registry("lookup", {.read_only_hint = true});
+    OfferFixture fixture(registry.tools);
+    auto scope = fixture.scope();
+    CHECK_FALSE(std::ranges::contains(fixture.names(scope), names::kExitPlanMode));
+    scope.plan_handoff = true;
+    CHECK(std::ranges::contains(fixture.names(scope), names::kExitPlanMode));
+    CHECK(std::ranges::contains(fixture.names(scope), names::kEnterPlanMode));
+
+    fixture.refused = {std::string(names::kEnterPlanMode)};
+    CHECK_FALSE(std::ranges::contains(fixture.names(scope), names::kExitPlanMode));
+    fixture.refused.clear();
+    scope.read_only = true;
+    CHECK_FALSE(std::ranges::contains(fixture.names(scope), names::kExitPlanMode));
+}
+
+TEST_CASE("A read-only mode offers no tool that writes", "[tool-offer]") {
+    Registry registry("write_file", {.destructive_hint = true});
+    OfferFixture fixture(registry.tools);
+    auto scope = fixture.scope();
+    CHECK(std::ranges::contains(fixture.names(scope), std::string_view("write_file")));
+    scope.read_only = true;
+    CHECK_FALSE(std::ranges::contains(fixture.names(scope), std::string_view("write_file")));
+}
+
+TEST_CASE("Memory leaves the offer for the rest of a turn it failed in", "[tool-offer]") {
+    Registry registry(std::string(core::tools::names::kMemory), {});
+    OfferFixture fixture(registry.tools);
+    auto scope = fixture.scope();
+    CHECK(std::ranges::contains(fixture.names(scope), core::tools::names::kMemory));
+    scope.without_memory = true;
+    CHECK_FALSE(std::ranges::contains(fixture.names(scope), core::tools::names::kMemory));
+}
+
+TEST_CASE("The framing adds the tools its model was trained to call", "[tool-offer]") {
+    namespace names = core::tools::names;
+    Registry registry(std::string(names::kWebSearch), {.read_only_hint = true});
+    OfferFixture fixture(registry.tools);
+    auto scope = fixture.scope();
+    CHECK(std::ranges::contains(fixture.names(scope), names::kWebSearch));
+    scope.framing = std::make_shared<HarnessFraming>();
+    const auto offered = fixture.names(scope);
+    CHECK(std::ranges::contains(offered, names::kSleep));
+    CHECK(std::ranges::contains(offered, names::kWebRun));
+    CHECK_FALSE(std::ranges::contains(offered, names::kWebSearch));
 }
