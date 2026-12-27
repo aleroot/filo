@@ -21,6 +21,7 @@ public:
         std::shared_ptr<const IModelCatalogSelector> model_selector = {};
         int thinking_budget = 0;
         std::string default_effort = {};
+        std::optional<int32_t> context_window_limit = {};
         bool token_plan = false;
         bool responses = false;
         HttpStreamTransportOptions transport = {};

@@ -285,6 +285,13 @@ TEST_CASE("The context popover reports the window above its compact action",
     CHECK_THAT(brief_output, !ContainsSubstring("Tool results"));
     CHECK_THAT(brief_output, ContainsSubstring("Auto-compact at 150k"));
 
+    snapshot.composition.prompts = 95;
+    snapshot.composition.instructions += 3'905;
+    CHECK_THAT(render(), ContainsSubstring("95  <1%"));
+    snapshot.composition.prompts = 0;
+    snapshot.composition.instructions += 95;
+    CHECK_THAT(render(), ContainsSubstring("0   0%"));
+
     snapshot.auto_compact_tokens = 0;
     CHECK_THAT(render(), ContainsSubstring("Auto-compact is off"));
     snapshot.usable_context_tokens = 0;

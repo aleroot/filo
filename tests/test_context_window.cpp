@@ -166,6 +166,27 @@ TEST_CASE("ContextWindowTracker does not show 99 percent left before one percent
     CHECK(just_over_one_percent.remaining_pct == 99);
 }
 
+TEST_CASE("Context stays unused until the first turn", "[context][window]") {
+    using core::context::ContextWindowTracker;
+    auto provider = std::make_shared<FixedContextProvider>();
+    provider->max_context_tokens = 272'000;
+    provider->usable_percent = 95;
+    std::vector<core::llm::Message> history;
+    CHECK(ContextWindowTracker::snapshot(history, provider, "model").estimated_context_tokens == 0);
+    history.push_back({.role = "system", .content = std::string(59'600, 's')});
+    const auto fresh = ContextWindowTracker::snapshot(history, provider, "model");
+    CHECK(fresh.remaining_pct == 100);
+    CHECK(fresh.estimated_context_tokens == 0);
+    CHECK(fresh.composition.instructions == 0);
+    CHECK(ContextWindowTracker::estimate_for(history, provider, "model") == 14'901);
+
+    history.push_back({.role = "user", .content = "Hello"});
+    const auto started = ContextWindowTracker::snapshot(history, provider, "model");
+    CHECK(started.remaining_pct == 95);
+    CHECK(started.estimated_context_tokens == 14'902);
+    CHECK(started.composition.prompts > 0);
+}
+
 TEST_CASE("Context left counts the whole prompt against the usable window",
           "[context][window]") {
     // 272k window, 95% usable as codex-rs reports it: 258,400 tokens.

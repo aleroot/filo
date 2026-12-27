@@ -11,6 +11,7 @@
 #include "core/context/ContextCalibration.hpp"
 #include "core/context/ContextWindowTracker.hpp"
 #include "core/llm/ConversationDigest.hpp"
+#include "core/llm/ProviderDefinition.hpp"
 #include "core/llm/ProviderFactory.hpp"
 #include "core/llm/ToolCallIds.hpp"
 #include "core/llm/protocols/AnthropicProtocol.hpp"
@@ -396,6 +397,50 @@ TEST_CASE("Context calibration is kept per target and survives turns served else
     const std::vector<Message> compacted{user_message("summary"), user_message("question three")};
     CHECK_FALSE(calibration.calibrated("qwen", compacted, 300).has_value());
     CHECK_FALSE(calibration.calibrated("gpt", compacted, 300).has_value());
+}
+
+TEST_CASE("Every built-in provider starts empty and counts its first request",
+          "[provider-switching][context][window]") {
+    using core::context::ContextWindowTracker;
+    core::config::ProviderConfig config;
+    config.api_key = "fixture";
+    config.model = "fixture-model";
+    config.context_window = 512'000;
+    for (const auto& definition : kBuiltinProviderDefinitions) {
+        CAPTURE(definition.prefix);
+        const auto provider = ProviderFactory::create_provider(definition.prefix, config);
+        REQUIRE(provider);
+        std::vector<Message> history{system_message(std::string(40'000, 's'))};
+        const auto fresh = ContextWindowTracker::snapshot(history, provider, config.model);
+        CHECK(fresh.remaining_pct == 100);
+        CHECK(fresh.estimated_context_tokens == 0);
+
+        history.push_back(user_message("?"));
+        const auto started = ContextWindowTracker::snapshot(history, provider, config.model);
+        CHECK(started.usable_context_tokens == fresh.usable_context_tokens);
+        CHECK(started.estimated_context_tokens ==
+              ContextWindowTracker::estimate_for(history, provider, config.model));
+        CHECK(started.composition.instructions > 0);
+        CHECK(started.composition.prompts > 0);
+        CHECK(started.composition.instructions + started.composition.prompts ==
+              started.estimated_context_tokens);
+    }
+}
+
+TEST_CASE("DashScope respects a smaller working window without expanding a model limit",
+          "[provider-switching][context][window][qwen]") {
+    core::config::ProviderConfig config;
+    config.api_key = "fixture";
+    config.model = "qwen4-max";
+    config.context_window = 128'000;
+    const auto provider = ProviderFactory::create_provider("qwen", config);
+    REQUIRE(provider);
+    CHECK(provider->max_context_size() == 128'000);
+    CHECK(provider->fork_for_parallel_request()->max_context_size() == 128'000);
+    config.context_window = 2'000'000;
+    const auto larger = ProviderFactory::create_provider("qwen", config);
+    REQUIRE(larger);
+    CHECK(larger->max_context_size() == 1'000'000);
 }
 
 TEST_CASE("The context window follows the selected model, not the provider default",

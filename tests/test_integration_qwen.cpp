@@ -60,7 +60,8 @@ TEST_CASE("Qwen hosted catalog metadata reaches complete HTTP requests on both w
           "[integration][qwen][regression][hosted-metadata]") {
     const bool responses = GENERATE(false, true);
     const std::string model = GENERATE("deepseek-v4.1-flash", "MiniMax-M2.5", "glm-5.3");
-    CAPTURE(model, responses);
+    const bool limited = GENERATE(false, true);
+    CAPTURE(model, responses, limited);
     QwenServer fixture(R"({"data":[{"id":"deepseek-v4.1-flash"},{"id":"MiniMax-M2.5"},{"id":"glm-5.3"}]})");
     std::atomic<int> calls{0};
     std::string sent_body;
@@ -85,6 +86,7 @@ TEST_CASE("Qwen hosted catalog metadata reaches complete HTTP requests on both w
             .credentials = core::auth::ApiKeyCredentialSource::as_bearer("fixture-key"),
             .model = model,
             .provider_name = "hosted-http-" + model + (responses ? "-responses" : "-chat"),
+            .context_window_limit = limited ? std::optional<int>(32'000) : std::nullopt,
             .token_plan = true,
             .responses = responses,
         });
@@ -105,13 +107,21 @@ TEST_CASE("Qwen hosted catalog metadata reaches complete HTTP requests on both w
     CHECK(text == "Verified");
     const auto info = provider->get_model_info();
     REQUIRE(info.has_value());
-    CHECK(info->context_window == (model == "MiniMax-M2.5" ? 196608 : 1000000));
+    const int window = limited ? 32'000 : (model == "MiniMax-M2.5" ? 196608 : 1000000);
+    CHECK(info->context_window == window);
+    CHECK(provider->max_context_size() == window);
     if (model == "glm-5.3") CHECK_FALSE(request.max_tokens.has_value());
     else CHECK(request.max_tokens == 64000);
     simdjson::dom::parser parser;
     const auto document = parser.parse(sent_body);
     const int64_t sent_limit = document[responses ? "max_output_tokens" : "max_tokens"].get_int64();
-    CHECK(sent_limit == (model == "MiniMax-M2.5" ? 32768 : 64000));
+    if (limited) {
+        // Leave room for the prompt and the 10k safety margin.
+        CHECK(sent_limit > 0);
+        CHECK(sent_limit <= window - 10'000 - 4096);
+    } else {
+        CHECK(sent_limit == (model == "MiniMax-M2.5" ? 32768 : 64000));
+    }
     if (model == "glm-5.3") {
         CHECK_THAT(sent_body, Catch::Matchers::ContainsSubstring(R"("enable_thinking":true)"));
         CHECK_THAT(sent_body, !Catch::Matchers::ContainsSubstring("reasoning_effort"));

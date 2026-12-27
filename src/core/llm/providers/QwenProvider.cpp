@@ -13,7 +13,8 @@
 
 namespace core::llm::providers {
 namespace {
-std::optional<ModelInfo> cached_model_info(std::string_view catalog, std::string_view model) {
+std::optional<ModelInfo> cached_model_info(std::string_view catalog, std::string_view model,
+                                           std::optional<int32_t> limit) {
     const auto snapshot = ModelCatalogAvailability::instance().snapshot(catalog);
     auto fallback = ModelRegistry::instance().lookup(model);
     if (auto hosted = qwen_hosted_model_info(model)) {
@@ -33,7 +34,15 @@ std::optional<ModelInfo> cached_model_info(std::string_view catalog, std::string
         scoped->context_window = endpoint_window;
         fallback = std::move(scoped);
     }
-    return resolve_model_metadata(model, snapshot.models, fallback).model;
+    auto info = resolve_model_metadata(model, snapshot.models, fallback).model;
+    // The meter and the outbound budget must use the same working window.
+    if (limit) {
+        if (!info) info.emplace();
+        if (info->context_window <= 0 || info->context_window > *limit) {
+            info->context_window = *limit;
+        }
+    }
+    return info;
 }
 
 // A 400 that says the endpoint refuses a request with thinking disabled.
@@ -66,7 +75,7 @@ QwenProvider::QwenProvider(Options options, std::shared_ptr<State> state)
                       make_protocol(options, state), config::ApiType::DashScope,
                       options.provider_name, {}, options.model_selector,
                       options.service_id, options.transport,
-                      /*context_window_limit=*/{}, options.default_effort)
+                      options.context_window_limit, options.default_effort)
     , options_(std::move(options)), state_(std::move(state)) {}
 
 std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
@@ -77,11 +86,11 @@ std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
     // request.effort by the transport (HttpLLMProvider) before the protocol runs.
     const std::string effort = (options.token_plan || options.responses) ? "high" : "";
     const DashScopeRequestLifecycle lifecycle{
-        .prepare = [state, catalog, default_effort = effort](ChatRequest& request) {
+        .prepare = [state, catalog, limit = options.context_window_limit, default_effort = effort](ChatRequest& request) {
             // The transport has already resolved the model, refreshed its
             // catalog, and normalized media. Reuse that snapshot; no second
             // discovery, transport hook, or generic request metadata is needed.
-            const auto model = cached_model_info(catalog, request.model);
+            const auto model = cached_model_info(catalog, request.model, limit);
             std::size_t prompt_estimate;
             {
                 std::lock_guard lock(state->mutex);
@@ -148,9 +157,13 @@ void QwenProvider::stream_response(const ChatRequest& request,
     // Clamp before the shared validator sees the endpoint's smaller model
     // card. The caller's request and native MiniMax provider remain intact.
     const auto model = effective.model.empty() ? options_.model : effective.model;
-    if (const int cap = qwen_endpoint_output_limit(model);
-        cap > 0 && effective.max_tokens && *effective.max_tokens > cap) {
-        effective.max_tokens = cap;
+    if (effective.max_tokens) {
+        if (const int cap = qwen_endpoint_output_limit(model); cap > 0) {
+            effective.max_tokens = std::min(*effective.max_tokens, cap);
+        }
+        if (options_.context_window_limit) {
+            effective.max_tokens = std::min(*effective.max_tokens, *options_.context_window_limit);
+        }
     }
 
     // A thinking repair, then Qwen Code's 400-media ladder (only the parts
@@ -281,7 +294,10 @@ int QwenProvider::max_context_size_for(std::string_view requested) const noexcep
     const std::string model = !requested.empty() ? std::string(requested)
         : !options_.model.empty() ? options_.model : get_last_model();
     const auto catalog = options_.service_id.empty() ? options_.provider_name : options_.service_id;
-    if (const auto info = cached_model_info(catalog, model); info && info->context_window > 0) return info->context_window;
+    if (const auto info = cached_model_info(catalog, model, options_.context_window_limit);
+        info && info->context_window > 0) {
+        return info->context_window;
+    }
     const int fallback = qwen_endpoint_context_window(model);
     return fallback > 0 ? fallback : HttpLLMProvider::max_context_size_for(model);
 }

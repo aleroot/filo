@@ -553,6 +553,8 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
         }
     }
 
+    const auto context_limit = config.context_window > 0
+        ? std::optional<int32_t>(config.context_window) : std::nullopt;
     if (api_type == ApiType::DashScope) {
         return std::make_shared<providers::QwenProvider>(providers::QwenProvider::Options{
             .base_url = base_url,
@@ -563,6 +565,7 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
             .model_selector = std::move(model_catalog_selector),
             .thinking_budget = config.thinking_budget,
             .default_effort = config.reasoning_effort,
+            .context_window_limit = context_limit,
             .token_plan = qwen_token_plan,
             .responses = parse_openai_wire_api(wire_api, builtin ? builtin->default_wire_api : "chat_completions")
                 == OpenAIWireApi::Responses,
@@ -580,9 +583,7 @@ std::shared_ptr<LLMProvider> ProviderFactory::create_provider(
         std::move(model_catalog_selector),
         std::move(service_id),
         HttpStreamTransportOptions{},
-        config.context_window > 0
-            ? std::optional<int32_t>(config.context_window)
-            : std::nullopt,
+        context_limit,
         config.reasoning_effort);
 }
 

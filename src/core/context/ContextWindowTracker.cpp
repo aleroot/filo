@@ -144,8 +144,13 @@ ContextWindowSnapshot ContextWindowTracker::snapshot(
     const ContextCalibration* calibration) noexcept {
     const int32_t max_context_tokens =
         resolve_max_context_tokens(provider, model);
+    // A prepared system prompt only occupies context once a conversation starts.
+    // Compaction still budgets the entire prospective request independently.
+    const bool fresh = std::ranges::all_of(history, [](const auto& message) {
+        return message.role == "system";
+    });
     const std::size_t estimated_context_tokens =
-        context_tokens(history, provider, model, calibration);
+        fresh ? 0 : context_tokens(history, provider, model, calibration);
     const int percent = provider ? std::clamp(provider->usable_context_percent(model), 1, 100) : 100;
     const auto usable_context_tokens = static_cast<int32_t>(
         static_cast<std::int64_t>(max_context_tokens) * percent / 100);
@@ -220,6 +225,14 @@ ContextComposition ContextWindowTracker::composition(
             tokens[i] = static_cast<std::size_t>(
                 static_cast<long double>(total_tokens) * chars[i] / all_chars);
             shared += tokens[i];
+        }
+        // Give sub-token shares a rounding token first, so even a one-character
+        // prompt remains visible without inflating the provider's total.
+        for (std::size_t i = 0; i < chars.size() && shared < total_tokens; ++i) {
+            if (chars[i] > 0 && tokens[i] == 0) {
+                tokens[i] = 1;
+                ++shared;
+            }
         }
         // Rounding remainder goes to the largest part, so the parts add up.
         *std::ranges::max_element(tokens) += total_tokens - shared;

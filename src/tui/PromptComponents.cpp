@@ -1009,11 +1009,12 @@ Element render_context_window_summary(const core::context::ContextWindowSnapshot
         for (const auto& [label, part] : rows) {
             const float share =
                 used > 0 ? static_cast<float>(part) / static_cast<float>(used) : 0.0f;
+            const bool tiny = share > 0.0f && share < 0.01f;
             lines.push_back(hbox({
                 text(std::format("{:<14}", label)) | color(ColorText),
-                gauge(share) | color(ColorYellowBright) | xflex,
+                (tiny ? text("▏") : gauge(share)) | color(ColorYellowBright) | xflex,
                 text(std::format(" {:>7} {:>4}", count(static_cast<std::int64_t>(part)),
-                                 std::format("{:.0f}%", share * 100.0f)))
+                                 tiny ? "<1%" : std::format("{:.0f}%", share * 100.0f)))
                     | color(ColorTextSecondary),
             }));
         }
