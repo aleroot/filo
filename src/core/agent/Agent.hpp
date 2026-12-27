@@ -28,6 +28,7 @@
 #include "../tools/ToolManager.hpp"
 #include "../tools/ToolSelection.hpp"
 #include "../verification/Verification.hpp"
+#include "AgentJournal.hpp"
 #include "AgentMode.hpp"
 #include "AutoTurnCoordinator.hpp"
 #include "CompactionCoordinator.hpp"
@@ -43,7 +44,6 @@
 #include "PromptCacheRenewal.hpp"
 #include "PromptCacheTracker.hpp"
 #include "ReplyRecovery.hpp"
-#include "RequestFingerprint.hpp"
 #include "SubagentEvents.hpp"
 #include "SubagentOrchestrator.hpp"
 #include "ToolApproval.hpp"
@@ -1027,7 +1027,7 @@ private:
         const auto previous_size = conversation_.messages().size();
         conversation_.edit(std::forward<Mutator>(mutator));
         const auto& messages = conversation_.messages();
-        for (auto i = previous_size; i < messages.size(); ++i) journal_message_unlocked(messages[i]);
+        for (auto i = previous_size; i < messages.size(); ++i) journal_.message(messages[i]);
         refresh_context_window_snapshot_unlocked();
         return true;
     }
@@ -1045,38 +1045,10 @@ private:
         core::llm::protocols::RateLimitInfo rate_limit,
         std::function<void(const std::string&)> status_log_callback);
 
-    /// @p parent_tool_call_id names the call an event belongs to; empty means
-    /// this agent's own parent (the `task` call that spawned it, if any).
-    void journal_unlocked(std::string_view event,
-                          std::string_view payload,
-                          std::string_view parent_tool_call_id = {}) const noexcept;
-    /// A tool call or result, journaled under its own lock. A call made by an
-    /// `exec` script names that script's call as its parent.
+    /// AgentJournal::tool_event under the lock, for the threads that run tools.
     void journal_tool_event(std::string_view event,
                             const core::llm::Message& message,
-                            std::string_view parent_tool_call_id = {}) const noexcept;
-    void journal_message_unlocked(const core::llm::Message& message) const noexcept;
-    /// One compaction attempt: how it ended and what its summary cost.
-    void journal_compaction_attempt(const HistoryCompactionReport& report) const noexcept;
-    std::shared_ptr<core::session::ExecutionJournal> execution_journal_;
-    std::string journal_actor_ = "agent";
-    std::string journal_parent_tool_call_id_;
-    std::string journal_request_context_;
-    /// The tool list the last `request_context` record carried; a record
-    /// whose tools are the same says so instead of repeating ~20 KB of schema.
-    std::string journal_request_tools_;
-    std::string journal_context_session_id_;
-    /// What offered_tool_names() returns; guarded by conversation_mutex_.
-    std::vector<std::string> offered_tool_names_;
-    /// Raw tool output journaled as `tool_result`, by call, until its history
-    /// message is journaled: when that message carries the same text, it
-    /// refers to the result instead of writing the output a second time.
-    mutable std::unordered_map<std::string, std::string> journal_tool_results_;
-    /// Arguments of the tool calls in journaled assistant messages, by call:
-    /// a `tool_start` with the same arguments refers to the message.
-    mutable std::unordered_map<std::string, std::string> journal_tool_arguments_;
-    /// The last journaled request, for the next one's `request_prefix` record.
-    std::optional<RequestFingerprint> journal_request_fingerprint_;
+                            std::string_view parent_tool_call_id = {});
 
     void ensure_system_prompt();
     void refresh_stable_prompt_state_unlocked();
@@ -1189,6 +1161,10 @@ private:
     std::shared_ptr<core::power::SleepInhibitor> sleep_inhibitor_;
     core::tools::ToolManager& skill_manager_;
     core::context::SessionContext session_context_;
+    /// Guarded by conversation_mutex_.
+    AgentJournal journal_;
+    /// What offered_tool_names() returns; guarded by conversation_mutex_.
+    std::vector<std::string> offered_tool_names_;
     /// Injected/shared session metrics registry; declared before the
     /// orchestrator so subagents can share it.
     std::shared_ptr<core::session::SessionStatsRegistry> session_stats_registry_;

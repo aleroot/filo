@@ -165,7 +165,7 @@ void Agent::ReplyStream::reset_attempt(const core::llm::StreamChunk& chunk) {
     auto& agent = *agent_;
     {
         std::lock_guard lock(agent.conversation_mutex_);
-        if (agent.execution_journal_) {
+        if (agent.journal_) {
             auto payload = core::session::ExecutionJournal::message_payload(core::llm::Message{
                 .role = "assistant", .content = text_, .tool_calls = calls_,
                 .reasoning_content = reasoning_});
@@ -181,7 +181,7 @@ void Agent::ReplyStream::reset_attempt(const core::llm::StreamChunk& chunk) {
                 write_failure(field, *chunk.failure_info);
                 core::session::ExecutionJournal::add_member(payload, field.view());
             }
-            agent.journal_unlocked("attempt_reset", payload);
+            agent.journal_.record("attempt_reset", payload);
         }
     }
     text_.clear();
@@ -429,7 +429,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
     }
     {
         std::lock_guard lock(agent.conversation_mutex_);
-        if (agent.execution_journal_) {
+        if (agent.journal_) {
             core::utils::JsonWriter event;
             {
                 auto object = event.object();
@@ -454,7 +454,7 @@ void Agent::ReplyStream::record_usage(const core::llm::StreamChunk& chunk) {
                 event.kv_bool("cost_estimated", should_estimate_cost).comma();
                 event.kv_num("cost_micro_usd", cost_micro_usd);
             }
-            agent.journal_unlocked("usage", event.view());
+            agent.journal_.record("usage", event.view());
         }
     }
     agent.session_stats_registry_->record_turn(session_id, model, usage, should_estimate_cost, speed);

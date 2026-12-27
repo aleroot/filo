@@ -504,6 +504,7 @@ set(FILO_CORE_SOURCES
     src/core/auth/ui/ConsoleAuthUI.cpp
     src/core/agent/Agent.cpp
     src/core/agent/AgentCapabilities.cpp
+    src/core/agent/AgentJournal.cpp
     src/core/agent/AutoGraphOrchestrator.cpp
     src/core/agent/BoostPipeline.cpp
     src/core/scm/EphemeralWorktree.cpp

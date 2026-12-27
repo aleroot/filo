@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include "TestSessionContext.hpp"
 #include "core/agent/Agent.hpp"
+#include "core/agent/AgentJournal.hpp"
 #include "core/session/ActiveSessionLease.hpp"
 #include "core/session/ExecutionJournal.hpp"
 #include "core/session/JournalMembers.hpp"
@@ -805,4 +806,52 @@ TEST_CASE("Records that never reached the disk are cut with the zeros after them
     REQUIRE(restarted->append("z", "agent", "", "message", R"({"n":2})"));
     CHECK(core::utils::read_file(path)->starts_with(intact));
     CHECK(member_offsets(path).size() == 2);
+}
+
+TEST_CASE("An agent's records refer to text the journal already holds", "[execution-journal]") {
+    JournalFixture fixture;
+    const auto session = fixture.context();
+    core::agent::AgentJournal records(session);
+    // Without a journal every record is a no-op.
+    records.turn_started("provider", "model", "BUILD");
+    CHECK_FALSE(records);
+
+    const auto journal = fixture.journal();
+    records.open(journal, "agent", "");
+    CHECK(records.records_main_conversation());
+    core::llm::ToolCall call;
+    call.id = "call_1";
+    call.function.name = "read";
+    call.function.arguments = R"({"path":"notes.txt"})";
+    records.message({.role = "assistant", .tool_calls = {call}});
+    records.tool_event("tool_start", {.role = "assistant", .tool_calls = {call}});
+    const core::llm::Message result{.role = "tool", .content = "the output", .tool_call_id = "call_1"};
+    records.tool_event("tool_result", result);
+    records.message(result);
+
+    core::llm::ChatRequest request;
+    request.model = "model";
+    core::llm::Tool tool;
+    tool.function.name = "read";
+    request.tools = {tool};
+    request.messages = {{.role = "system", .content = "first prompt"}};
+    records.request(request);
+    records.request(request);
+    request.messages.front().content = "second prompt";
+    records.request(request);
+
+    const auto written = journal->records(session.session_id);
+    const auto count = [&](std::string_view text) {
+        return std::ranges::count_if(written, [&](const std::string& record) {
+            return record.contains(text);
+        });
+    };
+    CHECK(count("notes.txt") == 1);
+    CHECK(count(R"("arguments_in":"message")") == 1);
+    CHECK(count("the output") == 1);
+    CHECK(count(R"("content_in":"tool_result")") == 1);
+    // The unchanged request is recorded by its prefix alone.
+    CHECK(count(R"("request_context")") == 2);
+    CHECK(count(R"("tools_unchanged":true)") == 1);
+    CHECK(count(R"("request_prefix")") == 3);
 }

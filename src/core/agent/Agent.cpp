@@ -41,7 +41,6 @@
 #include "../utils/DetachedWorkTracker.hpp"
 #include "MemoryMaintenance.hpp"
 #include "../utils/JsonUtils.hpp"
-#include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
 #include "../utils/Uuid.hpp"
 #include "PermissionGate.hpp"
@@ -108,24 +107,6 @@ private:
     std::atomic_bool completed_{false};
     std::shared_ptr<core::power::WakeHold> wake_;
 };
-
-[[nodiscard]] std::string_view compaction_reason_name(HistoryCompactionReason reason) {
-    switch (reason) {
-    case HistoryCompactionReason::Manual: return "manual";
-    case HistoryCompactionReason::Idle: return "idle";
-    case HistoryCompactionReason::Auto: break;
-    }
-    return "auto";
-}
-
-[[nodiscard]] std::string_view compaction_outcome_name(HistoryCompactionOutcome outcome) {
-    switch (outcome) {
-    case HistoryCompactionOutcome::Applied: return "applied";
-    case HistoryCompactionOutcome::Stale: return "stale";
-    case HistoryCompactionOutcome::Failed: break;
-    }
-    return "failed";
-}
 
 using core::tools::is_tool_error;
 
@@ -304,7 +285,8 @@ public:
     }
 
     void record(const HistoryCompactionReport& report) override {
-        agent_.journal_compaction_attempt(report);
+        std::lock_guard lock(agent_.conversation_mutex_);
+        agent_.journal_.compaction_attempt(report);
     }
 
 private:
@@ -332,6 +314,7 @@ Agent::Agent(std::shared_ptr<core::llm::LLMProvider> provider,
           : core::power::make_sleep_inhibitor())
     , skill_manager_(skill_manager)
     , session_context_(std::move(session_context))
+    , journal_(session_context_)
     // Dependency injection: the execution root shares one registry across all
     // of its agents; the process-shared registry preserves legacy callers.
     , session_stats_registry_(session_stats_registry
@@ -389,97 +372,19 @@ void Agent::set_execution_journal(
     std::string actor, std::string parent_tool_call_id) {
     std::lock_guard lock(conversation_mutex_);
     if (turn_in_progress_.load(std::memory_order_acquire)) return;
-    execution_journal_ = std::move(journal);
-    journal_request_context_.clear();
-    journal_request_tools_.clear();
-    journal_context_session_id_.clear();
-    journal_tool_results_.clear();
-    journal_tool_arguments_.clear();
-    journal_request_fingerprint_.reset();
-    journal_actor_ = std::move(actor);
-    journal_parent_tool_call_id_ = std::move(parent_tool_call_id);
+    journal_.open(std::move(journal), std::move(actor), std::move(parent_tool_call_id));
 }
 
 std::shared_ptr<core::session::ExecutionJournal> Agent::execution_journal() const {
     std::lock_guard lock(conversation_mutex_);
-    return execution_journal_;
-}
-
-void Agent::journal_unlocked(std::string_view event,
-                             std::string_view payload,
-                             std::string_view parent_tool_call_id) const noexcept {
-    if (!execution_journal_) return;
-    try {
-        std::string error;
-        if (!execution_journal_->append(session_context_.session_id, journal_actor_,
-                parent_tool_call_id.empty() ? std::string_view(journal_parent_tool_call_id_)
-                                            : parent_tool_call_id,
-                event, payload, &error))
-            core::logging::warn("Execution history could not be saved: {}", error);
-    } catch (const std::exception& error) {
-        core::logging::warn("Execution history could not be saved: {}", error.what());
-    } catch (...) {
-        core::logging::warn("Execution history could not be saved: unknown error");
-    }
+    return journal_.journal();
 }
 
 void Agent::journal_tool_event(std::string_view event,
                                const core::llm::Message& message,
-                               std::string_view parent_tool_call_id) const noexcept {
+                               std::string_view parent_tool_call_id) {
     std::lock_guard lock(conversation_mutex_);
-    if (!execution_journal_) return;
-    try {
-        // Only this agent's own calls reach history; an `exec` script's
-        // nested calls (a parent id) are journaled here alone.
-        if (parent_tool_call_id.empty() && event == "tool_start" && message.tool_calls.size() == 1) {
-            const auto& call = message.tool_calls.front();
-            const auto known = journal_tool_arguments_.find(call.id);
-            if (known != journal_tool_arguments_.end()) {
-                const bool same = known->second == call.function.arguments;
-                journal_tool_arguments_.erase(known);
-                if (same) {
-                    auto stub = message;
-                    stub.tool_calls.front().function.arguments.clear();
-                    auto payload = core::session::ExecutionJournal::message_payload(stub);
-                    core::session::ExecutionJournal::add_member(payload, R"("arguments_in":"message")");
-                    journal_unlocked(event, payload);
-                    return;
-                }
-            }
-        }
-        if (parent_tool_call_id.empty() && event == "tool_result" && !message.tool_call_id.empty())
-            journal_tool_results_.insert_or_assign(message.tool_call_id, message.content);
-        journal_unlocked(event, core::session::ExecutionJournal::message_payload(message),
-                         parent_tool_call_id);
-    } catch (...) {
-        core::logging::warn("Execution history tool event could not be encoded.");
-    }
-}
-
-void Agent::journal_message_unlocked(const core::llm::Message& message) const noexcept {
-    if (!execution_journal_ || message.role == "system") return;
-    try {
-        for (const auto& call : message.tool_calls)
-            journal_tool_arguments_.insert_or_assign(call.id, call.function.arguments);
-        if (message.role == "tool") {
-            const auto raw = journal_tool_results_.find(message.tool_call_id);
-            if (raw != journal_tool_results_.end()) {
-                const bool same = raw->second == message.content;
-                journal_tool_results_.erase(raw);
-                if (same) {
-                    auto stub = message;
-                    stub.content.clear();
-                    auto payload = core::session::ExecutionJournal::message_payload(stub);
-                    core::session::ExecutionJournal::add_member(payload, R"("content_in":"tool_result")");
-                    journal_unlocked("message", payload);
-                    return;
-                }
-            }
-        }
-        journal_unlocked("message", core::session::ExecutionJournal::message_payload(message));
-    } catch (...) {
-        core::logging::warn("Execution history message could not be encoded.");
-    }
+    journal_.tool_event(event, message, parent_tool_call_id);
 }
 
 Agent::~Agent() = default;
@@ -754,9 +659,9 @@ std::shared_ptr<core::changes::TurnChangeTracker> Agent::make_change_tracker(
         session_context.workspace_view().primary(), skill_manager_.mutation_observations());
     tracker->set_workspace_roots(session_context.workspace_view().ordered_roots());
     tracker->set_observation_filter(change_observation_filter(session_context));
-    if (execution_journal_) {
+    if (journal_) {
         const auto root = core::changes::RecoveryStore::session_root(
-            execution_journal_->path_for(session_context.session_id), session_context.session_id);
+            journal_.journal()->path_for(session_context.session_id), session_context.session_id);
         if (!root.empty()) tracker->set_recovery(std::make_shared<core::changes::TurnRecovery>(
             core::changes::RecoveryStore::new_directory(root), session_context.workspace_view().primary()));
     }
@@ -805,7 +710,7 @@ core::changes::TurnChanges Agent::publish_turn_changes(
     if (!carried) return {};
     std::string event;
     core::changes::append_turn_changes_json(event, changes);
-    journal_unlocked("turn_changes", event);
+    journal_.record("turn_changes", event);
     return changes;
 }
 
@@ -822,7 +727,7 @@ bool Agent::mark_latest_turn_changes_reverted() {
         }
         return false;
     });
-    if (marked) journal_unlocked("revert", "{}");
+    if (marked) journal_.record("revert", "{}");
     return marked;
 }
 
@@ -840,7 +745,7 @@ bool Agent::set_turn_annotations(std::string_view turn_id,
         core::changes::append_turn_changes_json(json, annotated->turn_changes);
         return json;
     });
-    if (event) journal_unlocked("turn_changes", *event);
+    if (event) journal_.record("turn_changes", *event);
     return event.has_value();
 }
 
@@ -1291,7 +1196,7 @@ void Agent::run_memory_maintenance_async(bool force,
         std::lock_guard lock(conversation_mutex_);
         // Workers and side conversations are not where a project is looked
         // after; the conversation the user is in is.
-        if (!force && (session_context_.delegation_depth > 0 || journal_actor_ != "agent")) return;
+        if (!force && (session_context_.delegation_depth > 0 || !journal_.records_main_conversation())) return;
         request.emplace(MaintenanceRequest{
             .tool_manager = skill_manager_,
             .session_context = session_context_,
@@ -1649,7 +1554,7 @@ void Agent::refresh_context_window_snapshot_unlocked() noexcept {
 }
 
 void Agent::append_unlocked(core::llm::Message message) {
-    journal_message_unlocked(message);
+    journal_.message(message);
     conversation_.append(std::move(message));
 }
 
@@ -1726,7 +1631,7 @@ void Agent::clear_history() {
     std::shared_ptr<core::llm::LLMProvider> provider;
     {
         std::lock_guard lock(conversation_mutex_);
-        journal_unlocked("clear", "{}");
+        journal_.record("clear", "{}");
         conversation_.replace();
         tool_dispatcher_.clear_scripts();
         recent_files_.clear();
@@ -1778,16 +1683,7 @@ void Agent::apply_compaction_unlocked(
     HistoryCompactionPlan plan,
     std::string active_skill_context,
     std::optional<core::llm::ContinuationItem> checkpoint) {
-    if (execution_journal_) {
-        core::utils::JsonWriter event;
-        {
-            auto object = event.object();
-            event.kv_str("summary", summary).comma();
-            event.kv_num("messages_before", conversation_.messages().size()).comma();
-            event.kv_num("messages_retained", plan.retained_history.size());
-        }
-        journal_unlocked("compaction", event.view());
-    }
+    journal_.compaction(summary, conversation_.messages().size(), plan.retained_history.size());
     // Read now, so a summary written while idle shows the files as they are
     // when it is applied.
     const auto policy = compaction_policy(provider_, active_model_);
@@ -1795,7 +1691,7 @@ void Agent::apply_compaction_unlocked(
         recent_files_.by_modification(session_context_),
         policy.restored_files, policy.restored_file_tokens,
         session_context_.workspace_view().primary());
-    const bool journal_keeps_turns = execution_journal_ && journal_actor_ == "agent"
+    const bool journal_keeps_turns = journal_ && journal_.records_main_conversation()
         && core::session::is_session_id(session_context_.session_id);
     conversation_.compact(compose_compacted_summary({
         .summary = summary,
@@ -1860,20 +1756,7 @@ void Agent::microcompact_history_unlocked(
     if (report.reads_cleared > 0) {
         tool_output_history::forget_cached_reads(session_context_.session_id);
     }
-    if (execution_journal_) {
-        core::utils::JsonWriter event;
-        {
-            auto object = event.object();
-            event.kv_str("trigger", report.trigger).comma();
-            event.kv_num("tools_cleared", report.tools_cleared).comma();
-            event.kv_num("reads_cleared", report.reads_cleared).comma();
-            event.kv_num("media_cleared", report.media_cleared).comma();
-            event.kv_num("tool_chars_before", report.tool_chars_before).comma();
-            event.kv_num("tool_chars_after", report.tool_chars_after).comma();
-            event.kv_num("tokens_saved", report.tokens_saved);
-        }
-        journal_unlocked("microcompaction", event.view());
-    }
+    journal_.microcompaction(report);
     // The rewritten prefix invalidates what the cache held for the old one,
     // and the efficiency samples describe the old prompt shape.
     prompt_cache_.reset();
@@ -1938,36 +1821,7 @@ void Agent::record_cold_cache_decision(const PromptCacheAssessment& assessment,
                                        std::string_view choice,
                                        std::chrono::milliseconds decided_after) {
     std::lock_guard lock(conversation_mutex_);
-    if (!execution_journal_) return;
-    core::utils::JsonWriter event;
-    {
-        auto object = event.object();
-        event.kv_str("question", question).comma();
-        event.kv_str("choice", choice).comma();
-        event.kv_num("context_tokens", assessment.context_tokens).comma();
-        event.kv_num("idle_seconds", assessment.idle.count()).comma();
-        event.kv_num("decided_after_ms", decided_after.count());
-    }
-    journal_unlocked("cold_cache_decision", event.view());
-}
-
-void Agent::journal_compaction_attempt(const HistoryCompactionReport& report) const noexcept {
-    try {
-        std::lock_guard lock(conversation_mutex_);
-        if (!execution_journal_) return;
-        core::utils::JsonWriter event;
-        {
-            auto object = event.object();
-            event.kv_str("reason", compaction_reason_name(report.reason)).comma();
-            event.kv_str("outcome", compaction_outcome_name(report.outcome)).comma();
-            event.kv_str("error", report.error).comma();
-            event.kv_bool("continued_cached_request", report.continued_cached_request).comma();
-            core::session::ExecutionJournal::write_token_usage(event, report.usage);
-        }
-        journal_unlocked("compaction_attempt", event.view());
-    } catch (...) {
-        // The record is best-effort.
-    }
+    journal_.cold_cache_decision(assessment, question, choice, decided_after);
 }
 
 // ---------------------------------------------------------------------------
@@ -2229,12 +2083,7 @@ void Agent::undo_last() {
         return;
     }
     const auto erase_from = std::prev(last_user.base());
-    core::utils::JsonWriter event;
-    {
-        auto object = event.object();
-        event.kv_num("messages_removed", std::distance(erase_from, messages.end()));
-    }
-    journal_unlocked("rewind", event.view());
+    journal_.rewind(static_cast<std::size_t>(std::distance(erase_from, messages.end())));
     conversation_.rewind_to(static_cast<std::size_t>(std::distance(messages.begin(), erase_from)));
     // The rewound turn may have carried a session update; the next frozen
     // prompt describes the settings instead.
@@ -2490,13 +2339,7 @@ void Agent::run_claimed_turn(core::llm::Message user_message,
         {
             std::lock_guard lock(conversation_mutex_);
             append_steering_unlocked(std::move(unread_steering));
-            core::utils::JsonWriter event;
-            {
-                auto object = event.object();
-                event.kv_bool("failed", last_turn_failed()).comma();
-                event.kv_bool("cancelled", is_stop_requested());
-            }
-            journal_unlocked("turn_end", event.view());
+            journal_.turn_ended(last_turn_failed(), is_stop_requested());
             turn_provider_.reset();
         }
         turn_state.reset();
@@ -2626,19 +2469,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
         // must not: re-ranking every turn would rewrite the prefix and cost the
         // provider's prompt cache.
         const bool opens_conversation = !continues_conversation_unlocked();
-        if (execution_journal_) {
-            core::utils::JsonWriter context;
-            {
-                auto object = context.object();
-                context.kv_str("working_dir", session_context_.workspace_view().primary().string()).comma();
-                context.kv_str("provider", prompt.turn_state->provider_name).comma();
-                context.kv_str("model", prompt.turn_state->model).comma();
-                context.kv_str("mode", mode_snapshot);
-            }
-            journal_unlocked("turn_start", context.view());
-            journal_tool_results_.clear();
-            journal_tool_arguments_.clear();
-        }
+        journal_.turn_started(prompt.turn_state->provider_name, prompt.turn_state->model, mode_snapshot);
         append_unlocked(std::move(prompt.message));
         steerable = prompt_framing_ && prompt_framing_->describes_mid_turn_messages();
         // After the prompt joins history: the memory block in the stable prefix
@@ -3150,45 +2981,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         context_gauge_.set_offered_tools(request.tools);
         request_measurement.tool_tokens = context_gauge_.tool_tokens(request.model);
         refresh_context_window_snapshot_unlocked();
-        if (execution_journal_) {
-            core::llm::ChatRequest context;
-            context.model = request.model;
-            context.effort = request.effort;
-            context.max_tokens = request.max_tokens;
-            for (const auto& message : request.messages)
-                if (message.role == "system") context.messages.push_back(message);
-            const bool new_session = journal_context_session_id_ != session_context_.session_id;
-            // The system prompt changes far more often than the tool list,
-            // so a record repeats the tools only when they changed.
-            auto system = core::llm::Serializer::serialize(context);
-            core::llm::ChatRequest tools_only;
-            tools_only.tools = request.tools;
-            auto tools = core::llm::Serializer::serialize(tools_only);
-            // Which part of the prompt changed since the last request: the
-            // evidence a prompt-cache miss is traced with.
-            auto current = fingerprint(request, tools);
-            const bool tools_changed = new_session || tools != journal_request_tools_;
-            if (tools_changed || system != journal_request_context_) {
-                std::string record;
-                if (tools_changed) {
-                    context.tools = request.tools;
-                    record = core::llm::Serializer::serialize(context);
-                } else {
-                    record = system;
-                    core::session::ExecutionJournal::add_member(record, R"("tools_unchanged":true)");
-                }
-                journal_unlocked("request_context", record);
-                journal_request_context_ = std::move(system);
-                journal_request_tools_ = std::move(tools);
-                journal_context_session_id_ = session_context_.session_id;
-            }
-            journal_unlocked("request_prefix",
-                             describe_prefix_change(
-                                 new_session || !journal_request_fingerprint_
-                                     ? nullptr : &*journal_request_fingerprint_,
-                                 current));
-            journal_request_fingerprint_ = std::move(current);
-        }
+        journal_.request(request);
     }
 
     // Shared so a provider whose cache a replay renews can keep the exact
@@ -3310,10 +3103,10 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
                          const std::string &context_summary,
                          const std::string &mode,
                          HistoryLoad kind) {
-  if (kind == HistoryLoad::Resume && execution_journal_) {
+  if (const auto journal = execution_journal(); kind == HistoryLoad::Resume && journal) {
     const auto context = session_context_snapshot();
     const auto root = core::changes::RecoveryStore::session_root(
-        execution_journal_->path_for(context.session_id), context.session_id);
+        journal->path_for(context.session_id), context.session_id);
     std::vector<std::string> attached;
     for (const auto& message : messages) if (!message.turn_changes.recovery_path.empty())
         attached.push_back(message.turn_changes.recovery_path);
@@ -3385,44 +3178,16 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
           invalid->message_index, invalid->reason);
       messages.resize(invalid->message_index);
     }
-    if (execution_journal_ && kind != HistoryLoad::Resume) {
+    if (kind == HistoryLoad::Resume) {
+      journal_.resumed(messages, context_summary);
+    } else {
       // A review unit swaps the conversation out and back once per group. The
       // swapped messages are already in the journal, so copying them on every
       // swap only multiplied its size; markers keep the sequence readable.
-      core::utils::JsonWriter event;
-      {
-        auto object = event.object();
-        event.kv_num("messages_before", std::ranges::count_if(conversation_.messages(),
-            [](const core::llm::Message& m) { return m.role != "system"; })).comma();
-        event.kv_num("messages_after", messages.size());
-      }
-      journal_unlocked(kind == HistoryLoad::Detach ? "detach" : "reattach", event.view());
-    } else if (execution_journal_) {
-      // A journal that already holds this session recorded its messages as
-      // they were made, so a resume names how many it restored instead of
-      // copying the whole conversation again (measured ~600 KB a resume).
-      const bool recorded = execution_journal_->has_records(session_context_.session_id);
-      core::utils::JsonWriter event;
-      {
-        auto object = event.object();
-        event.kv_str("context_summary", context_summary).comma();
-        event.kv_str("working_dir", session_context_.workspace_view().primary().string()).comma();
-        event.kv_str("origin", "resume_snapshot").comma();
-        if (recorded) {
-          event.kv_num("message_count", messages.size()).comma();
-          event.kv_str("messages_in", "journal");
-        } else {
-          event.key("messages");
-          auto array = event.array();
-          bool first = true;
-          for (const auto& message : messages) {
-            if (!first) event.comma();
-            first = false;
-            event.raw(core::session::ExecutionJournal::message_payload(message));
-          }
-        }
-      }
-      journal_unlocked("resume", event.view());
+      const auto messages_before = std::ranges::count_if(conversation_.messages(),
+          [](const core::llm::Message& m) { return m.role != "system"; });
+      journal_.swapped(kind == HistoryLoad::Detach ? "detach" : "reattach",
+                       static_cast<std::size_t>(messages_before), messages.size());
     }
     conversation_.replace(std::move(messages), context_summary);
     context_gauge_.conversation_replaced();
