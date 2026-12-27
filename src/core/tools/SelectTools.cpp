@@ -85,13 +85,9 @@ struct Request {
     return joined;
 }
 
-/// Tokens @p tool's declaration takes in a request: its name, description and
-/// input schema.
+/// Tokens @p tool's declaration takes in a request.
 [[nodiscard]] std::size_t declaration_tokens(const core::llm::Tool& tool) {
-    const auto& definition = tool.function;
-    return (definition.name.size() + definition.description.size()
-            + schema::canonical_input_schema(definition).size() + kBytesPerToken - 1)
-        / kBytesPerToken;
+    return (schema::declaration_chars(tool.function) + kBytesPerToken - 1) / kBytesPerToken;
 }
 
 /// Whether the automatic tools of @p tools are withheld from this request.

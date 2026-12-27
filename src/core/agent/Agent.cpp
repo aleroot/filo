@@ -11,6 +11,7 @@
 #include "../context/ModelGuidance.hpp"
 #include "../hooks/HookManager.hpp"
 #include "../llm/ModelRegistry.hpp"
+#include "../llm/TokenDensity.hpp"
 #include "../llm/ToolCallAssembly.hpp"
 #include "../llm/ToolDeclarations.hpp"
 #include "../tools/SelectTools.hpp"
@@ -1700,11 +1701,12 @@ const core::context::ContextCalibration* Agent::context_calibration_unlocked() n
                 return core::context::ContextWindowTracker::estimate_for(
                     std::vector(measured.begin(), measured.end()), provider_, active_model_);
             });
-        const auto tools = context_calibration_.tool_tokens(provider_->context_key(active_model_));
-        if (offered_tool_chars_ == 0 && tools) {
-            offered_tool_chars_ = static_cast<std::size_t>(
-                static_cast<double>(*tools)
-                * core::context::ContextWindowTracker::chars_per_token(active_model_));
+        if (!offered_tool_chars_) {
+            offered_tool_chars_ = context_calibration_
+                .tool_tokens(provider_->context_key(active_model_), conversation_.messages())
+                .transform([&](std::size_t tokens) {
+                    return core::llm::token_density(active_model_).chars(tokens);
+                });
         }
     } catch (...) {
         // Restoring is best effort: the estimate stands until the next reply.
@@ -1713,14 +1715,109 @@ const core::context::ContextCalibration* Agent::context_calibration_unlocked() n
 }
 
 std::size_t Agent::offered_tool_tokens_unlocked(std::string_view model) const noexcept {
-    return static_cast<std::size_t>(
-        static_cast<double>(offered_tool_chars_)
-        / core::context::ContextWindowTracker::chars_per_token(model));
+    return core::llm::token_density(model).tokens(offered_tool_chars_.value_or(0));
 }
 
 // ---------------------------------------------------------------------------
 // History manipulation
 // ---------------------------------------------------------------------------
+
+void Agent::offer_tools(core::llm::ChatRequest& request, const TurnState& turn_state,
+                        const TurnCallbacks& turn_callbacks, const StepScope& scope) {
+    if (!turn_state.provider || !turn_state.provider->capabilities().supports_tool_calls) return;
+    request.tools = skill_manager_.get_all_tools(scope.session.transport);
+    // The turn's advisor, in the shape its host runs it: one for all of the
+    // turn's steps, so its tool list does not change under it. A tool it adds
+    // goes through the turn's tool filter like every other.
+    advisor_.declare(request, turn_state.advisor);
+    std::erase_if(request.tools, [&](const core::llm::Tool& tool) {
+        return !turn_callbacks.allows_tool(tool.function.name)
+            || (turn_state.memory_disabled_for_turn
+                && tool.function.name == core::tools::names::kMemory);
+    });
+    if (turn_callbacks.allows_tool(SubagentOrchestrator::kTaskToolName)) {
+        request.tools.push_back(orchestrator_.task_tool_definition(
+            scope.session.workspace_view().ordered_roots()));
+    }
+    if (turn_callbacks.allows_tool(core::tools::names::kWriteTodos)) {
+        request.tools.push_back(core::llm::Tool{
+            .function = todo_tool_.get_definition(),
+        });
+    }
+    if (turn_callbacks.allows_tool(core::tools::names::kReadToolResult)) {
+        request.tools.push_back(core::llm::Tool{
+            .function = read_tool_result_tool_.get_definition(),
+        });
+    }
+    if (turn_callbacks.allows_tool(core::tools::names::kReview)) {
+        request.tools.push_back(core::llm::Tool{
+            .function = core::tools::review_tool_definition(),
+        });
+    }
+    if (turn_state.plan_handoff
+        && turn_callbacks.allows_tool(core::tools::names::kExitPlanMode)
+        && turn_callbacks.allows_tool(core::tools::names::kEnterPlanMode)) {
+        request.tools.push_back(core::llm::Tool{.function = PlanHandoff::exit_definition()});
+        request.tools.push_back(core::llm::Tool{.function = PlanHandoff::enter_definition()});
+    }
+    std::shared_ptr<const core::context::PromptFraming> framing;
+    {
+        std::lock_guard lock(conversation_mutex_);
+        framing = prompt_framing_;
+    }
+    // The framing decides which of these its prompt makes sense of.
+    const auto harness_tools = framing ? framing->harness_tools() : std::vector<std::string>{};
+    for (const auto& name : harness_tools) {
+        if (!turn_callbacks.allows_tool(name)) continue;
+        if (auto definition = tool_dispatcher_.definition(name)) {
+            request.tools.push_back(core::llm::Tool{.function = std::move(*definition)});
+        }
+    }
+    // Codex's web.run takes web_search's place where the model was
+    // trained on it; turning web_search off turns it off too.
+    if (const auto web = framing ? framing->standalone_web_search() : std::nullopt) {
+        for (auto& tool : request.tools) {
+            if (tool.function.name != core::tools::names::kWebSearch) continue;
+            tool.function = core::tools::web_run_definition(turn_state.model, web->literature_search);
+        }
+    }
+
+    // In PLAN/RESEARCH mode strip write-destructive tools, and the handoff to a
+    // model that would use them.
+    if (is_read_only_mode(scope.mode)) {
+      std::erase_if(request.tools, [](const core::llm::Tool &t) {
+        return is_withheld_when_read_only(t.function.name);
+      });
+    }
+    // After every filter, so select_tools lists only tools this request may offer.
+    core::tools::offer_deferred_tools(
+        request,
+        turn_callbacks.allows_tool(core::tools::names::kSelectTools),
+        static_cast<std::size_t>(std::max(
+            0, core::context::ContextWindowTracker::resolve_max_context_tokens(
+                   turn_state.provider, request.model))));
+}
+
+void Agent::weigh_unknown_tools(const TurnCallbacks& turn_callbacks) {
+    core::llm::ChatRequest request;
+    TurnState turn_state;
+    std::optional<StepScope> scope;
+    {
+        std::lock_guard lock(conversation_mutex_);
+        // A measurement the history carries may say what they take.
+        (void)context_calibration_unlocked();
+        if (offered_tool_chars_) return;
+        turn_state.provider = provider_;
+        turn_state.model = active_model_;
+        request.model = active_model_;
+        request.messages = conversation_.messages();
+        scope = StepScope{.session = session_context_, .mode = current_mode_};
+    }
+    offer_tools(request, turn_state, turn_callbacks, *scope);
+    std::lock_guard lock(conversation_mutex_);
+    offered_tool_chars_ = core::context::ContextWindowTracker::tool_chars(request.tools);
+    refresh_context_window_snapshot_unlocked();
+}
 
 void Agent::resolve_turn_advisor(
     TurnState& turn_state,
@@ -2597,6 +2694,7 @@ void Agent::run_claimed_turn(core::llm::Message user_message,
         }
     }
     if (incoming_tokens > 0) {
+        weigh_unknown_tools(turn_callbacks);
         auto pending = std::make_shared<PendingPrompt>(std::move(prompt));
         // Lifecycle status, never the answer the turn is about to stream.
         const bool compacting = check_auto_compact(
@@ -2964,7 +3062,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     std::string task_state_prompt;
     std::vector<std::string> request_memory_entry_ids;
     std::size_t request_history_size = 0;
-    std::optional<core::llm::AdvisorBinding> advisor;
     std::string advisor_refusal;
     bool stale_turn = false;
     {
@@ -3016,10 +3113,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
                 ? core::llm::PromptCacheScope::Conversation
                 : core::llm::PromptCacheScope::Auxiliary;
             provider = turn_state->provider;
-            // The advisor this turn declares. A turn declares one advisor for
-            // all of its steps: the request's tool list must not change under
-            // a turn, not even between the steps of one tool exchange.
-            advisor = turn_state->advisor;
             advisor_refusal = turn_state->advisor_refusal;
             mode_snapshot = std::string(to_string(step->mode));
             // The turn's own provider and model decide whether the
@@ -3124,63 +3217,7 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
         request.messages = std::move(edited.messages);
     }
-    if (supports_tools) {
-        request.tools = skill_manager_.get_all_tools(session_context_snapshot().transport);
-        // The turn's advisor, in the shape its host runs it. A tool it adds
-        // goes through the turn's tool filter like every other.
-        advisor_.declare(request, advisor);
-        std::erase_if(request.tools, [&](const core::llm::Tool& tool) {
-            return !turn_callbacks.allows_tool(tool.function.name)
-                || (turn_state->memory_disabled_for_turn
-                    && tool.function.name == core::tools::names::kMemory);
-        });
-        if (turn_callbacks.allows_tool(SubagentOrchestrator::kTaskToolName)) {
-            request.tools.push_back(orchestrator_.task_tool_definition(
-                step_session_context.workspace_view().ordered_roots()));
-        }
-        if (turn_callbacks.allows_tool(core::tools::names::kWriteTodos)) {
-            request.tools.push_back(core::llm::Tool{
-                .function = todo_tool_.get_definition(),
-            });
-        }
-        if (offer_result_reader) {
-            request.tools.push_back(core::llm::Tool{
-                .function = read_tool_result_tool_.get_definition(),
-            });
-        }
-        if (turn_callbacks.allows_tool(core::tools::names::kReview)) {
-            request.tools.push_back(core::llm::Tool{
-                .function = core::tools::review_tool_definition(),
-            });
-        }
-        if (turn_state->plan_handoff
-            && turn_callbacks.allows_tool(core::tools::names::kExitPlanMode)
-            && turn_callbacks.allows_tool(core::tools::names::kEnterPlanMode)) {
-            request.tools.push_back(core::llm::Tool{.function = PlanHandoff::exit_definition()});
-            request.tools.push_back(core::llm::Tool{.function = PlanHandoff::enter_definition()});
-        }
-        std::shared_ptr<const core::context::PromptFraming> framing;
-        {
-            std::lock_guard lock(conversation_mutex_);
-            framing = prompt_framing_;
-        }
-        // The framing decides which of these its prompt makes sense of.
-        const auto harness_tools = framing ? framing->harness_tools() : std::vector<std::string>{};
-        for (const auto& name : harness_tools) {
-            if (!turn_callbacks.allows_tool(name)) continue;
-            if (auto definition = tool_dispatcher_.definition(name)) {
-                request.tools.push_back(core::llm::Tool{.function = std::move(*definition)});
-            }
-        }
-        // Codex's web.run takes web_search's place where the model was
-        // trained on it; turning web_search off turns it off too.
-        if (const auto web = framing ? framing->standalone_web_search() : std::nullopt) {
-            for (auto& tool : request.tools) {
-                if (tool.function.name != core::tools::names::kWebSearch) continue;
-                tool.function = core::tools::web_run_definition(turn_state->model, web->literature_search);
-            }
-        }
-    }
+    offer_tools(request, *turn_state, turn_callbacks, *step);
 
     // Messages from here on are this request's alone (ChatRequest::request_local_messages).
     const std::size_t conversation_messages = request.messages.size();
@@ -3207,18 +3244,6 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         turn_callbacks.on_step_begin();
     }
 
-    // In PLAN/RESEARCH mode strip write-destructive tools, and the handoff to a
-    // model that would use them.
-    if (is_read_only_mode(agent_mode_from_string(mode_snapshot))) {
-      std::erase_if(request.tools, [](const core::llm::Tool &t) {
-        return is_withheld_when_read_only(t.function.name);
-      });
-    }
-    // After every filter, so select_tools lists only tools this request may offer.
-    core::tools::offer_deferred_tools(
-        request,
-        turn_callbacks.allows_tool(core::tools::names::kSelectTools),
-        static_cast<std::size_t>(std::max(0, context_before_edit.max_context_tokens)));
     // The final handoff keeps the tools earlier steps offered, so the prompt
     // cache still holds, and rejects any call it makes instead.
     if (final_handoff) turn_callbacks.allow_tool_calls = false;
@@ -3516,6 +3541,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
     }
     conversation_.replace(std::move(messages), context_summary);
     calibration_restore_pending_ = true;
+    offered_tool_chars_.reset();
     refresh_stable_prompt_state_unlocked();
   }
   if (provider_to_reset) {

@@ -104,7 +104,8 @@ std::unique_ptr<protocols::ApiProtocolBase> QwenProvider::make_protocol(
                     state->last_prompt_tokens = 0;
                 }
                 state->model = request.model;
-                state->context_estimate = QwenRequestBudget::estimate_history(request.messages);
+                state->context_estimate = QwenRequestBudget::kEnvelopeTokens
+                    + QwenRequestBudget::estimate_history(request.messages);
                 state->anchor = conversation::Anchor::of(request.messages);
                 prompt_estimate = calibrated_estimate(*state, request.messages, state->context_estimate);
             }
@@ -282,10 +283,10 @@ std::size_t QwenProvider::calibrated_estimate(
 std::size_t QwenProvider::estimate_context_tokens(
     const std::vector<Message>& messages, std::string_view model) const noexcept {
     // Uncalibrated: the agent calibrates every provider's estimate against
-    // the prompt sizes it reported, per model, and counts the tools itself.
+    // the prompt sizes it reported, per model.
     return QwenRequestBudget::estimate_history(messages, [&](const Message& message) {
         return replays_reasoning_text(message, model);
-    }) - QwenRequestBudget::kEnvelopeTokens;
+    });
 }
 
 int QwenProvider::max_context_size() const noexcept {

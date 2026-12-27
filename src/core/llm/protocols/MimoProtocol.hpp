@@ -58,7 +58,7 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override { return "mimo"; }
     [[nodiscard]] bool replays_reasoning_text(
         const Message& message, std::string_view) const noexcept override {
-        return owns_reasoning(message);
+        return message.reasoning_from(name());
     }
 
     /// Thinking is an on/off switch for MiMo models: `/effort off` disables

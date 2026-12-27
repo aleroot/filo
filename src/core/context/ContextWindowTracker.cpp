@@ -2,8 +2,8 @@
 
 #include "../llm/ModelRegistry.hpp"
 #include "../llm/ContextTokenEstimator.hpp"
+#include "../llm/TokenDensity.hpp"
 #include "../tools/ToolSchema.hpp"
-#include "../utils/StringUtils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,10 +36,7 @@ constexpr std::size_t kImageTokens = 1'500;
     const core::llm::LLMProvider* provider,
     std::string_view model) noexcept {
     std::array<std::size_t, kPartCount> chars{};
-    const double token_chars = ContextWindowTracker::chars_per_token(model);
-    const auto media_chars = [token_chars](std::size_t tokens) {
-        return static_cast<std::size_t>(static_cast<double>(tokens) * token_chars);
-    };
+    const auto density = core::llm::token_density(model);
     // Where the latest user message starts the current turn: some models
     // drop opaque state from before it (LLMProvider::context_chars).
     std::size_t turn_start = 0;
@@ -69,15 +66,17 @@ constexpr std::size_t kImageTokens = 1'500;
         }
         // A replayed item already carries the reasoning it mirrors.
         if (!replayed_reasoning
-            && (!provider || provider->replays_reasoning_text(msg, model))) text += msg.reasoning_content.size();
+            && (!provider || provider->replays_reasoning_text(msg, model))) {
+            text += msg.reasoning_content.size();
+        }
         // Serializers send a message's text parts in place of its content
         // once it has any, so a part weighs only text its content does not
         // already hold (as the providers' own budgets count it).
         for (const auto& content : msg.content_parts) {
             if (content.type == core::llm::ContentPartType::Audio) {
-                chars[part] += media_chars(core::llm::estimated_audio_tokens(content));
+                chars[part] += density.chars(core::llm::estimated_audio_tokens(content));
             } else if (content.type == core::llm::ContentPartType::Image) {
-                chars[part] += media_chars(kImageTokens);
+                chars[part] += density.chars(kImageTokens);
             } else if (content.type == core::llm::ContentPartType::Text
                        && msg.content.find(content.text) == std::string::npos) {
                 text += content.text.size();
@@ -96,25 +95,14 @@ constexpr std::size_t kImageTokens = 1'500;
     const std::array<std::size_t, kPartCount>& chars, std::string_view model) noexcept {
     std::size_t total_chars = 0;
     for (const auto count : chars) total_chars += count;
-    return static_cast<std::size_t>(
-        static_cast<double>(total_chars) / ContextWindowTracker::chars_per_token(model)) + 1;
+    return core::llm::token_density(model).tokens(total_chars) + 1;
 }
 } // namespace
-
-double ContextWindowTracker::chars_per_token(std::string_view model) noexcept {
-    const std::string id = core::utils::str::to_lower_ascii_copy(model);
-    const auto any = [&id](auto... names) { return (id.contains(names) || ...); };
-    if (!any("claude", "opus", "sonnet", "haiku", "fable")) return 4.0;
-    // Measured on whole agent requests (prompt, tools and code): Claude 5
-    // packs about 2.7 characters into a token, Claude 4 about 3.5.
-    return any("claude-3", "opus-4", "sonnet-4", "haiku-4") ? 3.5 : 2.7;
-}
 
 std::size_t ContextWindowTracker::tool_chars(std::span<const core::llm::Tool> tools) {
     std::size_t chars = 0;
     for (const auto& tool : tools) {
-        chars += tool.function.name.size() + tool.function.description.size()
-            + core::tools::schema::canonical_input_schema(tool.function).size();
+        chars += core::tools::schema::declaration_chars(tool.function);
     }
     return chars;
 }
@@ -254,8 +242,7 @@ ContextComposition ContextWindowTracker::composition(
     std::string_view model,
     std::size_t tool_tokens) noexcept {
     auto chars = message_weights(history, provider, model);
-    chars[Tools] = static_cast<std::size_t>(
-        static_cast<double>(tool_tokens) * chars_per_token(model));
+    chars[Tools] = core::llm::token_density(model).chars(tool_tokens);
     std::size_t all_chars = 0;
     for (const auto count : chars) all_chars += count;
     std::array<std::size_t, kPartCount> tokens{};

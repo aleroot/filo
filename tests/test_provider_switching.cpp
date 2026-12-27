@@ -236,6 +236,51 @@ TEST_CASE("A loaded history's newer measurement wins over an older one in memory
     CHECK(restored.estimated_context_tokens < 251'000);
 }
 
+TEST_CASE("A loaded history replaces the tool count of the one before it",
+          "[provider-switching][calibration][agent]") {
+    auto gpt = std::make_shared<MeasuringProvider>("gpt", 1'000'000, 200'000);
+    auto agent = std::make_shared<core::agent::Agent>(
+        gpt, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+    agent->set_active_model("gpt-model");
+    run_turn(*agent, "first question");
+    REQUIRE(agent->context_window_snapshot().composition.tools > 0);
+
+    std::vector<Message> other{user_message("other question"), assistant_message("other answer")};
+    const auto digest = conversation::Anchor::of(other).digest;
+    other.back().reported_prompt = {
+        .target = "gpt", .prompt_tokens = 90'000, .digest = digest, .tool_tokens = 60'000};
+    agent->load_history(other, "", agent->get_mode());
+    const auto loaded = agent->context_window_snapshot();
+    CHECK(loaded.estimated_context_tokens >= 90'000);
+    CHECK(loaded.estimated_context_tokens < 100'000);
+    CHECK(loaded.composition.tools > 30'000);
+
+    // Nothing recorded: the previous conversation's tools are not borrowed.
+    agent->load_history({user_message("third"), assistant_message("answer")}, "", agent->get_mode());
+    CHECK(agent->context_window_snapshot().composition.tools == 0);
+}
+
+TEST_CASE("The first compaction check after a resume counts the tools",
+          "[provider-switching][compaction][agent]") {
+    const auto compacts = [](int margin) {
+        auto gpt = std::make_shared<MeasuringProvider>("gpt", 1'000'000, 1'000);
+        auto agent = std::make_shared<core::agent::Agent>(
+            gpt, core::tools::ToolManager::get_instance(), test_support::make_workspace_session_context());
+        agent->set_active_model("gpt-model");
+        agent->load_history({user_message(std::string(4'000, 'q')), assistant_message("answer")},
+                            "", agent->get_mode());
+        const auto resumed = agent->context_window_snapshot();
+        REQUIRE(resumed.composition.tools == 0);
+        agent->set_auto_compact_threshold(
+            static_cast<int>(resumed.estimated_context_tokens) + margin);
+        run_turn(*agent, "next");
+        return !agent->get_context_summary().empty();
+    };
+    // Room for the prompt and context updates, not for the tools as well.
+    CHECK(compacts(1'000));
+    CHECK_FALSE(compacts(500'000));
+}
+
 TEST_CASE("ContextCalibration keeps a measurement with the history and restores the newest",
           "[calibration]") {
     using core::context::ContextCalibration;

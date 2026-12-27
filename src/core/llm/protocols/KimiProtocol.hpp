@@ -112,7 +112,7 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override { return "kimi"; }
     [[nodiscard]] bool replays_reasoning_text(
         const Message& message, std::string_view) const noexcept override {
-        return owns_reasoning(message);
+        return message.reasoning_from(name());
     }
     /// Kimi's own ids (`functions.<name>:<index>`) can pass 40 characters and
     /// the endpoint accepts any id, so nothing is rewritten.

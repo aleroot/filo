@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/llm/TokenDensity.hpp"
 #include "core/context/ContextWindowTracker.hpp"
 
 #include <string>
@@ -548,10 +549,10 @@ TEST_CASE("Images and offered tools count before the provider reports", "[contex
 
 TEST_CASE("Claude packs fewer characters into a token", "[context][window]") {
     using core::context::ContextWindowTracker;
-    CHECK(ContextWindowTracker::chars_per_token("gpt-6.3-astra") == 4.0);
-    CHECK(ContextWindowTracker::chars_per_token("claude-opus-5-5") == 2.7);
-    CHECK(ContextWindowTracker::chars_per_token("anthropic/Claude-Sonnet-5.5") == 2.7);
-    CHECK(ContextWindowTracker::chars_per_token("claude-sonnet-4-6") == 3.5);
+    CHECK(core::llm::token_density("gpt-6.3-astra").chars_per_token == 4.0);
+    CHECK(core::llm::token_density("claude-opus-5-5").chars_per_token == 2.7);
+    CHECK(core::llm::token_density("anthropic/Claude-Sonnet-5.5").chars_per_token == 2.7);
+    CHECK(core::llm::token_density("claude-sonnet-4-6").chars_per_token == 3.5);
     CHECK(ContextWindowTracker::estimate_for({message_with_chars(27'000)}, nullptr, "claude-opus-5-5")
           == 10'001);
 }

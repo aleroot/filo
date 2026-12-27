@@ -525,12 +525,6 @@ public:
     [[nodiscard]] virtual std::string_view
     name() const noexcept = 0;
 
-    /// Whether @p message's reasoning text came from this wire, or from a
-    /// session that did not record its origin (Serializer replays both).
-    [[nodiscard]] bool owns_reasoning(const Message& message) const noexcept {
-        return message.reasoning_protocol.empty() || message.reasoning_protocol == name();
-    }
-
     /**
      * @brief Resolve protocol-specific model aliases to a canonical model ID.
      *

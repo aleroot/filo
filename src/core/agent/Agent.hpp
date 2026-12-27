@@ -963,6 +963,16 @@ private:
     void capture_turn_provider_snapshot_unlocked(
         TurnState& turn_state, const TurnCallbacks& turn_callbacks);
 
+    /// Fills @p request with the tools a step of this turn offers: what the
+    /// turn, its mode and its provider allow, less the ones select_tools loads.
+    void offer_tools(core::llm::ChatRequest& request, const TurnState& turn_state,
+                     const TurnCallbacks& turn_callbacks, const StepScope& scope);
+
+    /// Counts the tools the next request will offer when no request has said
+    /// yet (a resumed conversation), so the compaction check before it counts
+    /// them. The turn's advisor and plan handoff are not settled by then.
+    void weigh_unknown_tools(const TurnCallbacks& turn_callbacks);
+
     /// Resolves the advisor for this turn and keeps the conversation's
     /// declaration in step with it (ConversationAdvisor).
     void resolve_turn_advisor(
@@ -1314,8 +1324,9 @@ private:
     core::context::ContextCalibration context_calibration_;
     /// Characters the tools the last request offered take
     /// (ContextWindowTracker::tool_chars); after a resume, from what the
-    /// history recorded. Guarded by conversation_mutex_.
-    std::size_t offered_tool_chars_ = 0;
+    /// history recorded. nullopt until either is known. Guarded by
+    /// conversation_mutex_.
+    std::optional<std::size_t> offered_tool_chars_;
     /// The history or its target changed since the calibration was restored.
     bool calibration_restore_pending_ = true;
     core::session::SessionEfficiencyController efficiency_controller_;

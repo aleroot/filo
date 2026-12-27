@@ -229,10 +229,7 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
         // provider requires a structurally present field (Kimi preserved
         // thinking), foreign reasoning is replaced with an empty value.
         const bool reasoning_owned =
-            req.messages[i].reasoning_protocol.empty()
-            || (!options.reasoning_protocol.empty()
-                && req.messages[i].reasoning_protocol
-                    == options.reasoning_protocol);
+            req.messages[i].reasoning_from(options.reasoning_protocol);
         const bool emit_thinking_blocks =
             options.reasoning_layout == ReasoningContentLayout::ThinkingBlocks
             && req.messages[i].role == "assistant"

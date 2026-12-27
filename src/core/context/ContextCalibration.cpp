@@ -15,10 +15,9 @@ std::optional<std::size_t> ContextCalibration::calibrated(
     const std::vector<core::llm::Message>& history,
     std::size_t estimate,
     std::size_t tool_tokens) const {
-    const auto found = std::ranges::find_if(
-        targets_, [&](const auto& entry) { return entry.first == key; });
-    if (found == targets_.end() || found->second.prompt_tokens == 0) return std::nullopt;
-    const auto& measured = found->second;
+    const auto* found = find(key);
+    if (!found) return std::nullopt;
+    const auto& measured = *found;
     // Tools nobody recorded are taken as unchanged: the reported size holds them.
     const std::size_t measured_estimate =
         measured.estimated_tokens + measured.tool_tokens.value_or(tool_tokens);
@@ -44,10 +43,10 @@ std::optional<std::size_t> ContextCalibration::calibrated(
     return measured.prompt_tokens > removed ? measured.prompt_tokens - removed : 0;
 }
 
-std::optional<std::size_t> ContextCalibration::tool_tokens(std::string_view key) const {
-    const auto found = std::ranges::find_if(
-        targets_, [&](const auto& entry) { return entry.first == key; });
-    return found == targets_.end() ? std::nullopt : found->second.tool_tokens;
+std::optional<std::size_t> ContextCalibration::tool_tokens(
+    std::string_view key, std::span<const core::llm::Message> history) const {
+    const auto* measured = find(key);
+    return measured && measured->anchor.extended_by(history) ? measured->tool_tokens : std::nullopt;
 }
 
 void ContextCalibration::record_on_history(std::string key, ContextMeasurement measurement,
@@ -91,12 +90,15 @@ void ContextCalibration::restore_from_history(
 
 std::size_t ContextCalibration::measured_turns(
     std::string_view key, std::span<const core::llm::Message> history) const {
-    const auto found = std::ranges::find_if(
-        targets_, [&](const auto& entry) { return entry.first == key; });
-    if (found == targets_.end()) return 0;
-    const auto& measured = found->second;
-    return measured.prompt_tokens > 0 && measured.anchor.extended_by(history)
-        ? measured.anchor.turns : 0;
+    const auto* measured = find(key);
+    return measured && measured->anchor.extended_by(history) ? measured->anchor.turns : 0;
+}
+
+const ContextMeasurement* ContextCalibration::find(std::string_view key) const noexcept {
+    const auto found = std::ranges::find_if(targets_, [&](const auto& entry) {
+        return entry.first == key && entry.second.prompt_tokens > 0;
+    });
+    return found == targets_.end() ? nullptr : &found->second;
 }
 
 } // namespace core::context

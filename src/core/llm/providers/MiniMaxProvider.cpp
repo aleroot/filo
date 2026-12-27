@@ -114,10 +114,8 @@ void MiniMaxProvider::cancel() {
 
 std::size_t MiniMaxProvider::estimate_context_tokens(
     const std::vector<Message>& messages, std::string_view model) const noexcept {
-    // The agent counts the tools itself.
     return MiniMaxRequestBudget::estimate_history(
-        messages, [&](const ContinuationItem& item) { return replays(item, model); })
-        - MiniMaxRequestBudget::kEnvelopeTokens;
+        messages, [&](const ContinuationItem& item) { return replays(item, model); });
 }
 
 int MiniMaxProvider::max_context_size_for(std::string_view model) const noexcept {

@@ -729,6 +729,12 @@ struct Message {
         std::size_t offset = 0;
         std::size_t length = 0;
     } tool_preview = {};
+
+    /// Whether the reasoning text came from @p protocol, or from a session
+    /// that did not record its origin.
+    [[nodiscard]] bool reasoning_from(std::string_view protocol) const noexcept {
+        return reasoning_protocol.empty() || reasoning_protocol == protocol;
+    }
 };
 
 struct ChatRequest {

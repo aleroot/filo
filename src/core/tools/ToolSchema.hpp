@@ -92,6 +92,10 @@ struct ArgumentIssue {
  */
 [[nodiscard]] std::string canonical_input_schema(const ToolDefinition& definition);
 
+/// Characters a tool's declaration takes in a request: its name, description
+/// and input schema.
+[[nodiscard]] std::size_t declaration_chars(const ToolDefinition& definition);
+
 namespace detail {
 /// canonical_input_schema computed afresh. canonical_input_schema remembers
 /// recent results by everything that shapes them, since every request, its

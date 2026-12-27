@@ -790,6 +790,11 @@ std::string canonical_input_schema(const ToolDefinition& definition) {
         [&definition] { return detail::compute_canonical_input_schema(definition); });
 }
 
+std::size_t declaration_chars(const ToolDefinition& definition) {
+    return definition.name.size() + definition.description.size()
+        + canonical_input_schema(definition).size();
+}
+
 std::string detail::compute_canonical_input_schema(const ToolDefinition& definition) {
     if (!definition.input_schema.empty()) {
         return canonicalize_schema_json(core::utils::json::schema::ensure_property_types(

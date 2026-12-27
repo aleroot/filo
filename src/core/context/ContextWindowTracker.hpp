@@ -85,9 +85,6 @@ struct CompactionDecision {
 
 class ContextWindowTracker {
 public:
-    /// Characters of text one token of @p model holds, on average.
-    [[nodiscard]] static double chars_per_token(std::string_view model) noexcept;
-
     /// Characters the declarations of @p tools take: names, descriptions and
     /// input schemas.
     [[nodiscard]] static std::size_t tool_chars(std::span<const core::llm::Tool> tools);

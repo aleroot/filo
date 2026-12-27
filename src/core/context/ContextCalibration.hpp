@@ -65,13 +65,18 @@ public:
         std::size_t estimate,
         std::size_t tool_tokens = 0) const;
 
-    /// The tools estimate measured for @p key, when there is one.
-    [[nodiscard]] std::optional<std::size_t> tool_tokens(std::string_view key) const;
+    /// The tools estimate of @p key's measurement, when that measurement
+    /// recorded one and covers @p history.
+    [[nodiscard]] std::optional<std::size_t> tool_tokens(
+        std::string_view key, std::span<const core::llm::Message> history) const;
 
     void clear() noexcept { targets_.clear(); }
     [[nodiscard]] bool empty() const noexcept { return targets_.empty(); }
 
 private:
+    /// What @p key last reported; null when it has reported nothing.
+    [[nodiscard]] const ContextMeasurement* find(std::string_view key) const noexcept;
+
     /// How many turns of @p history the measurement for @p key covers; 0
     /// when it has none that covers @p history.
     [[nodiscard]] std::size_t measured_turns(

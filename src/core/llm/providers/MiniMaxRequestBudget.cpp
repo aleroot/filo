@@ -7,6 +7,8 @@
 
 namespace core::llm::providers {
 namespace {
+/// Reserved in every request for framing.
+constexpr std::size_t kEnvelopeTokens = 4096;
 constexpr std::size_t kImageTokenEstimate = 15000;
 constexpr std::size_t kMessageOverhead = 8;
 constexpr std::size_t kToolCallOverhead = 16;
@@ -126,11 +128,11 @@ std::size_t MiniMaxRequestBudget::estimate_history(
             }
         }
     }
-    return tokens + media + kEnvelopeTokens;
+    return tokens + media;
 }
 
 std::size_t MiniMaxRequestBudget::estimate_request(const ChatRequest& request) {
-    auto tokens = estimate_history(request.messages);
+    auto tokens = kEnvelopeTokens + estimate_history(request.messages);
     for (const auto& tool : request.tools) {
         tokens += estimate_text(core::tools::schema::canonical_input_schema(tool.function))
             + estimate_text(tool.function.name) + estimate_text(tool.function.description);

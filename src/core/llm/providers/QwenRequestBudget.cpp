@@ -31,7 +31,7 @@ std::size_t QwenRequestBudget::estimate_history(
         }
         return (ascii + 2) / 3 + (non_ascii + 1) / 2;
     };
-    std::size_t tokens = kEnvelopeTokens;
+    std::size_t tokens = 0;
     for (const auto& message : messages) {
         tokens += 8 + text_tokens(message.content);
         if (!replays_reasoning || replays_reasoning(message)) {
@@ -53,23 +53,22 @@ std::size_t QwenRequestBudget::estimate_history(
 }
 
 std::size_t QwenRequestBudget::estimate_request(const ChatRequest& request) {
-    std::size_t tokens = estimate_history(request.messages);
+    std::size_t tokens = kEnvelopeTokens + estimate_history(request.messages);
     // With a prompt plan the wire carries the system prompt from its layers,
     // not from the system message, so count the layers in its place.
     if (!request.prompt_plan.empty()) {
         for (const auto& message : request.messages) {
             if (message.role != "system") continue;
-            tokens -= std::min(tokens, estimate_history(std::span(&message, 1)) - kEnvelopeTokens);
+            tokens -= std::min(tokens, estimate_history(std::span(&message, 1)));
         }
         for (const auto& layer : request.prompt_plan.layers()) {
             const Message system{.role = "system", .content = layer.content};
-            tokens += estimate_history(std::span(&system, 1)) - kEnvelopeTokens;
+            tokens += estimate_history(std::span(&system, 1));
         }
     }
     for (const auto& tool : request.tools) {
         // Include complete JSON schemas, nested properties and descriptions.
-        tokens += (core::tools::schema::canonical_input_schema(tool.function).size()
-                   + tool.function.name.size() + tool.function.description.size() + 2) / 3 + 16;
+        tokens += (core::tools::schema::declaration_chars(tool.function) + 2) / 3 + 16;
     }
     return tokens;
 }
