@@ -809,11 +809,67 @@ private:
         std::weak_ptr<core::power::WakeHold> wake = {};
     };
 
+    /// What one step of a running turn works in: one snapshot of the session
+    /// context and the mode, taken together.
+    struct StepScope {
+        core::context::SessionContext session;
+        AgentMode mode;
+    };
+    /// One step's request on its way to the provider.
+    struct PreparedStep {
+        StepScope scope;
+        core::llm::ChatRequest request;
+        /// How much history the request was built from.
+        std::size_t history_size = 0;
+        /// What the request carries, so the prompt size its response reports
+        /// calibrates later estimates for the same target.
+        core::context::ContextMeasurement measurement;
+    };
+
+    /// Takes one step of the turn: a request to the model, whose reply
+    /// (ReplyStream) ends the turn or takes the next step.
     void step(std::function<void(const std::string&)> text_callback,
               std::function<void(const std::string&, const std::string&)> tool_callback,
               std::function<void()> done_callback,
               TurnCallbacks turn_callbacks,
               std::shared_ptr<TurnState> turn_state);
+    /// The parts of step(), in the order it runs them. Gives the turn the id
+    /// the provider knows it by, once.
+    void name_transport_turn(TurnState& turn_state);
+    /// Ends a turn that used all its steps, telling the user. False when it
+    /// may take another.
+    [[nodiscard]] bool stop_at_step_limit(
+        TurnState& turn_state, const TurnCallbacks& turn_callbacks,
+        const std::function<void(const std::string&)>& text_callback);
+    /// Builds the step's request from the conversation under one lock: the
+    /// update the model reads, the prompt it carries and the tools it is
+    /// offered describe the same settings. nullopt when the conversation was
+    /// replaced under the turn.
+    [[nodiscard]] std::optional<PreparedStep> freeze_step(
+        TurnState& turn_state, const TurnCallbacks& turn_callbacks, bool final_handoff);
+    /// Says which session, turn and conversation the request belongs to.
+    void address_request_unlocked(core::llm::ChatRequest& request, const TurnState& turn_state,
+                                  const core::context::SessionContext& session) const;
+    /// The advisor a turn asked for and did not get: said once, in the
+    /// conversation that asked. A delegated worker stays quiet.
+    void report_advisor_refusal(const TurnState& turn_state,
+                                const core::context::SessionContext& session,
+                                const std::function<void(const std::string&)>& report);
+    /// Measures the request's history, then drops superseded tool results
+    /// from it when it is large enough to be worth it.
+    static void measure_and_edit(PreparedStep& step,
+                                 const std::shared_ptr<core::llm::LLMProvider>& provider);
+    /// Counts and journals the request as it goes out.
+    void publish_step(PreparedStep& step);
+    void send_step(PreparedStep step,
+                   std::function<void(const std::string&)> text_callback,
+                   std::function<void(const std::string&, const std::string&)> tool_callback,
+                   std::function<void()> done_callback,
+                   TurnCallbacks turn_callbacks,
+                   std::shared_ptr<TurnState> turn_state);
+    /// Counts one recall per turn for the memories its prompt carried.
+    void record_memory_recall(TurnState& turn_state, const core::context::SessionContext& session);
+
     /// Takes the next step of a turn that goes on, compacting the history
     /// first when it has grown past the threshold and the provider can
     /// compact mid-turn (codex-rs checks after every follow-up sampling).
@@ -874,13 +930,6 @@ private:
     // delegated worker, otherwise a fresh one rooted at the workspace.
     [[nodiscard]] std::shared_ptr<core::changes::TurnChangeTracker> make_change_tracker(
         const core::context::SessionContext& session_context) const;
-
-    // What one step of a running turn works in: one snapshot of the session
-    // context and the mode, taken together.
-    struct StepScope {
-        core::context::SessionContext session;
-        AgentMode mode;
-    };
 
     // The scope one step of a running turn works in, taken under the lock
     // that builds its request. The user may change the workspace or the mode

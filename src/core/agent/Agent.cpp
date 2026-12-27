@@ -125,6 +125,38 @@ void sanitize_tool_arguments(core::llm::Message& message) {
     return std::clamp(value, 0.0, 1.0);
 }
 
+/// Why @p request cannot go out, as the user is told; nullopt when it can.
+[[nodiscard]] std::optional<std::string> unsendable_reason(
+    const core::llm::ChatRequest& request, const core::llm::LLMProvider* provider) {
+    if (const auto invalid = core::llm::validate_tool_transcript(request.messages)) {
+        return std::format(
+            "\n[Internal history error: Filo blocked a malformed tool transcript before it reached the provider: {}]\n",
+            invalid->reason);
+    }
+    if (!provider) return "\n[Error: no active provider configured]\n";
+    return std::nullopt;
+}
+
+/// Adds what only this request tells the model (ChatRequest::request_local_messages).
+void add_request_local_messages(core::llm::ChatRequest& request, bool memory_disabled,
+                                const std::optional<step_budget::Notice>& budget_notice) {
+    const std::size_t conversation_messages = request.messages.size();
+    if (memory_disabled) {
+        request.messages.push_back(core::llm::Message{
+            .role = "user",
+            .content = "Memory writes failed repeatedly and memory is unavailable for the rest of this turn. "
+                       "Continue the user's task using other tools if needed. Do not claim that a failed "
+                       "memory update was saved; if the user explicitly requested it, report the failure.",
+            .synthetic = true,
+        });
+    }
+    if (budget_notice) {
+        request.messages.push_back(core::llm::Message{
+            .role = "user", .content = budget_notice->text, .synthetic = true});
+    }
+    request.request_local_messages = request.messages.size() - conversation_messages;
+}
+
 [[nodiscard]] HistoryCompactionPolicy compaction_policy(
     const std::shared_ptr<core::llm::LLMProvider>& provider,
     std::string_view model) noexcept {
@@ -2542,226 +2574,132 @@ bool Agent::record_tool_declarations(
     return true;
 }
 
-void Agent::step(std::function<void(const std::string&)> text_callback,
-                 std::function<void(const std::string&, const std::string&)> tool_callback,
-                 std::function<void()> done_callback,
-                 TurnCallbacks turn_callbacks,
-                 std::shared_ptr<TurnState> turn_state) {
+void Agent::name_transport_turn(TurnState& turn_state) {
+    if (!turn_state.transport_turn_id.empty()) return;
+    const auto sequence = next_transport_turn_id_.fetch_add(1, std::memory_order_relaxed);
+    // The turn is scoped to its conversation: a delegated worker numbers
+    // its turns apart from the conversation that spawned it.
+    const auto session_id = session_context_snapshot().session_id;
+    // The first turn of a conversation is the root of its tree. A
+    // delegated worker inherits the root of the tree it belongs to, so
+    // the whole tree is attributed to one turn.
+    identity_.with_lock([&](ConversationIdentity& id) {
+        turn_state.transport_turn_id = std::format("{}:{}", id.scope_or(session_id), sequence);
+        id.adopt_root_turn(turn_state.transport_turn_id);
+    });
+}
 
-    if (!turn_state) {
-        turn_state = std::make_shared<TurnState>();
-        // A turn entered without state still records what it changes: making
-        // the summary depend on which caller built the state would silently
-        // drop it.
-        const auto session_context = session_context_snapshot();
-        turn_state->change_tracker = make_change_tracker(session_context);
-        turn_state->tracked_workspace_version = session_context.workspace_view().version();
-        prepare_turn_model_metadata(turn_callbacks);
-        std::lock_guard lock(conversation_mutex_);
-        turn_state->max_steps = sanitize_max_steps_per_turn(
-            turn_callbacks.max_steps_override.value_or(loop_limits_.max_steps_per_turn));
-        capture_turn_provider_snapshot_unlocked(*turn_state, turn_callbacks);
-        resolve_turn_advisor(*turn_state, turn_callbacks, conversation_.messages());
+bool Agent::stop_at_step_limit(TurnState& turn_state,
+                               const TurnCallbacks& turn_callbacks,
+                               const std::function<void(const std::string&)>& text_callback) {
+    if (turn_state.auto_turn && auto_turn_coordinator_.decision(*turn_state.auto_turn).boost) {
+        turn_state.max_steps = turn_state.max_steps > 0
+            ? std::min(turn_state.max_steps, BoostPipeline::kMaxSteps)
+            : BoostPipeline::kMaxSteps;
     }
-
-    if (turn_callbacks.cancellation_requested && turn_callbacks.cancellation_requested()) {
-        request_stop();
-    }
-    if (!is_turn_current(turn_state) || is_stop_requested()) {
-        done_callback();
-        return;
-    }
-    // What the user sent since the last request joins the conversation now,
-    // after the previous step's tool results.
-    if (auto steering = take_steering(); !steering.empty()) {
-        std::lock_guard lock(conversation_mutex_);
-        append_steering_unlocked(std::move(steering));
-        if (turn_state->plan_handoff) turn_state->plan_handoff->plan_again();
-    }
-
-    if (turn_state->transport_turn_id.empty()) {
-        const auto sequence = next_transport_turn_id_.fetch_add(1, std::memory_order_relaxed);
-        // The turn is scoped to its conversation: a delegated worker numbers
-        // its turns apart from the conversation that spawned it.
-        const auto session_id = session_context_snapshot().session_id;
-        // The first turn of a conversation is the root of its tree. A
-        // delegated worker inherits the root of the tree it belongs to, so
-        // the whole tree is attributed to one turn.
-        identity_.with_lock([&](ConversationIdentity& id) {
-            turn_state->transport_turn_id = std::format("{}:{}", id.scope_or(session_id), sequence);
-            id.adopt_root_turn(turn_state->transport_turn_id);
-        });
-    }
-
-    if (turn_state->auto_turn &&
-        auto_turn_coordinator_.decision(*turn_state->auto_turn).boost) {
-      turn_state->max_steps = turn_state->max_steps > 0
-          ? std::min(turn_state->max_steps, BoostPipeline::kMaxSteps)
-          : BoostPipeline::kMaxSteps;
-    }
+    if (turn_state.max_steps <= 0 || turn_state.steps_taken < turn_state.max_steps) return false;
     // A final handoff that called a tool is asked once more, offered none.
-    const bool final_handoff_retry = turn_state->final_handoff_without_tools
-        && turn_state->steps_taken == turn_state->max_steps;
-    if (turn_state->max_steps > 0 && turn_state->steps_taken >= turn_state->max_steps
-        && !final_handoff_retry) {
-        if (turn_callbacks.on_step_budget_event) turn_callbacks.on_step_budget_event(StepBudgetEvent::Exhausted);
-        turn_failed_.store(true, std::memory_order_release);
-        const std::string message = std::format(
-            "Stopped after reaching the per-turn step limit ({} model steps) without a final response.",
-            turn_state->max_steps);
-        {
-            std::lock_guard lock(conversation_mutex_);
-            append_unlocked({.role = "assistant", .content = message});
-            refresh_context_window_snapshot_unlocked();
-        }
-        text_callback(message);
-        check_auto_compact(turn_callbacks.on_status_log
-                               ? turn_callbacks.on_status_log
-                               : text_callback);
-        done_callback();
-        return;
+    if (turn_state.final_handoff_without_tools && turn_state.steps_taken == turn_state.max_steps) {
+        return false;
     }
-    ++turn_state->steps_taken;
-    auto budget_notice = turn_callbacks.reserve_final_step
-        ? step_budget::notice(turn_state->steps_taken, turn_state->max_steps,
-                              turn_callbacks.final_step_instruction)
-        : std::nullopt;
-    const bool final_handoff = budget_notice && budget_notice->final_handoff;
-    const bool supports_tools = turn_state->provider
-        && turn_state->provider->capabilities().supports_tool_calls;
-    const bool offer_result_reader = supports_tools
-        && turn_callbacks.allows_tool(core::tools::names::kReadToolResult);
-
-    auto self = shared_from_this();
-    // Taken with the request, under one lock: the update the model reads,
-    // the prompt this step freezes and the tools it is offered describe the
-    // same settings.
-    std::optional<StepScope> step;
-    core::llm::ChatRequest request;
-    std::shared_ptr<core::llm::LLMProvider> provider;
-    std::string mode_snapshot;
-    std::string provider_name_snapshot;
-    std::string session_state_prompt;
-    std::string task_state_prompt;
-    std::vector<std::string> request_memory_entry_ids;
-    std::size_t request_history_size = 0;
-    std::string advisor_refusal;
-    bool stale_turn = false;
+    if (turn_callbacks.on_step_budget_event) turn_callbacks.on_step_budget_event(StepBudgetEvent::Exhausted);
+    turn_failed_.store(true, std::memory_order_release);
+    const std::string message = std::format(
+        "Stopped after reaching the per-turn step limit ({} model steps) without a final response.",
+        turn_state.max_steps);
     {
         std::lock_guard lock(conversation_mutex_);
-        if (turn_state->conversation_generation != conversation_.generation()) {
-            stale_turn = true;
-        } else {
-            // Stale tool results leave the history before the request freezes
-            // it, so every later step of the loop reads the smaller prefix.
-            microcompact_history_unlocked(offer_result_reader && !final_handoff, turn_callbacks.on_status_log);
-            step = step_scope_unlocked();
-            request.messages = conversation_.messages();
-            request_history_size = conversation_.messages().size();
-            if (turn_state->plan_handoff) turn_state->model = turn_state->plan_handoff->model();
-            request.model = turn_state->model;
-            request.effort = turn_effort(effort_level_, turn_callbacks);
-            request.speed = speed_;
-            if (turn_state->auto_turn &&
-                auto_turn_coordinator_.decision(*turn_state->auto_turn).boost) {
-              // Copy first: the returned view can reference request.effort's
-              // own buffer when the selected effort already exceeds "high".
-              request.effort =
-                  std::string(BoostPipeline::reasoning_effort(request.effort));
-            }
-            if (turn_callbacks.max_tokens_override.has_value()) {
-                request.max_tokens = turn_callbacks.max_tokens_override;
-            }
-            if (turn_callbacks.response_format_override.has_value()) {
-                request.response_format = *turn_callbacks.response_format_override;
-            }
-            request.session_id = step->session.session_id;
-            request.transport_turn_id = turn_state->transport_turn_id;
-            {
-                const auto identity = identity_.copy();
-                request.subagent_label = identity.subagent_label;
-                request.parent_thread_id = identity.parent_thread_id;
-                request.parent_turn_id = identity.parent_turn_id;
-                request.root_turn_id = identity.root_turn_id;
-                // A delegated worker owns its conversation: it continues its
-                // own thread and keeps its own prompt cache, never the ones of
-                // the conversation that spawned it.
-                request.conversation_scope = identity.scope_or(step->session.session_id);
-                request.prompt_cache_key = identity.prompt_cache_key;
-            }
-            request.continuation_scope = request.conversation_scope;
-            request.continue_open_turns = true;
-            request.prompt_cache_scope =
-                holds_user_conversation_ && step->session.delegation_depth == 0
-                ? core::llm::PromptCacheScope::Conversation
-                : core::llm::PromptCacheScope::Auxiliary;
-            provider = turn_state->provider;
-            advisor_refusal = turn_state->advisor_refusal;
-            mode_snapshot = std::string(to_string(step->mode));
-            // The turn's own provider and model decide whether the
-            // checkpoint stands in for the summary.
-            session_state_prompt = build_session_state_prompt(turn_state->provider, turn_state->model);
-            task_state_prompt = prompt_.task_state([this] { return build_task_state_prompt(); });
-            if (turn_state->auto_turn) {
-              task_state_prompt +=
-                  self->auto_turn_coordinator_.prompt_suffix(
-                      *turn_state->auto_turn);
-            }
-            if (!turn_state->prompt_plan.has_value()) {
-                turn_state->memory_entry_ids = prompt_.seed().memory_entry_ids;
-                turn_state->prompt_plan = prompt_.open_request_plan(
-                    std::move(session_state_prompt), std::move(task_state_prompt));
-            }
-            request_memory_entry_ids = turn_state->memory_entry_ids;
-            request.prompt_plan = *turn_state->prompt_plan;
-            provider_name_snapshot = turn_state->provider_name;
-        }
+        append_unlocked({.role = "assistant", .content = message});
+        refresh_context_window_snapshot_unlocked();
     }
-    if (stale_turn) {
-        done_callback();
-        return;
+    text_callback(message);
+    check_auto_compact(turn_callbacks.on_status_log ? turn_callbacks.on_status_log : text_callback);
+    return true;
+}
+
+std::optional<Agent::PreparedStep> Agent::freeze_step(
+    TurnState& turn_state, const TurnCallbacks& turn_callbacks, bool final_handoff) {
+    const bool offer_result_reader = turn_state.provider
+        && turn_state.provider->capabilities().supports_tool_calls
+        && turn_callbacks.allows_tool(core::tools::names::kReadToolResult);
+
+    std::lock_guard lock(conversation_mutex_);
+    if (turn_state.conversation_generation != conversation_.generation()) return std::nullopt;
+    // Stale tool results leave the history before the request freezes
+    // it, so every later step of the loop reads the smaller prefix.
+    microcompact_history_unlocked(offer_result_reader && !final_handoff, turn_callbacks.on_status_log);
+    PreparedStep step{.scope = step_scope_unlocked()};
+    auto& request = step.request;
+    request.messages = conversation_.messages();
+    step.history_size = conversation_.messages().size();
+    if (turn_state.plan_handoff) turn_state.model = turn_state.plan_handoff->model();
+    request.model = turn_state.model;
+    request.effort = turn_effort(effort_level_, turn_callbacks);
+    request.speed = speed_;
+    if (turn_state.auto_turn && auto_turn_coordinator_.decision(*turn_state.auto_turn).boost) {
+        // Copy first: the returned view can reference request.effort's
+        // own buffer when the selected effort already exceeds "high".
+        request.effort = std::string(BoostPipeline::reasoning_effort(request.effort));
     }
-    const auto& step_session_context = step->session;
-    follow_step_workspace(*turn_state, step_session_context);
-    // A provider that records how the next answer is produced in the
-    // conversation needs those items recorded where the change happened,
-    // before the request goes out.
-    if (!record_conversation_control_items(turn_state, request, provider)) {
-        done_callback();
-        return;
+    if (turn_callbacks.max_tokens_override.has_value()) {
+        request.max_tokens = turn_callbacks.max_tokens_override;
     }
-    // The advisor a turn asked for and did not get: say so once, in the
-    // conversation that asked. A delegated worker stays quiet.
-    if (!advisor_refusal.empty() && step_session_context.delegation_depth == 0) {
-        if (advisor_.first_report_of(advisor_refusal)) {
-            const auto status = std::format("\n[Advisor: {}]\n", advisor_refusal);
-            if (turn_callbacks.on_status_log) {
-                turn_callbacks.on_status_log(status);
-            } else {
-                text_callback(status);
-            }
-        }
+    if (turn_callbacks.response_format_override.has_value()) {
+        request.response_format = *turn_callbacks.response_format_override;
     }
-    if (const auto invalid = core::llm::validate_tool_transcript(request.messages);
-        invalid.has_value()) {
-        text_callback(std::format(
-            "\n[Internal history error: Filo blocked a malformed tool transcript before it reached the provider: {}]\n",
-            invalid->reason));
-        turn_failed_.store(true, std::memory_order_release);
-        done_callback();
-        return;
+    address_request_unlocked(request, turn_state, step.scope.session);
+    // Frozen on every step: a compaction inside the turn forgets it.
+    auto task_state = prompt_.task_state([this] { return build_task_state_prompt(); });
+    if (!turn_state.prompt_plan) {
+        // The turn's own provider and model decide whether the
+        // checkpoint stands in for the summary.
+        auto summary = build_session_state_prompt(turn_state.provider, turn_state.model);
+        if (turn_state.auto_turn) task_state += auto_turn_coordinator_.prompt_suffix(*turn_state.auto_turn);
+        turn_state.memory_entry_ids = prompt_.seed().memory_entry_ids;
+        turn_state.prompt_plan = prompt_.open_request_plan(std::move(summary), std::move(task_state));
     }
-    if (!provider) {
-        text_callback("\n[Error: no active provider configured]\n");
-        turn_failed_.store(true, std::memory_order_release);
-        done_callback();
-        return;
-    }
+    request.prompt_plan = *turn_state.prompt_plan;
+    return step;
+}
+
+void Agent::address_request_unlocked(core::llm::ChatRequest& request, const TurnState& turn_state,
+                                     const core::context::SessionContext& session) const {
+    request.session_id = session.session_id;
+    request.transport_turn_id = turn_state.transport_turn_id;
+    const auto identity = identity_.copy();
+    request.subagent_label = identity.subagent_label;
+    request.parent_thread_id = identity.parent_thread_id;
+    request.parent_turn_id = identity.parent_turn_id;
+    request.root_turn_id = identity.root_turn_id;
+    // A delegated worker owns its conversation: it continues its
+    // own thread and keeps its own prompt cache, never the ones of
+    // the conversation that spawned it.
+    request.conversation_scope = identity.scope_or(session.session_id);
+    request.prompt_cache_key = identity.prompt_cache_key;
+    request.continuation_scope = request.conversation_scope;
+    request.continue_open_turns = true;
+    request.prompt_cache_scope =
+        holds_user_conversation_ && session.delegation_depth == 0
+        ? core::llm::PromptCacheScope::Conversation
+        : core::llm::PromptCacheScope::Auxiliary;
+}
+
+void Agent::report_advisor_refusal(const TurnState& turn_state,
+                                   const core::context::SessionContext& session,
+                                   const std::function<void(const std::string&)>& report) {
+    if (turn_state.advisor_refusal.empty() || session.delegation_depth != 0) return;
+    if (!advisor_.first_report_of(turn_state.advisor_refusal)) return;
+    report(std::format("\n[Advisor: {}]\n", turn_state.advisor_refusal));
+}
+
+void Agent::measure_and_edit(PreparedStep& step,
+                             const std::shared_ptr<core::llm::LLMProvider>& provider) {
+    auto& request = step.request;
     const auto context_before_edit = core::context::ContextWindowTracker::snapshot(
         request.messages, provider, request.model);
     // What this request carries, so the prompt size its response reports
     // calibrates later estimates for the same target.
-    core::context::ContextMeasurement request_measurement{
+    step.measurement = {
         .estimated_tokens = context_before_edit.estimated_context_tokens,
         .anchor = core::llm::conversation::Anchor::of(request.messages),
     };
@@ -2780,102 +2718,146 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
         request.messages = std::move(edited.messages);
     }
-    offer_tools(request, *turn_state, turn_callbacks, *step);
+}
 
-    // Messages from here on are this request's alone (ChatRequest::request_local_messages).
-    const std::size_t conversation_messages = request.messages.size();
-    if (turn_state->memory_disabled_for_turn) {
-        request.messages.push_back(core::llm::Message{
-            .role = "user",
-            .content = "Memory writes failed repeatedly and memory is unavailable for the rest of this turn. "
-                       "Continue the user's task using other tools if needed. Do not claim that a failed "
-                       "memory update was saved; if the user explicitly requested it, report the failure.",
-            .synthetic = true,
-        });
+void Agent::publish_step(PreparedStep& step) {
+    std::lock_guard lock(conversation_mutex_);
+    const auto& request = step.request;
+    // A final step that withholds tools does not take back what earlier
+    // steps offered.
+    if (!request.tools.empty()) {
+        offered_tool_names_.clear();
+        for (const auto& tool : request.tools) offered_tool_names_.push_back(tool.function.name);
     }
+    // The gauge counts the tools from the request that offers them, not
+    // from the first reply on.
+    context_gauge_.set_offered_tools(request.tools);
+    step.measurement.tool_tokens = context_gauge_.tool_tokens(request.model);
+    refresh_context_window_snapshot_unlocked();
+    journal_.request(request);
+}
 
-    if (budget_notice) {
-        request.messages.push_back(core::llm::Message{
-            .role = "user", .content = std::move(budget_notice->text), .synthetic = true});
-        if (final_handoff && turn_callbacks.on_step_budget_event) {
-            turn_callbacks.on_step_budget_event(StepBudgetEvent::Handoff);
-        }
+void Agent::record_memory_recall(TurnState& turn_state, const core::context::SessionContext& session) {
+    std::vector<std::string> recalled;
+    {
+        std::lock_guard lock(conversation_mutex_);
+        if (turn_state.memory_recall_recorded || turn_state.memory_entry_ids.empty()) return;
+        turn_state.memory_recall_recorded = true;
+        recalled = turn_state.memory_entry_ids;
     }
-    request.request_local_messages = request.messages.size() - conversation_messages;
-
-    if (turn_callbacks.on_step_begin) {
-        turn_callbacks.on_step_begin();
+    std::string error;
+    if (!memory_system_->record_prompt_recall(session, recalled, &error)) {
+        core::logging::warn("[Memory] Could not record prompt recall metadata: {}", error);
     }
+}
 
-    // The final handoff keeps the tools earlier steps offered, so the prompt
-    // cache still holds, and rejects any call it makes instead.
-    if (final_handoff) turn_callbacks.allow_tool_calls = false;
-    if (!record_tool_declarations(turn_state, request, request_history_size, provider)) {
+void Agent::step(std::function<void(const std::string&)> text_callback,
+                 std::function<void(const std::string&, const std::string&)> tool_callback,
+                 std::function<void()> done_callback,
+                 TurnCallbacks turn_callbacks,
+                 std::shared_ptr<TurnState> turn_state) {
+    if (turn_callbacks.cancellation_requested && turn_callbacks.cancellation_requested()) {
+        request_stop();
+    }
+    if (!is_turn_current(turn_state) || is_stop_requested()) {
         done_callback();
         return;
     }
-
-    {
+    // What the user sent since the last request joins the conversation now,
+    // after the previous step's tool results.
+    if (auto steering = take_steering(); !steering.empty()) {
         std::lock_guard lock(conversation_mutex_);
-        // A final step that withholds tools does not take back what earlier
-        // steps offered.
-        if (!request.tools.empty()) {
-            offered_tool_names_.clear();
-            for (const auto& tool : request.tools) offered_tool_names_.push_back(tool.function.name);
-        }
-        // The gauge counts the tools from the request that offers them, not
-        // from the first reply on.
-        context_gauge_.set_offered_tools(request.tools);
-        request_measurement.tool_tokens = context_gauge_.tool_tokens(request.model);
-        refresh_context_window_snapshot_unlocked();
-        journal_.request(request);
+        append_steering_unlocked(std::move(steering));
+        if (turn_state->plan_handoff) turn_state->plan_handoff->plan_again();
     }
+    name_transport_turn(*turn_state);
+    if (stop_at_step_limit(*turn_state, turn_callbacks, text_callback)) {
+        done_callback();
+        return;
+    }
+    ++turn_state->steps_taken;
+    const auto budget_notice = turn_callbacks.reserve_final_step
+        ? step_budget::notice(turn_state->steps_taken, turn_state->max_steps,
+                              turn_callbacks.final_step_instruction)
+        : std::nullopt;
+    const bool final_handoff = budget_notice && budget_notice->final_handoff;
 
+    auto prepared = freeze_step(*turn_state, turn_callbacks, final_handoff);
+    if (!prepared) {
+        done_callback();
+        return;
+    }
+    auto& request = prepared->request;
+    const auto& provider = turn_state->provider;
+    follow_step_workspace(*turn_state, prepared->scope.session);
+    // A provider that records how the next answer is produced in the
+    // conversation needs those items recorded where the change happened,
+    // before the request goes out.
+    if (!record_conversation_control_items(turn_state, request, provider)) {
+        done_callback();
+        return;
+    }
+    report_advisor_refusal(*turn_state, prepared->scope.session,
+                           turn_callbacks.on_status_log ? turn_callbacks.on_status_log : text_callback);
+    if (const auto reason = unsendable_reason(request, provider.get())) {
+        text_callback(*reason);
+        turn_failed_.store(true, std::memory_order_release);
+        done_callback();
+        return;
+    }
+    measure_and_edit(*prepared, provider);
+    offer_tools(request, *turn_state, turn_callbacks, prepared->scope);
+    add_request_local_messages(request, turn_state->memory_disabled_for_turn, budget_notice);
+    if (final_handoff && turn_callbacks.on_step_budget_event) {
+        turn_callbacks.on_step_budget_event(StepBudgetEvent::Handoff);
+    }
+    if (turn_callbacks.on_step_begin) turn_callbacks.on_step_begin();
+    // The final handoff keeps the tools earlier steps offered, so the prompt
+    // cache still holds, and rejects any call it makes instead.
+    if (final_handoff) turn_callbacks.allow_tool_calls = false;
+    if (!record_tool_declarations(turn_state, request, prepared->history_size, provider)) {
+        done_callback();
+        return;
+    }
+    publish_step(*prepared);
+    send_step(std::move(*prepared), std::move(text_callback), std::move(tool_callback),
+              std::move(done_callback), std::move(turn_callbacks), std::move(turn_state));
+}
+
+void Agent::send_step(PreparedStep step,
+                      std::function<void(const std::string&)> text_callback,
+                      std::function<void(const std::string&, const std::string&)> tool_callback,
+                      std::function<void()> done_callback,
+                      TurnCallbacks turn_callbacks,
+                      std::shared_ptr<TurnState> turn_state) {
+    const auto provider = turn_state->provider;
     // Shared so a provider whose cache a replay renews can keep the exact
     // request for refresh_prompt_cache_async without another copy.
-    const auto shared_request =
-        std::make_shared<const core::llm::ChatRequest>(std::move(request));
+    const auto request = std::make_shared<const core::llm::ChatRequest>(std::move(step.request));
     // This request reads the cache itself, so the turn stops waiting.
     turn_cache_keeper().wait_ended();
-    const auto stream = std::make_shared<ReplyStream>(self, ReplyStream::Step{
+    const auto stream = std::make_shared<ReplyStream>(shared_from_this(), ReplyStream::Step{
         .provider = provider,
-        .provider_name = provider_name_snapshot,
-        .request = shared_request,
+        .provider_name = turn_state->provider_name,
+        .request = request,
         .started_at = std::chrono::system_clock::now(),
-        .history_size = request_history_size,
-        .measurement = request_measurement,
-        .session_context = step_session_context,
-        .turn_callbacks = turn_callbacks,
+        .history_size = step.history_size,
+        .measurement = std::move(step.measurement),
+        .session_context = step.scope.session,
+        .turn_callbacks = std::move(turn_callbacks),
         .turn_state = turn_state,
-        .text_callback = text_callback,
-        .tool_callback = tool_callback,
-        .done_callback = done_callback,
+        .text_callback = std::move(text_callback),
+        .tool_callback = std::move(tool_callback),
+        .done_callback = std::move(done_callback),
     });
     {
         std::lock_guard lock(steering_mutex_);
         active_stream_ = stream;
     }
-
-    std::vector<std::string> recalled_memory_entry_ids;
-    {
-        std::lock_guard lock(conversation_mutex_);
-        if (!turn_state->memory_recall_recorded
-            && !request_memory_entry_ids.empty()) {
-            turn_state->memory_recall_recorded = true;
-            recalled_memory_entry_ids = std::move(request_memory_entry_ids);
-        }
-    }
-    if (!recalled_memory_entry_ids.empty()) {
-        std::string recall_error;
-        if (!memory_system_->record_prompt_recall(
-                step_session_context, recalled_memory_entry_ids, &recall_error)) {
-            core::logging::warn(
-                "[Memory] Could not record prompt recall metadata: {}", recall_error);
-        }
-    }
+    record_memory_recall(*turn_state, step.scope.session);
 
     try {
-        provider->stream_response(*shared_request, [stream](const core::llm::StreamChunk& chunk) {
+        provider->stream_response(*request, [stream](const core::llm::StreamChunk& chunk) {
             stream->on_chunk(chunk);
         });
     } catch (const std::exception& e) {
