@@ -4,11 +4,22 @@
 #include "SessionStore.hpp"
 
 #include <cstddef>
+#include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace core::session {
+
+class SessionEmbeddings;
+
+/// The surrounding messages of a hit. The last reply can be provisional.
+struct ExchangeSnippet {
+    std::size_t message;
+    std::string_view part;
+    std::string snippet;
+};
 
 /// One place in a saved conversation that matches a search.
 struct SessionSearchHit {
@@ -21,6 +32,8 @@ struct SessionSearchHit {
     std::string snippet;
     /// The conversation the search was made from.
     bool current = false;
+    bool semantic = false;
+    std::vector<ExchangeSnippet> exchange = {};
 };
 
 struct SessionSearchRequest {
@@ -32,6 +45,18 @@ struct SessionSearchRequest {
     std::string_view session_id;
     std::string_view current_session_id;
     std::size_t limit = 10;
+    const SessionEmbeddings* embeddings = nullptr;
+};
+
+struct LiteralMatch {
+    std::size_t message;
+    std::string snippet;
+};
+
+struct SessionScan {
+    std::vector<LiteralMatch> matches;
+    std::size_t total_messages = 0;
+    std::optional<std::size_t> next_from;
 };
 
 /// One user prompt, where a conversation's subject is stated.
@@ -67,7 +92,7 @@ struct SessionListRequest {
 };
 
 /**
- * Lexical search over saved conversations, so an agent can find what an
+ * Search over saved conversations, so an agent can find what an
  * earlier conversation established instead of relying on someone to name it.
  *
  * What is searched is each conversation's complete transcript
@@ -75,11 +100,13 @@ struct SessionListRequest {
  * they made, compacted turns included; tool output is not, because it is the
  * bulk of a transcript and describes files that may have changed since.
  *
- * Ranking is BM25 over the transcript entries of every searched conversation.
+ * BM25 matches always come first. With an optional local embedding model,
+ * semantically similar messages can fill the slots left over.
  * A conversation ranks by the sum of its three best entries, and contributes
  * at most two of them, so one long conversation cannot fill the result list
  * (all of them when the search is limited to that conversation). The first
- * hits carry longer snippets, enough to answer from; the rest only point.
+ * hits carry longer snippets. Unused snippet space can show the exchange
+ * around the first two hits, without repeating a message or changing ranks.
  * Measured on the 18 real prompts whose user had to name an earlier
  * conversation by hand (`#<id>`), using the prompt itself as the query (an
  * agent writes a sharper one): that conversation came first 7 times, in the
@@ -99,6 +126,12 @@ public:
 
     /// Best hits first; empty when nothing matches.
     [[nodiscard]] std::vector<SessionSearchHit> search(const SessionSearchRequest& request) const;
+
+    /// One match per visible message, in transcript order. Case and whitespace
+    /// are significant. A failed read must never look like an empty result.
+    [[nodiscard]] std::expected<SessionScan, std::string> scan(
+        std::string_view session_id, std::string_view literal,
+        std::size_t from = 1, std::size_t limit = 10) const;
 
     /// Most recently active first. What a search cannot reach: "the last
     /// session" or "yesterday" names a time, not a word in the transcript.

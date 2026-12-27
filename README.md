@@ -304,7 +304,7 @@ repeated feedback is capped at three turns so a broken hook cannot loop forever.
 - C++26 core with streaming-first provider protocols
 - TUI built with FTXUI
 - Context mentions (`@file`, quoted paths, and escaped paths like `@My\ Folder/file.txt`)
-- Conversation references: type `#` and a few words of a past conversation's title to pick it (rows show turns, age and date); the prompt gets `#<session-id>`, which inlines a bounded digest of that conversation — its opening request, the most recent user/assistant turns and the tools it called, never tool output. Messages are numbered and the digest ends by saying whether it is complete; when it is not, the agent reads the rest with its `conversation` tool, page by page from any message number (tool output on request, unless steering is withheld), and a read stays valid while the referenced conversation keeps growing. `#"name"` works for `/rename`d sessions. In the picker, `#1`, `#2`… pick this project's conversations newest-first (like `/resume 1`) and `#-1` the oldest; Tab swaps the number for the stable id, so a sent `#2` stays plain text. `#` stays plain text unless it names a saved session (`#123`, `# Heading`, `#include` are untouched), and is ignored inside fenced code blocks.
+- Conversation references: type `#` and a few words of a past conversation's title to pick it (rows show turns, age and date); the prompt gets `#<session-id>`, which inlines a bounded digest of that conversation — its opening request, a sample of distinctive earlier replies when space is tight, the latest messages and tool call hints. Tool output stays out of the digest. Messages are numbered and the digest ends by saying whether it is complete; when it is not, the agent reads the rest with its `conversation` tool, page by page from any message number (tool output on request, unless steering is withheld), and a read stays valid while the referenced conversation keeps growing. `#"name"` works for `/rename`d sessions. In the picker, `#1`, `#2`… pick this project's conversations newest-first (like `/resume 1`) and `#-1` the oldest; Tab swaps the number for the stable id, so a sent `#2` stays plain text. `#` stays plain text unless it names a saved session (`#123`, `# Heading`, `#include` are untouched), and is ignored inside fenced code blocks.
 - Edit a sent prompt: double-click (or Option-click) your message in the transcript — the composer loads the original text and the bubble is marked. Enter rewinds the conversation to that point (branching the session, as `/rewind` does) and resends the edited prompt; Esc restores your draft unchanged. The same edit is available from the keyboard: `/rewind` or double-`Esc` on an empty prompt, then pick the message.
 - Agent Skills support with `.filo/skills` and on-demand activation
 - `Ctrl+V` clipboard paste support (text paste and clipboard-image insertion as `@"<path>"`)
@@ -869,6 +869,18 @@ store it ran with; resuming it with another one keeps this run's store and print
 how to get the original back.
 Run `/memory` to open the interactive menu for project entries, capture settings,
 session controls, and Markdown import/export. `/memory status` prints the text summary.
+
+### Searching conversations
+
+The agent's `conversation` tool searches saved messages, including turns recovered
+from the journal after compaction. The first hits also carry the surrounding
+exchange — the opening prompt, the last assistant reply and the next user prompt,
+which may correct it — and every message is numbered for `read`. `scan` finds a
+case-sensitive literal in one conversation, in message order. A memory can cite
+the message it came from (`origin_message`). Setting `FILO_CONVERSATION_VECTORS`
+to a local word2vec text file lets semantically similar messages fill result
+slots left over after lexical search; nothing is downloaded and lexical search
+always works without it (see `SessionEmbeddings.hpp` for the file format).
 
 ## Moving your setup to another machine
 

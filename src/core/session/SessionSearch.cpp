@@ -2,7 +2,9 @@
 
 #include "ExecutionJournal.hpp"
 #include "SessionDigest.hpp"
+#include "SessionEmbeddings.hpp"
 #include "SessionHistory.hpp"
+#include "SessionId.hpp"
 #include "../persistence/AmendedFile.hpp"
 #include "../utils/InterprocessFile.hpp"
 #include "../utils/StringUtils.hpp"
@@ -18,6 +20,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <optional>
+#include <span>
 #include <system_error>
 #include <unordered_set>
 #include <unistd.h>
@@ -38,6 +41,10 @@ constexpr std::size_t kHitsPerSession = 2;
 constexpr std::size_t kLeadingHits = 3;
 constexpr std::size_t kLeadingSnippetBytes = 1200;
 constexpr std::size_t kSnippetBytes = 400;
+constexpr std::size_t kFramedHits = 2;
+constexpr std::size_t kMinContextBytes = 100;
+constexpr std::size_t kEllipsisBytes = std::string_view("…").size();
+constexpr double kMinCosine = 0.5;
 constexpr std::size_t kMaxTitleBytes = 80;
 /// A listing shows the opening prompt and the latest ones: where a
 /// conversation started and where it ended up.
@@ -45,7 +52,6 @@ constexpr std::size_t kListedPrompts = 5;
 constexpr std::size_t kListedPromptBytes = 200;
 /// Shorter prompts ("go ahead", "commit it") say nothing about the subject.
 constexpr std::size_t kMinListedPromptBytes = 20;
-constexpr std::string_view kUserPrefix = "User: ";
 
 struct IndexedEntry {
     std::size_t number = 0;
@@ -54,6 +60,42 @@ struct IndexedEntry {
     /// history again.
     std::string terms;
 };
+
+struct SessionRange {
+    std::string signature;
+    std::size_t begin;
+    std::size_t end;
+};
+
+struct RankedSession {
+    std::size_t session;
+    double aggregate = 0;
+    std::vector<std::pair<double, std::size_t>> entries;
+};
+
+/// The scores arrive in transcript order, newest session first. Keep
+/// that order for ties, including when several entries have the same score.
+[[nodiscard]] std::vector<RankedSession> rank_sessions(
+    std::span<const double> scores, std::span<const SessionRange> ranges) {
+    std::vector<RankedSession> ranked;
+    for (std::size_t s = 0; s < ranges.size(); ++s) {
+        const auto& range = ranges[s];
+        RankedSession match{.session = s};
+        for (auto d = range.begin; d < range.end; ++d) {
+            if (scores[d] > 0) match.entries.emplace_back(scores[d], d - range.begin);
+        }
+        if (match.entries.empty()) continue;
+        std::ranges::sort(match.entries, [](const auto& a, const auto& b) {
+            return a.first == b.first ? a.second < b.second : a.first > b.first;
+        });
+        for (std::size_t i = 0; i < std::min(kRankingEntries, match.entries.size()); ++i) {
+            match.aggregate += match.entries[i].first;
+        }
+        ranked.push_back(std::move(match));
+    }
+    std::ranges::stable_sort(ranked, std::greater{}, &RankedSession::aggregate);
+    return ranked;
+}
 
 /// Fingerprint the snapshot, legacy amendments and both journal files by
 /// size and modification time. Any append changes the signature.
@@ -76,19 +118,6 @@ struct IndexedEntry {
     append(journal.legacy_path_for(id));
     append(journal.path_for(id));
     return signature;
-}
-
-/// The entry's text without its "[n] " number, which would otherwise match
-/// queries that contain numbers.
-[[nodiscard]] std::string entry_body(const TranscriptEntry& entry) {
-    std::string_view text = entry.text;
-    if (text.starts_with('[')) {
-        if (const auto close = text.find("] "); close != std::string_view::npos) {
-            text.remove_prefix(close + 2);
-        }
-    }
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.remove_suffix(1);
-    return std::string(text);
 }
 
 [[nodiscard]] std::optional<std::vector<IndexedEntry>> read_index(const fs::path& path,
@@ -181,14 +210,20 @@ void write_index(const fs::path& path, std::string_view signature,
 
 /// nullopt when the conversation could not be read, which must not be
 /// remembered as an empty one.
-[[nodiscard]] std::optional<std::vector<IndexedEntry>> build_entries(
+[[nodiscard]] std::optional<std::vector<TranscriptEntry>> transcript_entries(
     const SessionStore& store, const ExecutionJournal& journal, std::string_view id) {
     auto saved = store.read_by_id(id);
     if (!saved) return std::nullopt;
+    return render_transcript_entries(with_recorded_history(std::move(*saved), journal));
+}
+
+[[nodiscard]] std::optional<std::vector<IndexedEntry>> build_entries(
+    const SessionStore& store, const ExecutionJournal& journal, std::string_view id) {
+    const auto transcript = transcript_entries(store, journal, id);
+    if (!transcript) return std::nullopt;
     std::vector<IndexedEntry> entries;
-    const auto session = with_recorded_history(std::move(*saved), journal);
-    for (const auto& entry : render_transcript_entries(session)) {
-        auto body = entry_body(entry);
+    for (const auto& entry : *transcript) {
+        std::string body(transcript_entry_body(entry.text));
         if (body.empty()) continue;
         auto terms = core::utils::Bm25Query::terms_of(body);
         entries.push_back({.number = entry.number, .text = std::move(body), .terms = std::move(terms)});
@@ -196,16 +231,82 @@ void write_index(const fs::path& path, std::string_view signature,
     return entries;
 }
 
+/// True for a byte that continues a UTF-8 sequence, so a cut there would
+/// split a character.
+[[nodiscard]] bool utf8_continuation(char byte) noexcept {
+    return (static_cast<unsigned char>(byte) & 0xC0U) == 0x80U;
+}
+
 /// Whitespace collapsed and cut at a character boundary within @p max_bytes.
 [[nodiscard]] std::string shortened(std::string_view text, std::size_t max_bytes) {
     auto out = core::utils::str::collapse_ascii_whitespace_copy(text);
     if (out.size() > max_bytes) {
         std::size_t cut = max_bytes;
-        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0U) == 0x80U) --cut;
+        while (cut > 0 && utf8_continuation(out[cut])) --cut;
         out.resize(cut);
         out += "…";
     }
     return out;
+}
+
+[[nodiscard]] bool already_shown(std::span<const SessionSearchHit> hits,
+                                 std::string_view session, std::size_t number) {
+    return std::ranges::any_of(hits, [&](const auto& hit) {
+        return hit.session_id == session && (hit.message == number
+            || std::ranges::contains(hit.exchange, number, &ExchangeSnippet::message));
+    });
+}
+
+/// Take context from the same version of the transcript as the matches.
+/// A tool call can match without being an answer.
+void attach_exchanges(const core::utils::Bm25Query& query,
+                      std::span<const IndexedEntry> entries,
+                      std::span<SessionSearchHit> hits, std::size_t begin) {
+    for (auto i = begin; i < std::min(kFramedHits, hits.size()); ++i) {
+        auto& hit = hits[i];
+        if (hit.message == 0) continue;  // A summary spans exchanges.
+        const IndexedEntry* prompt = nullptr;
+        const IndexedEntry* reply = nullptr;
+        const IndexedEntry* next = nullptr;
+        for (const auto& entry : entries) {
+            if (entry.text.starts_with(kUserEntryPrefix)) {
+                if (entry.number > hit.message) {
+                    next = &entry;
+                    break;
+                }
+                prompt = &entry;
+                reply = nullptr;
+            } else if (entry.text.starts_with(kAssistantEntryPrefix)) {
+                reply = &entry;
+            }
+        }
+        const auto add = [&](const IndexedEntry* entry, std::string_view part, std::size_t bytes) {
+            if (entry && !already_shown(hits, hit.session_id, entry->number)) {
+                hit.exchange.push_back({entry->number, part, query.snippet(entry->text, bytes)});
+            }
+        };
+        add(reply, "last_reply", kLeadingSnippetBytes);
+        add(prompt, "prompt", kSnippetBytes);
+        add(next, "next_prompt", kSnippetBytes);
+    }
+}
+
+/// Keep every ranked snippet. Only spend space left by short snippets and
+/// unfilled slots, in rank order, with the reply first.
+void fit_exchanges(std::span<SessionSearchHit> hits, std::size_t& remaining) {
+    for (auto& hit : hits.first(std::min(hits.size(), kFramedHits))) {
+        std::size_t keep = 0;
+        for (auto& part : hit.exchange) {
+            if (remaining < kMinContextBytes) break;
+            if (part.snippet.size() > remaining) {
+                part.snippet = shortened(part.snippet, remaining - kEllipsisBytes);
+            }
+            remaining -= part.snippet.size();
+            ++keep;
+        }
+        hit.exchange.resize(keep);
+        std::ranges::sort(hit.exchange, {}, &ExchangeSnippet::message);
+    }
 }
 
 [[nodiscard]] std::string title_of(const SessionInfo& info) {
@@ -218,25 +319,103 @@ void write_index(const fs::path& path, std::string_view signature,
         || (!info.working_dir.empty() && SessionStore::working_dirs_match(info.working_dir, project_dir));
 }
 
-/// The conversation's indexed entries, from its index file while that is
-/// current, otherwise rebuilt (and the index rewritten). Empty when the
-/// conversation cannot be read.
+enum class IndexRead { Current, Ranked };
+
+/// A current lookup may use a snapshot that grew during replay, but must
+/// not cache it as the old version. A ranked lookup needs the exact version
+/// that supplied the scores, even if the index disappeared in the meantime.
 [[nodiscard]] std::vector<IndexedEntry> transcript_of(const SessionStore& store,
                                                       const ExecutionJournal& journal,
                                                       const SessionInfo& info,
-                                                      std::string_view signature) {
+                                                      std::string_view signature,
+                                                      IndexRead mode = IndexRead::Current) {
     const auto index_path = SessionStore::search_index_path(store.sessions_dir(), info.session_id);
-    auto entries = index_path.empty() ? std::nullopt : read_index(index_path, signature);
-    if (!entries) {
-        entries = build_entries(store, journal, info.session_id);
-        // A live conversation can grow during replay. Its snapshot is still
-        // useful for listing and ranking, but cannot be cached as this version.
-        if (entries && !index_path.empty()
-            && source_signature(info.path, journal, info.session_id) == signature) {
-            write_index(index_path, signature, *entries);
+    if (!index_path.empty()) {
+        if (auto cached = read_index(index_path, signature)) return std::move(*cached);
+    }
+    const auto current = [&] { return source_signature(info.path, journal, info.session_id) == signature; };
+    if (mode == IndexRead::Ranked && !current()) return {};
+    auto entries = build_entries(store, journal, info.session_id);
+    if (!entries) return {};
+    if (!current()) {
+        if (mode == IndexRead::Ranked) return {};
+    } else if (mode == IndexRead::Current && !index_path.empty()) {
+        write_index(index_path, signature, *entries);
+    }
+    return std::move(*entries);
+}
+
+/// A query keeps term counts, not every transcript. The single-session
+/// case keeps its entries. A project search reopens one index at a time,
+/// checking that each still represents the version used for ranking.
+class SearchCorpus {
+public:
+    SearchCorpus(const SessionStore& store, const SessionSearchRequest& request,
+                 const core::utils::Bm25Query& query)
+        : store_(store), journal_(ExecutionJournal::root_in(store.sessions_dir())) {
+        const auto id = core::utils::str::to_lower_ascii_copy(request.session_id);
+        for (auto& info : store_.list()) {
+            if (id.empty() ? in_project(info, request.project_dir) : info.session_id == id) {
+                sessions_.push_back(std::move(info));
+            }
+        }
+        core::utils::Bm25Query::Corpus corpus(query);
+        for (const auto& info : sessions_) {
+            auto signature = source_signature(info.path, journal_, info.session_id);
+            auto entries = transcript_of(store_, journal_, info, signature);
+            const auto begin = corpus.size();
+            for (const auto& entry : entries) corpus.add_terms(entry.terms);
+            ranges_.push_back({std::move(signature), begin, corpus.size()});
+            if (sessions_.size() == 1) entries_ = std::move(entries);
+        }
+        scores_ = corpus.scores();
+    }
+
+    [[nodiscard]] const SessionInfo& session(std::size_t s) const { return sessions_[s]; }
+    [[nodiscard]] std::span<const double> lexical_scores() const { return scores_; }
+    [[nodiscard]] std::span<const SessionRange> ranges() const { return ranges_; }
+
+    /// Valid until the next lookup.
+    [[nodiscard]] std::span<const IndexedEntry> entries_for(std::size_t s) {
+        if (sessions_.size() == 1) return entries_;
+        const auto& info = sessions_[s];
+        const auto& range = ranges_[s];
+        entries_ = transcript_of(store_, journal_, info, range.signature, IndexRead::Ranked);
+        if (entries_.size() != range.end - range.begin) return {};
+        return entries_;
+    }
+
+private:
+    const SessionStore& store_;
+    ExecutionJournal journal_;
+    std::vector<SessionInfo> sessions_;
+    std::vector<SessionRange> ranges_;
+    std::vector<double> scores_;
+    std::vector<IndexedEntry> entries_;
+};
+
+[[nodiscard]] std::vector<double> semantic_scores(SearchCorpus& corpus,
+                                                  const SessionEmbeddings& model,
+                                                  std::string_view query) {
+    const auto embedding = model.embed(core::utils::Bm25Query::terms_of(query));
+    if (embedding.empty()) return {};
+    const auto lexical = corpus.lexical_scores();
+    std::vector<double> scores(lexical.size());
+    std::vector<float> scratch(model.dimensions());
+    for (std::size_t s = 0; s < corpus.ranges().size(); ++s) {
+        const auto entries = corpus.entries_for(s);
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const auto d = corpus.ranges()[s].begin + i;
+            const auto& entry = entries[i];
+            if (lexical[d] > 0 || !entry.number || entry.text.starts_with(kToolsEntryPrefix)) continue;
+            // Drop the rendered role label in the analyzed text.
+            const auto space = entry.terms.find(' ');
+            if (space == std::string::npos) continue;
+            const auto score = model.similarity(embedding, std::string_view(entry.terms).substr(space + 1), scratch);
+            if (score >= kMinCosine) scores[d] = score;
         }
     }
-    return entries ? std::move(*entries) : std::vector<IndexedEntry>{};
+    return scores;
 }
 
 } // namespace
@@ -247,101 +426,102 @@ std::vector<SessionSearchHit> SessionSearch::search(const SessionSearchRequest& 
     const core::utils::Bm25Query query(request.query);
     if (query.empty() || request.limit == 0) return {};
 
-    const ExecutionJournal journal{ExecutionJournal::root_in(store_.sessions_dir())};
-    const auto wanted_id = core::utils::str::to_lower_ascii_copy(request.session_id);
-    std::vector<SessionInfo> sessions;
-    for (auto& info : store_.list()) {
-        const bool wanted = !wanted_id.empty() ? info.session_id == wanted_id
-                                               : in_project(info, request.project_dir);
-        if (wanted) sessions.push_back(std::move(info));
-    }
-
-    // Every entry of every searched conversation is one BM25 document, so IDF
-    // reflects how common a term is across this project's whole history.
-    // Keep only term counts and the document range of each conversation.
-    // Reopen just the winning indexes for snippets, using the same signature
-    // so a concurrent rewrite cannot put another message at a ranked offset.
-    struct Range {
-        std::string signature;
-        std::size_t begin;
-        std::size_t end;
-    };
-    std::vector<Range> ranges;
-    ranges.reserve(sessions.size());
-    core::utils::Bm25Query::Corpus corpus(query);
-    std::vector<IndexedEntry> single;
-    for (const auto& info : sessions) {
-        auto signature = source_signature(info.path, journal, info.session_id);
-        auto entries = transcript_of(store_, journal, info, signature);
-        const auto begin = corpus.size();
-        for (const auto& entry : entries) corpus.add_terms(entry.terms);
-        ranges.push_back({std::move(signature), begin, corpus.size()});
-        if (sessions.size() == 1) single = std::move(entries);
-    }
-    const auto scores = corpus.scores();
-
-    // Per conversation: its matching entries, best first.
-    std::vector<std::vector<std::pair<double, std::size_t>>> matches(sessions.size());
-    std::vector<std::pair<double, std::size_t>> ranked;  // (aggregate, session)
-    for (std::size_t s = 0; s < matches.size(); ++s) {
-        auto& found = matches[s];
-        const auto& range = ranges[s];
-        for (auto d = range.begin; d < range.end; ++d) {
-            if (scores[d] > 0.0) found.emplace_back(scores[d], d - range.begin);
-        }
-        if (found.empty()) continue;
-        std::ranges::sort(found, [](const auto& lhs, const auto& rhs) {
-            return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second < rhs.second;
-        });
-        double aggregate = 0.0;
-        for (std::size_t i = 0; i < std::min(kRankingEntries, found.size()); ++i) {
-            aggregate += found[i].first;
-        }
-        ranked.emplace_back(aggregate, s);
-    }
-    // Ties go to the more recent conversation (list() is most recent first).
-    std::ranges::sort(ranked, [](const auto& lhs, const auto& rhs) {
-        return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second < rhs.second;
-    });
-
-    // Within one named conversation every match is wanted: a long one holds
-    // the parts of an answer in different places.
-    const std::size_t per_session = wanted_id.empty() ? kHitsPerSession : request.limit;
+    SearchCorpus corpus(store_, request, query);
+    // Within one named conversation every match is eligible.
+    const std::size_t per_session = request.session_id.empty() ? kHitsPerSession : request.limit;
     std::vector<SessionSearchHit> hits;
-    for (const auto& [aggregate, s] : ranked) {
-        if (hits.size() == request.limit) break;
-        const auto& info = sessions[s];
-        const auto& range = ranges[s];
-        auto entries = std::move(single);
-        if (sessions.size() > 1) {
-            const auto path = SessionStore::search_index_path(store_.sessions_dir(), info.session_id);
-            if (auto cached = read_index(path, range.signature)) {
-                entries = std::move(*cached);
-            } else {
-                // An unwritable or evicted index can be reconstructed only
-                // while the source still matches the ranked conversation.
-                if (source_signature(info.path, journal, info.session_id) != range.signature) continue;
-                auto rebuilt = build_entries(store_, journal, info.session_id);
-                if (!rebuilt || source_signature(info.path, journal, info.session_id) != range.signature) continue;
-                entries = std::move(*rebuilt);
+    const auto leading = std::min(request.limit, kLeadingHits);
+    const auto extra = std::min(request.limit - leading,
+        (std::numeric_limits<std::size_t>::max() - leading * kLeadingSnippetBytes) / kSnippetBytes);
+    auto budget = leading * kLeadingSnippetBytes + extra * kSnippetBytes;
+    const auto collect = [&](std::span<const double> relevance, bool semantic) {
+        const auto first = hits.size();
+        for (const auto& match : rank_sessions(relevance, corpus.ranges())) {
+            if (hits.size() == request.limit || budget < kMinContextBytes) break;
+            const auto s = match.session;
+            const auto& info = corpus.session(s);
+            const auto shown = static_cast<std::size_t>(
+                std::ranges::count(hits, info.session_id, &SessionSearchHit::session_id));
+            if (shown >= per_session) continue;
+            auto slots = per_session - shown;
+            const auto entries = corpus.entries_for(s);
+            if (entries.empty()) continue;
+            const auto begin = hits.size();
+            for (const auto& [score, index] : match.entries) {
+                if (!slots || hits.size() == request.limit) break;
+                const auto& entry = entries[index];
+                if (semantic && already_shown(hits, info.session_id, entry.number)) continue;
+                if (budget < kMinContextBytes) break;
+                const auto cap = hits.size() < kLeadingHits ? kLeadingSnippetBytes : kSnippetBytes;
+                // Allow for a leading and trailing ellipsis on a clipped snippet.
+                const auto room = std::min(budget, cap);
+                const auto bytes = entry.text.size() > room ? room - 2 * kEllipsisBytes : room;
+                auto snippet = query.snippet(entry.text, bytes);
+                budget -= snippet.size();
+                hits.push_back({
+                    .session_id = info.session_id,
+                    .title = title_of(info),
+                    .last_active_at = info.last_active_at,
+                    .message = entry.number,
+                    .snippet = std::move(snippet),
+                    .current = info.session_id == request.current_session_id,
+                    .semantic = semantic,
+                });
+                --slots;
             }
+            attach_exchanges(query, entries, hits, begin);
         }
-        if (entries.size() != range.end - range.begin) continue;
-        for (std::size_t i = 0; i < std::min(per_session, matches[s].size()); ++i) {
-            if (hits.size() == request.limit) return hits;
-            const auto& entry = entries[matches[s][i].second];
-            hits.push_back({
-                .session_id = info.session_id,
-                .title = title_of(info),
-                .last_active_at = info.last_active_at,
-                .message = entry.number,
-                .snippet = query.snippet(
-                    entry.text, hits.size() < kLeadingHits ? kLeadingSnippetBytes : kSnippetBytes),
-                .current = info.session_id == request.current_session_id,
-            });
-        }
+        fit_exchanges(std::span(hits).subspan(first), budget);
+    };
+    collect(corpus.lexical_scores(), false);
+
+    // Vector similarity can fill unused slots, but must never displace a
+    // lexical hit or its evidence. Skip the entire second pass on full pages.
+    if (request.embeddings && hits.size() < request.limit && budget >= kMinContextBytes) {
+        const auto scores = semantic_scores(corpus, *request.embeddings, request.query);
+        if (!scores.empty()) collect(scores, true);
     }
     return hits;
+}
+
+std::expected<SessionScan, std::string> SessionSearch::scan(
+    std::string_view session_id, std::string_view literal, std::size_t from, std::size_t limit) const {
+    if (!is_session_id(session_id)) return std::unexpected("An 8-hex session_id is required.");
+    if (literal.empty() || literal.size() > kSnippetBytes) {
+        return std::unexpected(std::format("Use a literal query of 1 to {} bytes.", kSnippetBytes));
+    }
+    if (!from || !limit) return std::unexpected("Use positive from and max_results.");
+    const ExecutionJournal journal{ExecutionJournal::root_in(store_.sessions_dir())};
+    const auto entries = transcript_entries(store_, journal, core::utils::str::to_lower_ascii_copy(session_id));
+    if (!entries) return std::unexpected("Saved conversation unavailable.");
+    SessionScan result;
+    if (!entries->empty()) result.total_messages = entries->back().number;
+    if (from > 1 && from > result.total_messages) {
+        return std::unexpected(std::format("from={} is past the last message ({}).", from, result.total_messages));
+    }
+    for (const auto& entry : *entries) {
+        if (entry.number < from) continue;
+        // Match before shortening. Neither the message number nor the role
+        // label is part of what was said. Keep tool hints, as in search.
+        auto text = transcript_entry_body(entry.text);
+        if (const auto label = text.find(": "); label != std::string_view::npos) {
+            text.remove_prefix(label + 2);
+        }
+        const auto at = text.find(literal);
+        if (at == std::string_view::npos) continue;
+        if (result.matches.size() == limit) {
+            result.next_from = entry.number;
+            break;
+        }
+        constexpr std::size_t kContext = 100;
+        auto begin = at - std::min(at, kContext);
+        auto end = std::min(text.size(), at + literal.size() + kContext);
+        while (begin && utf8_continuation(text[begin])) --begin;
+        while (end < text.size() && utf8_continuation(text[end])) ++end;
+        result.matches.push_back({entry.number, std::format("{}{}{}", begin ? "…" : "",
+            text.substr(begin, end - begin), end < text.size() ? "…" : "")});
+    }
+    return result;
 }
 
 std::vector<SessionListing> SessionSearch::list(const SessionListRequest& request) const {
@@ -370,9 +550,9 @@ std::vector<SessionListing> SessionSearch::list(const SessionListRequest& reques
         const auto signature = source_signature(info.path, journal, info.session_id);
         for (const auto& entry : transcript_of(store_, journal, info, signature)) {
             listing.messages = std::max(listing.messages, entry.number);
-            if (!entry.text.starts_with(kUserPrefix)) continue;
+            if (!entry.text.starts_with(kUserEntryPrefix)) continue;
             ++listing.prompts;
-            const auto text = std::string_view(entry.text).substr(kUserPrefix.size());
+            const auto text = std::string_view(entry.text).substr(kUserEntryPrefix.size());
             // The opening prompt states the subject however short it is.
             if (listing.prompts == 1 || text.size() >= kMinListedPromptBytes) {
                 prompts.push_back({.message = entry.number, .text = shortened(text, kListedPromptBytes)});
@@ -443,15 +623,16 @@ ConversationSignals SessionSearch::preference_signals(
     // again for each miss, and could read a different session after a save.
     const ExecutionJournal journal{ExecutionJournal::root_in(store_.sessions_dir())};
     const auto observe = [&](std::string_view text, std::size_t number) {
-        if (text.starts_with(kUserPrefix))
-            observe_preferences(result, text.substr(kUserPrefix.size()), number);
+        if (text.starts_with(kUserEntryPrefix))
+            observe_preferences(result, text.substr(kUserEntryPrefix.size()), number);
     };
     const auto index = SessionStore::search_index_path(store_.sessions_dir(), *id);
     if (auto entries = read_index(index, source_signature(file, journal, *id))) {
         for (const auto& entry : *entries) observe(entry.text, entry.number);
     } else {
         const auto history = with_recorded_history(std::move(*saved), journal);
-        for (const auto& entry : render_transcript_entries(history)) observe(entry_body(entry), entry.number);
+        for (const auto& entry : render_transcript_entries(history))
+            observe(transcript_entry_body(entry.text), entry.number);
     }
     return result;
 }

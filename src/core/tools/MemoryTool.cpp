@@ -64,6 +64,7 @@ void append_capacity(core::utils::JsonWriter& writer,
                       .kv_str("updated_at", entry.updated_at.empty() ? entry.created_at : entry.updated_at).comma();
                 if (!entry.origin_session_id.empty()) {
                     writer.kv_str("origin_session_id", entry.origin_session_id).comma();
+                    if (entry.origin_message) writer.kv_num("origin_message", entry.origin_message).comma();
                 }
                 writer.kv_bool("archived", entry.archived)
                       .comma().key("supersedes").raw("[");
@@ -123,7 +124,7 @@ constexpr int kInsightRequests = 30;
 } // namespace
 
 MemoryTool::MemoryTool(core::memory::MemoryStore store, core::session::SessionStore sessions)
-    : store_(std::move(store)), insights_(std::move(sessions), store_.path()) {}
+    : store_(std::move(store)), reader_(sessions), insights_(std::move(sessions), store_.path()) {}
 
 bool MemoryTool::is_mutating_action(std::string_view action) noexcept {
     return action == "remember" || action == "update" || action == "merge"
@@ -147,13 +148,11 @@ ToolDefinition MemoryTool::get_definition() const {
         .name = std::string(names::kMemory),
         .title = "Memory",
         .description =
-            "Memory (default scope: project), <=1200 UTF-8 bytes/fact. "
-            "project: path in its project. "
-            "list: query/id/scope, limit=24. "
-            "update: id+exact expected_content. merge: entries[{id,expected_content}], overlapping same-scope facts. "
-            "Originals archived. Never forget one to make room. insights: inferred preferences.",
+            "Project facts, <=1200 UTF-8 bytes. project=path. list by query/id. "
+            "update/merge need exact expected_content and archive originals. "
+            "Never forget one to make room. origin_message cites this session.",
         .input_schema =
-            R"({"type":"object","properties":{"action":{"type":"string","enum":["remember","update","merge","list","forget","clean","status","insights"]},"content":{"type":"string"},"id":{"type":"string"},"expected_content":{"type":"string"},"entries":{"type":"array","minItems":2,"items":{"type":"object","properties":{"id":{"type":"string"},"expected_content":{"type":"string"}},"required":["id","expected_content"],"additionalProperties":false}},"scope":{"type":"string","enum":["project","session"]},"project":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"include_archived":{"type":"boolean"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"required":["action"],"additionalProperties":false})",
+            R"({"type":"object","properties":{"action":{"type":"string","enum":["remember","update","merge","list","forget","clean","status","insights"]},"content":{"type":"string"},"origin_message":{"type":"integer","minimum":1},"id":{"type":"string"},"expected_content":{"type":"string"},"entries":{"type":"array","minItems":2,"items":{"type":"object","properties":{"id":{"type":"string"},"expected_content":{"type":"string"}},"required":["id","expected_content"],"additionalProperties":false}},"scope":{"type":"string","enum":["project","session"]},"project":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"include_archived":{"type":"boolean"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"required":["action"],"additionalProperties":false})",
         .annotations = {
             .read_only_hint = false,
             .destructive_hint = true,
@@ -177,7 +176,17 @@ std::string MemoryTool::execute(const std::string& json_args,
 
     const std::string action = core::utils::str::trim_ascii_copy(
         core::utils::json::string_field(object, "action"));
-    auto store = store_.for_context(context);
+    std::int64_t origin = 0;
+    const auto citation = object["origin_message"].get(origin);
+    if (citation != simdjson::NO_SUCH_FIELD) {
+        if (citation != simdjson::SUCCESS || origin < 1
+            || (action != "remember" && action != "update" && action != "merge")) {
+            return mutation_json({.ok = false,
+                                  .message = "Use a positive origin_message for remember, update or merge.",
+                                  .code = "invalid_origin"});
+        }
+    }
+    auto store = store_.for_context(context, static_cast<std::size_t>(origin));
     // `project` picks which open project `remember` saves to and `list` and
     // `status` describe; a memory revised or forgotten by id keeps its own.
     const auto project = core::utils::json::string_field(object, "project");
@@ -284,6 +293,17 @@ std::string MemoryTool::execute(const std::string& json_args,
         }
         if (!settings.auto_capture) {
             return R"({"error":"Automatic memory capture is disabled. Ask the user to run /memory auto on or use /memory add."})";
+        }
+        if (origin > 0) {
+            // Validate against the same numbered history a future reader will
+            // open, including pre-compaction messages. No transcript text is saved.
+            const auto page = reader_.read(context.session_id, {
+                .from = origin, .limit = core::session::kMinTranscriptPageBytes});
+            if (!page || page->first_message != static_cast<std::size_t>(origin)) {
+                return mutation_json({.ok = false,
+                                      .message = "origin_message must name a saved message in this conversation.",
+                                      .code = "invalid_origin"});
+            }
         }
         if (action == "update" || action == "merge") {
             std::vector<core::memory::MemoryRevisionTarget> targets;

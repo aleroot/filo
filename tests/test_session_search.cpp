@@ -6,6 +6,7 @@
 #include "core/memory/UserInsights.hpp"
 #include "core/session/ExecutionJournal.hpp"
 #include "core/session/SessionHistory.hpp"
+#include "core/session/SessionEmbeddings.hpp"
 #include "core/session/SessionSearch.hpp"
 #include "core/session/SessionStore.hpp"
 #include "core/session/SessionTranscriptReader.hpp"
@@ -273,6 +274,14 @@ TEST_CASE("Session search finds compacted turns and keeps its index current",
     const auto hits = search.search({.query = "kestrel", .project_dir = project.string()});
     REQUIRE(hits.size() == 1);
     CHECK(hits.front().message == 2);
+    REQUIRE(hits.front().exchange.size() == 2);
+    CHECK(hits.front().exchange.front().message == 1);
+    CHECK(hits.front().exchange.back().message == 3);
+    CHECK(search.search({.query = "Compacted"}).at(0).exchange.empty());
+    const auto exact = search.scan("aaaaaaaa", "Kestrel");
+    REQUIRE(exact);
+    REQUIRE(exact->matches.size() == 1);
+    CHECK(exact->matches.front().message == 2);
     const auto index = core::session::SessionStore::search_index_path(history.store.sessions_dir(), "aaaaaaaa");
     REQUIRE(fs::exists(index));
 
@@ -293,6 +302,213 @@ TEST_CASE("Session search finds compacted turns and keeps its index current",
     // Deleting the conversation deletes what was derived from it.
     REQUIRE(history.store.remove("aaaaaaaa"));
     CHECK_FALSE(fs::exists(index));
+}
+
+TEST_CASE("Matching calls share an exchange without repeating hits or quoting hidden context",
+          "[session][search][conversation]") {
+    History history;
+    auto call = message("assistant", "");
+    call.tool_calls.push_back({.id = "a", .function = {.name = "read", .arguments = R"({"path":"nebula"})"}});
+    auto hidden = message("user", "hidden");
+    hidden.synthetic = true;
+    history.conversation(history.session("aaaa1111", history.dir.path, "2026-09-10T10:00:00Z"), {
+        message("user", "Choose a protocol"), call, message("tool", "hidden"), hidden,
+        message("assistant", "Checking nebula"), message("assistant", "I suggest UDP."),
+        message("user", "Use TCP instead."), message("assistant", "Done.")
+    });
+    const core::session::SessionSearch search(history.store);
+    const auto hits = search.search({.query = "nebula"});
+    REQUIRE(hits.size() == 2);
+    const auto& exchange = hits.front().exchange;
+    REQUIRE(exchange.size() == 3);
+    CHECK(exchange[0].message == 1);
+    CHECK(exchange[0].part == "prompt");
+    CHECK(exchange[1].message == 4);
+    CHECK(exchange[1].part == "last_reply");
+    CHECK_THAT(exchange[1].snippet, ContainsSubstring("UDP"));
+    CHECK(exchange[2].message == 5);
+    CHECK(exchange[2].part == "next_prompt");
+    CHECK_THAT(exchange[2].snippet, ContainsSubstring("TCP"));
+    CHECK(hits.back().exchange.empty());
+    CHECK(search.search({.query = "hidden"}).empty());
+    // The correction is a hit in its own right.
+    const auto overlap = search.search({.query = "nebula TCP", .session_id = "aaaa1111"});
+    REQUIRE(overlap.size() == 3);
+    for (const auto& hit : overlap) {
+        for (const auto& part : hit.exchange) {
+            CHECK(std::ranges::none_of(overlap, [&](const auto& h) { return h.message == part.message; }));
+        }
+    }
+}
+
+TEST_CASE("Exchange context spends only unused snippet space and tolerates unfinished turns",
+          "[session][search]") {
+    History history;
+    const auto data = history.session("aaaa1111", history.dir.path, "2026-09-10T10:00:00Z");
+    history.conversation(data, {message("user", "Inspect quartz")});
+    const core::session::SessionSearch search(history.store);
+    CHECK(search.search({.query = "quartz"}).at(0).exchange.empty());
+    history.record(data.session_id, message("assistant", std::string(2000, 'x')));
+    const auto hits = search.search({.query = "quartz", .limit = 1});
+    REQUIRE(hits.size() == 1);
+    REQUIRE(hits[0].exchange.size() == 1);
+    CHECK(hits[0].snippet.size() + hits[0].exchange[0].snippet.size() <= 1200);
+    CHECK(hits[0].exchange[0].snippet.ends_with("…"));
+}
+
+TEST_CASE("Long search hits keep their rank and the UTF-8 snippet budget",
+          "[session][search]") {
+    History history;
+    std::string padding;
+    for (int i = 0; i < 500; ++i) padding += "東京";
+    std::vector<core::llm::Message> messages;
+    for (int i = 0; i < 10; ++i) {
+        messages.push_back(message("user", "Which database?"));
+        messages.push_back(message("assistant", padding + " quartz " + padding));
+    }
+    history.conversation(history.session("aaaa1111", history.dir.path, "2026-09-10T10:00:00Z"), messages);
+    const core::session::SessionSearch search(history.store);
+    const auto hits = search.search({.query = "quartz", .session_id = "aaaa1111", .limit = 8});
+    REQUIRE(hits.size() == 8);
+    std::size_t bytes = 0;
+    for (std::size_t i = 0; i < hits.size(); ++i) {
+        CHECK(hits[i].message == (i + 1) * 2);
+        CHECK_THAT(hits[i].snippet, ContainsSubstring("quartz"));
+        CHECK(simdjson::validate_utf8(hits[i].snippet));
+        bytes += hits[i].snippet.size();
+        for (const auto& part : hits[i].exchange) bytes += part.snippet.size();
+    }
+    CHECK(bytes <= 5600);
+}
+
+TEST_CASE("Literal scans keep punctuation, case, message order and whitespace across pages",
+          "[session][search][conversation]") {
+    History history;
+    const auto project = history.dir.path;
+    auto data = history.session("aaaa1111", project, "2026-09-10T10:00:00Z");
+    data.context_summary = "a::B";
+    history.conversation(data, {message("user", "A::B a::b a B"), message("assistant", "a::B a::B"),
+        message("tool", "a::B"), message("user", "a  B"),
+        message("assistant", "é" + std::string(99, 'x') + "a::B\n")});
+    const core::session::SessionSearch search(history.store);
+    const auto scan = search.scan("AAAA1111", "a::B", 1, 1);
+    REQUIRE(scan);
+    REQUIRE(scan->matches.size() == 1);
+    CHECK(scan->matches[0].message == 2);
+    CHECK(scan->next_from == 4);
+    CHECK(search.scan("aaaa1111", "a  B")->matches.at(0).message == 3);
+    CHECK(search.scan("aaaa1111", "missing")->matches.empty());
+    CHECK_FALSE(search.scan("11111111", "missing"));
+    CHECK_FALSE(search.scan("aaaa1111", ""));
+    CHECK_FALSE(search.scan("aaaa1111", "a::B", 5));
+    CHECK_FALSE(search.scan("aaaa1111", std::string(401, 'a')));
+    core::tools::ConversationTool tool(history.store);
+    const auto context = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = project}, core::context::SessionTransport::cli, "11111111");
+    const auto page = tool.execute(
+        R"({"action":"scan","session_id":"aaaa1111","query":"a::B","from":4})", context);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    REQUIRE(parser.parse(page).get(doc) == simdjson::SUCCESS);
+    REQUIRE(bool(doc["complete"]));
+    CHECK(int64_t(doc["matches"].at(0)["message"]) == 4);
+    CHECK(std::string_view(doc["matches"].at(0)["snippet"]).starts_with("é"));
+    CHECK_THAT(tool.execute(R"({"action":"scan","session_id":"aaaa1111","query":"a","from":-1})",
+                            context), ContainsSubstring("error"));
+}
+
+TEST_CASE("Memory citations resolve in the numbered transcript and follow revisions",
+          "[memory][provenance][search]") {
+    History history;
+    const auto project = history.dir.path;
+    history.conversation(history.session("aaaa1111", project, "2026-09-10T10:00:00Z"),
+                         {message("user", "Keep five."), message("assistant", "Five."),
+                          message("user", "Actually, use four.")});
+    core::memory::MemoryStore store(project / "memory.json");
+    core::tools::MemoryTool tool(store, history.store);
+    const auto context = core::context::make_session_context(
+        core::workspace::WorkspaceSnapshot{.primary = project}, core::context::SessionTransport::cli, "aaaa1111");
+    for (const auto* invalid : {"0", "-1", "4", "1.5", "true"}) {
+        const auto result = tool.execute(std::format(
+            R"({{"action":"remember","content":"Bad","origin_message":{}}})", invalid), context);
+        CHECK_THAT(result, ContainsSubstring("invalid_origin"));
+    }
+    REQUIRE(store.load().entries.empty());
+    CHECK_THAT(tool.execute(R"({"action":"remember","content":"Five","origin_message":1})", context),
+               ContainsSubstring(R"("ok":true)"));
+    CHECK_THAT(tool.execute(
+        R"({"action":"update","id":"m1","expected_content":"Five","content":"Four","origin_message":3})",
+        context), ContainsSubstring(R"("ok":true)"));
+    const auto saved = store.for_context(context).load();
+    REQUIRE(saved.entries.size() == 2);
+    CHECK(saved.entries.front().origin_message == 1);
+    CHECK(saved.entries.back().origin_message == 3);
+    CHECK_THAT(tool.execute(R"({"action":"list"})", context), ContainsSubstring(R"("origin_message":3)"));
+    CHECK_THAT(core::memory::build_memory_prompt_block(saved, 24, false),
+               ContainsSubstring("from #aaaa1111 message 3"));
+}
+
+TEST_CASE("Optional local embeddings find paraphrases without changing scope or literal search",
+          "[session][search][semantic]") {
+    History history;
+    const auto project = history.dir.path / "app";
+    fs::create_directories(project);
+    history.conversation(history.session("aaaa1111", project, "2026-09-10T10:00:00Z"),
+                         {message("user", "automobile"), message("assistant", "vehicles")});
+    history.conversation(history.session("bbbb1111", history.dir.path, "2026-09-11T10:00:00Z"),
+                         {message("user", "car")});
+    const auto file = history.dir.path / "test.vec";
+    std::ofstream(file) << "4 2\ncar 1 0\nautomobile 0.9 0.1\ncoffee -1 0\nvehicles 1 0.2\n";
+    const auto model = core::session::SessionEmbeddings::load(file);
+    REQUIRE(model);
+    const core::session::SessionSearch search(history.store);
+    const auto root = project.string();
+    core::session::SessionSearchRequest request{.query = "CAR", .project_dir = root};
+    CHECK(search.search(request).empty());
+    request.embeddings = &*model;
+    const auto hits = search.search(request);
+    REQUIRE(hits.size() == 2);
+    CHECK(hits.front().session_id == "aaaa1111");
+    CHECK(hits.front().semantic);
+    CHECK(hits.front().message == 1);
+    CHECK(search.scan("aaaa1111", "car")->matches.empty());
+    request.query = "coffee";
+    CHECK(search.search(request).empty());
+    request.query = "vehicles";
+    const auto exact = search.search(request);
+    REQUIRE(exact.size() == 1);  // the other message already appears in the exchange
+    CHECK(exact.front().message == 2);
+    CHECK_FALSE(exact.front().semantic);
+    request.project_dir = {};
+    request.query = "car";
+    const auto mixed = search.search(request);
+    REQUIRE(mixed.size() == 3);
+    CHECK(mixed.front().session_id == "bbbb1111");
+    CHECK_FALSE(mixed.front().semantic);
+    CHECK(mixed.back().semantic);
+    request.limit = 1;
+    const auto full = search.search(request);
+    REQUIRE(full.size() == 1);
+    CHECK(full.front().session_id == "bbbb1111");
+    CHECK_FALSE(full.front().semantic);
+    request.project_dir = root;
+    request.query = "unrecognized";
+    CHECK(search.search(request).empty());
+    request.query = "assistant";  // lexical only
+    CHECK(search.search(request).at(0).message == 2);
+}
+
+TEST_CASE("Unreadable or malformed word vector models fail as a whole", "[session][search][semantic]") {
+    TempDir dir("filo_vectors");
+    const auto file = dir.path / "bad.vec";
+    CHECK_FALSE(core::session::SessionEmbeddings::load(file));
+    for (const auto* bytes : {"", "1 0\nx\n", "200000000 100\nx 1 0\n",
+                              "2 2\nx 1 0\n", "1 2\nx nan 0\n", "1 2\nx inf 0\n",
+                              "1 2\nx 0 0\n", "1 2\nx 1 1 2\n", "1 1\nx 1\ny 1\n"}) {
+        CAPTURE(bytes);
+        std::ofstream(file) << bytes;
+        CHECK_FALSE(core::session::SessionEmbeddings::load(file));
+    }
 }
 
 TEST_CASE("The conversation tool searches saved conversations", "[session][search][conversation]") {
@@ -318,6 +534,7 @@ TEST_CASE("The conversation tool searches saved conversations", "[session][searc
     CHECK(std::string_view(hits.at(0)["session_id"]) == "aaaaaaaa");
     CHECK(int64_t(hits.at(0)["message"]) == 2);
     CHECK_FALSE(bool(hits.at(0)["current"]));
+    CHECK(int64_t(hits.at(0)["exchange"].at(0)["message"]) == 1);
 
     for (const auto* args : {R"({"action":"search"})", R"({"action":"search","query":" "})",
                              R"({"action":"search","query":"x","scope":"galaxy"})",

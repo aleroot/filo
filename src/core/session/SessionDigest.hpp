@@ -18,8 +18,8 @@ namespace core::session {
 // start from.
 
 struct SessionDigestOptions {
-    /// Budget for the whole rendered block; the oldest turns are dropped first
-    /// (the opening user request is kept, shortened when necessary).
+    /// Budget for the opening request, distinctive earlier replies and
+    /// the most recent messages, including framing.
     /// Returns an empty block when the budget cannot fit its framing.
     std::size_t max_bytes = 32 * 1024;
     /// Per-message clamp so a single long answer cannot crowd out the rest.
@@ -31,6 +31,11 @@ struct SessionDigestOptions {
 [[nodiscard]] std::string render_session_digest(const SessionData& session,
                                                 std::string_view label,
                                                 const SessionDigestOptions& options = {});
+
+/// Role labels the transcript renderer writes and search parses back.
+inline constexpr std::string_view kUserEntryPrefix = "User: ";
+inline constexpr std::string_view kAssistantEntryPrefix = "Assistant: ";
+inline constexpr std::string_view kToolsEntryPrefix = "Tools:";
 
 /// Cap on each tool result a transcript includes on request.
 inline constexpr std::size_t kMaxTranscriptToolOutputBytes = 2 * 1024;
@@ -50,6 +55,11 @@ struct TranscriptEntry {
     std::size_t number = 0;
     std::string text;
 };
+
+/// The entry text without its "[n] " number and trailing whitespace. The role
+/// label ("User: ", "Assistant: ") is kept; callers that want the bare message
+/// strip it. Numbers would otherwise match queries that contain them.
+[[nodiscard]] std::string_view transcript_entry_body(std::string_view text);
 
 /// Identity lines opening a transcript: title, id, project, dates and model.
 [[nodiscard]] std::string render_transcript_header(const SessionData& session);

@@ -151,10 +151,41 @@ TEST_CASE("session references keep the opening request and newest turns under bu
     CHECK_THAT(rendered, ContainsSubstring("earlier messages omitted"));
     CHECK_THAT(rendered, ContainsSubstring("Assistant: LATEST ANSWER"));
     // The closing line names the gap and where the reader should resume.
-    CHECK_THAT(rendered, ContainsSubstring("Partial: messages 2-"));
+    // The early decision breaks the omitted span in two. A single range
+    // would incorrectly report message 3 as missing.
+    CHECK_THAT(rendered, ContainsSubstring("[3] Assistant: Decision: exponential backoff"));
+    CHECK_THAT(rendered, ContainsSubstring("messages omitted. Before relying"));
+    CHECK_THAT(rendered, !ContainsSubstring("Partial: messages 2-"));
     CHECK_THAT(rendered, ContainsSubstring(R"(session_id="0badcafe", from=2.)"));
     CHECK_THAT(rendered, !ContainsSubstring("Complete:"));
     CHECK_THAT(rendered, !ContainsSubstring("follow-up number 0x"));
+}
+
+TEST_CASE("A clipped reference samples distinct decisions in order without losing the latest reply",
+          "[session][reference]") {
+    auto data = make_session("0badcafe");
+    for (int i = 0; i < 80; ++i) {
+        data.messages.push_back(message("user", "Check the build output again."));
+        data.messages.push_back(message("assistant",
+            i == 30 ? "Keep SQLite because transaction recovery is atomic."
+                    : "Waiting for the build to finish."));
+    }
+    data.messages.push_back(message("assistant", "Done with the release."));
+    const core::session::SessionDigestOptions options{.max_bytes = 1800};
+    const auto digest = core::session::render_session_digest(data, "#0badcafe", options);
+    CHECK(digest.size() <= options.max_bytes);
+    const auto middle = digest.find("[65] Assistant: Keep SQLite");
+    REQUIRE(middle != std::string::npos);
+    CHECK(digest.find("[1] User:") < middle);
+    // An omission marker is present and the sampled reply survives with its
+    // real number; the gaps in the numbering show what was left out.
+    CHECK_THAT(digest, ContainsSubstring("omitted ...]"));
+    CHECK(digest.find("[164] Assistant: Done") > middle);
+    CHECK_THAT(digest, ContainsSubstring("[164] Assistant: Done"));
+    CHECK_THAT(digest, ContainsSubstring("Partial:"));
+    CHECK_THAT(digest, ContainsSubstring("from=2."));
+    CHECK_THAT(digest, !ContainsSubstring("[5] Assistant: Waiting"));
+    CHECK(core::session::render_session_digest(data, "#0badcafe", options) == digest);
 }
 
 namespace {

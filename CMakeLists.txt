@@ -794,6 +794,7 @@ set(FILO_CORE_SOURCES
     src/core/session/SessionHandoff.cpp
     src/core/session/SessionDigest.cpp
     src/core/session/SessionHistory.cpp
+    src/core/session/SessionEmbeddings.cpp
     src/core/session/SessionSearch.cpp
     src/core/session/RecurringPrompts.cpp
     src/core/session/SessionTranscriptReader.cpp

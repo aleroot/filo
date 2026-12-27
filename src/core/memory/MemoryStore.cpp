@@ -62,8 +62,9 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
               .kv_bool("archived", entry.archived).comma()
               .kv_str("project_root", entry.project_root).comma()
               .kv_str("session_id", entry.session_id).comma()
-              .kv_str("origin_session_id", entry.origin_session_id).comma()
-              .kv_str("checked_at", entry.checked_at).comma().key("supersedes");
+              .kv_str("origin_session_id", entry.origin_session_id).comma();
+        if (entry.origin_message) writer.kv_num("origin_message", entry.origin_message).comma();
+        writer.kv_str("checked_at", entry.checked_at).comma().key("supersedes");
         {
             auto _ = writer.array();
             for (std::size_t i = 0; i < entry.supersedes.size(); ++i) {
@@ -94,6 +95,10 @@ void append_entry_json(std::string& out, const MemoryEntry& entry) {
     entry.project_root = core::utils::json::string_field(object, "project_root");
     entry.session_id = core::utils::json::string_field(object, "session_id");
     entry.origin_session_id = core::utils::json::string_field(object, "origin_session_id");
+    std::uint64_t origin_message = 0;
+    if (!entry.origin_session_id.empty() && object["origin_message"].get(origin_message) == simdjson::SUCCESS) {
+        entry.origin_message = origin_message;
+    }
     entry.checked_at = core::utils::json::string_field(object, "checked_at");
     simdjson::dom::array supersedes;
     if (object["supersedes"].get(supersedes) == simdjson::SUCCESS) {
@@ -403,11 +408,13 @@ template <typename Projects>
 
 } // namespace
 
-MemoryStore MemoryStore::for_context(const core::context::SessionContext& context) const {
+MemoryStore MemoryStore::for_context(const core::context::SessionContext& context,
+                                     std::size_t origin_message) const {
     MemoryStore scoped{location_};
     scoped.path_ = path_;
     scoped.context_bound_ = true;
     scoped.session_id_ = context.session_id;
+    if (!context.session_id.empty()) scoped.origin_message_ = origin_message;
     const auto workspace = context.workspace_view();
     if (workspace.primary().empty()) return scoped;
     scoped.open_projects_.push_back({.directory = workspace.primary(),
@@ -900,6 +907,9 @@ MemoryMutationResult MemoryStore::remember(std::string_view content,
         entry.last_used_at = now;
         entry.use_count += 1;
         if (entry.origin_session_id.empty()) entry.origin_session_id = session_id_;
+        if (!entry.origin_message && entry.origin_session_id == session_id_) {
+            entry.origin_message = origin_message_;
+        }
         retain_active_bucket(state, project_root_, entry.scope, entry.session_id, entry.id, now);
         std::string error;
         if (!save_unlocked(state, &error)) {
@@ -927,6 +937,7 @@ MemoryMutationResult MemoryStore::remember(std::string_view content,
         .project_root = project_root_,
         .session_id = entry_session_id,
         .origin_session_id = session_id_,
+        .origin_message = origin_message_,
     };
     state.entries.push_back(entry);
     retain_active_bucket(state, project_root_, entry.scope, entry.session_id, entry.id, now);
@@ -1024,6 +1035,7 @@ MemoryMutationResult MemoryStore::revise(
         // A revision made outside a conversation (background maintenance)
         // keeps pointing at the conversation the fact came from.
         .origin_session_id = session_id_.empty() ? first.origin_session_id : session_id_,
+        .origin_message = session_id_.empty() ? first.origin_message : origin_message_,
     };
     for (const auto index : indices) {
         auto& original = state.entries[index];
@@ -1342,6 +1354,7 @@ namespace {
             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
         })) {
         label += " · from #" + origin;
+        if (entry.origin_message) label += std::format(" message {}", entry.origin_message);
     }
     return label;
 }

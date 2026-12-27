@@ -97,7 +97,10 @@ constexpr std::size_t kMaxRelatedBytes = 1500;
 [[nodiscard]] std::string describe(const core::memory::MemoryEntry& entry) {
     std::string line = std::format("[{}] updated {}", entry.id,
                                    day(entry.updated_at.empty() ? entry.created_at : entry.updated_at));
-    if (!entry.origin_session_id.empty()) line += " · from conversation " + entry.origin_session_id;
+    if (!entry.origin_session_id.empty()) {
+        line += " · from conversation " + entry.origin_session_id;
+        if (entry.origin_message) line += std::format(" message {}", entry.origin_message);
+    }
     return line;
 }
 

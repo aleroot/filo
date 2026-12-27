@@ -3,6 +3,7 @@
 #include "Tool.hpp"
 #include "../memory/MemoryStore.hpp"
 #include "../memory/UserInsights.hpp"
+#include "../session/SessionTranscriptReader.hpp"
 
 #include <string_view>
 
@@ -26,6 +27,7 @@ public:
 
 private:
     core::memory::MemoryStore store_;
+    core::session::SessionTranscriptReader reader_;
     /// Where `insights` finds what the user keeps asking for.
     core::memory::UserInsights insights_;
 };

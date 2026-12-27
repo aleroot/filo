@@ -58,6 +58,9 @@ struct MemoryEntry {
     /// open the evidence behind it with the `conversation` tool. Empty for
     /// entries written before it was recorded or outside a session.
     std::string origin_session_id = {};
+    /// Visible message in that conversation, when cited. Zero means no
+    /// citation (message zero itself is a mutable compaction summary).
+    std::size_t origin_message = 0;
     /// When background maintenance last confirmed this content still holds.
     std::string checked_at = {};
     // Archived originals retained by an atomic revision or merge.
@@ -169,7 +172,8 @@ public:
     // saves new ones to the primary's unless for_project() names another.
     // Mutations by id act on the memory's own project; bulk ones (clean,
     // clear, the markdown export) only on the project it saves to.
-    [[nodiscard]] MemoryStore for_context(const core::context::SessionContext& context) const;
+    [[nodiscard]] MemoryStore for_context(const core::context::SessionContext& context,
+                                          std::size_t origin_message = 0) const;
     /// The same view saving to the open project that contains @p path
     /// (relative paths resolve against the primary directory). nullopt, with
     /// @p error set, when no project open in the session contains it.
@@ -266,6 +270,7 @@ private:
     /// The primary directory first; several may share one project.
     std::vector<OpenProject> open_projects_;
     std::string session_id_;
+    std::size_t origin_message_ = 0;
 };
 
 /// The persisted JSON form of one entry, as stored in memory.json.
