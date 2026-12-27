@@ -1513,7 +1513,7 @@ TEST_CASE("Agent makes below-limit ultra compression recoverable", "[agent][tool
     agent->load_history(history, {}, "default");
     auto inherited = agent->get_history();
     for (auto* snapshot : {&switched, &inherited}) {
-        const auto result = std::ranges::find(*snapshot, "tool", &core::llm::Message::role);
+        const auto result = std::ranges::find(*snapshot, std::string_view{"tool"}, &core::llm::Message::role);
         REQUIRE(result != snapshot->end());
         CHECK(result->tool_preview.length == 0);
         CHECK_FALSE(core::agent::history_microcompaction::microcompact(
@@ -1592,7 +1592,7 @@ TEST_CASE("Only completed scripts can give up a saved preview", "[agent][tool-hi
         const auto report = core::agent::history_microcompaction::microcompact(
             history, now - std::chrono::hours(2), now, {.keep_recent = 0});
         CHECK(report.changed() == ending.empty());
-        const auto result = std::ranges::find(history, "tool", &core::llm::Message::role);
+        const auto result = std::ranges::find(history, std::string_view{"tool"}, &core::llm::Message::role);
         REQUIRE(result != history.end());
         CHECK(result->content.contains("read_tool_result"));
         CHECK(result->content.contains("aaaaaa") == !ending.empty());
