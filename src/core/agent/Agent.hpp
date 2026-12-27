@@ -3,7 +3,7 @@
 #include "../changes/TurnChangeTracker.hpp"
 #include "../context/ContextBuilder.hpp"
 #include "../context/PromptFraming.hpp"
-#include "../context/ContextWindowTracker.hpp"
+#include "../context/ContextGauge.hpp"
 #include "../context/SessionContext.hpp"
 #include "SessionUpdate.hpp"
 #include "../hooks/HookManager.hpp"
@@ -626,9 +626,8 @@ public:
 
     void set_auto_compact_policy(core::context::CompactionTriggerPolicy policy) {
         std::lock_guard lock(conversation_mutex_);
-        auto_compact_policy_ = policy;
         // Only the threshold changes: the history and its revision stay.
-        context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
+        context_gauge_.set_compaction_policy(policy, context_target_unlocked());
     }
 
     /// Applies the `auto_compact_threshold` setting @p app_config holds.
@@ -650,7 +649,7 @@ public:
         // What the last model ran at says nothing about the next one.
         if (model != active_model_) last_speed_.reset();
         active_model_ = std::move(model);
-        calibration_restore_pending_ = true;
+        context_gauge_.target_changed();
         retarget_prompt_unlocked(active_model_);
         refresh_context_window_snapshot_unlocked();
     }
@@ -659,7 +658,7 @@ public:
         std::lock_guard lock(conversation_mutex_);
         if (provider != provider_) last_speed_.reset();
         provider_ = std::move(provider);
-        calibration_restore_pending_ = true;
+        context_gauge_.target_changed();
         refresh_context_window_snapshot_unlocked();
     }
 
@@ -1120,6 +1119,9 @@ private:
     void refresh_stable_prompt_prefix_unlocked();
     void mark_stable_prompt_prefix_dirty() noexcept { stable_prompt_prefix_dirty_ = true; }
     void refresh_context_window_snapshot_unlocked() noexcept;
+    [[nodiscard]] core::context::ContextTarget context_target_unlocked() const noexcept {
+        return {.provider = provider_, .model = active_model_};
+    }
     /// The body of send_message once the turn is claimed. A turn that waited
     /// for a compaction and was stopped meanwhile finishes without running.
     void run_claimed_turn(core::llm::Message user_message,
@@ -1132,17 +1134,6 @@ private:
     void append_unlocked(core::llm::Message message);
     /// Steering messages that reached the conversation, journaled and kept.
     void append_steering_unlocked(std::vector<core::llm::Message> messages);
-    /// Where auto-compaction starts for the snapshot's window; 0 when off.
-    [[nodiscard]] int32_t auto_compact_tokens_unlocked() const noexcept;
-    /// Records what a provider measured for the request @p measurement
-    /// describes, on the last message that request carried as well.
-    void record_prompt_measurement_unlocked(
-        std::string target, const core::context::ContextMeasurement& measurement);
-    /// The calibration for the current target, first restored from the
-    /// measurement the history carries after a resume or a target change.
-    [[nodiscard]] const core::context::ContextCalibration* context_calibration_unlocked() noexcept;
-    /// What the offered tools take in a request for @p model.
-    [[nodiscard]] std::size_t offered_tool_tokens_unlocked(std::string_view model) const noexcept;
     void apply_compaction_unlocked(
         std::string summary,
         HistoryCompactionPlan plan,
@@ -1232,10 +1223,6 @@ private:
     AutoTurnCoordinator auto_turn_coordinator_;
 
     LoopBreaker loop_breaker_;
-    core::context::CompactionTriggerPolicy auto_compact_policy_{
-        .configured_token_threshold = 0,
-        .use_model_aware_default_threshold = false,
-    };
     LoopLimits loop_limits_{};
 
     // Callbacks set by the TUI
@@ -1316,19 +1303,9 @@ private:
     /// closing it, otherwise. Decided under one lock so a message is never
     /// accepted by a turn that has already decided to end.
     [[nodiscard]] bool steering_pending_or_close();
-    core::context::ContextWindowSnapshot context_window_snapshot_;
-    /// Prompt sizes each target (provider, endpoint, model) reported for this
-    /// conversation; calibrates the context gauge and compaction per target,
-    /// so a switch or a turn served elsewhere never borrows another
-    /// tokenizer's numbers. Guarded by conversation_mutex_.
-    core::context::ContextCalibration context_calibration_;
-    /// Characters the tools the last request offered take
-    /// (ContextWindowTracker::tool_chars); after a resume, from what the
-    /// history recorded. nullopt until either is known. Guarded by
+    /// How full the context window is, and when that compacts it. Guarded by
     /// conversation_mutex_.
-    std::optional<std::size_t> offered_tool_chars_;
-    /// The history or its target changed since the calibration was restored.
-    bool calibration_restore_pending_ = true;
+    core::context::ContextGauge context_gauge_;
     core::session::SessionEfficiencyController efficiency_controller_;
     std::function<void(const core::session::SessionEfficiencyDecision&)> efficiency_decision_fn_;
 

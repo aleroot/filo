@@ -11,7 +11,6 @@
 #include "../context/ModelGuidance.hpp"
 #include "../hooks/HookManager.hpp"
 #include "../llm/ModelRegistry.hpp"
-#include "../llm/TokenDensity.hpp"
 #include "../llm/ToolCallAssembly.hpp"
 #include "../llm/ToolDeclarations.hpp"
 #include "../tools/SelectTools.hpp"
@@ -250,17 +249,9 @@ public:
         std::lock_guard lock(agent_.conversation_mutex_);
         // A refused request cannot go out until the conversation is smaller,
         // whatever the trigger setting.
-        const int threshold = trigger == CompactionTrigger::Now
-            ? std::max(agent_.auto_compact_policy_.configured_token_threshold, 1)
-            : agent_.auto_compact_policy_.configured_token_threshold;
-        if (threshold <= 0) return std::nullopt;
-        const auto* calibration = agent_.context_calibration_unlocked();
         const bool due = trigger == CompactionTrigger::Now
-            || core::context::ContextWindowTracker::compaction_decision(
-                   agent_.conversation_.messages(), agent_.provider_, agent_.active_model_,
-                   agent_.auto_compact_policy_, calibration, incoming_tokens,
-                   agent_.offered_tool_tokens_unlocked(agent_.active_model_))
-                   .should_compact;
+            || agent_.context_gauge_.compaction_due(agent_.conversation_.messages(),
+                                                    agent_.context_target_unlocked(), incoming_tokens);
         if (!due) return std::nullopt;
         auto draft = agent_.draft_compaction_unlocked();
         // A refused request does not fit; its continuation would not either.
@@ -1654,16 +1645,7 @@ void Agent::ensure_system_prompt() {
 }
 
 void Agent::refresh_context_window_snapshot_unlocked() noexcept {
-    // The whole prompt counts: the system prompt and tools take the same
-    // window the conversation does.
-    const auto* calibration = context_calibration_unlocked();
-    context_window_snapshot_ = core::context::ContextWindowTracker::snapshot(
-        conversation_.messages(),
-        provider_,
-        active_model_,
-        calibration,
-        offered_tool_tokens_unlocked(active_model_));
-    context_window_snapshot_.auto_compact_tokens = auto_compact_tokens_unlocked();
+    context_gauge_.refresh(conversation_.messages(), context_target_unlocked());
 }
 
 void Agent::append_unlocked(core::llm::Message message) {
@@ -1675,47 +1657,6 @@ void Agent::append_steering_unlocked(std::vector<core::llm::Message> messages) {
     if (messages.empty()) return;
     for (auto& message : messages) append_unlocked(std::move(message));
     refresh_context_window_snapshot_unlocked();
-}
-
-int32_t Agent::auto_compact_tokens_unlocked() const noexcept {
-    return std::max(core::context::ContextWindowTracker::compaction_threshold(
-                        auto_compact_policy_, provider_, active_model_,
-                        context_window_snapshot_.max_context_tokens),
-                    0);
-}
-
-void Agent::record_prompt_measurement_unlocked(
-    std::string target, const core::context::ContextMeasurement& measurement) {
-    conversation_.annotate([&](Conversation::Messages& messages) {
-        context_calibration_.record_on_history(std::move(target), measurement, messages);
-    });
-}
-
-const core::context::ContextCalibration* Agent::context_calibration_unlocked() noexcept {
-    if (!calibration_restore_pending_ || !provider_) return &context_calibration_;
-    calibration_restore_pending_ = false;
-    try {
-        context_calibration_.restore_from_history(
-            provider_->context_key(active_model_), conversation_.messages(),
-            [this](std::span<const core::llm::Message> measured) {
-                return core::context::ContextWindowTracker::estimate_for(
-                    std::vector(measured.begin(), measured.end()), provider_, active_model_);
-            });
-        if (!offered_tool_chars_) {
-            offered_tool_chars_ = context_calibration_
-                .tool_tokens(provider_->context_key(active_model_), conversation_.messages())
-                .transform([&](std::size_t tokens) {
-                    return core::llm::token_density(active_model_).chars(tokens);
-                });
-        }
-    } catch (...) {
-        // Restoring is best effort: the estimate stands until the next reply.
-    }
-    return &context_calibration_;
-}
-
-std::size_t Agent::offered_tool_tokens_unlocked(std::string_view model) const noexcept {
-    return core::llm::token_density(model).tokens(offered_tool_chars_.value_or(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,8 +1746,7 @@ void Agent::weigh_unknown_tools(const TurnCallbacks& turn_callbacks) {
     {
         std::lock_guard lock(conversation_mutex_);
         // A measurement the history carries may say what they take.
-        (void)context_calibration_unlocked();
-        if (offered_tool_chars_) return;
+        if (context_gauge_.knows_offered_tools(conversation_.messages(), context_target_unlocked())) return;
         turn_state.provider = provider_;
         turn_state.model = active_model_;
         request.model = active_model_;
@@ -1815,7 +1755,7 @@ void Agent::weigh_unknown_tools(const TurnCallbacks& turn_callbacks) {
     }
     offer_tools(request, turn_state, turn_callbacks, *scope);
     std::lock_guard lock(conversation_mutex_);
-    offered_tool_chars_ = core::context::ContextWindowTracker::tool_chars(request.tools);
+    context_gauge_.set_offered_tools(request.tools);
     refresh_context_window_snapshot_unlocked();
 }
 
@@ -2098,7 +2038,7 @@ PromptCacheState Agent::prompt_cache_state_unlocked() const {
     return prompt_cache_.state(
         provider_,
         active_model_,
-        static_cast<std::int64_t>(context_window_snapshot_.estimated_context_tokens));
+        static_cast<std::int64_t>(context_gauge_.snapshot().estimated_context_tokens));
 }
 
 PromptCacheState Agent::prompt_cache_state() const {
@@ -2118,7 +2058,7 @@ SwitchCacheEstimate Agent::switch_cache_estimate(std::string_view provider_name,
     std::lock_guard lock(conversation_mutex_);
     return estimate_switch(current,
                            prompt_cache_.visit(provider_name, model),
-                           static_cast<std::int64_t>(context_window_snapshot_.estimated_context_tokens),
+                           static_cast<std::int64_t>(context_gauge_.snapshot().estimated_context_tokens),
                            now);
 }
 
@@ -2730,7 +2670,7 @@ void Agent::open_turn(PendingPrompt prompt, bool stopped) {
                 return message.role == "tool";
               });
           auto_context = AutoModeContext{
-              .history_tokens = context_window_snapshot_.estimated_context_tokens,
+              .history_tokens = context_gauge_.snapshot().estimated_context_tokens,
               .turn_count = static_cast<int>(user_count),
               .has_tool_history = has_tool_history,
               .boost_requested = prompt.boost_requested,
@@ -3262,8 +3202,8 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         }
         // The gauge counts the tools from the request that offers them, not
         // from the first reply on.
-        offered_tool_chars_ = core::context::ContextWindowTracker::tool_chars(request.tools);
-        request_measurement.tool_tokens = offered_tool_tokens_unlocked(request.model);
+        context_gauge_.set_offered_tools(request.tools);
+        request_measurement.tool_tokens = context_gauge_.tool_tokens(request.model);
         refresh_context_window_snapshot_unlocked();
         if (execution_journal_) {
             core::llm::ChatRequest context;
@@ -3540,8 +3480,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
       journal_unlocked("resume", event.view());
     }
     conversation_.replace(std::move(messages), context_summary);
-    calibration_restore_pending_ = true;
-    offered_tool_chars_.reset();
+    context_gauge_.conversation_replaced();
     refresh_stable_prompt_state_unlocked();
   }
   if (provider_to_reset) {
@@ -3561,7 +3500,7 @@ std::string Agent::get_context_summary() const {
 
 core::context::ContextWindowSnapshot Agent::context_window_snapshot() const {
     std::lock_guard lock(conversation_mutex_);
-    return context_window_snapshot_;
+    return context_gauge_.snapshot();
 }
 
 std::string Agent::get_active_model_name() const {

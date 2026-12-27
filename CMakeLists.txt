@@ -624,6 +624,7 @@ set(FILO_CORE_SOURCES
     src/core/context/PromptCode.cpp
     src/core/context/PromptPlan.cpp
     src/core/context/ContextWindowTracker.cpp
+    src/core/context/ContextGauge.cpp
     src/core/context/ContextCalibration.cpp
     src/core/context/MentionPathUtils.cpp
     src/core/context/SessionContext.cpp
@@ -1097,6 +1098,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_model_guidance.cpp
     tests/test_steering_guard.cpp
     tests/test_context_window.cpp
+    tests/test_context_gauge.cpp
     tests/test_provider_switching.cpp
     tests/test_openai_provider.cpp
     tests/test_openai_stream_encoder.cpp
@@ -1489,6 +1491,7 @@ source_group(
         tests/test_context_mentions.cpp
         tests/test_session_reference.cpp
         tests/test_note_reference.cpp
+        tests/test_context_gauge.cpp
         tests/test_context_window.cpp
         tests/test_openai_provider.cpp
         tests/test_openai_stream_encoder.cpp
