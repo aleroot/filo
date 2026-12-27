@@ -3169,6 +3169,68 @@ TEST_CASE("Shared HTTP authentication recovery replaces URL and payload credenti
     CHECK(terminals == 1);
 }
 
+TEST_CASE("An error status is acted on when its body stalls",
+          "[integration][http][timeout][oauth][regression]") {
+    struct Credentials final : core::auth::ICredentialSource {
+        std::atomic<int> refreshes{0};
+        core::auth::AuthInfo get_auth() override {
+            return {.headers = {{"Authorization", refreshes ? "Bearer new" : "Bearer old"}}};
+        }
+        bool refresh_on_auth_failure() override { ++refreshes; return true; }
+    };
+    httplib::Server server;
+    std::atomic<int> requests{0};
+    std::atomic<bool> release{false};
+    server.Post("/responses", [&](const httplib::Request& req, httplib::Response& res) {
+        ++requests;
+        if (req.get_header_value("Authorization") == "Bearer new") {
+            res.set_content(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n"
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}\n\n",
+                "text/event-stream");
+            return;
+        }
+        res.status = 401;
+        res.set_content_provider(1000, "application/json",
+            [&, sent = false](std::size_t, std::size_t, httplib::DataSink& sink) mutable {
+                if (!sent) { sent = true; return sink.write("{", 1); }
+                for (int i = 0; i < 100 && !release; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                return false;
+            });
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) SKIP("Local sockets unavailable");
+    std::jthread thread([&] { server.listen_after_bind(); });
+    ScopedServerStop stop(server);
+    wait_until_running(server);
+    HttpStreamTransportOptions options;
+    options.timeouts = {.response_start = std::chrono::seconds(2),
+                        .inactivity = std::chrono::milliseconds(150)};
+    // The rejected token must not be sent again while retries remain.
+    options.retries.max_retries = 2;
+    options.retries.initial_backoff = std::chrono::milliseconds(1);
+    options.retries.minimum_delay = std::chrono::milliseconds(0);
+    auto credentials = std::make_shared<Credentials>();
+    auto provider = std::make_shared<HttpLLMProvider>(
+        std::format("http://127.0.0.1:{}", port), credentials, "gpt-6.2-sol",
+        std::make_unique<protocols::OpenAIResponsesProtocol>(), core::config::ApiType::Unknown,
+        "", nullptr, nullptr, "", options);
+    ChatRequest request;
+    request.model = "gpt-6.2-sol";
+    request.messages = {{.role = "user", .content = "hello"}};
+    std::string text;
+    provider->stream_response(request, [&](const StreamChunk& chunk) {
+        CHECK_FALSE(chunk.is_error);
+        text += chunk.content;
+    });
+    release = true;
+    CHECK(credentials->refreshes == 1);
+    CHECK(requests == 2);
+    CHECK(text == "recovered");
+}
+
 TEST_CASE("A Gemini stream without a finish reason was cut, not finished",
           "[integration][http][gemini][regression]") {
     httplib::Server server;

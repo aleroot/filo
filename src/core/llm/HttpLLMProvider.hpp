@@ -101,6 +101,7 @@ public:
     void stream_response(const ChatRequest&                    request,
                          std::function<void(const StreamChunk&)> callback) override;
     void cancel() override;
+    void end_response_early() override;
     [[nodiscard]] std::string get_last_model() const override;
     /// What the endpoint answered to the interrupt that asked it to stop the
     /// response it was serving.

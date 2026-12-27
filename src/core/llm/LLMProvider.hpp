@@ -78,6 +78,18 @@ public:
     virtual void cancel() {}
 
     /**
+     * @brief Ask the endpoint to end the response in flight and keep what it
+     *        has finished, because the conversation has something new to say.
+     *
+     * The stream still ends by itself, with OpenTurn::Interrupted when the
+     * endpoint complied. A no-op when nothing is in flight or the endpoint
+     * cannot do it; the response then runs to its normal end. It returns
+     * promptly and never waits for the stream: the caller holds it back from
+     * ending the reply while it runs.
+     */
+    virtual void end_response_early() {}
+
+    /**
      * @brief Return the effective model used by the most recent completed request.
      *        Providers that do not track this can return an empty string.
      */

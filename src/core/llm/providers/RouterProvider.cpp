@@ -816,28 +816,34 @@ int RouterProvider::usable_context_percent(std::string_view) const noexcept {
     return provider ? provider->usable_context_percent(model) : 100;
 }
 
-void RouterProvider::cancel() {
-    // Abort an active wait-for-reset park before forwarding to providers.
-    wait_aborted_.store(true, std::memory_order_release);
-
+void RouterProvider::for_each_serving_provider(
+    const std::function<void(LLMProvider&)>& action) {
     if (isolate_target_requests_) {
         std::shared_ptr<LLMProvider> active_provider;
         {
             std::lock_guard lock(state_mutex_);
             active_provider = active_isolated_provider_;
         }
-        if (active_provider) active_provider->cancel();
+        if (active_provider) action(*active_provider);
         return;
     }
     for (const auto& [provider_name, _] : provider_default_models_) {
         try {
-            if (auto provider = provider_manager_.get_provider(provider_name)) {
-                provider->cancel();
-            }
+            if (auto provider = provider_manager_.get_provider(provider_name)) action(*provider);
         } catch (...) {
-            // Cancellation is best-effort across router candidates.
+            // Best-effort across router candidates.
         }
     }
+}
+
+void RouterProvider::cancel() {
+    // Abort an active wait-for-reset park before forwarding to providers.
+    wait_aborted_.store(true, std::memory_order_release);
+    for_each_serving_provider([](LLMProvider& provider) { provider.cancel(); });
+}
+
+void RouterProvider::end_response_early() {
+    for_each_serving_provider([](LLMProvider& provider) { provider.end_response_early(); });
 }
 
 void RouterProvider::reset_conversation_state() {

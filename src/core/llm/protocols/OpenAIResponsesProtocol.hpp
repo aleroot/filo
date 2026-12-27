@@ -475,6 +475,7 @@ public:
     /// asks the endpoint to stop the response it is serving.
     [[nodiscard]] std::optional<std::string>
     interrupt_request(std::string_view response_id) const override;
+    [[nodiscard]] bool can_end_response_early(const ChatRequest& request) const override;
     [[nodiscard]] std::string build_websocket_url(std::string_view base_url,
                                                   std::string_view model) const override;
     void prepare_websocket_headers(cpr::Header& headers,

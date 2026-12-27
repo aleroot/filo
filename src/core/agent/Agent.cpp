@@ -1410,10 +1410,17 @@ void Agent::refresh_stable_prompt_state_unlocked() {
 }
 
 bool Agent::steer(core::llm::Message message, SteeringSender sender) {
-    std::lock_guard lock(steering_mutex_);
-    if (!steering_open_ || (sender == SteeringSender::User && !user_steering_)) return false;
-    message.role = "user";
-    steering_.push_back(std::move(message));
+    std::shared_ptr<ReplyStream> stream;
+    {
+        std::lock_guard lock(steering_mutex_);
+        if (!steering_open_ || (sender == SteeringSender::User && !user_steering_)) return false;
+        message.role = "user";
+        steering_.push_back(std::move(message));
+        // The user is redirecting the model: what it is still writing may
+        // already be moot. A report from Filo waits for the response to end.
+        if (sender == SteeringSender::User) stream = active_stream_.lock();
+    }
+    if (stream) stream->end_response_early();
     return true;
 }
 
@@ -3268,6 +3275,10 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
         .tool_callback = tool_callback,
         .done_callback = done_callback,
     });
+    {
+        std::lock_guard lock(steering_mutex_);
+        active_stream_ = stream;
+    }
 
     std::vector<std::string> recalled_memory_entry_ids;
     {

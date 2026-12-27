@@ -3670,7 +3670,7 @@ TEST_CASE("Agent writes the prompt for the model each turn targets",
 namespace {
 
 /// Answers each request through @c respond, after recording it.
-class ScriptedProvider final : public core::llm::LLMProvider {
+class ScriptedProvider : public core::llm::LLMProvider {
 public:
     std::function<void(std::size_t, const core::llm::ChatRequest&,
                        const std::function<void(const core::llm::StreamChunk&)>&)> respond;
@@ -3737,6 +3737,51 @@ TEST_CASE("A Codex-instructed turn reads a message the user sends while it runs"
     CHECK(messages[messages.size() - 2].role == "assistant");
     CHECK(messages.back().role == "user");
     CHECK(messages.back().content == "use Postgres");
+}
+
+TEST_CASE("A user's message ends the response in flight, a report from Filo does not",
+          "[agent][turn][steering]") {
+    class EndableProvider final : public ScriptedProvider {
+    public:
+        std::atomic<int> early_ends{0};
+        void end_response_early() override { ++early_ends; }
+    };
+    using Sender = core::agent::Agent::SteeringSender;
+    auto provider = std::make_shared<EndableProvider>();
+    core::tools::ToolManager tool_manager;
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context());
+    agent->set_active_model("gpt-6.2-sol");
+
+    // More messages than one turn may recover from: these are not failures.
+    constexpr std::size_t kMessages = 8;
+    provider->respond = [&](std::size_t index, const core::llm::ChatRequest&,
+                            const auto& callback) {
+        if (index == 0) {
+            CHECK(agent->steer({.role = "user", .content = "[Fork report] done"}, Sender::Filo));
+            CHECK(provider->early_ends == 0);
+        }
+        auto last = core::llm::StreamChunk::make_final();
+        if (index < kMessages) {
+            CHECK(agent->steer({.role = "user", .content = std::format("change {}", index)}));
+            callback(core::llm::StreamChunk::make_content(std::format("partial {}", index)));
+            last.open_turn = core::llm::OpenTurn::Interrupted;
+        } else {
+            callback(core::llm::StreamChunk::make_content("Changed."));
+        }
+        callback(last);
+    };
+    send_and_wait(agent, "set up the database");
+
+    CHECK(provider->early_ends == static_cast<int>(kMessages));
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == kMessages + 1);
+    const auto& messages = requests.back().messages;
+    CHECK(messages.back().content == "change 7");
+    CHECK(messages[messages.size() - 2].content == "partial 7");
+    CHECK(std::ranges::none_of(messages, [](const auto& message) {
+        return message.content.contains("stopped before finishing");
+    }));
 }
 
 TEST_CASE("Any running turn reads a message Filo sends, but only Codex the user's",

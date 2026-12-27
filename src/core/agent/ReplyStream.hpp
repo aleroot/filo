@@ -60,6 +60,13 @@ public:
     /// asked for while it was on the stack runs now.
     void stream_returned();
 
+    /// Asks the provider to end this step's response while it is still being
+    /// written, keeping what it finished. Nothing is asked once it ended.
+    void end_response_early();
+
+    /// The first terminal event ends the reply.
+    [[nodiscard]] bool end_reply();
+
 private:
     void take(const core::llm::StreamChunk& chunk);
     void cut_loop(core::llm::ReplyLoopTrip trip);
@@ -124,6 +131,9 @@ private:
     /// A transport must have exactly one terminal event; only the first may
     /// persist history or launch tools.
     std::atomic<bool> ended_{false};
+    /// Held while the reply ends and while a request to end the response
+    /// early reaches the provider: the two must not interleave.
+    std::mutex ended_mutex_;
 
     core::llm::ReplyLoopGuard loop_guard_;
     bool loop_tripped_ = false;

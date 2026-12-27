@@ -253,8 +253,11 @@ struct HttpAttempt {
     [[nodiscard]] bool timed_out() const noexcept {
         return watchdog.timeout_kind() != transport::StreamTimeoutKind::None;
     }
+    /// An error status is the provider's answer even when its body stalled or
+    /// was cut: hiding it would skip the sign-in and rate-limit handling.
     [[nodiscard]] bool transport_failed() const noexcept {
-        return (timed_out() || response.error.code != cpr::ErrorCode::OK) && !done_signalled;
+        return (timed_out() || response.error.code != cpr::ErrorCode::OK) && !done_signalled
+            && response.status_code < 400;
     }
 };
 
@@ -614,6 +617,10 @@ void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& 
                               const protocols::WebSocketRequestFrame& frame) {
     auto& client = context_.websocket.client();
     context_.report_usage(TokenUsage{});
+    // Only while the answer itself streams: a request that cannot go on from
+    // an interrupted response, and a warm-up frame, have nothing to end early.
+    context_.interrupts.set_can_end_early(!frame.suppress_output && context_.continue_open_turns
+                                          && protocol_->can_end_response_early(request_));
     attempt.result = client.stream_text(
         target.url, target.connection_key, target.headers, frame.payload,
         [&](std::string_view event) {
@@ -635,6 +642,12 @@ void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& 
                 // The endpoint's handle for the response it is serving: a
                 // cancel can name it.
                 context_.interrupts.observe_response(parsed.response_id);
+                // A response that already ended needs no interrupt.
+                if (!parsed.done) {
+                    if (const auto response_id = context_.interrupts.claim_early_end()) {
+                        send_interrupt(*protocol_, context_.websocket, *response_id);
+                    }
+                }
             }
             if (cancelled()) {
                 // The turn is over: only the endpoint's answer to the
@@ -683,6 +696,7 @@ void Exchange::send_websocket(WebSocketAttempt& attempt, const WebSocketTarget& 
             return parsed.done || attempt.terminal_chunk.has_value();
         },
         &context_.cancelled, timeouts_.inactivity);
+    context_.interrupts.set_can_end_early(false);
 }
 
 Exchange::WebSocketStep Exchange::settle_websocket_attempt(
@@ -1419,6 +1433,13 @@ StreamChunk reauthentication_chunk(const core::auth::ReauthenticationRequired& e
             .reason = error.what(),
             .retry_safe = retry_safe,
         });
+}
+
+void send_interrupt(const protocols::ApiProtocolBase& protocol, transport::WebSocketLane& websocket,
+                    std::string_view response_id) {
+    if (const auto frame = protocol.interrupt_request(response_id)) {
+        websocket.client().send_text(*frame);
+    }
 }
 
 void stream_exchange(const StreamExchangeContext& context, WireRequest wire, Callback callback) {

@@ -408,12 +408,17 @@ void HttpLLMProvider::cancel() {
     // even though the request is about to end.
     if (protocol_) {
         if (const auto response_id = interrupts_.claim()) {
-            if (const auto frame = protocol_->interrupt_request(*response_id)) {
-                websocket_.client().send_text(*frame);
-            }
+            send_interrupt(*protocol_, websocket_, *response_id);
         }
     }
     cancel_requested_.store(true, std::memory_order_release);
+}
+
+void HttpLLMProvider::end_response_early() {
+    interrupts_.want_early_end();
+    if (const auto response_id = interrupts_.claim_early_end()) {
+        send_interrupt(*protocol_, websocket_, *response_id);
+    }
 }
 
 // ---------------------------------------------------------------------------

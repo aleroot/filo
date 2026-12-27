@@ -2808,6 +2808,11 @@ std::optional<std::string> CodexResponsesProtocol::interrupt_request(
     return frame;
 }
 
+bool CodexResponsesProtocol::can_end_response_early(const ChatRequest& request) const {
+    // codex-rs core/src/session/turn.rs (ResponseInterrupt::Drain).
+    return responses_lite(request);
+}
+
 std::string CodexResponsesProtocol::codex_request_body(
     const ChatRequest& request,
     const std::vector<std::string>& input_items,

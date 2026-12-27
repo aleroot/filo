@@ -808,11 +808,11 @@ TEST_CASE("CodexResponsesProtocol - builds Responses websocket request",
     REQUIRE(headers.at("session_id") == "thread-123");
     REQUIRE(headers.at("session-id") == "thread-123");
     REQUIRE(headers.at("thread-id") == "thread-123");
-    REQUIRE(headers.at("version") == "0.179.0");
+    REQUIRE(headers.at("version") == "0.180.0");
     // codex-rs get_codex_user_agent: the originator and version, then the
     // platform the client runs on.
     const auto& agent = headers.at("User-Agent");
-    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.179.0 ("));
+    REQUIRE_THAT(agent, Catch::Matchers::StartsWith("codex_cli_rs/0.180.0 ("));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(
                             core::utils::client_platform().architecture));
     REQUIRE_THAT(agent, Catch::Matchers::ContainsSubstring(

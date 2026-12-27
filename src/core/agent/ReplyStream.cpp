@@ -72,6 +72,20 @@ void Agent::ReplyStream::on_chunk(const core::llm::StreamChunk& chunk) {
     take(chunk);
 }
 
+void Agent::ReplyStream::end_response_early() {
+    // A step that already took the user's message is answering it: the next
+    // response must not be the one that is cut. The reply cannot end while
+    // the provider is asked, so the wish can only reach this step's response.
+    std::lock_guard lock(ended_mutex_);
+    if (ended_.load(std::memory_order_acquire)) return;
+    step_.provider->end_response_early();
+}
+
+bool Agent::ReplyStream::end_reply() {
+    std::lock_guard lock(ended_mutex_);
+    return !ended_.exchange(true, std::memory_order_acq_rel);
+}
+
 void Agent::ReplyStream::stream_returned() {
     std::function<void()> continuation;
     {
@@ -99,7 +113,7 @@ void Agent::ReplyStream::cut_loop(core::llm::ReplyLoopTrip trip) {
 void Agent::ReplyStream::take(const core::llm::StreamChunk& chunk) {
     if (ended_.load(std::memory_order_acquire)) return;
     if (!agent_->is_turn_current(step_.turn_state)) {
-        if (!ended_.exchange(true, std::memory_order_acq_rel)) done();
+        if (end_reply()) done();
         return;
     }
     // Checked before final chunks too: some transports abort the stream by
@@ -117,7 +131,7 @@ void Agent::ReplyStream::take(const core::llm::StreamChunk& chunk) {
     if (!chunk.is_final) return;
     // Some cancellation and retry paths race a final marker with an error
     // marker.
-    if (ended_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!end_reply()) return;
     if (chunk.speed) observe_speed(*chunk.speed);
     finish(chunk);
 }
@@ -133,7 +147,7 @@ void Agent::ReplyStream::observe_speed(const core::llm::SpeedOutcome& outcome) {
 }
 
 void Agent::ReplyStream::stop_turn() {
-    if (ended_.exchange(true, std::memory_order_acq_rel)) return;
+    if (!end_reply()) return;
     if (!text_.empty() || !reasoning_.empty() || !continuation_.empty()) {
         static_cast<void>(append_to_history(core::llm::Message{
             .role = "assistant",
@@ -188,7 +202,7 @@ bool Agent::ReplyStream::recover_context_overflow(const core::llm::StreamChunk& 
         || !step_.turn_state->recoveries.take_context_overflow()) {
         return false;
     }
-    ended_.store(true, std::memory_order_release);
+    (void)end_reply();
     agent_->session_stats_registry_->record_api_call(step_.session_context.session_id, false);
     show_status(context_overflow_status(subject_));
     // The turn ends on the refusal, as it would have without the recovery,
@@ -308,6 +322,14 @@ void Agent::ReplyStream::finish(const core::llm::StreamChunk& chunk) {
     };
     auto reply = reply_message(end);
     if (resume_advisor(chunk, reply)) return;
+
+    // The response ended early so the turn could read what the user sent: the
+    // turn did what was asked of it, so nothing is recovered or reported.
+    if (chunk.open_turn == core::llm::OpenTurn::Interrupted && !stop_requested
+        && calls_.empty() && agent.steering_pending()) {
+        resume({}, {}, std::nullopt, reply);
+        return;
+    }
 
     if (const auto recovery = turn.recoveries.plan(end)) {
         const auto notice = recovery_notice(*recovery, end, subject_);
@@ -539,7 +561,7 @@ void Agent::ReplyStream::resume(const std::string& status,
                                 std::string_view prompt,
                                 const std::optional<core::llm::ContinuationItem>& native_prompt,
                                 const core::llm::Message& reply) {
-    show_status(status);
+    if (!status.empty()) show_status(status);
     if (!agent_->apply_to_history_if_turn_current(
             step_.turn_state,
             [&](std::vector<core::llm::Message>& history) {

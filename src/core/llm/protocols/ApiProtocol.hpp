@@ -881,6 +881,13 @@ public:
         return std::nullopt;
     }
 
+    /// Whether interrupt_request() may also end @p request's response early
+    /// while the turn goes on: the endpoint keeps the items it finished.
+    [[nodiscard]] virtual bool
+    can_end_response_early([[maybe_unused]] const ChatRequest& request) const {
+        return false;
+    }
+
     [[nodiscard]] virtual std::string build_websocket_url(
         [[maybe_unused]] std::string_view base_url,
         [[maybe_unused]] std::string_view model) const {

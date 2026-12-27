@@ -357,6 +357,12 @@ std::optional<WebSocketStreamResult> CurlWebSocketTransport::claim_stream(
         stream_released_.wait_for(lock, std::chrono::milliseconds(50));
     }
     streaming_thread_ = self;
+    {
+        // A frame the previous stream ended without sending named that
+        // stream's response, not this one.
+        std::lock_guard send_lock(send_mutex_);
+        pending_sends_.clear();
+    }
     generation = generation_.load(std::memory_order_acquire);
     return std::nullopt;
 }

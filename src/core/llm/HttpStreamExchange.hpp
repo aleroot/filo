@@ -74,6 +74,10 @@ struct SpeedDowngrade {
 [[nodiscard]] StreamChunk reauthentication_chunk(
     const core::auth::ReauthenticationRequired& error, bool retry_safe);
 
+/// Sends the frame that asks the endpoint to stop the response it is serving.
+void send_interrupt(const protocols::ApiProtocolBase& protocol, transport::WebSocketLane& websocket,
+                    std::string_view response_id);
+
 /// What a stream exchange borrows from its provider for the length of the
 /// call.
 struct StreamExchangeContext {

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "core/agent/HistoryCompactor.hpp"
@@ -297,7 +298,10 @@ public:
             throw std::runtime_error("getsockname failed");
         }
         port_ = ntohs(addr.sin_port);
-        thread_ = std::thread([this] { run(); });
+        thread_ = std::thread([this] {
+            run();
+            done_.store(true, std::memory_order_release);
+        });
     }
 
     ~LoopbackWebSocketServer() {
@@ -313,6 +317,16 @@ public:
     [[nodiscard]] std::vector<std::string> received_payloads() const {
         std::lock_guard lock(mutex_);
         return received_payloads_;
+    }
+
+    /// True once the script ran to its end, whatever the client sent last.
+    [[nodiscard]] bool wait_until_done(std::chrono::milliseconds timeout) const {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (!done_.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
     }
 
 private:
@@ -393,6 +407,7 @@ private:
     int pongs_;
     mutable std::mutex mutex_;
     std::vector<std::string> received_payloads_;
+    std::atomic<bool> done_{false};
     std::thread thread_;
 };
 
@@ -1078,6 +1093,121 @@ TEST_CASE("Cancelling a Codex turn tells the endpoint to stop the response",
         return payload.find("response.interrupt") != std::string::npos;
     });
     CHECK(interrupts == 1);
+#endif
+}
+
+TEST_CASE("A frame a stream ended without sending does not go out with the next request",
+          "[transport][websocket][interrupt]") {
+#if defined(_WIN32)
+    SKIP("loopback websocket transport test is POSIX-only");
+#else
+    if (!CurlWebSocketTransport::runtime_supports_url("ws://127.0.0.1/")) SKIP("WebSocket transport unavailable");
+    // The third group reads whatever else the client sends before it closes.
+    LoopbackWebSocketServer server({
+        {R"({"type":"response.completed","response":{"id":"resp_1"}})"},
+        {R"({"type":"response.completed","response":{"id":"resp_2"}})"},
+        {},
+    }, {}, false, std::chrono::milliseconds(100));
+    CurlWebSocketTransport transport(std::chrono::seconds(2));
+    const std::string url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/responses";
+
+    // The endpoint answers as the stream is ending: the frame asked for in
+    // that moment has no loop left to send it.
+    const auto first = transport.stream_text(
+        url, "stale", {}, R"({"type":"response.create"})",
+        [&](std::string_view message) {
+            if (message.find("resp_1") != std::string_view::npos) {
+                transport.send_text(R"({"type":"response.interrupt","response_id":"resp_1"})");
+            }
+            return true;
+        },
+        nullptr, std::chrono::seconds(5));
+    CHECK(first.completed());
+
+    const auto second = transport.stream_text(
+        url, "stale", {}, R"({"type":"response.create"})",
+        [](auto) { return true; }, nullptr, std::chrono::seconds(5));
+    CHECK(second.completed());
+    transport.reset();
+    REQUIRE(server.wait_until_done(std::chrono::seconds(3)));
+
+    const auto payloads = server.received_payloads();
+    REQUIRE(payloads.size() == 2);
+    CHECK(std::ranges::none_of(payloads, [](const std::string& payload) {
+        return payload.contains("response.interrupt");
+    }));
+#endif
+}
+
+TEST_CASE("A Codex response ends early only when the turn can go on from it",
+          "[transport][websocket][codex][interrupt][steering]") {
+#if defined(_WIN32)
+    SKIP("loopback websocket transport test is POSIX-only");
+#else
+    if (!CurlWebSocketTransport::runtime_supports_url("ws://127.0.0.1/")) {
+        SKIP("WebSocket transport unavailable");
+    }
+    const bool lite = GENERATE(true, false);
+    const bool continues = GENERATE(true, false);
+    const bool idle_wish = GENERATE(true, false);
+    const bool named_first = GENERATE(true, false);
+    CAPTURE(lite, continues, idle_wish, named_first);
+    const bool interrupts = lite && continues;
+    std::vector<std::string> opening{
+        R"({"type":"response.created","response":{"id":"resp_live"}})",
+        R"({"type":"response.output_text.delta","delta":"thinking"})"};
+    // The user may write before the endpoint has named its response.
+    if (!named_first) std::ranges::reverse(opening);
+    const std::vector<std::string> interrupted{
+        R"({"type":"response.interrupt.accepted","response_id":"resp_live"})",
+        R"({"type":"response.incomplete","response":{"id":"resp_live","incomplete_details":{"reason":"interrupted"}}})"};
+    const std::vector<std::string> completed{
+        R"({"type":"response.completed","response":{"id":"resp_live"}})"};
+    std::vector<std::vector<std::string>> script{
+        {R"({"type":"response.completed","response":{"id":"resp_prewarm"}})"}, opening};
+    // Without an interrupt the response runs to its end by itself.
+    if (interrupts) script.push_back(interrupted);
+    else script.back().append_range(completed);
+    script.push_back({R"({"type":"response.created","response":{"id":"resp_next"}})",
+                      R"({"type":"response.completed","response":{"id":"resp_next"}})"});
+    LoopbackWebSocketServer server(std::move(script));
+    core::llm::HttpStreamTransportOptions options;
+    options.retries.max_retries = 0;
+    auto provider = std::make_shared<core::llm::HttpLLMProvider>(
+        "http://127.0.0.1:" + std::to_string(server.port()), nullptr, "gpt-6.1-sol",
+        std::make_unique<core::llm::protocols::CodexResponsesProtocol>(),
+        core::config::ApiType::Unknown, "", nullptr, nullptr, "", options);
+    core::llm::ChatRequest request;
+    request.model = "gpt-6.1-sol";
+    request.session_id = "ws-early-end";
+    request.transport_turn_id = "ws-early-end-turn";
+    request.catalog_wire_protocol = lite ? "responses_lite" : "";
+    request.continue_open_turns = continues;
+    request.messages = {{.role = "user", .content = "inspect"}};
+
+    core::llm::StreamChunk last;
+    provider->stream_response(request, [&](const auto& chunk) {
+        if (chunk.content == "thinking") provider->end_response_early();
+        if (chunk.is_final) last = chunk;
+    });
+    CHECK(last.is_final);
+    CHECK_FALSE(last.is_error);
+    CHECK((last.open_turn == core::llm::OpenTurn::Interrupted) == interrupts);
+
+    // Nothing is in flight: the wish must not travel with the next request.
+    if (idle_wish) provider->end_response_early();
+    last = {};
+    provider->stream_response(request, [&](const auto& chunk) { if (chunk.is_final) last = chunk; });
+    CHECK(last.is_final);
+    CHECK_FALSE(last.is_error);
+    CHECK(last.open_turn == core::llm::OpenTurn::None);
+
+    const auto payloads = server.received_payloads();
+    CHECK(std::ranges::count_if(payloads, [](const std::string& payload) {
+        return payload.contains("response.interrupt");
+    }) == (interrupts ? 1 : 0));
+    // An interrupted response cannot be continued by id.
+    if (interrupts) CHECK_FALSE(payloads.back().contains("\"previous_response_id\":\"resp_live\""));
 #endif
 }
 

@@ -1289,6 +1289,8 @@ private:
     std::vector<core::llm::Message> steering_;
     bool steering_open_ = false;
     bool user_steering_ = false;
+    /// The reply being streamed, the one a user's message may cut short.
+    std::weak_ptr<ReplyStream> active_stream_;
     /// Opens the running turn to Filo's messages, and to the user's when
     /// @p user_messages.
     void open_steering(bool user_messages);

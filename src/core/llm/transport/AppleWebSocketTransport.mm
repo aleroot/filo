@@ -344,6 +344,12 @@ WebSocketStreamResult AppleWebSocketTransport::stream_text(
         NSString* payload_string = ns_string(payload);
         if (!payload_string) return fail("websocket request is not valid UTF-8");
         auto message = [[NSURLSessionWebSocketMessage alloc] initWithString:payload_string];
+        {
+            // A frame the previous stream ended without sending named that
+            // stream's response, not this one.
+            std::lock_guard lock(state->mutex);
+            state->pending_sends.clear();
+        }
         request_sent = true;
         [task sendMessage:message completionHandler:^(NSError* error) {
             std::lock_guard lock(sent->mutex);

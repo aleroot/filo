@@ -49,6 +49,7 @@ public:
         const ContinuationItem& item, std::string_view model, bool before_turn) const noexcept override;
     [[nodiscard]] int usable_context_percent(std::string_view model) const noexcept override;
     void cancel() override;
+    void end_response_early() override;
     void reset_conversation_state() override;
 
     [[nodiscard]] std::string active_policy() const;
@@ -96,6 +97,9 @@ private:
     // Set by cancel(): stops the turn's classification and an active
     // wait_for_reset park.
     std::atomic<bool> wait_aborted_{false};
+
+    /// Runs @p action on the providers that may be serving this router's request.
+    void for_each_serving_provider(const std::function<void(LLMProvider&)>& action);
 
     mutable std::mutex state_mutex_;
     std::string last_model_;
