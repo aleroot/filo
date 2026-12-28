@@ -2191,17 +2191,6 @@ RunResult run(RunOptions opts) {
         }
     }
 
-    // A resumed conversation's provider cache aged while no process held it;
-    // seed its last activity so the first prompt can tell whether it is cold.
-    // A fork keeps the cache key it shares with the thread that forked it.
-    const auto restore_prompt_cache =
-        [](core::agent::Agent& resumed, const core::session::SessionData& data) {
-            if (const auto last_active = core::session::parse_iso8601_utc(data.last_active_at)) {
-                resumed.restore_prompt_cache_activity(*last_active, data.provider, data.model);
-            }
-            if (data.forks.origin) resumed.set_prompt_cache_key(data.forks.origin->cache_key);
-        };
-
     if (startup_data.has_value()) {
         auto& data = *startup_data;
         session_id         = data.session_id;
@@ -2218,7 +2207,7 @@ RunResult run(RunOptions opts) {
         agent->set_session_id(data.session_id);
         agent->load_history(std::move(data.messages), data.context_summary, data.mode);
         agent->restore_session_memory(data.memory);
-        restore_prompt_cache(*agent, data);
+        agent->restore_prompt_cache(data);
         data.messages = agent->get_history();
         agent->set_session_goal(goal_manager.active_goal());
 
@@ -3172,7 +3161,7 @@ RunResult run(RunOptions opts) {
         created->set_speed(parent ? parent->speed() : session_speed);
         created->load_history(data.messages, data.context_summary, data.mode);
         created->restore_session_memory(data.memory);
-        restore_prompt_cache(*created, data);
+        created->restore_prompt_cache(data);
         created->restore_todos(data.todos);
         return created;
     };
@@ -3212,6 +3201,7 @@ RunResult run(RunOptions opts) {
         data.forks = metadata.forks;
         data.todos = runtime->agent()->get_todos();
         data.memory = runtime->agent()->session_memory();
+        data.prompt = runtime->agent()->saved_prompt();
         return data;
     };
 
@@ -3956,6 +3946,7 @@ RunResult run(RunOptions opts) {
         original.goal            = snap_goal;
         original.todos           = snap_todos;
         original.memory          = agent->session_memory();
+        original.prompt          = agent->saved_prompt();
 
         const auto& budget = core::budget::BudgetTracker::get_instance();
         const auto total = budget.session_total(old_session_id);
@@ -8121,6 +8112,7 @@ RunResult run(RunOptions opts) {
         const auto snap_mode = runtime_agent->get_mode();
         const auto snap_context = runtime_agent->get_context_summary();
         const auto snap_memory = runtime_agent->session_memory();
+        auto snap_prompt = runtime_agent->saved_prompt();
         const auto working_dir = runtime_agent->workspace_snapshot().primary().string();
 
         if (thread_runtimes.current() == runtime) {
@@ -8142,6 +8134,7 @@ RunResult run(RunOptions opts) {
                      working_dir,
                      snap_messages = std::move(snap_messages),
                      snap_mode, snap_context, snap_memory,
+                     snap_prompt = std::move(snap_prompt),
                      snap_todos = std::move(snap_todos),
                      total, cost, stats,
                      generation,
@@ -8180,6 +8173,7 @@ RunResult run(RunOptions opts) {
                 data.forks             = metadata.forks;
                 data.todos             = std::move(snap_todos);
                 data.memory            = snap_memory;
+                data.prompt            = std::move(snap_prompt);
                 data.stats.prompt_tokens     = total.prompt_tokens;
                 data.stats.completion_tokens = total.completion_tokens;
                 data.stats.cost_usd          = cost;
@@ -8979,7 +8973,8 @@ RunResult run(RunOptions opts) {
         const auto mode = agent->get_mode();
         auto branch = branch_session(history, {});
         if (!branch) return std::unexpected(branch.error());
-        agent->load_history(std::move(history), {}, mode);
+        agent->load_history(std::move(history), {}, mode,
+                            core::agent::Agent::HistoryLoad::Rewind);
         {
             std::lock_guard lock(ui_mutex);
             (void)truncate_ui_before_user_turn(*selected_messages, target.user_ordinal);

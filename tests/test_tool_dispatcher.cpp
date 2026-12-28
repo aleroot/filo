@@ -374,15 +374,6 @@ TEST_CASE("A read-only mode offers no tool that writes", "[tool-offer]") {
     CHECK_FALSE(std::ranges::contains(fixture.names(scope), std::string_view("write_file")));
 }
 
-TEST_CASE("Memory leaves the offer for the rest of a turn it failed in", "[tool-offer]") {
-    Registry registry(std::string(core::tools::names::kMemory), {});
-    OfferFixture fixture(registry.tools);
-    auto scope = fixture.scope();
-    CHECK(std::ranges::contains(fixture.names(scope), core::tools::names::kMemory));
-    scope.without_memory = true;
-    CHECK_FALSE(std::ranges::contains(fixture.names(scope), core::tools::names::kMemory));
-}
-
 TEST_CASE("The framing adds the tools its model was trained to call", "[tool-offer]") {
     namespace names = core::tools::names;
     Registry registry(std::string(names::kWebSearch), {.read_only_hint = true});

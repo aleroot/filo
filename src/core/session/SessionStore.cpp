@@ -154,21 +154,26 @@ struct SessionStore::Log {
     struct Saved {
         core::persistence::BundleFile file;
         std::vector<Digest> messages;
+        std::optional<Digest> prompt;
     };
+    [[nodiscard]] static std::optional<Digest> prompt_digest(const std::optional<std::string>& prompt) {
+        return prompt ? std::optional(digest(std::string_view(*prompt))) : std::nullopt;
+    }
     std::mutex mutex;
     std::unordered_map<std::string, Saved> files;
 
-    /// The bundle at @p path holding @p messages, as `read` left it at
+    /// The bundle at @p path holding @p data, as `read` left it at
     /// @p position; nullopt when it cannot be amended from there.
     [[nodiscard]] static std::optional<Saved> baseline(
-        const std::filesystem::path& path, const std::vector<core::llm::Message>& messages,
+        const std::filesystem::path& path, const SessionData& data,
         std::optional<core::persistence::BundleFile::Position> position) {
         if (!position || !position->end) return std::nullopt;
         Saved saved{.file = core::persistence::BundleFile(path, kSessionFormat, kMinSessionLogBytes)};
         saved.file.adopt(std::move(*position));
-        saved.messages.reserve(messages.size());
-        for (const auto& message : messages)
+        saved.messages.reserve(data.messages.size());
+        for (const auto& message : data.messages)
             saved.messages.push_back(digest(message_json(message)));
+        saved.prompt = prompt_digest(data.prompt);
         return saved;
     }
 };
@@ -777,6 +782,13 @@ std::optional<core::llm::Message> SessionStore::message_from_json(std::string_vi
 
 namespace {
 
+[[nodiscard]] std::string prompt_json(std::string_view prompt) {
+    std::string out = "\"prompt\":\"";
+    core::utils::append_escaped(out, prompt);
+    out += '"';
+    return out;
+}
+
 /// The session document: the whole conversation, or, for a log record, the
 /// messages from @p first on. @p extra holds members written last, so that
 /// the document still opens with its version. @p messages, when given, are
@@ -880,7 +892,7 @@ std::string encode_session(const SessionData& data, std::string_view extra = {},
 } // namespace
 
 std::string SessionStore::to_json(const SessionData& data) {
-    return encode_session(data);
+    return encode_session(data, data.prompt ? prompt_json(*data.prompt) : std::string{});
 }
 
 std::optional<SessionData> SessionStore::from_json(std::string_view json, std::size_t* keep) {
@@ -1036,6 +1048,10 @@ std::optional<SessionData> SessionStore::from_json(std::string_view json, std::s
             data.memory = std::move(memory);
         }
 
+        if (std::string_view prompt; doc["prompt"].get(prompt) == simdjson::SUCCESS) {
+            data.prompt = std::string(prompt);
+        }
+
         simdjson::dom::object forks_obj;
         if (doc["forks"].get(forks_obj) == simdjson::SUCCESS) {
             data.forks = core::fork::parse_lineage_json(forks_obj);
@@ -1078,7 +1094,7 @@ bool SessionStore::append(const std::filesystem::path& path, const SessionData& 
         std::optional<core::persistence::BundleFile::Position> position;
         const auto previous = load_by_path(path, &position);
         if (!previous) return false;
-        auto baseline = Log::baseline(path, previous->messages, std::move(position));
+        auto baseline = Log::baseline(path, *previous, std::move(position));
         if (!baseline) return false;
         known = log_->files.emplace(path.string(), std::move(*baseline)).first;
     }
@@ -1099,8 +1115,13 @@ bool SessionStore::append(const std::filesystem::path& path, const SessionData& 
         changed.push_back(std::move(json));
         changed_digests.push_back(digest);
     }
-    if (!saved.file.amend(encode_session(data, std::format("\"keep\":{}", keep), keep, &changed)))
-        return false;
+    // The prompt outweighs most turns and seldom changes, so a record without
+    // one keeps the last.
+    auto extra = std::format("\"keep\":{}", keep);
+    const auto prompt = Log::prompt_digest(data.prompt);
+    if (data.prompt && prompt != saved.prompt) extra += ',' + prompt_json(*data.prompt);
+    if (!saved.file.amend(encode_session(data, extra, keep, &changed))) return false;
+    if (prompt) saved.prompt = prompt;
     saved.messages.resize(keep);
     saved.messages.insert(saved.messages.end(), changed_digests.begin(), changed_digests.end());
     return true;
@@ -1142,11 +1163,12 @@ bool SessionStore::save(const SessionData& data, std::string* error) const {
         std::lock_guard guard(log_->mutex);
         log_->files.erase(target_path.string());
         core::persistence::BundleFile file(target_path, kSessionFormat, kMinSessionLogBytes);
-        if (auto written = file.replace(encode_session(data, {}, 0, &messages)); !written) {
+        const auto extra = data.prompt ? prompt_json(*data.prompt) : std::string{};
+        if (auto written = file.replace(encode_session(data, extra, 0, &messages)); !written) {
             if (error) *error = std::move(written.error());
             return false;
         }
-        Log::Saved saved{.file = std::move(file)};
+        Log::Saved saved{.file = std::move(file), .messages = {}, .prompt = Log::prompt_digest(data.prompt)};
         saved.messages.reserve(messages.size());
         for (const auto& json : messages) saved.messages.push_back(Log::digest(json));
         log_->files.insert_or_assign(target_path.string(), std::move(saved));
@@ -1652,6 +1674,7 @@ template <typename FromJson>
         auto messages = std::move(data->messages);
         messages.resize(keep);
         std::ranges::move(amended->messages, std::back_inserter(messages));
+        if (!amended->prompt) amended->prompt = std::move(data->prompt);
         *data = std::move(*amended);
         data->messages = std::move(messages);
     }
@@ -1735,7 +1758,7 @@ std::optional<SessionData> SessionStore::read_by_path(const std::filesystem::pat
 
 void SessionStore::remember(const std::filesystem::path& path, const SessionData& data,
                             std::optional<core::persistence::BundleFile::Position> position) const {
-    auto baseline = Log::baseline(path, data.messages, std::move(position));
+    auto baseline = Log::baseline(path, data, std::move(position));
     if (!baseline) return;
     std::lock_guard guard(log_->mutex);
     log_->files.insert_or_assign(path.string(), std::move(*baseline));

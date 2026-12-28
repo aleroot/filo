@@ -1,6 +1,9 @@
 #include "SessionUpdate.hpp"
 
+#include "../utils/StringUtils.hpp"
+
 #include <algorithm>
+#include <format>
 
 namespace core::agent {
 
@@ -24,6 +27,19 @@ namespace {
     return line + "\n";
 }
 
+/// What replaced a section of the system prompt that the folders decide.
+void append_section_change(std::string& changes, std::string_view section,
+                           const std::string& told, const std::string& now) {
+    if (told == now) return;
+    const auto content = core::utils::str::trim_ascii_view(now);
+    if (content.empty()) {
+        changes += std::format("The {} in the system prompt and in earlier updates no longer apply.\n", section);
+    } else {
+        changes += std::format("The {} are now these, in place of those in the system prompt and in earlier updates:\n{}\n",
+                               section, content);
+    }
+}
+
 } // namespace
 
 std::string render_session_update(const SessionSettings& told, const SessionSettings& now) {
@@ -32,6 +48,8 @@ std::string render_session_update(const SessionSettings& told, const SessionSett
         changes += render_mode_change(told.mode, now.mode);
     }
     changes += core::context::render_workspace_changes(told.workspace, now.workspace);
+    append_section_change(changes, "project instructions", told.steering, now.steering);
+    append_section_change(changes, "available skills", told.skills, now.skills);
     if (changes.empty()) {
         return {};
     }

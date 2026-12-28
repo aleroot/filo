@@ -395,7 +395,9 @@ TEST_CASE("AUTO verification failure escalates the live agent and fixes the fail
   CHECK(provider->reviews == 1);
   CHECK(std::filesystem::exists(workspace.root / "marker"));
   CHECK(std::ranges::any_of(provider->requests, [](const auto &request) {
-    return request.effort == "high" && request.prompt_plan.render().contains("BOOST execution contract");
+    return request.effort == "high" && std::ranges::any_of(request.messages, [](const auto &message) {
+      return message.synthetic && message.content.contains("BOOST execution contract");
+    });
   }));
 }
 

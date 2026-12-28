@@ -25,6 +25,9 @@ public:
         /// The advisor this session consults ("model" or "provider/model");
         /// unset means none.
         std::optional<std::string> advisor;
+        /// The saved session this one resumes, without the messages (@p replay
+        /// holds them): what its prompt cache is taken up from.
+        std::optional<core::session::SessionData> resumed;
     };
 
     AgentSession(std::shared_ptr<core::agent::Agent> agent,

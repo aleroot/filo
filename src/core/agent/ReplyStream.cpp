@@ -642,7 +642,6 @@ void Agent::ReplyStream::complete(const core::llm::Message& reply) {
         callbacks.on_status_log(std::format("\n[{}]\n", completion.status));
     }
     if (completion.action == core::session::TurnCompletionAction::Continue) {
-        turn.prompt_plan.reset();
         continue_with(completion.status, completion.message);
         return;
     }

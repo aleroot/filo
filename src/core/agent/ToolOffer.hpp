@@ -45,8 +45,6 @@ struct ToolOfferScope {
     bool read_only = false;
     /// The turn may call the named tool.
     std::function<bool(std::string_view)> allows;
-    /// Memory failed repeatedly and is gone for the rest of the turn.
-    bool without_memory = false;
     /// The turn's model plans for a cheaper one.
     bool plan_handoff = false;
     std::optional<core::llm::AdvisorBinding> advisor;

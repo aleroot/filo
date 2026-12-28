@@ -442,6 +442,14 @@ public:
                                        std::string_view provider_name,
                                        std::string_view model);
 
+    /// The prompt this conversation's cache starts with, for
+    /// session::SessionData::prompt.
+    [[nodiscard]] std::string saved_prompt() const;
+    /// Takes up the provider cache @p data's conversation was left with: its
+    /// key, its age and, while it can still be warm, the prompt it starts
+    /// with. Call it last, once the agent is set up as @p data was.
+    void restore_prompt_cache(const core::session::SessionData& data);
+
     using PromptCacheRefresh = core::agent::PromptCacheRefresh;
 
     /// Re-sends the last request on an isolated provider instance and stops
@@ -510,9 +518,12 @@ public:
 
     /// How load_history records the replacement in the execution journal.
     enum class HistoryLoad {
-        /// The messages come from outside this agent (resume, rewind, handoff):
+        /// The messages come from outside this agent (resume, handoff):
         /// journal a full snapshot so the journal can be read without the session.
         Resume,
+        /// The conversation goes back to an earlier point of itself, which the
+        /// provider still has cached: like Resume, but the prompt stays.
+        Rewind,
         /// Set the conversation aside (pass no messages) for an independent
         /// request such as a review unit. The set-aside messages are already
         /// journaled, so only a marker is.
@@ -522,7 +533,8 @@ public:
         Reattach,
     };
 
-    /// Restore history from a saved session.  Regenerates the system prompt.
+    /// Replace the conversation. Writes the system prompt again unless @p kind
+    /// says the conversation already has one.
     void load_history(std::vector<core::llm::Message> messages,
                       const std::string& context_summary,
                       const std::string& mode,
@@ -1115,6 +1127,7 @@ private:
     /// replaced the one it was last told about. Nothing before the
     /// conversation's first request: its system prompt tells it.
     void append_task_state_update_unlocked();
+    [[nodiscard]] PromptSources prompt_sources_unlocked() const;
     void refresh_stable_prompt_prefix_unlocked();
     void refresh_context_window_snapshot_unlocked() noexcept;
     [[nodiscard]] core::context::ContextTarget context_target_unlocked() const noexcept {

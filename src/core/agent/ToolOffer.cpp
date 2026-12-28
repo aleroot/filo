@@ -24,8 +24,7 @@ void ToolOffer::declare(core::llm::ChatRequest& request, const ToolOfferScope& s
     // goes through the turn's tool filter like every other.
     advisor_.declare(request, scope.advisor);
     std::erase_if(request.tools, [&](const core::llm::Tool& tool) {
-        return !scope.allows(tool.function.name)
-            || (scope.without_memory && tool.function.name == names::kMemory);
+        return !scope.allows(tool.function.name);
     });
     add_conversation_tools(request, scope);
     // Codex's web.run takes web_search's place where the model was

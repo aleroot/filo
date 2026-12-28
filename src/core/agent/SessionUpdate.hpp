@@ -27,6 +27,10 @@ inline constexpr std::string_view kTaskStateUpdateHeader = "[Task State Update]\
 struct SessionSettings {
     core::context::WorkspaceScope workspace;
     AgentMode mode = AgentMode::Build;
+    /// The project instructions and the skill catalog, as the prompt states
+    /// them: the workspace folders decide which apply.
+    std::string steering{};
+    std::string skills{};
 
     friend bool operator==(const SessionSettings&, const SessionSettings&) = default;
 };

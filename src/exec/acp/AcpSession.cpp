@@ -332,6 +332,9 @@ AgentSession::AgentSession(std::shared_ptr<core::agent::Agent> agent,
         if (message.role == "system") continue;
         agent_->append_history_message(message);
     }
+    if (const auto resumed = std::exchange(options_.resumed, std::nullopt)) {
+        agent_->restore_prompt_cache(*resumed);
+    }
     save();
     QuestionRouter::instance().add(id_, this);
 }
@@ -698,6 +701,7 @@ void AgentSession::save() const {
     }
     data.todos = agent_->get_todos();
     data.memory = agent_->session_memory();
+    data.prompt = agent_->saved_prompt();
     const auto totals = core::budget::BudgetTracker::get_instance().session_total(id_);
     data.stats.prompt_tokens = totals.prompt_tokens;
     data.stats.completion_tokens = totals.completion_tokens;
@@ -1174,7 +1178,7 @@ open_session(const OpenRequest& request, const HostOptions& host) {
         resumed = store.load_by_id(*request.resume_id);
         if (!resumed) return std::unexpected(OpenError::not_found("session not found"));
         id = resumed->session_id;
-        replay = resumed->messages;
+        replay = std::move(resumed->messages);
     } else {
         id = core::session::SessionStore::generate_id();
     }
@@ -1258,6 +1262,7 @@ open_session(const OpenRequest& request, const HostOptions& host) {
         .advisor = host.startup_advisor.has_value()
             ? core::llm::parse_advisor_selection(*host.startup_advisor)
             : std::optional<std::string>{},
+        .resumed = std::move(resumed),
     };
     return std::make_unique<AgentSession>(
         std::move(agent),

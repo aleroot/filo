@@ -782,6 +782,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
                 std::move(resumed_session->messages),
                 resumed_session->context_summary,
                 resumed_session->mode);
+            agent->restore_prompt_cache(*resumed_session);
             agent->set_session_goal(goal_manager.active_goal());
         }
         resumed_session.reset();
@@ -1129,6 +1130,7 @@ RunDiagnostics run_for_test(const RunOptions& options,
     data.goal = goal_manager.current();
     data.todos = agent->get_todos();
     data.memory = agent->session_memory();
+    data.prompt = agent->saved_prompt();
     data.stats.prompt_tokens = totals.prompt_tokens;
     data.stats.completion_tokens = totals.completion_tokens;
     data.stats.cost_usd = cost_usd;

@@ -1501,7 +1501,8 @@ TEST_CASE("Memory write failures cannot prevent the agent completing the task",
         });
     };
     CHECK(has_tool(provider->requests_[1], core::tools::names::kMemory));
-    CHECK(has_tool(provider->requests_[2], core::tools::names::kMemory) == correct);
+    // Withdrawing the tool would cost the provider's cache; a call is refused.
+    CHECK(has_tool(provider->requests_[2], core::tools::names::kMemory));
     if (correct) {
         CHECK(std::ranges::any_of(agent->get_history(), [](const auto& message) {
             return message.role == "tool" && message.name == core::tools::names::kMemory
@@ -3351,11 +3352,14 @@ TEST_CASE("Agent keeps attached files out of the stable prompt prefix",
     CHECK(first == second);
     CHECK(second.find("Screenshot.png") == std::string::npos);
     CHECK(second.find("Additional directories:") == std::string::npos);
-    // ... while granting a real directory still reaches the prompt.
-    CHECK(third != second);
-    CHECK_THAT(third, Catch::Matchers::ContainsSubstring("Additional directories:"));
-    CHECK_THAT(third, Catch::Matchers::ContainsSubstring("library"));
-    CHECK(third.find("Screenshot.png") == std::string::npos);
+    // ... and so does a real directory, which an update names instead.
+    CHECK(third == second);
+    const auto update = std::ranges::find_if(requests[2].messages, [](const auto& message) {
+        return message.synthetic && message.content.starts_with("[Session Update]");
+    });
+    REQUIRE(update != requests[2].messages.end());
+    CHECK_THAT(update->content, Catch::Matchers::ContainsSubstring("library"));
+    CHECK(update->content.find("Screenshot.png") == std::string::npos);
 }
 
 TEST_CASE("Agent exposes write_todos and injects its current plan", "[agent][prompt][todos]") {
@@ -4050,9 +4054,8 @@ TEST_CASE("A folder added while a turn runs reaches the model at its next step",
         return std::filesystem::path(change.path).filename() == "existing.txt";
     }));
 
-    // From the next turn the system prompt lists the folder, and the update
-    // is not repeated.
-    CHECK_THAT(prompt(3), Catch::Matchers::ContainsSubstring(dirs.sibling.string()));
+    // The next turn keeps the prefix too, and the update is not repeated.
+    CHECK(prompt(3) == prompt(0));
     CHECK(std::ranges::count_if(requests[3].messages, is_session_update) == 1);
 }
 
@@ -4097,7 +4100,7 @@ TEST_CASE("A folder added between turns is announced before the next prompt",
     CHECK_THAT(prompt(0), Catch::Matchers::ContainsSubstring(early.string()));
 
     // Between turns the update comes right before the prompt, naming only
-    // what changed, and the system prompt is rebuilt while nothing runs.
+    // what changed; the system prompt keeps the cached conversation.
     const auto& second = requests[1].messages;
     const auto update = std::ranges::find_if(second, is_session_update);
     REQUIRE(update != second.end());
@@ -4105,7 +4108,7 @@ TEST_CASE("A folder added between turns is announced before the next prompt",
     CHECK(std::next(update)->content == "second");
     CHECK_THAT(update->content, Catch::Matchers::ContainsSubstring(late.string()));
     CHECK(update->content.find(early.string()) == std::string::npos);
-    CHECK_THAT(prompt(1), Catch::Matchers::ContainsSubstring(late.string()));
+    CHECK(prompt(1) == prompt(0));
 
     // An attached file is not a workspace change: no update, same prefix.
     CHECK(std::ranges::count_if(requests[2].messages, is_session_update) == 1);
@@ -4182,6 +4185,13 @@ TEST_CASE("A session update names the new mode with its rules",
     CHECK(mode_at < added_at);
 
     CHECK(render_session_update(build, build).empty());
+
+    // An earlier update may have told the instructions that go now.
+    auto instructed = build;
+    instructed.steering = "Use tabs.";
+    CHECK_THAT(render_session_update(build, instructed), ContainsSubstring("Use tabs."));
+    CHECK_THAT(render_session_update(instructed, build),
+               ContainsSubstring("The project instructions in the system prompt and in earlier updates no longer apply."));
 }
 
 TEST_CASE("Switching mode between turns rewrites the system prompt",
@@ -4522,11 +4532,15 @@ TEST_CASE("AUTO enforces fresh verification after a successful mutation",
 
   const auto requests = provider->requests_snapshot();
   REQUIRE(requests.size() == 3);
-  CHECK_THAT(requests[1].prompt_plan.render(),
-             Catch::Matchers::ContainsSubstring("AUTO execution contract"));
-  CHECK_THAT(
-      requests[1].prompt_plan.render(),
-      Catch::Matchers::ContainsSubstring("Repository verification recipes"));
+  // The contract describes one turn, so it follows the prompt: the system
+  // prompt keeps the cached conversation.
+  CHECK_FALSE(requests[1].prompt_plan.render().contains("[AUTO execution contract"));
+  const auto contracts = std::ranges::count_if(
+      requests.back().messages, [](const core::llm::Message &message) {
+        return message.synthetic && message.content.starts_with("[AUTO execution contract")
+            && message.content.contains("Repository verification recipes");
+      });
+  CHECK(contracts == 1);
   CHECK_FALSE(std::ranges::any_of(
       requests.back().messages, [](const core::llm::Message &message) {
         return message.synthetic && message.content.contains("AUTO quality gate");
@@ -5316,6 +5330,125 @@ TEST_CASE("A memory the agent saves leaves the cached prompt prefix untouched",
     // provider's cache; the saved fact is already in the conversation.
     CHECK(next_turn == first);
     CHECK(next_turn.find("A concise durable fact") == std::string::npos);
+}
+
+namespace {
+
+/// A conversation one turn old whose project then gained a memory: a prompt
+/// written again for no reason of its own would recall it and differ.
+struct CachedConversation {
+    TempDir temp{std::filesystem::temp_directory_path() /
+        std::format("filo_cached_prompt_{}", core::session::SessionStore::generate_id())};
+    std::filesystem::path project = temp.path() / "project";
+    std::shared_ptr<CapturingProvider> provider = std::make_shared<CapturingProvider>();
+    core::tools::ToolManager tools;
+    std::shared_ptr<core::agent::Agent> agent;
+
+    CachedConversation() {
+        std::filesystem::create_directories(project);
+        auto context = test_support::make_session_context(core::workspace::WorkspaceSnapshot{
+            .primary = project, .enforce = true, .version = 1});
+        // The instructions of an added folder apply when the project has none.
+        context.steering_policy = {.mode = core::context::SteeringMode::Fallback};
+        const core::memory::MemoryStore store{temp.path() / "memory.json"};
+        agent = std::make_shared<core::agent::Agent>(
+            provider, tools, context, temp.path() / "results", nullptr, nullptr, nullptr,
+            std::make_shared<core::memory::MemorySystem>(
+                store, std::make_shared<core::memory::NullToolRecoveryMemory>()));
+        REQUIRE(store.for_context(context).remember("A fact known from the start.").ok);
+        send_and_wait(agent, "first");
+        REQUIRE(store.for_context(context).remember("A fact learned later.").ok);
+    }
+
+    core::llm::ChatRequest next(const std::string& prompt = "next") {
+        send_and_wait(agent, prompt);
+        return provider->requests_snapshot().back();
+    }
+    [[nodiscard]] std::string first_prompt() const {
+        return provider->requests_snapshot().front().prompt_plan.render();
+    }
+};
+
+} // namespace
+
+TEST_CASE("What happens between turns leaves the cached prompt prefix untouched",
+          "[agent][prompt][cache][regression]") {
+    CachedConversation chat;
+    REQUIRE(chat.first_prompt().contains("A fact known from the start."));
+
+    SECTION("a fork report, a shell command or a review joins the history") {
+        REQUIRE(chat.agent->append_history_message(
+            {.role = "user", .content = "[Fork report] done", .synthetic = true}));
+    }
+    SECTION("the session is branched") {
+        chat.agent->set_session_id("branch01");
+    }
+    SECTION("the mode is cycled back to where it was") {
+        chat.agent->set_mode("PLAN");
+        chat.agent->set_mode("BUILD");
+    }
+    SECTION("a review unit borrows the agent") {
+        using Load = core::agent::Agent::HistoryLoad;
+        const auto history = chat.agent->get_history();
+        chat.agent->load_history({}, "", "BUILD", Load::Detach);
+        CHECK(chat.next("Review this unit.").prompt_plan.render().contains("A fact learned later."));
+        chat.agent->load_history(history, "", "BUILD", Load::Reattach);
+    }
+    SECTION("the conversation is rewound") {
+        const auto kept = chat.agent->get_history();
+        chat.next("A prompt sent by mistake.");
+        chat.agent->load_history(kept, "", "BUILD", core::agent::Agent::HistoryLoad::Rewind);
+    }
+    CHECK(chat.next().prompt_plan.render() == chat.first_prompt());
+
+    // What the user asks to change about memory does rewrite it.
+    chat.agent->refresh_system_prompt();
+    CHECK(chat.next().prompt_plan.render().contains("A fact learned later."));
+}
+
+TEST_CASE("A folder added mid-conversation brings its instructions in the update",
+          "[agent][workspace][cache]") {
+    CachedConversation chat;
+    const auto folder = chat.temp.path() / "library";
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "AGENTS.md") << "Always use the library naming rules.";
+    REQUIRE(chat.agent->grant_workspace_paths({folder}) == 1);
+
+    const auto told = chat.next();
+    CHECK(told.prompt_plan.render() == chat.first_prompt());
+    const auto update = std::ranges::find_if(told.messages, is_session_update);
+    REQUIRE(update != told.messages.end());
+    CHECK(update->content.contains(folder.string()));
+    CHECK(update->content.contains("Always use the library naming rules."));
+
+    // Compaction costs the cache anyway, so the prompt states it from then on.
+    chat.agent->compact_history("What happened so far.");
+    const auto compacted = chat.next();
+    CHECK(compacted.prompt_plan.render().contains("Always use the library naming rules."));
+    CHECK(compacted.prompt_plan.render().contains(folder.string()));
+}
+
+TEST_CASE("The system message says what the frozen prompt says when the plan of work changes",
+          "[agent][prompt][cache][todos][regression]") {
+    CachedConversation chat;
+    REQUIRE(chat.agent->add_todo("Measure the cache."));
+    const auto next = chat.next();
+    // Gemini's wire reads the system message rather than the plan.
+    REQUIRE(next.messages.front().role == "system");
+    CHECK(next.messages.front().content == chat.first_prompt());
+    CHECK(next.messages.front().content
+          == chat.provider->requests_snapshot().front().messages.front().content);
+    const auto told = [](const core::llm::ChatRequest& request) {
+        return std::ranges::count_if(request.messages, [](const auto& message) {
+            return message.synthetic && message.content.contains("Measure the cache.");
+        });
+    };
+    CHECK(told(next) == 1);
+
+    // Undoing the turn drops the update with it, so the next one repeats it.
+    chat.agent->undo_last();
+    chat.agent->undo_last();
+    CHECK(told(chat.next()) == 1);
 }
 
 TEST_CASE("A fork that adopts its parent's prompt seed starts with the parent's request",

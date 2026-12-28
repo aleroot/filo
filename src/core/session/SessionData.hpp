@@ -129,6 +129,10 @@ struct SessionData {
     std::vector<SessionTodoItem> todos;
     /// Absent in sessions saved before it was recorded.
     std::optional<SessionMemory> memory;
+    /// The system prompt the provider may have cached ahead of @c messages
+    /// (agent::PromptState::saved), opaque here; empty when there is none.
+    /// Absent in sessions saved before it was recorded.
+    std::optional<std::string> prompt;
     /// Where this conversation was forked from, and the forks it started.
     core::fork::Lineage forks;
 
