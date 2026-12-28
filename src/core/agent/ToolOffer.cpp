@@ -35,9 +35,8 @@ void ToolOffer::declare(core::llm::ChatRequest& request, const ToolOfferScope& s
             tool.function = core::tools::web_run_definition(request.model, web->literature_search);
         }
     }
-    // A read-only mode offers no tool that writes, nor the handoff to a model
-    // that would.
-    if (scope.read_only) {
+    // The tools that write, and the handoff to a model that would.
+    if (scope.withhold_writes) {
         std::erase_if(request.tools, [](const core::llm::Tool& tool) {
             return is_withheld_when_read_only(tool.function.name);
         });

@@ -8,6 +8,7 @@
 #include "core/agent/Agent.hpp"
 #include "core/agent/RepositoryContextMessage.hpp"
 #include "core/scm/GitWorkspaceCoordinator.hpp"
+#include "core/context/PromptFramingFactory.hpp"
 #include "core/context/SessionContext.hpp"
 #include "core/commands/CommandExecutor.hpp"
 #include "core/commands/GoalExecutor.hpp"
@@ -4161,65 +4162,76 @@ TEST_CASE("A session update names the new mode with its rules",
 
     auto research = build;
     research.mode = AgentMode::Research;
-    const auto to_research = render_session_update(build, research);
+    const auto to_research = render_session_update(build, research, "Only plan.");
     CHECK(to_research.starts_with("[Session Update]\n"));
     CHECK_THAT(to_research, ContainsSubstring("not a new instruction"));
     CHECK_THAT(to_research, ContainsSubstring(
         "Mode is now RESEARCH (was BUILD): Inspect and plan without modifying the workspace. "
-        "Do not modify files; the tools that would are no longer offered."));
+        "Do not modify files; calls to the tools that would are refused."));
+    CHECK_THAT(to_research, ContainsSubstring("Its rules replace those of any earlier mode:\nOnly plan."));
     CHECK(to_research.find("workspace is now") == std::string::npos);
     CHECK_FALSE(to_research.ends_with('\n'));
 
-    CHECK_THAT(render_session_update(research, build),
+    CHECK_THAT(render_session_update(research, build, {}),
                ContainsSubstring("Mode is now BUILD (was RESEARCH): Build software methodically "
                                  "with normal agent autonomy. You may modify files again."));
 
     // One message carries every change, the mode first.
     auto both = research;
     both.workspace.directories = {"/work/lib"};
-    const auto combined = render_session_update(build, both);
+    const auto combined = render_session_update(build, both, {});
     const auto mode_at = combined.find("Mode is now RESEARCH");
     const auto added_at = combined.find("Added to the workspace");
     REQUIRE(mode_at != std::string::npos);
     REQUIRE(added_at != std::string::npos);
     CHECK(mode_at < added_at);
 
-    CHECK(render_session_update(build, build).empty());
+    CHECK(render_session_update(build, build, "Unused.").empty());
 
     // An earlier update may have told the instructions that go now.
     auto instructed = build;
     instructed.steering = "Use tabs.";
-    CHECK_THAT(render_session_update(build, instructed), ContainsSubstring("Use tabs."));
-    CHECK_THAT(render_session_update(instructed, build),
+    CHECK_THAT(render_session_update(build, instructed, {}), ContainsSubstring("Use tabs."));
+    CHECK_THAT(render_session_update(instructed, build, {}),
                ContainsSubstring("The project instructions in the system prompt and in earlier updates no longer apply."));
 }
 
-TEST_CASE("Switching mode between turns rewrites the system prompt",
-          "[agent][session-update][regression]") {
+TEST_CASE("Switching mode between turns tells the model and keeps the cached prompt",
+          "[agent][session-update][cache][regression]") {
     auto provider = std::make_shared<CapturingProvider>();
     auto agent = std::make_shared<core::agent::Agent>(
         provider, core::tools::ToolManager::get_instance(),
         test_support::make_workspace_session_context());
-    // Filo's own framing: one framing for every mode, which is what left the
-    // prompt stating the old mode.
-    agent->set_active_model("claude-opus-5-5");
+    const auto* const model = GENERATE("claude-opus-5-5", "gpt-6.3-astra");
+    agent->set_active_model(model);
 
     send_and_wait(agent, "first");
     agent->set_mode("PLAN");
     send_and_wait(agent, "second");
+    send_and_wait(agent, "third");
 
     const auto requests = provider->requests_snapshot();
-    REQUIRE(requests.size() == 2);
-    CHECK_THAT(requests[0].prompt_plan.render(),
-               Catch::Matchers::ContainsSubstring("running in BUILD mode"));
-    const auto second = requests[1].prompt_plan.render();
-    CHECK_THAT(second, Catch::Matchers::ContainsSubstring("running in RESEARCH mode"));
-    CHECK(second.find("running in BUILD mode") == std::string::npos);
-    // The history's system message says the same as the plan.
-    REQUIRE_FALSE(requests[1].messages.empty());
-    CHECK(requests[1].messages[0].role == "system");
-    CHECK_THAT(requests[1].messages[0].content,
-               Catch::Matchers::ContainsSubstring("running in RESEARCH mode"));
+    REQUIRE(requests.size() == 3);
+    for (const auto& request : requests) {
+        CHECK(request.prompt_plan.render() == requests[0].prompt_plan.render());
+        CHECK(request.messages.front().content == requests[0].messages.front().content);
+    }
+    // The model gets the new mode's rules in full, once, ahead of the prompt.
+    const auto& messages = requests[2].messages;
+    REQUIRE(std::ranges::count_if(messages, is_session_update) == 1);
+    const auto update = std::ranges::find_if(messages, is_session_update);
+    CHECK(update->content.contains("Mode is now RESEARCH (was BUILD)"));
+    const auto rules = core::context::prompt_framing_for(model, "RESEARCH", nullptr)->mode_rules("RESEARCH");
+    REQUIRE_FALSE(rules.empty());
+    CHECK(update->content.contains(rules));
+    CHECK(std::ranges::find(messages, std::string_view("second"), &core::llm::Message::content) > update);
+
+    // Compaction costs the cache anyway, so the prompt states the mode from then on.
+    agent->compact_history("What happened so far.");
+    send_and_wait(agent, "fourth");
+    const auto compacted = provider->requests_snapshot().back();
+    CHECK(compacted.prompt_plan.render().contains(rules));
+    CHECK(std::ranges::none_of(compacted.messages, is_session_update));
 }
 
 TEST_CASE("A mode switched while a turn runs reaches the model at its next step",
@@ -4269,9 +4281,9 @@ TEST_CASE("A mode switched while a turn runs reaches the model at its next step"
                Catch::Matchers::ContainsSubstring("Mode is now RESEARCH (was BUILD)"));
     CHECK(offers(requests[0], "write_file"));
     CHECK_FALSE(offers(requests[1], "write_file"));
-    // The running turn keeps its cached prompt; the next turn states the mode.
+    // The conversation keeps its cached prompt.
     CHECK(prompt(1) == prompt(0));
-    CHECK_THAT(prompt(2), Catch::Matchers::ContainsSubstring("running in RESEARCH mode"));
+    CHECK(prompt(2) == prompt(0));
     CHECK(std::ranges::count_if(requests[2].messages, is_session_update) == 1);
 }
 
@@ -5660,6 +5672,102 @@ TEST_CASE("A read-only mode refuses a write tool the conversation still declares
         send_and_wait(agent, "write it");
         CHECK(write->execution_count() == 1);
     }
+}
+
+TEST_CASE("A read-only mode keeps the declared tools where dropping them costs the cache",
+          "[agent][tools][mode][cache][regression]") {
+    core::tools::ToolManager tools;
+    tools.register_tool(std::make_shared<CountingTool>(std::string(core::tools::names::kWriteFile)));
+    const bool wire_takes_changes = GENERATE(false, true);
+    const auto provider = std::make_shared<DeclaredToolsProvider>(wire_takes_changes);
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+
+    send_and_wait(agent, "build it");
+    agent->set_mode("PLAN");
+    send_and_wait(agent, "plan it");
+    agent->set_mode("BUILD");
+    send_and_wait(agent, "go on");
+
+    const auto requests = provider->requests_snapshot();
+    REQUIRE(requests.size() == 3);
+    const auto names = [](const core::llm::ChatRequest& request) {
+        std::vector<std::string> declared;
+        for (const auto& tool : request.tools) declared.push_back(tool.function.name);
+        return declared;
+    };
+    CHECK(offers_tool(requests[1], core::tools::names::kWriteFile) == !wire_takes_changes);
+    CHECK((names(requests[1]) == names(requests[0])) == !wire_takes_changes);
+    CHECK(names(requests[2]) == names(requests[0]));
+}
+
+namespace {
+
+/// A model whose live catalog card can change while a conversation runs.
+class CatalogProvider final : public core::llm::LLMProvider {
+public:
+    core::llm::ModelInfo card;
+
+    void stream_response(const core::llm::ChatRequest& request,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        requests.push_back(request);
+        callback(core::llm::StreamChunk::make_content("ok"));
+        callback(core::llm::StreamChunk::make_final());
+    }
+    [[nodiscard]] std::optional<core::llm::ModelInfo> catalog_card(std::string_view) const override {
+        return card;
+    }
+    [[nodiscard]] core::llm::PromptCacheProfile prompt_cache_profile(std::string_view) const noexcept override {
+        auto profile = core::llm::PromptCacheProfile::documented(std::chrono::minutes{5}, true);
+        profile.tool_changes_in_conversation = true;
+        return profile;
+    }
+
+    std::vector<core::llm::ChatRequest> requests;
+};
+
+} // namespace
+
+TEST_CASE("A catalog card that changes mid-conversation keeps the cached prompt",
+          "[agent][tools][cache][regression]") {
+    namespace names = core::tools::names;
+    core::tools::ToolManager tools;
+    const auto provider = std::make_shared<CatalogProvider>();
+    provider->card.instructions_template = "You are Codex.";
+    provider->card.experimental_supported_tools = {std::string(names::kSendMessageToUserAsync), "clock"};
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider, tools, test_support::make_workspace_session_context());
+    agent->set_active_model("gpt-6.3-astra");
+
+    send_and_wait(agent, "first");
+    provider->card.experimental_supported_tools = {"clock"};
+    SECTION("only the tools it lists") {}
+    SECTION("its instructions too") { provider->card.instructions_template = "You are Codex, revised."; }
+    send_and_wait(agent, "second");
+
+    REQUIRE(provider->requests.size() == 2);
+    const auto& first = provider->requests[0];
+    const auto& second = provider->requests[1];
+    CHECK(offers_tool(first, names::kSendMessageToUserAsync));
+    CHECK_FALSE(offers_tool(second, names::kSendMessageToUserAsync));
+    CHECK(second.prompt_plan.render() == first.prompt_plan.render());
+    // The tools first declared stay, and the change is recorded where it happened.
+    const auto declared = [](const core::llm::Message& message) { return message.tool_declarations.baseline; };
+    const auto before = std::ranges::find_if(first.messages, declared);
+    const auto after = std::ranges::find_if(second.messages, declared);
+    REQUIRE(before != first.messages.end());
+    REQUIRE(after != second.messages.end());
+    CHECK(after->content == before->content);
+    CHECK(after->tool_declarations.declared.size() == before->tool_declarations.declared.size());
+    CHECK(second.messages.back().tool_declarations.removed
+          == std::vector<std::string>{std::string(names::kSendMessageToUserAsync)});
+
+    // Another model has nothing cached, so it reads its own prompt.
+    const auto cached = first.prompt_plan.render();
+    provider->card = {};
+    agent->set_active_model("claude-opus-5-5");
+    send_and_wait(agent, "third");
+    CHECK(provider->requests.back().prompt_plan.render() != cached);
 }
 
 TEST_CASE("A tool selection withholds built-in tools from requests, prompt and execution",

@@ -41,8 +41,8 @@ struct ToolOfferScope {
     /// The window of the model the request goes to; bounds the tools it
     /// declares up front (core::tools::offer_deferred_tools).
     std::size_t context_window_tokens = 0;
-    /// The mode forbids changes (PLAN, RESEARCH).
-    bool read_only = false;
+    /// Leave out the tools a read-only mode refuses (is_withheld_when_read_only).
+    bool withhold_writes = false;
     /// The turn may call the named tool.
     std::function<bool(std::string_view)> allows;
     /// The turn's model plans for a cheaper one.

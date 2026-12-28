@@ -294,6 +294,7 @@ namespace {
 class HarnessFraming final : public core::context::PromptFraming {
 public:
     std::string runtime(std::string_view, const core::tools::ToolSelection&) const override { return {}; }
+    std::string mode_rules(std::string_view) const override { return {}; }
     std::string workspace(const core::context::SessionContext&) const override { return {}; }
     std::string steering(const core::context::SteeringLoadResult&, std::string_view) const override {
         return {};
@@ -361,7 +362,7 @@ TEST_CASE("The plan handoff is offered whole, and never in a read-only mode", "[
     fixture.refused = {std::string(names::kEnterPlanMode)};
     CHECK_FALSE(std::ranges::contains(fixture.names(scope), names::kExitPlanMode));
     fixture.refused.clear();
-    scope.read_only = true;
+    scope.withhold_writes = true;
     CHECK_FALSE(std::ranges::contains(fixture.names(scope), names::kExitPlanMode));
 }
 
@@ -370,7 +371,7 @@ TEST_CASE("A read-only mode offers no tool that writes", "[tool-offer]") {
     OfferFixture fixture(registry.tools);
     auto scope = fixture.scope();
     CHECK(std::ranges::contains(fixture.names(scope), std::string_view("write_file")));
-    scope.read_only = true;
+    scope.withhold_writes = true;
     CHECK_FALSE(std::ranges::contains(fixture.names(scope), std::string_view("write_file")));
 }
 

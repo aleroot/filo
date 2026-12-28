@@ -100,14 +100,13 @@ std::string PromptState::saved() const {
 
 bool PromptState::resume(std::string_view saved,
                          std::span<const core::llm::Message> conversation) {
-    using enum core::context::ContextLayerKind;
     auto seed = decode_prompt_seed(saved);
     if (!seed || seed->settings.workspace.primary != frozen_.settings.workspace.primary
-        || layer_content(seed->plan, RuntimeInstructions)
-            != layer_content(frozen_.plan, RuntimeInstructions)) {
+        || seed->tools != frozen_.tools) {
         return false;
     }
     seed->framing = std::move(frozen_.framing);
+    seed->target = std::move(frozen_.target);
     seed->workflows = std::move(frozen_.workflows);
     seed->awaiting_insights = frozen_.awaiting_insights;
     seed->outdated = true;
@@ -127,10 +126,17 @@ void PromptState::take_insights(const PromptSources& sources) {
     frozen_.awaiting_insights = false;
 }
 
-bool PromptState::reframe(std::shared_ptr<const core::context::PromptFraming> framing) {
+bool PromptState::reframe(std::shared_ptr<const core::context::PromptFraming> framing,
+                          std::string target) {
+    const bool same_target = frozen_.target == target;
+    frozen_.target = std::move(target);
     if (frozen_.framing && frozen_.framing->same_as(*framing)) return false;
     frozen_.framing = std::move(framing);
-    invalidate(Memories::Keep);
+    if (same_target) {
+        outdate();
+    } else {
+        invalidate(Memories::Keep);
+    }
     return true;
 }
 
@@ -164,6 +170,7 @@ void PromptState::refresh(const PromptSources& sources) {
     }
     frozen_.prefix = frozen_.plan.render();
     frozen_.settings = settings_of(sources.session, sources.mode, frozen_.plan);
+    frozen_.tools = sources.tools;
     frozen_.carried = false;
     frozen_.outdated = false;
     stale_ = false;
@@ -216,7 +223,9 @@ std::optional<core::llm::Message> PromptState::session_update(
             && now.workspace.primary == frozen_.announced_settings->workspace.primary)) {
         now = settings_of(session, mode, project_builder(session, mode).build_plan());
     }
-    auto content = render_session_update(*frozen_.announced_settings, now);
+    auto content = render_session_update(
+        *frozen_.announced_settings, now,
+        frozen_.framing ? frozen_.framing->mode_rules(to_string(mode)) : std::string{});
     frozen_.announced_settings = std::move(now);
     if (content.empty()) return std::nullopt;
     return announce(std::move(content));

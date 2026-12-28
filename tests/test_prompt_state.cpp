@@ -37,7 +37,7 @@ struct PromptFixture {
                         .conversation = conversation, .memory = memory});
     }
     PromptFixture() {
-        CHECK(prompt.reframe(core::context::prompt_framing_for("model", "BUILD", nullptr)));
+        CHECK(prompt.reframe(core::context::prompt_framing_for("model", "BUILD", nullptr), "model"));
         refresh();
     }
 };
@@ -52,7 +52,7 @@ TEST_CASE("The prompt is written again only when something it describes changed"
     // Nothing said the mode changed, so the cached bytes stay.
     fixture.refresh(AgentMode::Research);
     CHECK(prompt.seed().prefix == built);
-    CHECK_FALSE(prompt.reframe(core::context::prompt_framing_for("model", "BUILD", nullptr)));
+    CHECK_FALSE(prompt.reframe(core::context::prompt_framing_for("model", "BUILD", nullptr), "model"));
 
     prompt.invalidate(PromptState::Memories::Keep);
     fixture.refresh(AgentMode::Research);

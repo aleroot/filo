@@ -33,30 +33,47 @@ std::string render_workspace_paths(const SessionContext& session_context) {
     return section;
 }
 
+namespace {
+
+/// What @p mode asks for; it opens the instructions.
+[[nodiscard]] std::string_view mode_opening(std::string_view mode) {
+    if (mode == "AUTO") return kAutoContractInstructions;
+    if (mode == "PLAN" || mode == "RESEARCH") {
+        return "Analyse, research, and plan. Do NOT modify files (avoid apply_patch / write_file). "
+               "Use read and search tools to understand the codebase, then propose a plan.\n"
+               "- Explore before asking: run at least one targeted read or search pass before "
+               "any question, and never ask what one tool call can answer.\n"
+               "- Planning the work is not doing the work: no edits and no state-changing "
+               "commands; read-only builds or tests are fine.\n"
+               "- Make the plan decision-complete: approach, files to touch, verification "
+               "steps, risks, and any assumptions you could not resolve from the code.";
+    }
+    if (mode == "EXECUTE") {
+        return "Execute instructions directly. Use tools to modify files and run commands "
+               "when appropriate; client-side permission prompts still apply. Close every "
+               "mutation with verification evidence you actually observed.";
+    }
+    return "Build software methodically. Search, read, edit, and run commands. "
+           "Verify your changes where possible. Ask clarifying questions only when truly needed.";
+}
+
+constexpr std::string_view kDebugLoop =
+    "Debug with a reproduce -> isolate -> fix -> verify loop. "
+    "Reproduce before editing; check the evidence supports this specific fix; a "
+    "familiar-looking symptom may have a different cause. "
+    "Fix root causes, not symptoms: no deleted assertions, no masking fallbacks. "
+    "Rerun the failing command with its surrounding suite, not just one case. "
+    "If two attempts on the same path fail or the bug won't reproduce, stop and "
+    "report what you know.";
+
+} // namespace
+
 std::string FiloPromptFraming::runtime(std::string_view mode,
                                        const core::tools::ToolSelection& tools) const {
     std::string prompt =
         "You are Filo, an advanced AI coding assistant running in " + std::string(mode) + " mode.\n\n";
-    if (mode == "AUTO") {
-        prompt += kAutoContractInstructions;
-        prompt += " Where the contract is silent, the defaults below apply.";
-    } else if (mode == "PLAN" || mode == "RESEARCH") {
-        prompt += "Analyse, research, and plan. Do NOT modify files (avoid apply_patch / write_file). "
-                  "Use read and search tools to understand the codebase, then propose a plan.\n"
-                  "- Explore before asking: run at least one targeted read or search pass before "
-                  "any question, and never ask what one tool call can answer.\n"
-                  "- Planning the work is not doing the work: no edits and no state-changing "
-                  "commands; read-only builds or tests are fine.\n"
-                  "- Make the plan decision-complete: approach, files to touch, verification "
-                  "steps, risks, and any assumptions you could not resolve from the code.";
-    } else if (mode == "EXECUTE") {
-        prompt += "Execute instructions directly. Use tools to modify files and run commands "
-                  "when appropriate; client-side permission prompts still apply. Close every "
-                  "mutation with verification evidence you actually observed.";
-    } else {
-        prompt += "Build software methodically. Search, read, edit, and run commands. "
-                  "Verify your changes where possible. Ask clarifying questions only when truly needed.";
-    }
+    prompt += mode_opening(mode);
+    if (mode == "AUTO") prompt += " Where the contract is silent, the defaults below apply.";
 
     if (guidance_ == nullptr) {
         prompt += render_working_rules({}, tools);
@@ -76,16 +93,20 @@ std::string FiloPromptFraming::runtime(std::string_view mode,
     }
 
     if (mode == "DEBUG") {
-        prompt += "\nDebug with a reproduce -> isolate -> fix -> verify loop. "
-                  "Reproduce before editing; check the evidence supports this specific fix; a "
-                  "familiar-looking symptom may have a different cause. "
-                  "Fix root causes, not symptoms: no deleted assertions, no masking fallbacks. "
-                  "Rerun the failing command with its surrounding suite, not just one case. "
-                  "If two attempts on the same path fail or the bug won't reproduce, stop and "
-                  "report what you know.";
+        prompt += "\n";
+        prompt += kDebugLoop;
     }
 
     return prompt;
+}
+
+std::string FiloPromptFraming::mode_rules(std::string_view mode) const {
+    std::string rules(mode_opening(mode));
+    if (mode == "DEBUG") {
+        rules += "\n";
+        rules += kDebugLoop;
+    }
+    return rules;
 }
 
 std::string FiloPromptFraming::workspace(const SessionContext& session_context) const {

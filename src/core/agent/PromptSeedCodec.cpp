@@ -81,6 +81,7 @@ std::string encode_prompt_seed(const PromptState::Seed& seed) {
         write_array(out, "memory_entry_ids", seed.memory_entry_ids,
                     [&](const std::string& id) { out.str(id); });
         out.comma();
+        out.kv_str("tools", seed.tools.to_setting()).comma();
         write_settings(out, "settings", seed.settings, seed.settings);
         out.comma();
         write_settings(out, "announced_settings", seed.announced_settings.value_or(seed.settings),
@@ -123,6 +124,11 @@ std::optional<PromptState::Seed> decode_prompt_seed(std::string_view json) {
         seed.prefix = seed.plan.render();
         for (const element id : simdjson::dom::array(root["memory_entry_ids"])) {
             seed.memory_entry_ids.emplace_back(std::string_view(id));
+        }
+        // Absent from a session an older version saved: every tool.
+        std::string_view tools;
+        if (root["tools"].get(tools) == simdjson::SUCCESS) {
+            seed.tools = core::tools::ToolSelection::from_setting(tools);
         }
         seed.settings = read_settings(root["settings"], describe_project(seed.plan));
         seed.announced_settings = read_settings(root["announced_settings"], seed.settings);

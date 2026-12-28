@@ -23,6 +23,8 @@ public:
 
     [[nodiscard]] std::string runtime(std::string_view mode,
                                       const core::tools::ToolSelection& tools) const override;
+    /// The collaboration block is that of the mode this framing was made for.
+    [[nodiscard]] std::string mode_rules(std::string_view mode) const override;
     [[nodiscard]] std::string workspace(const SessionContext& session_context) const override;
     [[nodiscard]] std::string steering(const SteeringLoadResult& loaded,
                                        std::string_view withheld_notice) const override;

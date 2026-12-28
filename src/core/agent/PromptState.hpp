@@ -69,12 +69,16 @@ public:
         /// How the prompt is written for the current model and mode
         /// (context::prompt_framing_for).
         std::shared_ptr<const core::context::PromptFraming> framing;
+        /// The provider and model @c framing is for.
+        std::string target;
         core::context::PromptPlan plan;
         /// @c plan, rendered.
         std::string prefix;
         /// The memories @c plan recalls.
         std::vector<std::string> memory_entry_ids;
         core::session::WorkflowHints workflows;
+        /// The built-in tools @c plan names.
+        core::tools::ToolSelection tools;
         /// The session settings @c plan describes.
         SessionSettings settings;
         /// The session settings the model was last told about: by the prompt
@@ -106,9 +110,13 @@ public:
     [[nodiscard]] const std::shared_ptr<const core::context::PromptFraming>& framing() const noexcept {
         return frozen_.framing;
     }
-    /// Writes the prompt as @p framing does from its next refresh on. False
-    /// when it already is written that way.
-    [[nodiscard]] bool reframe(std::shared_ptr<const core::context::PromptFraming> framing);
+    /// Writes the prompt as @p framing does for @p target, the provider and
+    /// model that read it. False when it already is written that way. Another
+    /// target has none of the conversation cached and reads a new prompt at
+    /// once. For the same one, whose mode or catalog card changed, the prompt
+    /// is only outdated.
+    [[nodiscard]] bool reframe(std::shared_ptr<const core::context::PromptFraming> framing,
+                               std::string target);
 
     /// What a prompt written again says about memories. Their order follows
     /// the conversation, so recalling them again changes the prompt even when
@@ -142,9 +150,11 @@ public:
     /// the conversation with. Empty when no request carried the current one.
     [[nodiscard]] std::string saved() const;
     /// Takes up what saved() returned when @p conversation was saved, in place
-    /// of the prompt just written. False, changing nothing, when that one has
-    /// other instructions or another project: the provider's cache is lost
-    /// then. Any other difference reaches the model as an update.
+    /// of the prompt just written, for the same provider and model. False,
+    /// changing nothing, when that one names other tools or another project.
+    /// New settings reach the model as an update. New instructions (the
+    /// model's catalog card, which a starting process has yet to fetch, or
+    /// another version of Filo) wait until the prompt is written again.
     [[nodiscard]] bool resume(std::string_view saved,
                               std::span<const core::llm::Message> conversation);
 

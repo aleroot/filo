@@ -1005,9 +1005,9 @@ void Agent::set_mode(const std::string &mode) {
   std::lock_guard lock(conversation_mutex_);
   if (current_mode_ != parsed) {
     current_mode_ = parsed;
-    // The prompt states the mode whatever its framing, so it is rebuilt even
-    // when the framing stays the same (retarget then leaves it alone).
-    prompt_.invalidate(PromptState::Memories::Keep);
+    // The prompt states the mode whatever its framing. A conversation already
+    // running is told by a [Session Update].
+    prompt_.outdate();
     retarget_prompt_unlocked(active_model_);
     refresh_stable_prompt_state_unlocked();
   }
@@ -1348,7 +1348,9 @@ void Agent::retarget_prompt_unlocked(std::string_view model) {
     const auto card = provider_ ? provider_->catalog_card(model) : std::nullopt;
     auto framing = core::context::prompt_framing_for(
         model, to_string(current_mode_), card ? &*card : nullptr);
-    if (prompt_.reframe(std::move(framing))) refresh_stable_prompt_state_unlocked();
+    if (prompt_.reframe(std::move(framing), std::format("{}/{}", active_provider_name_, model))) {
+        refresh_stable_prompt_state_unlocked();
+    }
 }
 
 core::context::SessionContext Agent::session_context_snapshot() const {
@@ -1485,12 +1487,17 @@ void Agent::offer_tools(core::llm::ChatRequest& request, const TurnState& turn_s
         std::lock_guard lock(conversation_mutex_);
         framing = prompt_.framing();
     }
+    // Declared tools are part of the cached prefix. Where the wire cannot say
+    // in the conversation that some are gone, a read-only mode keeps them
+    // declared and only refuses their calls (ToolGates::withheld_by_mode).
+    const auto cache = turn_state.provider->prompt_cache_profile(request.model);
+    const bool losing_tools_costs_cache = cache.remote() && !cache.tool_changes_in_conversation;
     tool_offer_.declare(request, {
         .session = scope.session,
         .context_window_tokens = static_cast<std::size_t>(std::max(
             0, core::context::ContextWindowTracker::resolve_max_context_tokens(
                    turn_state.provider, request.model))),
-        .read_only = is_read_only_mode(scope.mode),
+        .withhold_writes = is_read_only_mode(scope.mode) && !losing_tools_costs_cache,
         .allows = [&](std::string_view name) { return turn_callbacks.allows_tool(name); },
         .plan_handoff = turn_state.plan_handoff != nullptr,
         .advisor = turn_state.advisor,
@@ -3067,6 +3074,7 @@ void Agent::load_history(std::vector<core::llm::Message> messages,
         prompt_.outdate();
     }
     prompt_.restore_project_facts(conversation_.messages());
+    retarget_prompt_unlocked(active_model_);  // the loaded mode may have its own framing
     refresh_stable_prompt_state_unlocked();
   }
   if (provider_to_reset) {

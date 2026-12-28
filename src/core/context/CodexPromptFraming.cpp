@@ -172,15 +172,20 @@ std::string CodexPromptFraming::runtime(std::string_view mode,
     adapt_search_rule(prompt, tools);
     prompt += "\n\n";
     prompt += permissions_instructions();
-    if (!prompt_.collaboration.empty()) {
+    if (const auto rules = mode_rules(mode); !rules.empty()) {
         prompt += "\n\n";
-        prompt += prompt_.collaboration;
-    }
-    if (mode == "AUTO") {
-        prompt += "\n\n";
-        prompt += kAutoContractInstructions;
+        prompt += rules;
     }
     return prompt;
+}
+
+std::string CodexPromptFraming::mode_rules(std::string_view mode) const {
+    std::string rules = prompt_.collaboration;
+    if (mode == "AUTO") {
+        if (!rules.empty()) rules += "\n\n";
+        rules += kAutoContractInstructions;
+    }
+    return rules;
 }
 
 std::string CodexPromptFraming::workspace(const SessionContext& session_context) const {

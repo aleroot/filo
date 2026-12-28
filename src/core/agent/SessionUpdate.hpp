@@ -36,9 +36,11 @@ struct SessionSettings {
 };
 
 /// The `[Session Update]` message that tells the model its settings went from
-/// @p told, what it was last told, to @p now. Empty when nothing it is told
-/// about changed.
+/// @p told, what it was last told, to @p now. A new mode comes with
+/// @p mode_rules, what the prompt would say about it
+/// (PromptFraming::mode_rules). Empty when nothing it is told about changed.
 [[nodiscard]] std::string render_session_update(const SessionSettings& told,
-                                                const SessionSettings& now);
+                                                const SessionSettings& now,
+                                                std::string_view mode_rules);
 
 } // namespace core::agent

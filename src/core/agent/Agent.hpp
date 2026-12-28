@@ -1101,8 +1101,8 @@ private:
 
     void ensure_system_prompt();
     void refresh_stable_prompt_state_unlocked();
-    /// Write the stable prompt for @p model: rebuilt only when the model's
-    /// guidance profile differs from the one the prompt was written for.
+    /// Writes the stable prompt for @p model as its framing in the current
+    /// mode does (PromptState::reframe).
     void retarget_prompt_unlocked(std::string_view model);
 
     /// Rarely changing conversation state (the compaction summary): part of

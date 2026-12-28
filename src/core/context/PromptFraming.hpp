@@ -26,6 +26,9 @@ public:
     /// offers the built-in tools of @p tools.
     [[nodiscard]] virtual std::string runtime(std::string_view mode,
                                               const core::tools::ToolSelection& tools) const = 0;
+    /// What runtime() says about @p mode alone, for a message that tells a
+    /// running conversation it changed.
+    [[nodiscard]] virtual std::string mode_rules(std::string_view mode) const = 0;
     /// The workspace the session works in.
     [[nodiscard]] virtual std::string workspace(const SessionContext& session_context) const = 0;
     /// The project instructions @p loaded carries, and @p withheld_notice
@@ -69,6 +72,7 @@ public:
 
     [[nodiscard]] std::string runtime(std::string_view mode,
                                       const core::tools::ToolSelection& tools) const override;
+    [[nodiscard]] std::string mode_rules(std::string_view mode) const override;
     [[nodiscard]] std::string workspace(const SessionContext& session_context) const override;
     [[nodiscard]] std::string steering(const SteeringLoadResult& loaded,
                                        std::string_view withheld_notice) const override;

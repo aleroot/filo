@@ -563,11 +563,12 @@ TEST_CASE("The journal writes a tool's output and arguments once", "[journal][ag
     agent->set_mode("BUILD");
     agent->set_auto_compact_threshold(0);
     for (int turn = 0; turn < 2; ++turn) {
-        // Another mode changes the system prompt but not the tools; a goal
-        // changes neither.
+        // Another model's guidance changes the system prompt but not the
+        // tools; a goal and another mode change neither.
         if (turn == 1) {
             agent->set_session_goal(core::session::SessionGoal{.objective = "SECOND_TURN_GOAL"});
             agent->set_mode("EXECUTE");
+            agent->set_active_model("claude-opus-5-5");
         }
         std::promise<void> done;
         auto completion = done.get_future();

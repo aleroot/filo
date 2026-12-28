@@ -14,17 +14,21 @@ namespace {
     return found == kAgentModes.end() ? std::string_view{} : found->description;
 }
 
-/// The line naming the new mode, with its rules: the system prompt still
-/// states the old mode's until the next turn.
-[[nodiscard]] std::string render_mode_change(AgentMode told, AgentMode now) {
+/// The new mode and its rules: the system prompt still states the old mode's.
+[[nodiscard]] std::string render_mode_change(AgentMode told, AgentMode now,
+                                             std::string_view rules) {
     std::string line = std::string("Mode is now ") + std::string(to_string(now)) + " (was "
         + std::string(to_string(told)) + "): " + std::string(mode_description(now));
     if (is_read_only_mode(now)) {
-        line += " Do not modify files; the tools that would are no longer offered.";
+        line += " Do not modify files; calls to the tools that would are refused.";
     } else if (is_read_only_mode(told)) {
         line += " You may modify files again.";
     }
-    return line + "\n";
+    line += '\n';
+    if (!rules.empty()) {
+        line += std::format("Its rules replace those of any earlier mode:\n{}\n", rules);
+    }
+    return line;
 }
 
 /// What replaced a section of the system prompt that the folders decide.
@@ -42,10 +46,11 @@ void append_section_change(std::string& changes, std::string_view section,
 
 } // namespace
 
-std::string render_session_update(const SessionSettings& told, const SessionSettings& now) {
+std::string render_session_update(const SessionSettings& told, const SessionSettings& now,
+                                  std::string_view mode_rules) {
     std::string changes;
     if (told.mode != now.mode) {
-        changes += render_mode_change(told.mode, now.mode);
+        changes += render_mode_change(told.mode, now.mode, mode_rules);
     }
     changes += core::context::render_workspace_changes(told.workspace, now.workspace);
     append_section_change(changes, "project instructions", told.steering, now.steering);

@@ -147,6 +147,23 @@ TEST_CASE("A conversation resumed while its cache is warm keeps the prompt it wa
         CHECK(updates(after, "Save the money.") == 1);
         CHECK(updates(project.ask(second, "again"), "[Session Update]") == 1);
     }
+    SECTION("instructions that differ wait for a new prompt") {
+        // As when a starting process has yet to fetch the model's catalog card.
+        const auto at = data.prompt->find("You are Filo");
+        REQUIRE(at != std::string::npos);
+        data.prompt->replace(at, 12, "You were Filo");
+        Project::resume(*second, data);
+        CHECK(project.ask(second, "next").prompt_plan.render().starts_with("You were Filo"));
+        second->compact_history("What happened so far.");
+        CHECK(project.ask(second, "again").prompt_plan.render().starts_with("You are Filo"));
+    }
+    SECTION("another mode is told") {
+        data.mode = "PLAN";
+        Project::resume(*second, data);
+        const auto after = project.ask(second, "next");
+        CHECK(after.prompt_plan.render() == prompt);
+        CHECK(updates(after, "Mode is now RESEARCH (was BUILD)") == 1);
+    }
     SECTION("compaction writes a new one") {
         Project::resume(*second, data);
         second->compact_history("What happened so far.");
@@ -201,6 +218,7 @@ TEST_CASE("A prompt seed survives its encoding", "[prompt-state][resume]") {
     seed.plan.append({ContextLayerKind::ProjectSteering, PromptStability::Workspace, "steering", "Use tabs."});
     seed.prefix = seed.plan.render();
     seed.memory_entry_ids = {"m1", "m2"};
+    seed.tools = core::tools::ToolSelection::from_setting("read");
     seed.settings = {.workspace = {.primary = "/work/app"}, .steering = "Use tabs."};
     auto told = seed.settings;
     told.mode = AgentMode::Research;
@@ -216,6 +234,7 @@ TEST_CASE("A prompt seed survives its encoding", "[prompt-state][resume]") {
     CHECK(read->prefix == seed.prefix);
     CHECK(read->plan.layers().front().stability == PromptStability::Stable);
     CHECK(read->memory_entry_ids == seed.memory_entry_ids);
+    CHECK(read->tools == seed.tools);
     CHECK(read->settings == seed.settings);
     CHECK(read->announced_settings == seed.announced_settings);
     CHECK(read->task_state == seed.task_state);
