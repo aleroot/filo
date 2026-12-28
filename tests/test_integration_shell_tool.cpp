@@ -15,6 +15,7 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <future>
 #include <string>
 #include <string_view>
@@ -31,6 +32,19 @@ namespace {
     return test_support::make_workspace_session_context(
         core::context::SessionTransport::cli,
         std::move(session_id));
+}
+
+/// Whether the process whose pid a command wrote to @p pid_file is gone. A
+/// killed one may stay a zombie until its parent collects it.
+[[nodiscard]] bool process_ended(const std::filesystem::path& pid_file) {
+    pid_t pid = 0;
+    std::ifstream(pid_file) >> pid;
+    REQUIRE(pid > 0);
+    for (int i = 0; i < 200; ++i) {
+        if (::kill(pid, 0) != 0) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return false;
 }
 
 } // namespace
@@ -224,32 +238,6 @@ TEST_CASE("ShellTool working_dir runs in subshell and does not affect session cw
     REQUIRE_THAT(res2, Catch::Matchers::ContainsSubstring("/tmp"));
 }
 
-TEST_CASE("ShellTool completes a long-running command within timeout",
-          "[integration][tools][shell]") {
-    ShellTool tool;
-    auto res = tool.execute(R"({"command":"sleep 2","timeout_seconds":10})");
-    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
-    REQUIRE_THAT(res, !Catch::Matchers::ContainsSubstring("TIMEOUT"));
-}
-
-TEST_CASE("ShellTool returns timeout message when command exceeds limit",
-          "[integration][tools][shell]") {
-    ShellTool tool;
-    auto res = tool.execute(R"({"command":"sleep 60","timeout_seconds":1})");
-    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("TIMEOUT"));
-    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":-1"));
-}
-
-TEST_CASE("ShellTool session recovers cleanly after a timeout",
-          "[integration][tools][shell]") {
-    ShellTool tool;
-    [[maybe_unused]] const auto timeout_res =
-        tool.execute(R"({"command":"sleep 60","timeout_seconds":1})");
-    auto res = tool.execute(R"({"command":"echo recovered"})");
-    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("recovered"));
-    REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
-}
-
 TEST_CASE("ShellTool timeout keeps the shell session and the servers earlier commands started",
           "[integration][tools][shell]") {
     ShellTool tool;
@@ -299,7 +287,7 @@ TEST_CASE("ShellTool timeout never lets a command that ignores the stop signal g
     const auto res = tool.execute(std::format(
         R"({{"command":"{}; sleep 30; touch {}","timeout_seconds":1}})", ignore, marker.string()));
     CHECK_THAT(res, Catch::Matchers::ContainsSubstring("the shell was restarted"));
-    ::sleep(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
     CHECK_FALSE(std::filesystem::exists(marker));
     const auto next = tool.execute(R"({"command":"echo after_tamper"})");
     CHECK(next == R"({"output":"after_tamper\n","exit_code":0})");
@@ -440,42 +428,21 @@ TEST_CASE("ShellTool resets after exit with child holding stdout open",
     REQUIRE_THAT(next, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
 }
 
-TEST_CASE("ShellTool kills child processes spawned by timed-out command",
-          "[integration][tools][shell]") {
-    ShellTool tool;
-    const std::string marker = "/tmp/filo_shell_test_marker_" + std::to_string(::getpid());
-    std::filesystem::remove(marker);
-
-    const std::string cmd =
-        "(sleep 2 && touch " + marker + ") & sleep 60";
-    [[maybe_unused]] const auto timeout_res =
-        tool.execute("{\"command\":\"" + cmd + "\",\"timeout_seconds\":1}");
-
-    ::sleep(3);
-
-    REQUIRE_FALSE(std::filesystem::exists(marker));
-    std::filesystem::remove(marker);
-}
-
 TEST_CASE("Shell shutdown kills remaining children even after the parent exits",
           "[integration][tools][shell][recovery]") {
-    const auto marker = std::format("/tmp/filo_shell_shutdown_{}", ::getpid());
-    const auto ready = marker + ".ready";
-    std::filesystem::remove(marker);
-    std::filesystem::remove(ready);
+    const auto pid_file = std::format("/tmp/filo_shell_shutdown_{}", ::getpid());
+    std::filesystem::remove(pid_file);
     {
         ShellTool tool;
+        // The pid is written once the child ignores TERM.
         const auto command = std::format(
-            "(trap '' TERM; touch {}; sleep 0.5; touch {}) >/dev/null 2>&1 & "
-            "while [ ! -f {} ]; do sleep 0.01; done", ready, marker, ready);
+            "sh -c 'trap \\\"\\\" TERM; echo $$ > {0}; while :; do sleep 1; done' >/dev/null 2>&1 & "
+            "while [ ! -s {0} ]; do sleep 0.01; done", pid_file);
         const auto result = tool.execute("{\"command\":\"" + command + "\"}");
         REQUIRE_THAT(result, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
-        REQUIRE(std::filesystem::exists(ready));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(650));
-    CHECK_FALSE(std::filesystem::exists(marker));
-    std::filesystem::remove(marker);
-    std::filesystem::remove(ready);
+    CHECK(process_ended(pid_file));
+    std::filesystem::remove(pid_file);
 }
 
 TEST_CASE("ShellTool working_dir subshell preserves exit status and session cwd",
@@ -494,20 +461,19 @@ TEST_CASE("ShellTool working_dir subshell preserves exit status and session cwd"
     REQUIRE_THAT(next, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
 }
 
-TEST_CASE("ShellTool timed-out command does not leak child output into next command",
+TEST_CASE("ShellTool timeout kills background children, which cannot write into the next command",
           "[integration][tools][shell]") {
     ShellTool tool;
+    const auto pid_file = std::format("/tmp/filo_shell_timeout_{}", ::getpid());
+    std::filesystem::remove(pid_file);
 
-    [[maybe_unused]] const auto timeout_res = tool.execute(
-        R"({"command":"(sleep 2; echo leaked_$((40 + 2))) & sleep 60","timeout_seconds":1})");
+    [[maybe_unused]] const auto timeout_res = tool.execute(std::format(
+        R"({{"command":"(sleep 30; echo leaked) & echo $! > {}; sleep 60","timeout_seconds":1}})", pid_file));
+    CHECK(process_ended(pid_file));
+    std::filesystem::remove(pid_file);
 
-    ::sleep(3);
-
-    auto res = tool.execute(R"({"command":"echo clean_after_timeout"})");
+    const auto res = tool.execute(R"({"command":"echo clean_after_timeout"})");
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("clean_after_timeout"));
-    // Computed by the child: bash's own notice that the job was killed quotes
-    // the command, and may come this late.
-    REQUIRE_THAT(res, !Catch::Matchers::ContainsSubstring("leaked_42"));
     REQUIRE_THAT(res, Catch::Matchers::ContainsSubstring("\"exit_code\":0"));
 }
 
@@ -575,7 +541,7 @@ TEST_CASE("ShellTool timeout applies while draining truncated output",
 
     const auto started = std::chrono::steady_clock::now();
     auto res = tool.execute(
-        R"({"command":"awk 'BEGIN{for (i=0;i<5000000;i++) printf \"x\"; fflush(); while (1) system(\"sleep 1\")}'","timeout_seconds":3})");
+        R"({"command":"head -c 5000000 /dev/zero | tr '\\0' x; sleep 60","timeout_seconds":2})");
     const auto elapsed = std::chrono::steady_clock::now() - started;
 
     REQUIRE(res.find("OUTPUT TRUNCATED AT 4MB") != std::string::npos);

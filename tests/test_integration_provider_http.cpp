@@ -6,6 +6,7 @@
 #include <httplib.h>
 #include <simdjson.h>
 
+#include "TestHttpRetries.hpp"
 #include "TestSessionContext.hpp"
 #include "core/agent/Agent.hpp"
 #include "core/auth/ApiKeyCredentialSource.hpp"
@@ -1176,7 +1177,7 @@ TEST_CASE("HttpLLMProvider aborts a request whose response never starts",
     httplib::Server server;
     server.Post("/v1/chat/completions",
                 [](const httplib::Request&, httplib::Response& res) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(750));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
         res.set_content("data: [DONE]\n\n", "text/event-stream");
     });
 
@@ -1242,7 +1243,7 @@ TEST_CASE("HttpLLMProvider aborts an inactive response stream",
                 if (phase++ == 0) {
                     return sink.write(first.data(), first.size());
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(750));
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
                 sink.write("data: [DONE]\n\n", 14);
                 sink.done();
                 return false;
@@ -1361,7 +1362,7 @@ TEST_CASE("A stalled MiniMax stream is an idle timeout, not a missing terminal e
                         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n";
                     return sink.write(started.data(), started.size());
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(750));
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
                 sink.done();
                 return false;
             });
@@ -1675,16 +1676,9 @@ TEST_CASE("Z.ai protocol enriches usage windows from dashboard quota endpoint",
     REQUIRE(info.usage_windows[2].utilization == 0.0f);
 }
 
-namespace {
-/// The default number of retries without its waits: these servers speak no
-/// WebSocket, so the provider retries the handshake before it uses HTTP.
-HttpStreamTransportOptions quick_retries() {
-    HttpStreamTransportOptions options;
-    options.retries.initial_backoff = std::chrono::milliseconds(1);
-    options.retries.minimum_delay = std::chrono::milliseconds(0);
-    return options;
-}
-} // namespace
+// These servers speak no WebSocket, so the provider retries the handshake
+// before it uses HTTP.
+using test_support::quick_retries;
 
 TEST_CASE("HttpLLMProvider - Codex Responses transport headers are scoped to Codex backend",
           "[integration][openai][responses][codex][transport]") {

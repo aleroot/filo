@@ -9,6 +9,7 @@
 #include "core/llm/transport/AppleWebSocketTransport.hpp"
 #include "core/llm/transport/CurlWebSocketTransport.hpp"
 #include "core/utils/Base64.hpp"
+#include "TestHttpRetries.hpp"
 
 #include <algorithm>
 #include <array>
@@ -498,7 +499,7 @@ TEST_CASE("HttpLLMProvider does not serialize websocket payloads for unsupported
         "gpt-5",
         std::make_unique<UnsupportedRuntimeWebSocketProtocol>(ws_serializes),
         core::config::ApiType::OpenAI,
-        "test");
+        "test", nullptr, nullptr, "", test_support::quick_retries());
 
     core::llm::ChatRequest request;
     request.model = "gpt-5";
@@ -1503,8 +1504,8 @@ TEST_CASE("Native WebSocket handshake timeout does not shorten the generation id
     // Codex reasoning can remain silent longer than the handshake
     // timeout. Foundation must leave established receives under our idle budget.
     LoopbackWebSocketServer server({{R"({"type":"response.completed"})"}}, {}, false,
-                                  std::chrono::seconds(2));
-    core::llm::transport::AppleWebSocketTransport transport(std::chrono::seconds(1));
+                                  std::chrono::milliseconds(1000));
+    core::llm::transport::AppleWebSocketTransport transport(std::chrono::milliseconds(400));
     const auto result = transport.stream_text(
         "ws://127.0.0.1:" + std::to_string(server.port()) + "/responses", "long-reasoning", {},
         "{}", [](std::string_view) { return true; }, nullptr, std::chrono::seconds(10));

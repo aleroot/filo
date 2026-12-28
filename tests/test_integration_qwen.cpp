@@ -11,6 +11,7 @@
 #include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/llm/protocols/OpenAIProtocol.hpp"
 #include "core/tools/WebBackendAdapters.hpp"
+#include "TestHttpRetries.hpp"
 #include "TestSessionContext.hpp"
 
 #include <atomic>
@@ -47,6 +48,7 @@ std::shared_ptr<core::llm::providers::QwenProvider> make_provider(const QwenServ
         .credentials = core::auth::ApiKeyCredentialSource::as_bearer("test-qwen-key"),
         .model = "qwen3.7-plus",
         .provider_name = "qwen-audit-fixture",
+        .transport = test_support::quick_retries(),
     });
 }
 
@@ -324,6 +326,7 @@ TEST_CASE("Qwen releases tools only after a complete valid response",
         .model = "qwen3-coder-plus",
         .provider_name = "qwen-tools-fixture",
         .responses = responses,
+        .transport = test_support::quick_retries(),
     });
     core::llm::ChatRequest request;
     request.model = "qwen3-coder-plus";

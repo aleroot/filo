@@ -968,6 +968,13 @@ set_target_properties(filo_core PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL ${FILO_IPO_SUPPORTED}
 )
 
+# ThinLTO compiles the whole program again at every link: minutes of CPU for
+# each executable. The cache limits that to the modules that changed.
+if(APPLE AND FILO_IPO_SUPPORTED)
+    target_link_options(filo_core INTERFACE
+        "$<$<NOT:$<CONFIG:Debug>>:LINKER:-cache_path_lto,${CMAKE_BINARY_DIR}/lto-cache,-prune_after_lto,86400>")
+endif()
+
 if(FILO_ENABLE_PYTHON)
     target_link_libraries(filo_core PUBLIC pybind11::embed)
     target_compile_definitions(filo_core PUBLIC FILO_ENABLE_PYTHON)
@@ -1372,6 +1379,7 @@ if(FILO_BUILD_INTEGRATION_TESTS)
     set_tests_properties(landrun_native_confinement PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 30
+        LABELS integration
     )
 endif()
 
@@ -1445,7 +1453,8 @@ endif()
 
 if(FILO_BUILD_INTEGRATION_TESTS)
     add_custom_target(run_integration_tests
-        COMMAND $<TARGET_FILE:test_integration>
+        COMMAND ${CMAKE_CTEST_COMMAND} -C $<CONFIG> --output-on-failure
+            --parallel ${filo_integration_shards} -R "^filo_integration_shard_"
         DEPENDS test_integration
         USES_TERMINAL
     )
