@@ -4,6 +4,7 @@
 #include "SseUtils.hpp"
 #include "../KimiModelTraits.hpp"
 #include "../KimiUsageResets.hpp"
+#include "../MediaWindow.hpp"
 #include "../ModelRegistry.hpp"
 #include "../../auth/KimiOAuthFlow.hpp"
 #include "../../auth/KimiSessionStore.hpp"
@@ -31,6 +32,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -424,16 +426,19 @@ constexpr double kMaxSampledFramesPerSecond = 8;
 }
 
 /// Keeps a request within kMaxMediaPartsPerRequest: the oldest videos are
-/// omitted until the frames left and the images fit, each becoming a note
-/// naming the file, as kimi-code's media resolver omits videos past its
+/// omitted once the frames and the images exceed it (MediaWindow.hpp), each
+/// becoming a note naming the file, as kimi-code's media resolver omits videos past its
 /// duration budget. A video whose length cannot be read counts as none.
 void omit_videos_past_frame_limit(ChatRequest& request) {
-    std::vector<std::pair<ContentPart*, std::size_t>> videos;
-    std::size_t total = 0;
+    std::vector<ContentPart*> videos; ///< Of each item; null for an image.
+    std::vector<core::llm::MediaItem> items;
+    std::size_t step = 0;
     for (auto& msg : request.messages) {
+        if (msg.role == "assistant") ++step;
         for (auto& part : msg.content_parts) {
             if (part.type == ContentPartType::Image) {
-                ++total;
+                videos.push_back(nullptr);
+                items.push_back({.step = step, .fixed = true});
                 continue;
             }
             const auto& file = part.media_file();
@@ -441,13 +446,13 @@ void omit_videos_past_frame_limit(ChatRequest& request) {
             std::ifstream input(file, std::ios::binary);
             const auto timing = input ? core::llm::mp4_timing(input) : std::nullopt;
             if (!timing) continue;
-            videos.emplace_back(&part, sampled_frames(*timing));
-            total += videos.back().second;
+            videos.push_back(&part);
+            items.push_back({.step = step, .count = sampled_frames(*timing)});
         }
     }
-    for (auto& [part, frames] : videos) {
-        if (total <= kMaxMediaPartsPerRequest) break;
-        total -= frames;
+    const auto kept = core::llm::first_media_kept(items, {.count = kMaxMediaPartsPerRequest});
+    for (ContentPart* const part : videos | std::views::take(kept)) {
+        if (part == nullptr) continue;
         *part = ContentPart::make_text(std::format(
             "[video omitted: the videos in this request exceed Kimi's limit of {} sampled frames "
             "(up to 8 a second) and images. The video is saved at \"{}\". Trim or split it into "

@@ -73,26 +73,26 @@ TEST_CASE("Microcompaction leaves a small history alone", "[microcompact]") {
     CHECK(live_result_chars(history) == 100'000);
 }
 
-TEST_CASE("Microcompaction size trigger clears oldest down to half the threshold",
+TEST_CASE("Microcompaction size trigger clears oldest down to a quarter of the threshold",
           "[microcompact]") {
-    // 60 results x 10k = 600k chars > 500k; watermark 250k.
+    // 60 results x 10k = 600k chars > 500k; watermark 125k.
     auto history = history_with_results(60, 10'000);
     const auto report = microcompact(history, std::nullopt, Clock::now());
     REQUIRE(report.changed());
     CHECK(report.trigger == "size");
     CHECK(report.tool_chars_before == 600'000);
-    CHECK(report.tool_chars_after <= 250'000);
-    // Clearing spends down to the watermark: the oldest 35 go, the rest stay.
-    for (std::size_t i = 0; i < 35; ++i) {
+    CHECK(report.tool_chars_after <= 125'000);
+    // Clearing spends down to the watermark: the oldest 48 go, the rest stay.
+    for (std::size_t i = 0; i < 48; ++i) {
         CAPTURE(i);
         CHECK(tool_result(history, "call_" + std::to_string(i)).content
               == kClearedToolResult);
     }
-    for (std::size_t i = 35; i < 60; ++i) {
+    for (std::size_t i = 48; i < 60; ++i) {
         CAPTURE(i);
         CHECK(tool_result(history, "call_" + std::to_string(i)).content.size() == 10'000);
     }
-    CHECK(report.tools_cleared == 35);
+    CHECK(report.tools_cleared == 48);
     CHECK(report.media_cleared == 0);
     CHECK(report.tokens_saved > 0);
     // A second pass right away changes nothing: the watermark holds.
@@ -224,8 +224,8 @@ TEST_CASE("Microcompaction honors disabled triggers and a zero keep budget",
     const auto report = microcompact(history, std::nullopt, Clock::now(), settings);
     REQUIRE(report.changed());
     // Nothing protected: clearing spends down to the watermark exactly.
-    CHECK(report.tool_chars_after <= 250'000);
-    CHECK(report.tools_cleared == 35);
+    CHECK(report.tool_chars_after <= 125'000);
+    CHECK(report.tools_cleared == 48);
 }
 
 TEST_CASE("Microcompaction resolves tool aliases like the permission gate",
@@ -237,7 +237,7 @@ TEST_CASE("Microcompaction resolves tool aliases like the permission gate",
     }
     const auto report = microcompact(history, std::nullopt, Clock::now());
     REQUIRE(report.changed());
-    CHECK(report.tools_cleared == 35);
+    CHECK(report.tools_cleared == 48);
 }
 
 TEST_CASE("Microcompaction never clears a pending tool-result batch the model has not read",
@@ -312,9 +312,9 @@ TEST_CASE("Microcompaction counts the read results it clears", "[microcompact]")
                          i % 2 == 0 ? "read" : "grep_search", std::string(10'000, 'x'));
     }
     const auto report = microcompact(history, std::nullopt, Clock::now());
-    REQUIRE(report.tools_cleared == 35);
-    // The oldest 35 alternate read/grep starting with a read: 18 reads.
-    CHECK(report.reads_cleared == 18);
+    REQUIRE(report.tools_cleared == 48);
+    // The oldest 48 alternate read/grep: 24 reads.
+    CHECK(report.reads_cleared == 24);
 }
 
 TEST_CASE("Microcompaction clears output that merely quotes an offload envelope",

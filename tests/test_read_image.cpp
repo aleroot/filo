@@ -417,6 +417,12 @@ TEST_CASE("Media the model has yet to see leave only when they alone exceed the 
     CHECK(first_kept({{.step = 1}, {.step = 2}, {.step = 2}, {.step = 2}, {.step = 2}}) == 1);
     // It does not fit even alone: its oldest go, to the limit and no further.
     CHECK(first_kept({{.step = 1}, {.step = 1}, {.step = 1}, {.step = 1}, {.step = 1}}) == 1);
+    // The others give way to a fixed one, and one that follows moves nothing:
+    // taking it off the limits instead would have brought the second back.
+    CHECK(first_kept({{.step = 1, .bytes = 60}, {.step = 2, .bytes = 30}, {.step = 3, .bytes = 10, .fixed = true},
+                      {.step = 4, .bytes = 20}}) == 2);
+    CHECK(first_kept({{.step = 1, .bytes = 60}, {.step = 2, .bytes = 30}, {.step = 3, .bytes = 10, .fixed = true},
+                      {.step = 4, .bytes = 20}, {.step = 5, .bytes = 10, .fixed = true}}) == 2);
     // Nothing fits a single item above the limits, and later ones start over.
     CHECK(first_kept({{.step = 1, .bytes = 101}}) == 1);
     CHECK(first_kept({{.step = 1, .bytes = 101}, {.step = 2, .bytes = 60}}) == 1);

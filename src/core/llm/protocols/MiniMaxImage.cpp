@@ -142,8 +142,10 @@ struct Attachment {
     return std::nullopt;
 }
 
-/// Replaces videos MiniMax would reject and returns the base64 bytes still sent.
-[[nodiscard]] std::size_t withhold_videos(ChatRequest& request) {
+/// Replaces videos MiniMax would reject and returns the base64 bytes of each
+/// one still sent, in conversation order.
+[[nodiscard]] std::vector<std::size_t> withhold_videos(ChatRequest& request) {
+    std::vector<std::size_t> sent;
     std::size_t kept = 0;
     for (auto& message : request.messages) {
         for (auto& part : message.content_parts) {
@@ -159,9 +161,10 @@ struct Attachment {
                 continue;
             }
             kept += bytes;
+            sent.push_back(bytes);
         }
     }
-    return kept;
+    return sent;
 }
 
 } // namespace
@@ -173,11 +176,12 @@ std::string_view minimax_image_mime(std::string_view bytes) noexcept {
 }
 
 void prepare_minimax_images(ChatRequest& request) {
-    const std::size_t video_bytes = withhold_videos(request);
+    const auto videos = withhold_videos(request);
+    auto video = videos.begin();
     const std::size_t per_message = minimax_attachments_per_message(request.model);
     // Oldest first: within a message the first images are the ones kept.
     std::vector<Attachment> attachments;
-    std::vector<std::size_t> sent;
+    std::vector<std::optional<std::size_t>> sent; ///< Attachment of each item; none for a video.
     std::vector<MediaItem> items;
     std::size_t step = 0;
     for (std::size_t m = 0; m < request.messages.size(); ++m) {
@@ -185,6 +189,10 @@ void prepare_minimax_images(ChatRequest& request) {
         auto& parts = request.messages[m].content_parts;
         std::size_t inlined = 0;
         for (std::size_t p = 0; p < parts.size(); ++p) {
+            if (parts[p].type == ContentPartType::Video) {
+                sent.push_back(std::nullopt);
+                items.push_back({.step = step, .count = 0, .bytes = *video++, .fixed = true});
+            }
             if (parts[p].type != ContentPartType::Image) continue;
             auto attachment = inspect(parts[p]);
             if (!attachment) continue;
@@ -203,9 +211,9 @@ void prepare_minimax_images(ChatRequest& request) {
 
     // History images give way to the ones just attached.
     const auto kept = first_media_kept(items, {.count = kMiniMaxImagesPerRequest,
-                                               .bytes = kMiniMaxRequestBodyLimit - video_bytes});
-    for (const std::size_t withheld : sent | std::views::take(kept)) {
-        attachments[withheld].withheld = Withheld::RequestFull;
+                                               .bytes = kMiniMaxRequestBodyLimit});
+    for (const auto& withheld : sent | std::views::take(kept)) {
+        if (withheld) attachments[*withheld].withheld = Withheld::RequestFull;
     }
 
     for (const auto& attachment : attachments) {

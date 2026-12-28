@@ -212,9 +212,9 @@ Report microcompact(
     report.trigger = idle ? "idle" : "size";
     report.tool_chars_before = total_chars;
     std::size_t remaining = total_chars;
-    // The size trigger clears down to half the threshold so the next turn
+    // The size trigger clears well below the threshold so the next turn
     // does not immediately re-trigger and rewrite the cache prefix again.
-    const std::size_t low_watermark = settings.tool_results_total_chars_threshold / 2;
+    const std::size_t low_watermark = settings.tool_results_total_chars_threshold / 4;
     for (std::size_t i = 0; i < tools.size(); ++i) {
         if (tool_protected[i] || !tools[i].spendable || tools[i].pending) continue;
         if (!idle && remaining <= low_watermark) break;

@@ -2671,5 +2671,14 @@ TEST_CASE("KimiProtocol omits the oldest videos past 1000 sampled frames per req
     CHECK(req.messages[1].content_parts[0].type == ContentPartType::Text);
     CHECK(req.messages[3].content_parts[0].type == ContentPartType::Video);
     CHECK(req.messages[4].content_parts.size() == 121);
+
+    // Between turns the oldest go until half the frames are free: the newest
+    // alone stays, so the next short clip only appends.
+    req = request(0);
+    req.messages.insert(req.messages.begin() + 3, Message{.role = "assistant", .content = "Seen."});
+    protocol.prepare_media_uploads(req, "https://kimi.invalid/coding/v1", {}, requester);
+    CHECK(req.messages[0].content_parts[0].type == ContentPartType::Text);
+    CHECK(req.messages[1].content_parts[0].type == ContentPartType::Text);
+    CHECK(req.messages[4].content_parts[0].type == ContentPartType::Video);
     fs::remove_all(dir);
 }

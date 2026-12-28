@@ -24,6 +24,10 @@ struct MediaItem {
     std::size_t step = 0;
     std::size_t count = 1;
     std::uintmax_t bytes = 0;
+    /// It takes room but cannot be left out: the others give way to it. Listed
+    /// in its place rather than taken off the limits, which would judge every
+    /// earlier item anew.
+    bool fixed = false;
 };
 
 struct MediaLimits {
@@ -32,7 +36,8 @@ struct MediaLimits {
 };
 
 /// Index of the oldest of @p items, in conversation order, that a request
-/// keeps; items.size() when even the newest does not fit. What an item decides
+/// keeps, along with every fixed one; items.size() when even the newest does
+/// not fit. What an item decides
 /// depends only on those before it, so a conversation that grows without
 /// overflowing keeps the same ones.
 [[nodiscard]] constexpr std::size_t first_media_kept(std::span<const MediaItem> items,
@@ -50,8 +55,10 @@ struct MediaLimits {
         if (!exceeds(limits)) continue;
         while (first <= newest
                && exceeds(items[first].step == items[newest].step ? limits : half)) {
-            count -= items[first].count;
-            bytes -= items[first].bytes;
+            if (!items[first].fixed) {
+                count -= items[first].count;
+                bytes -= items[first].bytes;
+            }
             ++first;
         }
     }

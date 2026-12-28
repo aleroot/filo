@@ -38,7 +38,8 @@ using AudioRefusals = std::unordered_map<const ContentPart*, std::string>;
 /**
  * The recordings in @p messages that @p policy refuses: a format it does not
  * take, a recording past its size, or one past the request's budget. The
- * newest recordings keep the budget: they are the ones being asked about.
+ * oldest recordings give way to the ones being asked about, several at a time
+ * to keep the prompt cache (MediaWindow.hpp).
  * Parts with no bytes to send are left to the serializer, which says the
  * file is unavailable.
  */

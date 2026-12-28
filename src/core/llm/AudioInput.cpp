@@ -1,5 +1,6 @@
 #include "AudioInput.hpp"
 
+#include "MediaWindow.hpp"
 #include "../utils/AsciiUtils.hpp"
 
 #include <array>
@@ -139,9 +140,12 @@ std::string audio_part_mime(const ContentPart& part) {
 AudioRefusals plan_audio_refusals(const std::vector<Message>& messages,
                                   const AudioInputPolicy& policy) {
     AudioRefusals refusals;
-    std::uintmax_t total = 0;
-    for (const auto& message : std::views::reverse(messages)) {
-        for (const auto& part : std::views::reverse(message.content_parts)) {
+    std::vector<const ContentPart*> accepted;
+    std::vector<MediaItem> items;
+    std::size_t step = 0;
+    for (const auto& message : messages) {
+        if (message.role == "assistant") ++step;
+        for (const auto& part : message.content_parts) {
             if (part.type != ContentPartType::Audio) continue;
             const auto bytes = audio_part_decoded_bytes(part);
             if (!bytes) continue;
@@ -150,12 +154,16 @@ AudioRefusals plan_audio_refusals(const std::vector<Message>& messages,
                 refusals.emplace(&part, unsupported_audio_format_note(policy));
             } else if (*bytes > policy.max_part_bytes) {
                 refusals.emplace(&part, kAudioTooLargePlaceholder);
-            } else if (policy.max_request_bytes != 0 && total + *bytes > policy.max_request_bytes) {
-                refusals.emplace(&part, audio_request_limit_note(policy.max_request_bytes));
             } else {
-                total += *bytes;
+                accepted.push_back(&part);
+                items.push_back({.step = step, .bytes = *bytes});
             }
         }
+    }
+    if (policy.max_request_bytes == 0) return refusals;
+    const auto kept = first_media_kept(items, {.bytes = policy.max_request_bytes});
+    for (const ContentPart* const part : accepted | std::views::take(kept)) {
+        refusals.emplace(part, audio_request_limit_note(policy.max_request_bytes));
     }
     return refusals;
 }

@@ -117,6 +117,25 @@ TEST_CASE("A policy refuses formats, oversized recordings and past the request b
     CHECK_THAT(refusals.at(&req.messages[0].content_parts[0]), ContainsSubstring("exceed the 3 MiB audio limit"));
 }
 
+TEST_CASE("A full audio budget makes room for several recordings at once",
+          "[audio][prompt-cache][regression]") {
+    Recordings files;
+    constexpr std::uintmax_t kMiB = 1024 * 1024;
+    const AudioInputPolicy policy{
+        .formats = {AudioFormat::Wav}, .max_part_bytes = kMiB, .max_request_bytes = 4 * kMiB};
+    const auto clip = ContentPart::make_audio(files.sparse("clip.wav", kMiB));
+    ChatRequest req;
+    std::vector<std::size_t> refused;
+    for (int turn = 0; turn < 8; ++turn) {
+        req.messages.push_back(Message{.role = "user", .content_parts = {clip}});
+        refused.push_back(plan_audio_refusals(req.messages, policy).size());
+        req.messages.push_back(Message{.role = "assistant", .content = "Heard."});
+    }
+    // The fifth and eighth clips each empty the budget to half; the turns
+    // between them leave what was sent unchanged.
+    CHECK(refused == std::vector<std::size_t>{0, 0, 0, 0, 3, 3, 3, 6});
+}
+
 TEST_CASE("Wire formats state the audio they carry", "[audio]") {
     CHECK(OpenAIProtocol{}.audio_input().formats.contains(AudioFormat::Mp3));
     CHECK_FALSE(OpenAIProtocol{}.audio_input().formats.contains(AudioFormat::Flac));
