@@ -118,6 +118,8 @@ public:
     }
     [[nodiscard]] ReasoningCapabilities reasoning_capabilities(
         std::string_view model) const noexcept override;
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(
+        std::string_view model) const noexcept override;
     /// Qwen-Omni's compatible-mode audio part is unverified here, so no
     /// recording is sent.
     [[nodiscard]] AudioInputPolicy audio_input() const noexcept override { return {}; }
@@ -322,6 +324,10 @@ public:
     }
     [[nodiscard]] ToolIdFormat tool_id_format() const noexcept override {
         return delegate_->tool_id_format();
+    }
+    [[nodiscard]] PromptCacheProfile prompt_cache_profile(
+        std::string_view model) const noexcept override {
+        return delegate_->prompt_cache_profile(model);
     }
     [[nodiscard]] AudioInputPolicy audio_input() const noexcept override {
         return delegate_->audio_input();

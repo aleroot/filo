@@ -1,5 +1,6 @@
 #include "Models.hpp"
 
+#include "MediaWindow.hpp"
 #include "../utils/AsciiUtils.hpp"
 #include "../utils/Base64.hpp"
 #include "../utils/MimeUtils.hpp"
@@ -485,43 +486,53 @@ void degrade_historical_media_inputs(
     }
 }
 
+namespace {
+
+/// Bytes a request spends on @p part. Pinned bytes are what is sent, whatever
+/// the file holds now. A file that vanished costs nothing: the serializer
+/// sends a note.
+[[nodiscard]] std::uintmax_t media_part_bytes(const ContentPart& part) {
+    if (const auto comma = part.url.find(',');
+        is_data_url_for_media(part.type, part.url) && comma != std::string::npos) {
+        return (part.url.size() - comma - 1) / 4 * 3;
+    }
+    if (part.media_file().empty()) return part.url.size();
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(part.media_file(), ec);
+    return ec ? 0 : size;
+}
+
+} // namespace
+
 void bound_tool_result_media(ChatRequest& req) {
-    std::size_t kept = 0;
-    std::uintmax_t bytes = 0;
-    bool full = false;
-    for (auto& message : std::views::reverse(req.messages)) {
+    std::vector<Message*> results;
+    std::vector<MediaItem> items;
+    std::size_t step = 0;
+    for (auto& message : req.messages) {
+        if (message.role == "assistant") ++step;
         if (message.role != "tool") continue;
-        auto media = std::ranges::stable_partition(message.content_parts, [](const ContentPart& part) {
-            return !is_media_part(part.type);
-        });
-        if (media.empty()) continue;
-        for (const auto& part : media) {
-            // Pinned bytes are what is sent, whatever the file holds now. A
-            // file that vanished costs nothing: the serializer sends a note.
-            std::error_code ec;
-            std::uintmax_t size = 0;
-            if (const auto comma = part.url.find(',');
-                is_data_url_for_media(part.type, part.url) && comma != std::string::npos) {
-                size = (part.url.size() - comma - 1) / 4 * 3;
-            } else {
-                size = part.media_file().empty()
-                    ? part.url.size()
-                    : std::filesystem::file_size(part.media_file(), ec);
-            }
-            const auto cost = ec ? 0 : size;
-            full = full || kept == kMaxToolResultImages || bytes + cost > kMaxToolResultImageBytes;
-            if (full) break;
-            ++kept;
-            bytes += cost;
+        MediaItem item{.step = step, .count = 0};
+        for (const auto& part : message.content_parts) {
+            if (!is_media_part(part.type)) continue;
+            ++item.count;
+            item.bytes += media_part_bytes(part);
         }
-        if (!full) continue;
-        for (const auto& part : media) {
-            message.content += std::format(
+        if (item.count == 0) continue;
+        results.push_back(&message);
+        items.push_back(item);
+    }
+    const auto kept = first_media_kept(
+        items, {.count = kMaxToolResultImages, .bytes = kMaxToolResultImageBytes});
+    for (Message* const message : results | std::views::take(kept)) {
+        for (const auto& part : message->content_parts) {
+            if (!is_media_part(part.type)) continue;
+            message->content += std::format(
                 "\n[The {} of this result was detached: newer tool images fill the request. "
                 "Read {} again to view it.]",
                 media_kind(part.type), media_reference(part));
         }
-        message.content_parts.erase(media.begin(), media.end());
+        std::erase_if(message->content_parts,
+                      [](const ContentPart& part) { return is_media_part(part.type); });
     }
 }
 
@@ -562,19 +573,21 @@ void place_tool_result_media(ChatRequest& req, ToolResultMediaPlacement placemen
     req.messages = std::move(messages);
 }
 
-void evict_oldest_image_inputs(ChatRequest& req, std::size_t count) {
+void bound_image_inputs(ChatRequest& req, std::size_t limit) {
+    std::vector<ContentPart*> images;
+    std::vector<MediaItem> items;
+    std::size_t step = 0;
     for (auto& message : req.messages) {
+        if (message.role == "assistant") ++step;
         for (auto& part : message.content_parts) {
-            if (count == 0) {
-                return;
-            }
-            if (part.type != ContentPartType::Image) {
-                continue;
-            }
-            part = ContentPart::make_text(
-                "[Attached image omitted from this request to stay within the provider image limit]");
-            --count;
+            if (part.type != ContentPartType::Image) continue;
+            images.push_back(&part);
+            items.push_back({.step = step});
         }
+    }
+    for (ContentPart* const image : images | std::views::take(first_media_kept(items, {.count = limit}))) {
+        *image = ContentPart::make_text(
+            "[Attached image omitted from this request to stay within the provider image limit]");
     }
 }
 

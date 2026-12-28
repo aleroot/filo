@@ -515,6 +515,17 @@ void DashScopeProtocol::prepare_request(ChatRequest& request) {
     tag_guard_.configure(request.model, name());
 }
 
+PromptCacheProfile DashScopeProtocol::prompt_cache_profile(std::string_view model) const noexcept {
+    using namespace std::chrono_literals;
+    // The other vendors' models Alibaba hosts keep their caches differently.
+    if (!wire_model(model).starts_with("qwen")) return OpenAIProtocol::prompt_cache_profile(model);
+    // Model Studio's explicit cache, which serialize() asks for: five minutes,
+    // restarted by every hit. Writes cost 125% of the input price and hits
+    // typically 10%. Recorded sessions agree (qwen4-max, December 2026): all
+    // 933 requests within 270 s hit, all 14 after 293 s or more missed.
+    return PromptCacheProfile::documented(5min, /*replay_renews=*/true).with_costs(10, 125);
+}
+
 ReasoningCapabilities DashScopeProtocol::reasoning_capabilities(std::string_view model) const noexcept {
     return qwen_reasoning_capabilities(model, full_effort_ladder_);
 }
@@ -564,7 +575,7 @@ std::string DashScopeProtocol::serialize(const ChatRequest& req) const {
     const bool cap_output = output_cap > 0 && req.max_tokens && *req.max_tokens > output_cap;
     if (images > kMaxRequestImages || cap_output) {
         ChatRequest bounded = req;
-        if (images > kMaxRequestImages) evict_oldest_image_inputs(bounded, images - kMaxRequestImages);
+        bound_image_inputs(bounded, kMaxRequestImages);
         if (cap_output) bounded.max_tokens = output_cap;
         payload = Serializer::serialize(bounded, options);
     } else {

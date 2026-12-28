@@ -158,7 +158,7 @@ TEST_CASE("MiniMax M3 inlines up to nine images per message", "[minimax][vision]
     CHECK(parts[9].text == "[Image omitted: MiniMax accepts at most 9 images per message]");
 }
 
-TEST_CASE("MiniMax keeps only the newest images of a long conversation", "[minimax][vision]") {
+TEST_CASE("MiniMax makes room for new images several at a time", "[minimax][vision]") {
     const auto png = ContentPart::make_image_url(data_url("image/png", kPng));
     ChatRequest request;
     request.model = "MiniMax-M3";
@@ -171,11 +171,13 @@ TEST_CASE("MiniMax keeps only the newest images of a long conversation", "[minim
     for (const auto& message : request.messages) {
         for (const auto& part : message.content_parts) images += part.type == ContentPartType::Image;
     }
-    CHECK(images == kMiniMaxImagesPerRequest);
+    // The 21st image left ten, itself included; the last three then fit.
+    CHECK(images == 13);
     for (const auto& part : request.messages.front().content_parts) {
-        CHECK(part.text == "[Image omitted: this request keeps only the 20 most recent images]");
+        CHECK(part.text == "[Image omitted: newer images fill this request, which holds at most 20 images and 64 MiB]");
     }
-    CHECK(request.messages[2].content_parts.front().type == ContentPartType::Image);
+    CHECK(request.messages[4].content_parts.front().type == ContentPartType::Text);
+    CHECK(request.messages[4].content_parts.back().type == ContentPartType::Image);
 }
 
 TEST_CASE("MiniMax sends the detected media type on the wire", "[minimax][vision]") {

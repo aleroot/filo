@@ -12,6 +12,7 @@
 #include "core/llm/PromptCacheCalibration.hpp"
 #include "core/llm/PromptCacheProfile.hpp"
 #include "core/llm/protocols/ClaudeProtocol.hpp"
+#include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/llm/protocols/GeminiProtocol.hpp"
 #include "core/llm/protocols/KimiProtocol.hpp"
 #include "core/llm/protocols/OllamaProtocol.hpp"
@@ -340,6 +341,13 @@ TEST_CASE("Each protocol reports the cache it asks for", "[prompt-cache][protoco
     CHECK_FALSE(PromptCacheGuard::can_keep_warm(openai));
     CHECK(PromptCacheGuard::can_keep_warm(claude));
 
+    // Alibaba documents its explicit cache for Qwen's own models: five
+    // minutes, restarted by a hit, so a waiting turn can keep it warm.
+    const auto qwen = PromptCacheProfile::documented(5min, true).with_costs(10, 125);
+    CHECK(DashScopeProtocol{}.prompt_cache_profile("qwen4-max") == qwen);
+    CHECK(DashScopeTokenPlanProtocol{}.prompt_cache_profile("qwen3.8-flash") == qwen);
+    CHECK(PromptCacheGuard::in_turn_renewal_budget(qwen) == 11);
+    CHECK(DashScopeTokenPlanProtocol{}.prompt_cache_profile("glm-5.2") == openai);
     CHECK_FALSE(OllamaProtocol{}.prompt_cache_profile("llama3").remote());
 }
 

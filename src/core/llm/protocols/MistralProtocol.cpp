@@ -16,11 +16,7 @@ namespace {
 /// model takes in one request (the oldest give way, as in Vibe's
 /// _keep_recent_images).
 [[nodiscard]] ChatRequest apply_mistral_model_traits(ChatRequest req) {
-    if (const std::size_t images = count_image_inputs(req),
-        limit = mistral_max_request_images(req.model);
-        images > limit) {
-        evict_oldest_image_inputs(req, images - limit);
-    }
+    bound_image_inputs(req, mistral_max_request_images(req.model));
     const auto traits = find_mistral_model_traits(req.model);
     if (!traits) return req;
 

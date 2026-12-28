@@ -1,5 +1,6 @@
 #include "MiniMaxImage.hpp"
 
+#include "core/llm/MediaWindow.hpp"
 #include "core/llm/MiniMaxModelTraits.hpp"
 #include "core/utils/Base64.hpp"
 #include "core/utils/ImageHeader.hpp"
@@ -22,7 +23,7 @@ namespace {
 constexpr std::size_t kSignatureBase64Chars = 16;
 
 /// Why an image is not sent inline.
-enum class Withheld { No, Unsupported, MessageFull, RequestFull, BodyFull };
+enum class Withheld { No, Unsupported, MessageFull, RequestFull };
 
 /// A local or inline image of the request.
 struct Attachment {
@@ -42,8 +43,8 @@ struct Attachment {
     case Withheld::MessageFull:
         return std::format("MiniMax accepts at most {} images per message", per_message);
     case Withheld::RequestFull:
-        return std::format("this request keeps only the {} most recent images", kMiniMaxImagesPerRequest);
-    case Withheld::BodyFull: return "the request body limit leaves no room for it";
+        return std::format("newer images fill this request, which holds at most {} images and {} MiB",
+                           kMiniMaxImagesPerRequest, kMiniMaxRequestBodyLimit / (1024 * 1024));
     case Withheld::No: break;
     }
     return {};
@@ -176,7 +177,11 @@ void prepare_minimax_images(ChatRequest& request) {
     const std::size_t per_message = minimax_attachments_per_message(request.model);
     // Oldest first: within a message the first images are the ones kept.
     std::vector<Attachment> attachments;
+    std::vector<std::size_t> sent;
+    std::vector<MediaItem> items;
+    std::size_t step = 0;
     for (std::size_t m = 0; m < request.messages.size(); ++m) {
+        if (request.messages[m].role == "assistant") ++step;
         auto& parts = request.messages[m].content_parts;
         std::size_t inlined = 0;
         for (std::size_t p = 0; p < parts.size(); ++p) {
@@ -188,23 +193,19 @@ void prepare_minimax_images(ChatRequest& request) {
             if (attachment->withheld == Withheld::No && ++inlined > per_message) {
                 attachment->withheld = Withheld::MessageFull;
             }
+            if (attachment->withheld == Withheld::No) {
+                sent.push_back(attachments.size());
+                items.push_back({.step = step, .bytes = attachment->base64_bytes});
+            }
             attachments.push_back(std::move(*attachment));
         }
     }
 
-    // Newest first: history images give way to the ones just attached.
-    std::size_t kept = 0;
-    std::size_t body = video_bytes;
-    for (auto& attachment : attachments | std::views::reverse) {
-        if (attachment.withheld != Withheld::No) continue;
-        if (kept == kMiniMaxImagesPerRequest) {
-            attachment.withheld = Withheld::RequestFull;
-        } else if (body + attachment.base64_bytes > kMiniMaxRequestBodyLimit) {
-            attachment.withheld = Withheld::BodyFull;
-        } else {
-            ++kept;
-            body += attachment.base64_bytes;
-        }
+    // History images give way to the ones just attached.
+    const auto kept = first_media_kept(items, {.count = kMiniMaxImagesPerRequest,
+                                               .bytes = kMiniMaxRequestBodyLimit - video_bytes});
+    for (const std::size_t withheld : sent | std::views::take(kept)) {
+        attachments[withheld].withheld = Withheld::RequestFull;
     }
 
     for (const auto& attachment : attachments) {

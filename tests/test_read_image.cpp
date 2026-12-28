@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include "core/llm/MediaWindow.hpp"
 #include "core/llm/Models.hpp"
 #include "core/llm/protocols/AnthropicProtocol.hpp"
 #include "core/llm/protocols/MistralProtocol.hpp"
@@ -11,11 +12,14 @@
 #include "core/utils/ImageHeader.hpp"
 #include "TestSessionContext.hpp"
 #include <simdjson.h>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <ranges>
 #include <stdexcept>
+#include <vector>
 
 using namespace core::tools;
 using Catch::Matchers::ContainsSubstring;
@@ -321,7 +325,8 @@ TEST_CASE("Old tool-result images are detached once newer ones fill the request 
           "[llm][image][tool-media]") {
     using core::llm::ContentPart;
     Fixture fixture;
-    // Three images of 4 MiB: the newest two fit the 10 MiB budget.
+    // Three images of 4 MiB: the third exceeds the 10 MiB budget, and the
+    // older ones go until half of it is free again.
     const std::string four_mib(4 * 1024 * 1024, 'x');
     for (const auto* name : {"a.png", "b.png", "c.png"}) fixture.write(name, four_mib);
     core::llm::ChatRequest req;
@@ -337,7 +342,7 @@ TEST_CASE("Old tool-result images are detached once newer ones fill the request 
     CHECK(req.messages[2].content_parts.empty());
     CHECK_THAT(req.messages[2].content, ContainsSubstring("described\n[The image of this result was detached"));
     CHECK_THAT(req.messages[2].content, ContainsSubstring((fixture.root / "a.png").string()));
-    CHECK(req.messages[4].content_parts.size() == 1);
+    CHECK(req.messages[4].content_parts.empty());
     CHECK(req.messages[6].content_parts.size() == 1);
 
     // Applying it again changes nothing: the detached prefix is stable.
@@ -365,6 +370,56 @@ TEST_CASE("Old tool-result images are detached once newer ones fill the request 
     core::llm::fit_tool_result_media(omitted, core::llm::ToolResultMediaPlacement::omit);
     CHECK_FALSE(core::llm::request_has_image_input(omitted));
     CHECK(omitted.messages.back().content == "described");
+}
+
+TEST_CASE("A full image budget does not rewrite sent messages with every new image",
+          "[llm][image][tool-media][prompt-cache][regression]") {
+    // One image out for each new one in changed an old message on every step,
+    // and a 250k-token conversation was re-sent uncached six times in a row.
+    using core::llm::ContentPart;
+    constexpr std::size_t kSteps = 60;
+    core::llm::ChatRequest history;
+    history.messages.push_back({.role = "user", .content = "look"});
+    std::vector<core::llm::Message> sent;
+    std::size_t rewrites = 0;
+    for (std::size_t i = 0; i < kSteps; ++i) {
+        const auto id = std::to_string(i);
+        history.messages.push_back({.role = "assistant", .tool_calls = {
+            {.id = id, .function = {.name = "read", .arguments = "{}"}}}});
+        history.messages.push_back(tool_message(id, "described"));
+        history.messages.back().content_parts.push_back(
+            ContentPart::make_image_url("data:image/png;base64,aW1hZ2U="));
+
+        auto request = history;
+        core::llm::bound_tool_result_media(request);
+        CHECK(core::llm::count_image_inputs(request) <= core::llm::kMaxToolResultImages);
+        CHECK(request.messages.back().content_parts.size() == 1);
+        rewrites += !std::ranges::equal(
+            sent, request.messages | std::views::take(sent.size()), {},
+            &core::llm::Message::content, &core::llm::Message::content);
+        sent = std::move(request.messages);
+    }
+    // Images 21, 32, 43 and 54 each make room for the ten after them.
+    CHECK(rewrites == 4);
+}
+
+TEST_CASE("Media the model has yet to see leave only when they alone exceed the limits",
+          "[llm][image][tool-media]") {
+    using core::llm::MediaItem;
+    const auto first_kept = [](std::vector<MediaItem> items) {
+        return core::llm::first_media_kept(items, {.count = 4, .bytes = 100});
+    };
+    CHECK(first_kept({}) == 0);
+    CHECK(first_kept({{.step = 1, .count = 4, .bytes = 100}}) == 0);
+    // Older steps make room down to half the limits.
+    CHECK(first_kept({{.step = 1}, {.step = 2}, {.step = 3}, {.step = 4}, {.step = 5}}) == 3);
+    // The last step fills more than half on its own: all of it stays.
+    CHECK(first_kept({{.step = 1}, {.step = 2}, {.step = 2}, {.step = 2}, {.step = 2}}) == 1);
+    // It does not fit even alone: its oldest go, to the limit and no further.
+    CHECK(first_kept({{.step = 1}, {.step = 1}, {.step = 1}, {.step = 1}, {.step = 1}}) == 1);
+    // Nothing fits a single item above the limits, and later ones start over.
+    CHECK(first_kept({{.step = 1, .bytes = 101}}) == 1);
+    CHECK(first_kept({{.step = 1, .bytes = 101}, {.step = 2, .bytes = 60}}) == 1);
 }
 
 TEST_CASE("An empty image never reaches the wire as an empty source",

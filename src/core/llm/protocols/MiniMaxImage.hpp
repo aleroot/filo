@@ -14,9 +14,10 @@
  *    an unusable image becomes text instead of failing the turn
  *    (`user-media.ts`);
  *  - a user message inlines at most `max_attachments_count` images (four,
- *    nine for M3; see minimax_attachments_per_message), and a request keeps only the newest twenty
+ *    nine for M3; see minimax_attachments_per_message), and a request carries at most twenty
  *    images whose base64 fits the body limit (`request-image-limit.ts`,
- *    `selectMultimodalAttachments`). Older ones become a note naming the file;
+ *    `selectMultimodalAttachments`). The oldest become a note naming the file,
+ *    several at a time to keep the prompt cache (MediaWindow.hpp);
  *  - each user message that attached local images starts with a
  *    `<system-reminder>` listing their paths and whether they were sent inline
  *    (`local-turn-input-preparation.ts`), so the model can tie each image to a
@@ -34,7 +35,7 @@ namespace core::llm::protocols {
 
 /// Per-image ceiling documented for MiniMax's Messages endpoint.
 inline constexpr std::size_t kMiniMaxImageMaxBytes = 10 * 1024 * 1024;
-/// Images one request may carry, newest first (MiniMax Code's
+/// Images one request may carry (MiniMax Code's
 /// `DEFAULT_MAX_IMAGES_PER_REQUEST`).
 inline constexpr std::size_t kMiniMaxImagesPerRequest = 20;
 /// Inline video ceiling (`max_video_bytes_inline` in MiniMax Code's catalog).

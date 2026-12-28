@@ -1053,7 +1053,7 @@ enum class ToolResultMediaPlacement {
     omit,
 };
 
-/// Tool-result images one request carries, newest first. Every read image
+/// Tool-result images one request carries at most. Every read image
 /// stays in history, so without a bound a long session outgrows the request
 /// limits (Anthropic: 32 MB body, 2000 px per side above 20 images; Gemini:
 /// 20 MB inline) and every later turn fails. The bytes are raw file bytes:
@@ -1061,10 +1061,8 @@ enum class ToolResultMediaPlacement {
 inline constexpr std::size_t kMaxToolResultImages = 20;
 inline constexpr std::uintmax_t kMaxToolResultImageBytes = 10 * 1024 * 1024;
 
-/// Detaches the oldest tool-result media once the newest exceed the budget
-/// above; each detached result says how to view the file again. An image is
-/// evicted only by newer ones, so once out it stays out and the rewritten
-/// prefix is stable across later requests.
+/// Detaches the oldest tool-result media once they exceed the budget above
+/// (MediaWindow.hpp); each detached result says how to view the file again.
 void bound_tool_result_media(ChatRequest& req);
 
 /// Rewrites media on `tool` messages for a wire format that cannot carry it
@@ -1093,9 +1091,9 @@ inline void fit_tool_result_media(ChatRequest& req, ToolResultMediaPlacement pla
     return count;
 }
 
-/// Replaces the `count` oldest image parts with a text placeholder so a
-/// request fits a provider's per-request image limit.
-void evict_oldest_image_inputs(ChatRequest& req, std::size_t count);
+/// Replaces the oldest image parts with a text placeholder once a request
+/// exceeds the provider's per-request image @p limit (MediaWindow.hpp).
+void bound_image_inputs(ChatRequest& req, std::size_t limit);
 
 struct Serializer {
     enum class ReasoningContentPolicy {
