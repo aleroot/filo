@@ -92,6 +92,12 @@ bool OAuthTokenManager::has_stored_token() {
     }
 }
 
+std::optional<OAuthToken> OAuthTokenManager::stored_token() {
+    std::unique_lock lock(mutex_);
+    if (auto ambient = flow_->environment_token()) return ambient;
+    return store_->load(provider_id_);
+}
+
 void OAuthTokenManager::save_token(const OAuthToken& token) {
     std::unique_lock lock(mutex_);
     auto store_lock = store_->acquire_refresh_lock(provider_id_);

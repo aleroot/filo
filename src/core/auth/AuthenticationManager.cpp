@@ -179,6 +179,10 @@ public:
         return inner_->availability();
     }
 
+    [[nodiscard]] std::optional<AuthInfo> stored_auth() override {
+        return inner_->stored_auth();
+    }
+
     [[nodiscard]] BillingKind billing_kind() const noexcept override {
         return inner_->billing_kind();
     }

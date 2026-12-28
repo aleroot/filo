@@ -1003,6 +1003,7 @@ static int run_filo(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     const int exit_code = run_filo(argc, argv);
+    core::config::ConfigManager::get_instance().cancel_remote_refresh();
     // Detached threads (tool loops, review turns, python runs, MCP tasks)
     // can still be ending once the host has returned. They get a bounded
     // moment; one still running after it, such as python stuck in a call

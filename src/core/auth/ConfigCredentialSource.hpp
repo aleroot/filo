@@ -26,6 +26,7 @@ public:
 
     AuthInfo get_auth() override;
     CredentialAvailability availability() override;
+    std::optional<AuthInfo> stored_auth() override;
     bool refresh_on_auth_failure() override;
     BillingKind billing_kind() const noexcept override { return billing_; }
 

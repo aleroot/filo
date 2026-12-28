@@ -195,6 +195,15 @@ std::string cache_scope(const core::auth::AuthInfo& auth) {
     return {};
 }
 
+/// Where the account's documents are cached; empty when it has no control plane.
+std::filesystem::path cache_path_for(std::string_view base_url, const core::auth::AuthInfo& auth,
+                                     const std::filesystem::path& directory) {
+    if (!is_first_party_url(base_url)) return {};
+    const auto fingerprint = cache_scope(auth);
+    if (fingerprint.empty()) return {};
+    return directory / std::format("claude_control_plane_{}.json", fingerprint.substr(0, 32));
+}
+
 std::string join_base_url(std::string_view base_url, std::string_view path) {
     std::string base(base_url);
     while (base.ends_with('/')) base.pop_back();
@@ -286,16 +295,36 @@ core::config::RemoteConfiguration parse_control_plane_policy(std::string_view bo
     return result;
 }
 
+core::config::RemoteConfiguration cached_control_plane(
+    std::string_view base_url,
+    const core::auth::AuthInfo& auth,
+    const std::filesystem::path& cache_directory) {
+    const auto cache_path = cache_path_for(base_url, auth, cache_directory);
+    if (cache_path.empty()) return {};
+    const auto cache = load_cache(cache_path);
+    RemoteConfiguration result;
+    // One damaged document must not hide the other's restrictions.
+    const auto add = [&](std::string_view label, const CachedDocument& document,
+                         const Parser& parser) {
+        if (!document.present) return;
+        try {
+            merge(result, parse_cached(document, parser));
+        } catch (const std::exception& e) {
+            result.diagnostics.push_back(std::format("{} (cached): {}", label, e.what()));
+        }
+    };
+    add("Remote settings", cache.settings, parse_control_plane_settings);
+    add("Policy limits", cache.policy, parse_control_plane_policy);
+    return result;
+}
+
 core::config::RemoteConfiguration fetch_control_plane(
     std::string_view base_url,
     const core::auth::AuthInfo& auth,
     const protocols::ProtocolRequester& requester,
     const std::filesystem::path& cache_directory) {
-    if (!is_first_party_url(base_url)) return {};
-    const auto fingerprint = cache_scope(auth);
-    if (fingerprint.empty()) return {};
-    const auto cache_path = cache_directory
-        / std::format("claude_control_plane_{}.json", fingerprint.substr(0, 32));
+    const auto cache_path = cache_path_for(base_url, auth, cache_directory);
+    if (cache_path.empty()) return {};
     auto cache = load_cache(cache_path);
     bool changed = false;
     const auto original = cache;

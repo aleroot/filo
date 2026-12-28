@@ -3,11 +3,16 @@
 #include "TestEnvironment.hpp"
 #include "core/llm/ClaudeControlPlane.hpp"
 #include "core/permissions/ClaudePermissionRules.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/JsonValue.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <future>
+#include <stop_token>
 #include <unistd.h>
 #include <vector>
 
@@ -56,6 +61,8 @@ const std::string kPolicy = R"JSON({
 struct ScopedLoaderReset {
     ~ScopedLoaderReset() {
         core::config::ConfigManager::get_instance().set_remote_config_sources({});
+        // The fetch may still use what the test captured.
+        core::utils::DetachedWorkTracker::instance().wait_for_idle(std::chrono::seconds(5));
     }
 };
 
@@ -63,23 +70,41 @@ struct ScopedLoaderReset {
 class FakeSource final : public core::config::IRemoteConfigSource {
 public:
     using Fetch = std::function<core::config::RemoteConfiguration(const core::config::AppConfig&)>;
-    explicit FakeSource(Fetch fetch, std::string provider = "claude")
-        : fetch_(std::move(fetch)), provider_(std::move(provider)) {}
+    explicit FakeSource(Fetch fetch, std::string provider = "claude", Fetch cached = {})
+        : fetch_(std::move(fetch)), provider_(std::move(provider)), cached_(std::move(cached)) {}
     bool applies_to(const core::config::AppConfig& config) const override {
         return config.default_provider == provider_;
     }
+    core::config::RemoteConfiguration cached(const core::config::AppConfig& config,
+                                             const std::filesystem::path&) const override {
+        return cached_ ? cached_(config) : core::config::RemoteConfiguration{};
+    }
     core::config::RemoteConfiguration fetch(const core::config::AppConfig& config,
-                                            const std::filesystem::path&) override {
+                                            const std::filesystem::path&,
+                                            std::stop_token) override {
         return fetch_(config);
     }
 private:
     Fetch fetch_;
     std::string provider_;
+    Fetch cached_;
 };
 
-void install(FakeSource::Fetch fetch, std::string provider = "claude") {
+void install(FakeSource::Fetch fetch, FakeSource::Fetch cached = {}) {
     core::config::ConfigManager::get_instance().set_remote_config_sources(
-        {std::make_shared<FakeSource>(std::move(fetch), std::move(provider))});
+        {std::make_shared<FakeSource>(std::move(fetch), "claude", std::move(cached))});
+}
+
+/// A source with a cached configuration whose network is down.
+void install_cached(FakeSource::Fetch cached) {
+    install([](const core::config::AppConfig&) -> core::config::RemoteConfiguration {
+        throw std::runtime_error("offline");
+    }, std::move(cached));
+}
+
+/// Waits for the background fetch a load() started.
+void wait_for_refresh() {
+    REQUIRE(core::utils::DetachedWorkTracker::instance().wait_for_idle(std::chrono::seconds(5)));
 }
 
 /// Claude-dialect rules, evaluated through the neutral policy contract.
@@ -462,7 +487,7 @@ TEST_CASE("ConfigManager applies remote configuration after local layers without
     })";
 
     auto& manager = core::config::ConfigManager::get_instance();
-    install([](const core::config::AppConfig& config) {
+    install_cached([](const core::config::AppConfig& config) {
         REQUIRE(config.default_provider == "claude");
         core::config::RemoteConfiguration remote;
         remote.provider_model = "claude-sonnet-5-5";
@@ -478,6 +503,7 @@ TEST_CASE("ConfigManager applies remote configuration after local layers without
         return remote;
     });
     manager.load(directory.path);
+    wait_for_refresh();   // it fails, and the cached configuration stays
 
     CHECK(manager.get_config().providers.at("claude").model == "claude-sonnet-5-5");
     CHECK(manager.get_config().default_mode == "PLAN");
@@ -514,7 +540,7 @@ TEST_CASE("ConfigManager preserves account model precedence after model writes",
     })";
 
     auto& manager = core::config::ConfigManager::get_instance();
-    install([](const core::config::AppConfig&) {
+    install_cached([](const core::config::AppConfig&) {
         core::config::RemoteConfiguration remote;
         remote.provider_model = "claude-sonnet-5-5";
         return remote;
@@ -566,6 +592,7 @@ TEST_CASE("ConfigManager fetches remote configuration once, not on every reload"
     TempDir directory;
     const auto xdg = directory.path / "xdg";
     ScopedEnvVar config_home("XDG_CONFIG_HOME", xdg.string());
+    std::atomic_int fetches = 0;
     ScopedLoaderReset reset;
     std::filesystem::create_directories(xdg / "filo");
     std::ofstream(xdg / "filo" / "config.json") << R"({
@@ -573,7 +600,6 @@ TEST_CASE("ConfigManager fetches remote configuration once, not on every reload"
       "providers":{"claude":{"api_type":"anthropic","auth_type":"oauth_claude","model":"old"}}
     })";
 
-    int fetches = 0;
     auto& manager = core::config::ConfigManager::get_instance();
     install([&](const core::config::AppConfig&) {
         ++fetches;
@@ -583,9 +609,11 @@ TEST_CASE("ConfigManager fetches remote configuration once, not on every reload"
         return remote;
     });
     manager.load(directory.path);
+    wait_for_refresh();
     const auto before = manager.get_remote_config();
     manager.load(directory.path);
     manager.load(directory.path);
+    wait_for_refresh();
 
     CHECK(fetches == 1);
     // The policy is never empty across a reload, and a held snapshot stays valid.
@@ -593,11 +621,98 @@ TEST_CASE("ConfigManager fetches remote configuration once, not on every reload"
     CHECK(before->permission_policy != nullptr);
 }
 
+TEST_CASE("ConfigManager loads without waiting for the remote configuration",
+          "[claude][control-plane][config]") {
+    TempDir directory;
+    const auto xdg = directory.path / "xdg";
+    ScopedEnvVar config_home("XDG_CONFIG_HOME", xdg.string());
+    std::promise<void> answer;
+    const auto answered = answer.get_future().share();
+    ScopedLoaderReset reset;
+    std::filesystem::create_directories(xdg / "filo");
+    std::ofstream(xdg / "filo" / "config.json") << R"({
+      "default_provider":"claude",
+      "providers":{"claude":{"api_type":"anthropic","auth_type":"oauth_claude","model":"old"}}
+    })";
+
+    auto& manager = core::config::ConfigManager::get_instance();
+    install([answered](const core::config::AppConfig&) {
+        answered.wait_for(std::chrono::seconds(5));
+        core::config::RemoteConfiguration remote;
+        remote.route_limits["mcp"] = {.allowed = false};
+        return remote;
+    }, [](const core::config::AppConfig&) {
+        core::config::RemoteConfiguration remote;
+        remote.force_read_only = true;
+        return remote;
+    });
+
+    // The load returns while the fetch is still unanswered, with the cached policy.
+    manager.load(directory.path);
+    CHECK(core::utils::DetachedWorkTracker::instance().active() > 0);
+    CHECK(manager.get_remote_config()->force_read_only);
+    CHECK(manager.remote_route_allowed("mcp"));
+
+    SECTION("the answer replaces the cached policy") {
+        answer.set_value();
+        wait_for_refresh();
+        CHECK_FALSE(manager.get_remote_config()->force_read_only);
+        CHECK_FALSE(manager.remote_route_allowed("mcp"));
+    }
+    SECTION("an abandoned fetch changes nothing") {
+        manager.cancel_remote_refresh();
+        answer.set_value();
+        wait_for_refresh();
+        CHECK(manager.get_remote_config()->force_read_only);
+        CHECK(manager.remote_route_allowed("mcp"));
+    }
+}
+
+TEST_CASE("Claude control-plane source reads the cache of an expired login without the network",
+          "[claude][control-plane][cache]") {
+    struct ExpiredLogin final : core::auth::ICredentialSource {
+        core::auth::AuthInfo get_auth() override {
+            FAIL("an expired login would be refreshed over the network");
+            return {};
+        }
+        std::optional<core::auth::AuthInfo> stored_auth() override {
+            core::auth::AuthInfo auth;
+            auth.headers["Authorization"] = "Bearer dummy-control-plane-token";
+            return auth;
+        }
+    };
+    TempDir directory;
+    const core::llm::claude::ClaudeControlPlaneSource source(
+        [](const core::config::AppConfig&, const std::filesystem::path&) {
+            return std::make_shared<ExpiredLogin>();
+        },
+        [](const core::config::AppConfig&, std::string_view,
+           const core::llm::protocols::ProtocolRequest&,
+           std::stop_token) -> core::llm::protocols::ProtocolResponse {
+            FAIL("no request may be sent");
+            return {};
+        });
+    core::config::AppConfig config;
+    config.default_provider = "claude";
+    config.providers["claude"].auth_type = "oauth_claude";
+    CHECK(source.cached(config, directory.path).route_limits.empty());
+
+    fetch_with_responses(directory.path,
+                         {{.status_code = 200, .body = kSettings},
+                          {.status_code = 200, .body = kPolicy}});
+    const auto cached = source.cached(config, directory.path);
+    CHECK(cached.provider_model == "claude-sonnet-5-5");
+    CHECK(cached.permission_policy != nullptr);
+    CHECK_FALSE(cached.route_limits.at("permissions").allowed);
+}
+
 TEST_CASE("ConfigManager asks only the source that applies to the provider",
           "[claude][control-plane][config]") {
     TempDir directory;
     const auto xdg = directory.path / "xdg";
     ScopedEnvVar config_home("XDG_CONFIG_HOME", xdg.string());
+    std::atomic_int claude_fetches = 0;
+    std::atomic_int other_fetches = 0;
     ScopedLoaderReset reset;
     std::filesystem::create_directories(xdg / "filo");
     std::ofstream(xdg / "filo" / "config.json") << R"({
@@ -605,8 +720,6 @@ TEST_CASE("ConfigManager asks only the source that applies to the provider",
       "providers":{"other":{"api_type":"openai","auth_type":"api_key","model":"m"}}
     })";
 
-    int claude_fetches = 0;
-    int other_fetches = 0;
     auto& manager = core::config::ConfigManager::get_instance();
     manager.set_remote_config_sources({
         std::make_shared<FakeSource>([&](const core::config::AppConfig&) {
@@ -621,6 +734,7 @@ TEST_CASE("ConfigManager asks only the source that applies to the provider",
         }, "other"),
     });
     manager.load(directory.path);
+    wait_for_refresh();
 
     CHECK(claude_fetches == 0);
     CHECK(other_fetches == 1);
@@ -637,7 +751,8 @@ TEST_CASE("Claude control-plane source applies only to first-party OAuth Claude"
             return nullptr;
         },
         [](const core::config::AppConfig&, std::string_view,
-           const core::llm::protocols::ProtocolRequest&) -> core::llm::protocols::ProtocolResponse {
+           const core::llm::protocols::ProtocolRequest&,
+           std::stop_token) -> core::llm::protocols::ProtocolResponse {
             FAIL("no request may be sent");
             return {};
         });
@@ -649,7 +764,7 @@ TEST_CASE("Claude control-plane source applies only to first-party OAuth Claude"
 
     config.providers["claude"].base_url = "https://gateway.example.com";
     CHECK_FALSE(source.applies_to(config));
-    CHECK(source.fetch(config, ".").route_limits.empty());
+    CHECK(source.fetch(config, ".", {}).route_limits.empty());
     CHECK(credential_requests == 0);
 
     config.providers["claude"].base_url.clear();
@@ -657,7 +772,7 @@ TEST_CASE("Claude control-plane source applies only to first-party OAuth Claude"
     CHECK_FALSE(source.applies_to(config));
 
     config.providers["claude"].auth_type = "oauth_claude";
-    CHECK(source.fetch(config, ".").route_limits.empty());   // no login: unmanaged
+    CHECK(source.fetch(config, ".", {}).route_limits.empty());   // no login: unmanaged
     CHECK(credential_requests == 1);
 }
 

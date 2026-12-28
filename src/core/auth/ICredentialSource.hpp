@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -73,6 +74,17 @@ public:
      */
     [[nodiscard]] virtual CredentialAvailability availability() {
         return CredentialAvailability::Unknown;
+    }
+
+    /**
+     * @brief The stored credential as it is, possibly expired, without network
+     *        or interactive work.
+     *
+     * For work that only needs to know which account is signed in. nullopt when
+     * nothing is stored or the source cannot tell without blocking.
+     */
+    [[nodiscard]] virtual std::optional<AuthInfo> stored_auth() {
+        return std::nullopt;
     }
 
     /**

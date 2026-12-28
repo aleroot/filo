@@ -58,6 +58,11 @@ CredentialAvailability ConfigCredentialSource::availability() {
     return current_->availability();
 }
 
+std::optional<AuthInfo> ConfigCredentialSource::stored_auth() {
+    std::lock_guard lock(mutex_);
+    return current_source().stored_auth();
+}
+
 bool ConfigCredentialSource::refresh_on_auth_failure() {
     std::lock_guard lock(mutex_);
     try {

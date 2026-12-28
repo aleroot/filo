@@ -794,6 +794,22 @@ TEST_CASE("OAuthCredentialSource — exposes account_id property when present", 
     REQUIRE(auth.properties.at("account_id") == "acct_456");
 }
 
+TEST_CASE("OAuthCredentialSource — stored_auth() names an expired login without refreshing it", "[OAuthCredentialSource]") {
+    auto flow  = std::make_shared<StubFlow>();
+    auto store = std::make_shared<StubStore>();
+    OAuthCredentialSource src(std::make_shared<OAuthTokenManager>("claude", flow, store));
+    REQUIRE_FALSE(src.stored_auth().has_value());
+
+    store->stored = make_token(-60, "old-rt", "old-at");
+    store->stored->account_id = "account-1";
+    const auto auth = src.stored_auth();
+
+    REQUIRE(auth.has_value());
+    REQUIRE(auth->properties.at("account_id") == "account-1");
+    REQUIRE(flow->refresh_calls == 0);
+    REQUIRE(flow->login_calls == 0);
+}
+
 TEST_CASE("OAuthCredentialSource — session key uses Cookie auth and org UUID header", "[OAuthCredentialSource]") {
     auto flow  = std::make_shared<StubFlow>();
     auto store = std::make_shared<StubStore>();

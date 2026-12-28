@@ -18,6 +18,7 @@ public:
     explicit OAuthCredentialSource(std::shared_ptr<OAuthTokenManager> manager);
     AuthInfo get_auth() override;
     [[nodiscard]] CredentialAvailability availability() override;
+    [[nodiscard]] std::optional<AuthInfo> stored_auth() override;
     [[nodiscard]] BillingKind billing_kind() const noexcept override {
         return BillingKind::Subscription;
     }

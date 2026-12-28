@@ -10,6 +10,7 @@
 #include <string_view>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include "core/llm/ResponseFormat.hpp"
 #include "core/llm/routing/PolicyConfig.hpp"
 #include "core/permissions/ManagedPermissionPolicy.hpp"
@@ -184,8 +185,9 @@ struct AppConfig;
  * Implemented per provider (Claude's remote settings and policy limits today)
  * and registered at the composition root. ConfigManager asks the first source
  * that applies to the active configuration; a provider without a control plane
- * simply has no source. A fetch that fails must fail open: return an empty
- * configuration, or throw, and the session runs unmanaged.
+ * simply has no source. The cached configuration is in force from the start and
+ * a fetch replaces it in the background; when that fetch throws, the cached one
+ * stays, and with no cache the session runs unmanaged.
  */
 class IRemoteConfigSource {
 public:
@@ -194,9 +196,16 @@ public:
     /// Whether the active default provider is one this source manages.
     [[nodiscard]] virtual bool applies_to(const AppConfig& config) const = 0;
 
-    /// Fetches the account's configuration. May block on the network.
+    /// The configuration last fetched for the account, or an empty one. Runs
+    /// while Filo starts, so it must not touch the network.
+    [[nodiscard]] virtual RemoteConfiguration cached(
+        const AppConfig& config, const std::filesystem::path& config_directory) const = 0;
+
+    /// Fetches the account's configuration. Runs on a background thread, may
+    /// block on the network, and should give up once @p stop is requested.
     [[nodiscard]] virtual RemoteConfiguration fetch(
-        const AppConfig& config, const std::filesystem::path& config_directory) = 0;
+        const AppConfig& config, const std::filesystem::path& config_directory,
+        std::stop_token stop) = 0;
 };
 
 /// What decides the effort a provider applies when the session names none.
@@ -597,6 +606,8 @@ public:
     /// provider changes, never on a reload that keeps it, so settings writes
     /// do not touch the network.
     void set_remote_config_sources(std::vector<std::shared_ptr<IRemoteConfigSource>> sources);
+    /// Abandons a background fetch still running; its result is discarded.
+    void cancel_remote_refresh();
     /// A snapshot that stays valid however the configuration reloads; readers
     /// on other threads must hold it rather than a reference into the manager.
     [[nodiscard]] std::shared_ptr<const RemoteConfiguration> get_remote_config() const;
@@ -716,8 +727,13 @@ private:
     std::string active_profile_;
     std::filesystem::path last_working_dir_;
     std::shared_ptr<const ConfigSource> config_source_;
-    void publish_remote_config(RemoteConfiguration config);
-    [[nodiscard]] RemoteConfiguration fetch_remote_config(const std::filesystem::path& config_dir);
+    /// Publishes @p config unless @p stop was requested.
+    void publish_remote_config(RemoteConfiguration config, const std::stop_token& stop = {});
+    /// Publishes the cached remote configuration and fetches the current one on
+    /// a background thread. That thread only replaces the snapshot, never
+    /// config_, which has no lock: what is merged there follows on the next load.
+    void start_remote_refresh(const std::filesystem::path& config_dir);
+    std::stop_source remote_refresh_;  ///< Guarded by remote_mutex_.
     std::vector<std::shared_ptr<IRemoteConfigSource>> remote_sources_;
     mutable std::mutex remote_mutex_;
     std::shared_ptr<const RemoteConfiguration> remote_config_ =

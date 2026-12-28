@@ -41,6 +41,9 @@ public:
      */
     [[nodiscard]] bool has_stored_token();
 
+    /// The token of record as stored, possibly expired. Never refreshes or logs in.
+    [[nodiscard]] std::optional<OAuthToken> stored_token();
+
     void save_token(const OAuthToken& token);
 
     /**

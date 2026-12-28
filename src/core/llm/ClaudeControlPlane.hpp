@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string_view>
 
 namespace core::llm::claude {
@@ -30,6 +31,13 @@ namespace core::llm::claude {
     const protocols::ProtocolRequester& requester,
     const std::filesystem::path& cache_directory);
 
+/// What the last fetch for this credential's account left on disk, without any
+/// request. Empty when there is no cache for it.
+[[nodiscard]] core::config::RemoteConfiguration cached_control_plane(
+    std::string_view base_url,
+    const core::auth::AuthInfo& auth,
+    const std::filesystem::path& cache_directory);
+
 /**
  * Claude's account control plane as a provider-neutral configuration source.
  * It applies only to the first-party OAuth Claude provider; other providers,
@@ -43,17 +51,22 @@ public:
     /// The provider's credential source, or null when it has no login.
     using CredentialFactory = std::function<std::shared_ptr<core::auth::ICredentialSource>(
         const core::config::AppConfig&, const std::filesystem::path& config_directory)>;
-    /// Performs one request to @p base_url under the provider's egress policy.
+    /// Performs one request to @p base_url under the provider's egress policy,
+    /// giving up when a stop is requested.
     using Transport = std::function<protocols::ProtocolResponse(
         const core::config::AppConfig&, std::string_view base_url,
-        const protocols::ProtocolRequest&)>;
+        const protocols::ProtocolRequest&, std::stop_token)>;
 
     ClaudeControlPlaneSource(CredentialFactory credentials, Transport transport);
 
     [[nodiscard]] bool applies_to(const core::config::AppConfig& config) const override;
+    [[nodiscard]] core::config::RemoteConfiguration cached(
+        const core::config::AppConfig& config,
+        const std::filesystem::path& config_directory) const override;
     [[nodiscard]] core::config::RemoteConfiguration fetch(
         const core::config::AppConfig& config,
-        const std::filesystem::path& config_directory) override;
+        const std::filesystem::path& config_directory,
+        std::stop_token stop) override;
 
 private:
     CredentialFactory credentials_;

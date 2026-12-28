@@ -15,13 +15,7 @@ std::string join_scopes(const std::vector<std::string>& scopes) {
     return out;
 }
 
-} // namespace
-
-OAuthCredentialSource::OAuthCredentialSource(std::shared_ptr<OAuthTokenManager> manager)
-    : manager_(std::move(manager)) {}
-
-AuthInfo OAuthCredentialSource::get_auth() {
-    OAuthToken token = manager_->get_valid_token();
+AuthInfo auth_from_token(const OAuthToken& token) {
     AuthInfo auth;
 
     const bool is_session_key =
@@ -81,6 +75,21 @@ AuthInfo OAuthCredentialSource::get_auth() {
     if (!token.workspace_id.empty()) auth.properties["workspace_id"] = token.workspace_id;
 
     return auth;
+}
+
+} // namespace
+
+OAuthCredentialSource::OAuthCredentialSource(std::shared_ptr<OAuthTokenManager> manager)
+    : manager_(std::move(manager)) {}
+
+AuthInfo OAuthCredentialSource::get_auth() {
+    return auth_from_token(manager_->get_valid_token());
+}
+
+std::optional<AuthInfo> OAuthCredentialSource::stored_auth() {
+    const auto token = manager_->stored_token();
+    if (!token) return std::nullopt;
+    return auth_from_token(*token);
 }
 
 CredentialAvailability OAuthCredentialSource::availability() {

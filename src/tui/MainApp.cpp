@@ -15805,6 +15805,7 @@ RunResult run(RunOptions opts) {
     // callbacks still reference this composition root. Stop and join logically
     // (via the runtime idle barrier) before any captured service is destroyed.
     thread_runtimes.request_stop_all();
+    core::config::ConfigManager::get_instance().cancel_remote_refresh();
     // A background memory check reports into this composition root; it is
     // cancelled and waited for before anything it reaches is destroyed.
     if (!core::agent::stop_memory_maintenance(std::chrono::seconds(10))) {

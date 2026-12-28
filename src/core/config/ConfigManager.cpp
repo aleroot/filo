@@ -14,6 +14,7 @@
 #include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/llm/routing/PolicyLoader.hpp"
 #include "core/logging/Logger.hpp"
+#include "core/utils/DetachedWorkTracker.hpp"
 #include "core/utils/JsonUtils.hpp"
 #include "core/utils/JsonWriter.hpp"
 #include "core/utils/InterprocessFile.hpp"
@@ -26,6 +27,7 @@
 #include <format>
 #include <stdexcept>
 #include <set>
+#include <thread>
 #include <map>
 #include <utility>
 
@@ -2331,6 +2333,7 @@ std::string ConfigManager::get_config_dir() const {
 
 void ConfigManager::set_remote_config_sources(
     std::vector<std::shared_ptr<IRemoteConfigSource>> sources) {
+    cancel_remote_refresh();
     remote_sources_ = std::move(sources);
     remote_fetched_ = false;
     remote_fetched_for_.clear();
@@ -2342,26 +2345,53 @@ std::shared_ptr<const RemoteConfiguration> ConfigManager::get_remote_config() co
     return remote_config_;
 }
 
-RemoteConfiguration ConfigManager::fetch_remote_config(const std::filesystem::path& config_dir) {
-    for (const auto& source : remote_sources_) {
-        if (!source->applies_to(config_)) continue;
-        try {
-            auto fetched = source->fetch(config_, config_dir);
-            for (const auto& diagnostic : fetched.diagnostics) {
-                core::logging::info("Account-managed settings: {}", diagnostic);
-            }
-            return fetched;
-        } catch (const std::exception& e) {
-            core::logging::warn("Could not load account-managed settings: {}", e.what());
-            return {};
-        }
-    }
-    return {};
+void ConfigManager::cancel_remote_refresh() {
+    std::lock_guard lock(remote_mutex_);
+    remote_refresh_.request_stop();
 }
 
-void ConfigManager::publish_remote_config(RemoteConfiguration config) {
+void ConfigManager::start_remote_refresh(const std::filesystem::path& config_dir) {
+    cancel_remote_refresh();
+    const auto source = std::ranges::find_if(
+        remote_sources_, [&](const auto& candidate) { return candidate->applies_to(config_); });
+    if (source == remote_sources_.end()) {
+        publish_remote_config({});
+        return;
+    }
+
+    RemoteConfiguration cached;
+    try {
+        cached = (*source)->cached(config_, config_dir);
+    } catch (const std::exception& e) {
+        core::logging::warn("Could not read cached account-managed settings: {}", e.what());
+    }
+    publish_remote_config(std::move(cached));
+
+    std::stop_token stop;
+    {
+        std::lock_guard lock(remote_mutex_);
+        remote_refresh_ = std::stop_source{};
+        stop = remote_refresh_.get_token();
+    }
+    std::thread(core::utils::DetachedWorkTracker::track(
+        [this, source = *source, config = config_, config_dir, stop] {
+            try {
+                auto fetched = source->fetch(config, config_dir, stop);
+                for (const auto& diagnostic : fetched.diagnostics) {
+                    core::logging::info("Account-managed settings: {}", diagnostic);
+                }
+                publish_remote_config(std::move(fetched), stop);
+            } catch (const std::exception& e) {
+                core::logging::warn("Could not load account-managed settings: {}", e.what());
+            }
+        })).detach();
+}
+
+void ConfigManager::publish_remote_config(RemoteConfiguration config,
+                                          const std::stop_token& stop) {
     auto next = std::make_shared<const RemoteConfiguration>(std::move(config));
     std::lock_guard lock(remote_mutex_);
+    if (stop.stop_requested()) return;
     remote_config_ = std::move(next);
 }
 
@@ -2580,10 +2610,8 @@ void ConfigManager::load(std::optional<std::filesystem::path> working_dir) {
         for (auto& server : config_.mcp_servers) server.config_source = config_source_;
     }
     if (!remote_sources_.empty()) {
-        // The snapshot is replaced only once the new one is complete, so a
-        // concurrent reader never sees an empty policy mid-reload.
         if (!remote_fetched_ || remote_fetched_for_ != config_.default_provider) {
-            publish_remote_config(fetch_remote_config(config_dir));
+            start_remote_refresh(config_dir);
             remote_fetched_ = true;
             remote_fetched_for_ = config_.default_provider;
         }

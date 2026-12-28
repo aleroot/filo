@@ -45,6 +45,14 @@ using core::tools::detail::shell_single_quote;
     return hooks.user_prompt_submit;
 }
 
+/// The hooks to run for @p event: none once the account's settings disable
+/// them, which can arrive after the configuration was loaded.
+[[nodiscard]] std::vector<core::config::HookCommandConfig> active_hooks(HookEvent event) {
+    const auto& manager = core::config::ConfigManager::get_instance();
+    if (manager.get_remote_config()->disable_hooks) return {};
+    return hooks_for_event(manager.get_config().hooks, event);
+}
+
 [[nodiscard]] std::string hook_name(
     const core::config::HookCommandConfig& hook,
     HookEvent event) {
@@ -357,9 +365,7 @@ std::size_t dispatch(HookEvent event,
                      const core::context::SessionContext& session_context,
                      std::vector<std::pair<std::string, std::string>> extra_env,
                      std::shared_ptr<core::changes::TurnChangeTracker> tracker) {
-    const auto hooks = hooks_for_event(
-        core::config::ConfigManager::get_instance().get_config().hooks,
-        event);
+    const auto hooks = active_hooks(event);
     if (hooks.empty()) {
         return 0;
     }
@@ -413,9 +419,7 @@ HookDecision run_pre_tool_use(
     const core::context::SessionContext& session_context,
     std::vector<std::pair<std::string, std::string>> extra_env,
     std::shared_ptr<core::changes::TurnChangeTracker> tracker) {
-    const auto hooks = hooks_for_event(
-        core::config::ConfigManager::get_instance().get_config().hooks,
-        HookEvent::PreToolUse);
+    const auto hooks = active_hooks(HookEvent::PreToolUse);
     HookDecision decision;
     for (const auto& hook : hooks) {
         if (!hook.enabled || hook.command.empty()) {
@@ -471,9 +475,7 @@ StopDecision run_stop(
     const core::context::SessionContext& session_context,
     std::vector<std::pair<std::string, std::string>> extra_env,
     std::shared_ptr<core::changes::TurnChangeTracker> tracker) {
-    const auto hooks = hooks_for_event(
-        core::config::ConfigManager::get_instance().get_config().hooks,
-        HookEvent::Stop);
+    const auto hooks = active_hooks(HookEvent::Stop);
     StopDecision aggregate;
     bool every_quality_gate_passed = true;
 
