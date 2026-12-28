@@ -141,6 +141,7 @@ McpTaskManager::CreateResult McpTaskManager::create_task_tool_call(
     record->request_cancel = std::move(runner.request_cancel);
     std::thread worker(core::utils::DetachedWorkTracker::track(
         [entry,
+         tool_name = std::string(tool_name),
          stop_token = record->stop_source.get_token(),
          execute = std::move(runner.execute)]() mutable {
             // Counted so that a caller about to destroy state this worker still
@@ -184,11 +185,14 @@ McpTaskManager::CreateResult McpTaskManager::create_task_tool_call(
             }
 
             try {
-                const auto payload_json = execute();
+                auto payload_json = execute();
+                const auto images = load_result_images(tool_name, payload_json);
                 const auto classification = classify_tool_call_payload(payload_json);
                 const auto final_result = build_call_tool_result_from_payload(
                     payload_json,
-                    entry->state.task_id);
+                    classification,
+                    entry->state.task_id,
+                    images);
                 bool committed = false;
 
                 {

@@ -3,11 +3,13 @@
 
 #include "core/mcp/McpDispatcher.hpp"
 #include "core/mcp/RemoteActivity.hpp"
+#include "core/mcp/ToolCallResult.hpp"
 #include "core/config/ConfigManager.hpp"
 #include "core/tools/ToolManager.hpp"
 #include "core/tools/WebFetchTool.hpp"
 #include "core/tools/WebSearchTool.hpp"
 #include "core/tools/CodexWebRun.hpp"
+#include "core/utils/Base64.hpp"
 #include "core/utils/JsonWriter.hpp"
 #include "core/workspace/Workspace.hpp"
 #include "TestSessionContext.hpp"
@@ -1267,6 +1269,34 @@ TEST_CASE("MCP read returns the requested line slice", "[mcp][read]") {
     REQUIRE_THAT(response, !ContainsSubstring("first"));
     REQUIRE_THAT(response, !ContainsSubstring("third"));
     std::filesystem::remove(path);
+}
+
+TEST_CASE("MCP read attaches the image it describes", "[mcp][read]") {
+    const std::string path = "mcp_test_image.png";
+    // The smallest PNG header `read` recognizes: 2x2 pixels.
+    std::string png("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x02\0\0\0\x02\x08\x06\0\0\0", 29);
+    { std::ofstream(path, std::ios::binary) << png; }
+    const auto response = disp().dispatch(std::format(
+        R"({{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"read","arguments":{{"path":"{}"}}}},"id":13}})",
+        path));
+    std::filesystem::remove(path);
+
+    simdjson::dom::parser parser;
+    const simdjson::dom::element result = parser.parse(response)["result"];
+    REQUIRE_FALSE(bool(result["isError"]));
+    const simdjson::dom::array content = result["content"];
+    REQUIRE(content.size() == 1);
+    CHECK(std::string_view(content.at(0)["type"]) == "image");
+    CHECK(std::string_view(content.at(0)["mimeType"]) == "image/png");
+    CHECK(std::string_view(content.at(0)["data"]) == core::utils::Base64::encode(png));
+    CHECK(std::string_view(result["structuredContent"]["kind"]) == "image");
+}
+
+TEST_CASE("MCP never opens a file that another tool's output names", "[mcp][read]") {
+    std::string payload = R"({"kind":"image","path":"/etc/hosts","mime_type":"image/png","bytes":1})";
+    const auto original = payload;
+    CHECK(core::mcp::load_result_images("run_terminal_command", payload).empty());
+    CHECK(payload == original);
 }
 
 TEST_CASE("MCP accepts the legacy read_file alias", "[mcp][read]") {

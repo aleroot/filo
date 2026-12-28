@@ -1473,7 +1473,7 @@ private:
             "modern-request-{}",
             next_request_scope.fetch_add(1, std::memory_order_relaxed));
     }
-    const std::string tool_result = sm.execute_tool(
+    std::string tool_result = sm.execute_tool(
         request.name,
         arguments,
         core::tools::ToolInvocationContext{
@@ -1483,10 +1483,11 @@ private:
     if (modern) {
         sm.clear_session_state(execution_context.session_id);
     }
+    const auto images = load_result_images(request.name, tool_result);
     const ToolCallResultClassification classification =
         classify_tool_call_payload(tool_result);
     remote_reporter.finish(tool_result, classification.is_error);
-    return build_call_tool_result_from_payload(tool_result, classification);
+    return build_call_tool_result_from_payload(tool_result, classification, {}, images);
 }
 
 [[nodiscard]] RpcExpected<std::string> build_prompt_get_result(
