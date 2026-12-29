@@ -1,6 +1,7 @@
 #include "SubagentOverlay.hpp"
 
 #include "ConfigSource.hpp"
+#include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/utils/InterprocessFile.hpp"
 #include "core/utils/JsonValue.hpp"
 
@@ -34,8 +35,10 @@ read_subagent_overlay(const std::filesystem::path& file) {
     if (!subagents || !subagents->is_object()) return choices;
     for (const auto& [name, entry] : subagents->members()) {
         if (!entry.is_object()) continue;
-        SubagentModelChoice choice{string_member(entry, "provider"), string_member(entry, "model")};
-        if (choice.provider.empty() && choice.model.empty()) continue;
+        SubagentModelChoice choice{string_member(entry, "provider"), string_member(entry, "model"),
+                                   core::llm::parse_effort_selection(
+                                       string_member(entry, "reasoning_effort"))};
+        if (choice == SubagentModelChoice{}) continue;
         choices.emplace(name, std::move(choice));
     }
     return choices;
@@ -75,9 +78,12 @@ bool write_subagent_model(const std::filesystem::path& file,
         };
         put("provider", choice->provider);
         put("model", choice->model);
+        const auto& effort = choice->reasoning_effort;
+        put("reasoning_effort", !effort ? "" : effort->empty() ? "auto" : *effort);
     } else if (JsonValue* entry = subagents->find(name); entry && entry->is_object()) {
         entry->erase("provider");
         entry->erase("model");
+        entry->erase("reasoning_effort");
         if (entry->members().empty()) subagents->erase(name);
     }
     if (subagents->members().empty()) root.erase("subagents");

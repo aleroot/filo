@@ -2,6 +2,7 @@
 
 #include "core/agent/MemoryMaintenance.hpp"
 #include "core/config/BuiltinSubagents.hpp"
+#include "core/llm/ReasoningEffortResolution.hpp"
 #include "core/review/Reviewer.hpp"
 #include "core/tools/read/ReadTypes.hpp"
 #include "core/tools/read/ReaderProfile.hpp"
@@ -14,7 +15,8 @@ namespace {
 
 [[nodiscard]] std::string extra_note(std::string_view name) {
     if (name == core::review::kReviewerProfile) {
-        return "Its model also runs /review.";
+        return std::format("Its model also runs /review. Effort is {} unless set.",
+                           core::review::kReviewEffort);
     }
     if (name == core::agent::kMemoryMaintainerProfile) {
         return "Rechecks memories against the code and history and corrects stale details; "
@@ -54,6 +56,11 @@ effective_subagent_choice(const core::config::AppConfig& config, std::string_vie
 
 std::string describe_subagent_choice(const core::config::SubagentModelChoice& choice) {
     return core::config::describe(core::config::ModelChoice{.provider = choice.provider, .model = choice.model});
+}
+
+std::string describe_subagent_effort(std::string_view level) {
+    if (level.empty()) return "auto";
+    return core::llm::is_reasoning_off_effort(level) ? "off" : std::string(level);
 }
 
 ModelSelectionSnapshot
@@ -98,7 +105,7 @@ subagent_settings_rows(const core::config::AppConfig& config,
         if (const auto it = config.subagents.find(name); it != config.subagents.end()) {
             description = it->second.description;
             if (const auto& level = it->second.reasoning_effort) {
-                details = std::format(" · effort {}", level->empty() ? "auto" : *level);
+                details = " · effort " + describe_subagent_effort(*level);
             }
             // The reader takes only its own model (ReaderProfile.cpp).
             if (name != core::tools::read::kReaderProfile) {

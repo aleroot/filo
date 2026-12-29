@@ -38,6 +38,8 @@ struct SettingsPanelRow {
     /// What Enter opens a chooser for ("model"); empty when Left/Right
     /// cycles the value instead.
     std::string chooser;
+    /// What Left/Right changes on a row with a chooser ("effort").
+    std::string cycled;
     /// The text being typed for this row, if any.
     std::optional<std::string> typed;
 };

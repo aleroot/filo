@@ -689,8 +689,8 @@ public:
         SettingsScope scope,
         std::optional<std::filesystem::path> working_dir = std::nullopt) const;
 
-    /// Saves (or, with nullopt, clears) one subagent's provider and model in
-    /// the scope's subagents.json, then reloads the configuration.
+    /// Saves (or, with nullopt, clears) one subagent's provider, model and
+    /// effort in the scope's subagents.json, then reloads the configuration.
     bool persist_subagent_model(SettingsScope scope,
                                 std::string_view subagent,
                                 const std::optional<SubagentModelChoice>& choice,

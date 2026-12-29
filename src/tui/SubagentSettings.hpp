@@ -9,7 +9,7 @@
 
 namespace tui {
 
-/// The /settings category that sets which model each subagent runs on.
+/// The /settings category that sets the model and effort each subagent runs on.
 inline constexpr std::string_view kAgentsSettingsCategory = "Agents";
 
 /// One row of the Agents page.
@@ -27,8 +27,11 @@ struct SubagentSettingsRow {
 [[nodiscard]] core::config::SubagentModelChoice
 effective_subagent_choice(const core::config::AppConfig& config, std::string_view name);
 
-/// How a choice reads in the panel.
+/// How a choice's provider and model read in the panel.
 [[nodiscard]] std::string describe_subagent_choice(const core::config::SubagentModelChoice& choice);
+
+/// How a configured effort reads in the panel: "auto", "off" or the level.
+[[nodiscard]] std::string describe_subagent_effort(std::string_view level);
 
 /// The model `choice` runs on, as a picker selection: an unset provider or
 /// model is the conversation's, an unset model with a provider is that

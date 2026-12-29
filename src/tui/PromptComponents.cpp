@@ -2134,13 +2134,14 @@ Element render_settings_panel(std::string_view scope_label,
     const std::string chooser = selected_row ? selected_row->chooser : std::string{};
     const std::string hints = typing ? "Type a value  Enter: save  Esc: cancel"
         : !chooser.empty()
-            ? std::format("Tab: scope  Enter: choose {}  Backspace: reset  Esc: categories", chooser)
+            ? std::format("Tab: scope  Left/Right: {}  Enter: {}  Backspace: reset  Esc: categories",
+                          selected_row->cycled, chooser)
         : typable ? "Tab: scope  Left/Right: change  E: custom  Backspace: reset  Esc: categories"
                   : "Tab: scope  Left/Right: change  Backspace: reset  Esc: categories";
     const std::string help = typing ? "Enter saves the typed value. Esc keeps the current one."
         : !chooser.empty()
-            ? std::format("Enter picks the {}. Backspace resets to inherit. Esc returns to categories.",
-                          chooser)
+            ? std::format("Left/Right changes the {}. Enter picks the {}. Backspace resets both to inherit.",
+                          selected_row->cycled, chooser)
         : typable ? "Left/Right changes values. E types a custom value. Backspace resets to inherit."
                   : "Left/Right changes values. Backspace resets to inherit. Esc returns to categories.";
     return make_settings_frame(

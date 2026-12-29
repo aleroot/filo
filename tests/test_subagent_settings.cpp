@@ -89,10 +89,12 @@ public:
             user[std::string(name)] = *choice;
             app.subagents[std::string(name)].provider = choice->provider;
             app.subagents[std::string(name)].model = choice->model;
+            app.subagents[std::string(name)].reasoning_effort = choice->reasoning_effort;
         } else {
             user.erase(std::string(name));
             app.subagents[std::string(name)].provider.clear();
             app.subagents[std::string(name)].model.clear();
+            app.subagents[std::string(name)].reasoning_effort.reset();
         }
         return true;
     }
@@ -116,6 +118,16 @@ TEST_CASE("subagents.json sets one subagent's model and keeps everything else",
     CHECK_THAT(read(file), ContainsSubstring(R"("note": "kept")"));
 
     SECTION("clearing keeps the entry's other fields") {
+        REQUIRE(core::config::write_subagent_model(file, "code-review", std::nullopt));
+        CHECK_FALSE(core::config::read_subagent_overlay(file)->contains("code-review"));
+        CHECK_THAT(read(file), ContainsSubstring(R"("max_steps": 4)"));
+    }
+    SECTION("an effort is stored on its own, and cleared with the rest") {
+        for (const std::string level : {"", "none", "low"}) {
+            const SubagentModelChoice choice{"", "", level};
+            REQUIRE(core::config::write_subagent_model(file, "code-review", choice));
+            CHECK(core::config::read_subagent_overlay(file)->at("code-review") == choice);
+        }
         REQUIRE(core::config::write_subagent_model(file, "code-review", std::nullopt));
         CHECK_FALSE(core::config::read_subagent_overlay(file)->contains("code-review"));
         CHECK_THAT(read(file), ContainsSubstring(R"("max_steps": 4)"));
@@ -162,6 +174,23 @@ TEST_CASE("A saved subagent model applies at once, and the workspace wins over t
                                              std::nullopt, f.project));
     CHECK(f.review().provider == "openai");
     CHECK(f.review().model == "gpt-6.1-terra");
+}
+
+TEST_CASE("A saved subagent effort applies at once and leaves the model alone",
+          "[config][subagents][effort]") {
+    ConfigFixture f;
+    REQUIRE(f.manager.persist_subagent_model(SettingsScope::User, "code-review",
+                                             SubagentModelChoice{"openai", "gpt-6.1-terra"},
+                                             f.project));
+    REQUIRE(f.manager.persist_subagent_model(SettingsScope::Workspace, "code-review",
+                                             SubagentModelChoice{"", "", "none"}, f.project));
+    CHECK(f.review().reasoning_effort == "none");
+    CHECK(f.review().provider == "openai");
+    CHECK(f.review().model == "gpt-6.1-terra");
+
+    REQUIRE(f.manager.persist_subagent_model(SettingsScope::Workspace, "code-review",
+                                             std::nullopt, f.project));
+    CHECK_FALSE(f.review().reasoning_effort.has_value());
 }
 
 TEST_CASE("Under --config, subagent models are saved in that config's own state",
@@ -271,7 +300,7 @@ TEST_CASE("The Agents page turns keys into picks, clears and notices",
     CHECK_THAT(inherited->message, ContainsSubstring("already inheriting"));
     CHECK(store.saves == 0);
 
-    const auto status = page.save(scope, "code-review", SubagentModelChoice{"openai", "gpt-6.1-terra"});
+    const auto status = page.save_model(scope, "code-review", "openai", "gpt-6.1-terra");
     CHECK_THAT(status, ContainsSubstring("openai · gpt-6.1-terra"));
     CHECK(reloads == 1);
     CHECK(page.rows(scope)[2].value == "openai · gpt-6.1-terra");
@@ -283,6 +312,49 @@ TEST_CASE("The Agents page turns keys into picks, clears and notices",
     CHECK(clear->subagent == "code-review");
 
     CHECK(page.handle(ftxui::Event::Escape, scope)->kind == Kind::Back);
+}
+
+TEST_CASE("Left and Right on the Agents page change the effort and keep the model",
+          "[tui][settings][subagents][effort]") {
+    FakeStore store;
+    tui::SubagentSettingsPage page(store, {});
+    page.open();
+    using Kind = tui::SubagentSettingsPage::Action::Kind;
+    const auto scope = SettingsScope::User;
+    REQUIRE(page.handle(ftxui::Event::Character('3'), scope).has_value());
+    page.save_model(scope, "code-review", "qwen", "qwen3.8-flash");
+
+    const auto press = [&](const ftxui::Event& event) {
+        const auto action = page.handle(event, scope);
+        REQUIRE(action.has_value());
+        REQUIRE(action->kind == Kind::SetEffort);
+        REQUIRE(action->subagent == "code-review");
+        return page.save_effort(scope, action->subagent, action->effort);
+    };
+    press(ftxui::Event::ArrowRight);
+    CHECK(store.user.at("code-review") == SubagentModelChoice{"qwen", "qwen3.8-flash", ""});
+    CHECK_THAT(press(ftxui::Event::ArrowRight), ContainsSubstring("code-review effort -> off"));
+    CHECK(store.user.at("code-review") == SubagentModelChoice{"qwen", "qwen3.8-flash", "none"});
+    CHECK(page.rows(scope)[2].value == "qwen · qwen3.8-flash · effort off");
+
+    page.save_model(scope, "code-review", "kimi", "k3.2-flash");
+    CHECK(store.user.at("code-review") == SubagentModelChoice{"kimi", "k3.2-flash", "none"});
+
+    press(ftxui::Event::ArrowLeft);
+    CHECK_THAT(press(ftxui::Event::ArrowLeft), ContainsSubstring("inherit"));
+    CHECK(store.user.at("code-review") == SubagentModelChoice{"kimi", "k3.2-flash"});
+
+    page.clear(scope, "code-review");
+    press(ftxui::Event::ArrowRight);
+    CHECK(store.user.at("code-review") == SubagentModelChoice{"", "", ""});
+    press(ftxui::Event::ArrowLeft);
+    CHECK_FALSE(store.user.contains("code-review"));
+
+    // Another Filo saved a model since the page was drawn.
+    static_cast<void>(page.rows(scope));
+    store.user["code-review"] = SubagentModelChoice{"openai", "gpt-6.1-terra"};
+    press(ftxui::Event::ArrowRight);
+    CHECK(store.user.at("code-review") == SubagentModelChoice{"openai", "gpt-6.1-terra", ""});
 }
 
 TEST_CASE("The Agents page keeps each scope's read error to itself", "[tui][settings][subagents]") {

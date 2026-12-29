@@ -2107,7 +2107,7 @@ RunResult run(RunOptions opts) {
              "The reasoning effort every provider starts from, each provider's own, and "
              "whether the footer names it."},
             {std::string(kAgentsSettingsCategory),
-             "Which model each subagent runs on, /review included."},
+             "Which model and effort each subagent runs on, /review included."},
             {std::string(kToolsSettingsCategory),
              "The built-in tools the model is offered, from the shell alone to every tool, "
              "and whether each MCP server's tools load up front or on demand."},
@@ -7067,9 +7067,12 @@ RunResult run(RunOptions opts) {
             case Kind::Notice:
                 show_subagent_settings(std::move(action.message));
                 return;
+            case Kind::SetEffort:
+                show_subagent_settings(subagent_settings_page.save_effort(
+                    scope, action.subagent, std::move(action.effort)));
+                return;
             case Kind::Clear:
-                show_subagent_settings(
-                    subagent_settings_page.save(scope, action.subagent, std::nullopt));
+                show_subagent_settings(subagent_settings_page.clear(scope, action.subagent));
                 return;
             case Kind::Choose:
                 break;
@@ -7085,8 +7088,8 @@ RunResult run(RunOptions opts) {
             .current = subagent_model_selection(
                 config_manager.get_config(), action.current, current_model_selection_snapshot()),
             .choose = [&, scope, name](std::string provider, std::string model) {
-                show_subagent_settings(subagent_settings_page.save(
-                    scope, name, core::config::SubagentModelChoice{std::move(provider), std::move(model)}));
+                show_subagent_settings(subagent_settings_page.save_model(
+                    scope, name, std::move(provider), std::move(model)));
             },
             .cancel = [&] { show_subagent_settings("Model unchanged."); },
         });
