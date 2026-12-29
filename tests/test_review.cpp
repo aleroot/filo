@@ -179,6 +179,46 @@ public:
     std::atomic<int> calls{0};
 };
 
+// Calls a tool at every step, even one that offers none, as qwen3.8-flash did
+// with thinking off. Only a request with no tool use behind it is answered,
+// and only when `answers_afresh`.
+class ToolBoundProvider final : public core::llm::LLMProvider {
+public:
+    ToolBoundProvider(std::string tool, bool answers_afresh)
+        : tool_(std::move(tool)), answers_afresh_(answers_afresh) {}
+
+    void stream_response(
+        const core::llm::ChatRequest& request,
+        std::function<void(const core::llm::StreamChunk&)> callback) override {
+        const int call = calls.fetch_add(1, std::memory_order_acq_rel);
+        if (request.tool_calls_refused) refused.fetch_add(1, std::memory_order_acq_rel);
+        const bool afresh = request.tools.empty()
+            && std::ranges::none_of(request.messages, [](const auto& m) { return m.role == "tool"; });
+        if (afresh && answers_afresh_) {
+            callback(core::llm::StreamChunk::make_content(
+                R"({"findings":[],"overall_correctness":"patch is correct","overall_explanation":"ok"})"));
+            callback(core::llm::StreamChunk::make_final());
+            return;
+        }
+        core::llm::ToolCall tool_call;
+        tool_call.id = std::format("call-{}", call);
+        tool_call.type = "function";
+        tool_call.function.name = tool_;
+        tool_call.function.arguments = std::format(R"({{"path":"missing-{}.cpp"}})", call);
+        core::llm::StreamChunk chunk;
+        chunk.tools = {std::move(tool_call)};
+        chunk.is_final = true;
+        callback(chunk);
+    }
+
+    std::atomic<int> calls{0};
+    std::atomic<int> refused{0};
+
+private:
+    std::string tool_;
+    bool answers_afresh_;
+};
+
 // Answers with a review and records the scopes each request carried.
 class ScopeRecordingProvider final : public core::llm::LLMProvider {
 public:
@@ -1340,6 +1380,59 @@ TEST_CASE("AgentTurnRunner waits for a turn that continues through tool calls",
     CHECK(provider->calls.load(std::memory_order_acquire) == 2);
     REQUIRE(parse_review_json(response.text).has_value());
     CHECK_FALSE(agent->turn_in_progress());
+}
+
+TEST_CASE("The final step of a review turn refuses tool calls, and a call there leaves an empty answer",
+          "[review][engine][regression]") {
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    tool_manager.register_tool(std::make_shared<ReviewProbeTool>());
+    auto provider = std::make_shared<ToolBoundProvider>("review_probe_tool", false);
+    AgentTurnRunner runner(std::make_shared<core::agent::Agent>(
+        provider, tool_manager, test_support::make_workspace_session_context()));
+
+    const auto response = runner.run(TurnRunner::Request{
+        .prompt = "review this",
+        .max_steps = 2,
+        .allowed_tools = {"review_probe_tool"},
+    });
+
+    // One tool step, the final step, and that step asked again without tools.
+    CHECK(provider->calls.load() == 3);
+    CHECK(provider->refused.load() >= 1);
+    CHECK(response.text.empty());
+    CHECK(response.error.empty());
+    CHECK_FALSE(response.failed_at_provider);
+}
+
+TEST_CASE("A review turn that ends on a tool call is an answer without a review, not a provider failure",
+          "[review][engine][regression]") {
+    const bool answers_afresh = GENERATE(true, false);
+    CAPTURE(answers_afresh);
+    auto provider = std::make_shared<ToolBoundProvider>("read", answers_afresh);
+    auto agent = std::make_shared<core::agent::Agent>(
+        provider,
+        core::tools::ToolManager::get_instance(),
+        test_support::make_workspace_session_context());
+    // Another reviewer is waiting, so a provider failure would end the campaign.
+    Engine engine({.runner = std::make_unique<AgentTurnRunner>(agent),
+                   .summarize = false,
+                   .stop_after_provider_failure = true});
+    CampaignInput input;
+    input.snapshot.patch =
+        "diff --git a/small.cpp b/small.cpp\n--- a/small.cpp\n+++ b/small.cpp\n"
+        "@@ -1,1 +1,2 @@\n int a;\n+int b;\n";
+
+    const auto result = engine.run(input);
+
+    if (answers_afresh) {
+        // The unit's own retry reviews it.
+        CHECK(result.report.failed_groups.empty());
+        CHECK(result.report.groups_reviewed == 1);
+    } else {
+        REQUIRE(result.report.failed_groups.size() == 1);
+        CHECK(result.report.failed_groups.front().kind == UnitFailure::InvalidAnswer);
+        CHECK_FALSE(result.report.failed_groups.front().hedged);
+    }
 }
 
 TEST_CASE("Isolated review agents each continue their own conversation",

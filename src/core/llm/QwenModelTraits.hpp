@@ -20,6 +20,11 @@ namespace core::llm {
 /// DashScope retain their own OpenAI-compatible null-content contract.
 [[nodiscard]] bool qwen_model_requires_nonnull_assistant_content(
     std::string_view model_id);
+/// Qwen's own models take `tool_choice:"none"` and keep the cached prefix
+/// (checked on Token Plan with 3.7, 3.8 and 4, thinking on and off). The
+/// third-party models DashScope hosts may take only "auto" (MiMo does).
+[[nodiscard]] bool qwen_model_supports_tool_choice_none(
+    std::string_view model_id);
 [[nodiscard]] bool qwen_model_supports_vision(std::string_view model_id);
 [[nodiscard]] bool qwen_model_supports_token_plan_hosted_tools(
     std::string_view model_id);

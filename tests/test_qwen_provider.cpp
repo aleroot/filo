@@ -233,6 +233,31 @@ TEST_CASE("Qwen tracks incomplete parallel tool calls without leaking clone stat
     CHECK_FALSE(protocol.clone()->parse_event("data: [DONE]").incomplete_tool_call);
 }
 
+TEST_CASE("A step that refuses tool calls says so only on endpoints known to honour it",
+          "[qwen][tools][tool-choice]") {
+    ChatRequest request;
+    request.model = "qwen3.8-flash";
+    request.messages = {{.role = "user", .content = "answer now"}};
+    request.tools = {Tool{.function = {.name = "read", .description = "Reads."}}};
+    const auto none = Catch::Matchers::ContainsSubstring(R"("tool_choice":"none")");
+
+    CHECK_THAT(DashScopeProtocol{}.serialize(request), !none);
+    request.tool_calls_refused = true;
+    const auto refused = DashScopeProtocol{}.serialize(request);
+    CHECK_THAT(refused, none);
+    // The tools stay declared: they are part of the cached prefix.
+    CHECK_THAT(refused, Catch::Matchers::ContainsSubstring(R"("name":"read")"));
+
+    // Chat endpoints Filo has not checked, and third-party models on DashScope.
+    CHECK_THAT(OpenAIProtocol{}.serialize(request), !none);
+    request.model = "mimo-v2.6-pro";
+    CHECK_THAT(DashScopeProtocol{}.serialize(request), !none);
+
+    request.model = "qwen3.8-flash";
+    request.tools.clear();
+    CHECK_THAT(DashScopeProtocol{}.serialize(request), !none);
+}
+
 TEST_CASE("DashScope uses vendor thinking fields without forwarding Qwen metadata",
           "[qwen][regression][thinking][third-party]") {
     DashScopeProtocol protocol;

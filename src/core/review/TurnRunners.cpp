@@ -194,12 +194,6 @@ namespace {
             : response.text;
         response.failed_at_provider = true;
         response.text.clear();
-        return response;
-    }
-    if (response.text.empty()) {
-        response.error = first_line(
-            trim_ascii_copy(status),
-            "the model returned an empty review response");
     }
     return response;
 }

@@ -40,6 +40,8 @@ public:
     };
 
     struct Response {
+        /// Empty without an `error` when the model ended its turn saying
+        /// nothing: an answer that is no review, not a provider failure.
         std::string text;
         bool interrupted = false;
         /// The turn stopped making progress (or ran past the hard cap) and

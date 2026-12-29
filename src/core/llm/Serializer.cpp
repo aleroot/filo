@@ -153,6 +153,9 @@ std::string Serializer::serialize(const ChatRequest& req, const Options& options
             if (i < req.tools.size() - 1) payload += ",";
         }
         payload += "]";
+        if (req.tool_calls_refused && options.supports_tool_choice_none) {
+            payload += R"(,"tool_choice":"none")";
+        }
     }
 
     payload += R"(,"messages":[)";

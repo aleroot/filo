@@ -312,6 +312,10 @@ bool qwen_model_requires_nonnull_assistant_content(
     return is_qwen_chat_model(model_id);
 }
 
+bool qwen_model_supports_tool_choice_none(std::string_view model_id) {
+    return is_qwen_chat_model(model_id);
+}
+
 bool qwen_model_supports_vision(std::string_view model_id) {
     const std::string lowered = core::utils::str::to_lower_ascii_copy(
         core::utils::str::trim_ascii_view(model_id));

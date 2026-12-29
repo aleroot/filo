@@ -205,6 +205,19 @@ public:
     }
 };
 
+// Works, but never gives the JSON review it is asked for.
+class ProseProvider final : public core::llm::LLMProvider {
+public:
+    std::atomic<int> calls{0};
+
+    void stream_response(const core::llm::ChatRequest&,
+                         std::function<void(const core::llm::StreamChunk&)> callback) override {
+        calls.fetch_add(1);
+        callback(core::llm::StreamChunk::make_content("Looks good to me."));
+        callback(core::llm::StreamChunk::make_final());
+    }
+};
+
 // Out of quota: says so in its rate-limit state, as a provider does from a
 // 429 or a plan quota at zero, and fails the request.
 class OutOfQuotaProvider final : public core::llm::LLMProvider {
@@ -1182,12 +1195,34 @@ TEST_CASE("/review hands what its reviewer cannot review to the conversation's m
     CHECK(history.find("Review failed") == std::string::npos);
 }
 
+TEST_CASE("Units a reviewer answers without a review go to the next model after its own retry",
+          "[review][commands][fallback]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(
+        R"({"subagents":{"code-review":{"provider":"review-prose-test","model":"prose-model"}}})");
+    auto prose = std::make_shared<ProseProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-prose-test", prose);
+    auto conversation = std::make_shared<ConversationProvider>();
+    auto agent = conversation_agent(conversation);
+
+    const std::string history = run_review_command(agent, repo.root());
+
+    // Both units, each asked twice: a bad answer does not end the campaign.
+    CHECK(prose->calls.load() == 4);
+    CHECK_THAT(history, ContainsSubstring(
+        "conversation-test · conversation-model for the 2 files it could not review"));
+    CHECK_THAT(history, ContainsSubstring("Guard the new value"));
+    CHECK(history.find("Could not review") == std::string::npos);
+}
+
 TEST_CASE("A merged report no longer calls the units the rerun reviewed failures",
           "[review][fallback]") {
     const FailedGroup quota{.label = "beta.cpp", .reason = "out of quota",
                             .paths = {"beta.cpp"}, .kind = UnitFailure::Provider};
-    const FailedGroup bad_answer{.label = "gamma.cpp", .reason = "invalid JSON",
-                                 .paths = {"gamma.cpp"}, .kind = UnitFailure::InvalidAnswer};
+    const FailedGroup failed_twice{.label = "gamma.cpp", .reason = "invalid JSON",
+                                   .paths = {"gamma.cpp"}, .kind = UnitFailure::InvalidAnswer,
+                                   .hedged = true};
     const FailedGroup never{.label = "delta.cpp", .reason = "not reached",
                             .paths = {"delta.cpp"}, .kind = UnitFailure::NotReached};
     ReviewRuns runs;
@@ -1195,8 +1230,8 @@ TEST_CASE("A merged report no longer calls the units the rerun reviewed failures
     auto& primary = runs.campaigns.back().result;
     primary.report.groups_reviewed = 1;
     primary.report.overall_explanation = "alpha is fine." + failed_groups_sentence(2);
-    primary.report.failed_groups = {quota, bad_answer};
-    primary.report.warnings = {failure_warning(quota), failure_warning(bad_answer)};
+    primary.report.failed_groups = {quota, failed_twice};
+    primary.report.warnings = {failure_warning(quota), failure_warning(failed_twice)};
     primary.unreached = {never};
 
     // Without a rerun every failure stands, the unreached unit included.
@@ -1209,10 +1244,10 @@ TEST_CASE("A merged report no longer calls the units the rerun reviewed failures
     runs.campaigns.back().result.report.groups_reviewed = 2;
     runs.campaigns.back().result.report.overall_explanation = "beta and delta are fine.";
     const auto merged = merged_report(runs);
-    // Only the answer the reviewer got wrong is still a failure.
+    // Only the unit the rerun did not take, having failed on both, still is.
     REQUIRE(merged.failed_groups.size() == 1);
     CHECK(merged.failed_groups.front().label == "gamma.cpp");
-    CHECK(merged.warnings == std::vector<std::string>{failure_warning(bad_answer)});
+    CHECK(merged.warnings == std::vector<std::string>{failure_warning(failed_twice)});
     CHECK(merged.groups_reviewed == 3);
     CHECK(merged.overall_explanation
           == "alpha is fine." + failed_groups_sentence(1) + " beta and delta are fine.");

@@ -22,15 +22,12 @@
 namespace core::review {
 namespace {
 
-// Failures another model can fix: the reviewer's account or connection, not
-// the unit. An answer the reviewer gave but got wrong stays its own.
-// A unit already raced on the conversation's model when it went quiet failed
-// there too, so it is not run a third time.
+// Another model can review any unit this one could not: its account or
+// connection failed, or it never gave a review even when asked again. A unit
+// already raced on the conversation's model when it went quiet failed there
+// too, so it is not run a third time.
 [[nodiscard]] bool retry_elsewhere(const FailedGroup& group) noexcept {
-    if (group.hedged) return false;
-    return group.kind == UnitFailure::Provider
-        || group.kind == UnitFailure::Timeout
-        || group.kind == UnitFailure::NotReached;
+    return !group.hedged;
 }
 
 [[nodiscard]] std::shared_ptr<core::agent::Agent> pointed_at(
@@ -97,8 +94,8 @@ hedge_factory(std::shared_ptr<core::agent::Agent> session_agent, std::filesystem
                        session_agent.get_active_model_name());
 }
 
-// The files of every unit @p campaign failed at the provider, timed out on,
-// or never reached; `reason` gets its first real failure.
+// The files of every unit @p campaign failed or never reached that another
+// model should take; `reason` gets its first real failure.
 [[nodiscard]] std::vector<std::string> files_to_rerun(const CampaignResult& campaign, std::string& reason) {
     std::vector<std::string> paths;
     for (const auto* groups : {&campaign.report.failed_groups, &campaign.unreached}) {

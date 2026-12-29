@@ -749,6 +749,12 @@ struct ChatRequest {
     /// Never sent; `select_tools` loads them, and an `exec` script may call
     /// them directly.
     std::vector<Tool> withheld_tools = {};
+    /// The caller rejects any tool call in the reply: `tools` is declared only
+    /// because the cached prompt prefix holds it. A protocol says so on the
+    /// wire (`tool_choice:"none"`) only where the endpoint is known to accept
+    /// it and to keep the cache (Anthropic drops the cached messages, Z.ai and
+    /// MiMo document only "auto"), so the caller must still cope with a call.
+    bool tool_calls_refused = false;
     ResponseFormat response_format;  ///< For JSON mode / structured outputs
     std::string previous_response_id = {}; ///< Responses API incremental continuation id
     std::string prompt_cache_key = {};     ///< Responses API prompt cache key
@@ -1160,6 +1166,9 @@ struct Serializer {
         // emit an out-of-shape argument. A tool whose contract does not survive
         // the projection is sent permissively instead of weakened.
         std::optional<core::tools::schema::StrictDialect> strict_tools;
+        // The endpoint honours `tool_choice:"none"` without losing the cached
+        // prefix, so ChatRequest::tool_calls_refused is sent as that.
+        bool supports_tool_choice_none = false;
         // Provider-neutral cache anchors. Protocol adapters opt in and own the
         // wire contract; the shared serializer only applies the requested JSON
         // annotation to the selected content/tool objects.

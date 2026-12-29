@@ -2870,7 +2870,10 @@ void Agent::step(std::function<void(const std::string&)> text_callback,
     if (turn_callbacks.on_step_begin) turn_callbacks.on_step_begin();
     // The final handoff keeps the tools earlier steps offered, so the prompt
     // cache still holds, and rejects any call it makes instead.
-    if (final_handoff) turn_callbacks.allow_tool_calls = false;
+    if (final_handoff) {
+        turn_callbacks.allow_tool_calls = false;
+        request.tool_calls_refused = true;
+    }
     if (!record_tool_declarations(turn_state, request, prepared->history_size, provider)) {
         done_callback();
         return;

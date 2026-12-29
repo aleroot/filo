@@ -519,7 +519,7 @@ CampaignResult Engine::run(const CampaignInput& input) const {
                 report_progress(failure);
                 return;
             }
-            if (plan_response.error.empty()) {
+            if (plan_response.error.empty() && !plan_response.text.empty()) {
                 risks = parse_risk_output(plan_response.text);
                 outcome.plan_passed = true;
                 continue_from_risks = true;
