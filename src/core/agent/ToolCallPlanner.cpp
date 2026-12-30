@@ -6,7 +6,7 @@
 #include "../tools/ToolNames.hpp"
 #include "../tools/read/ReadTypes.hpp"
 #include "../tools/read/SerializedPathRecovery.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 #include <filesystem>
 #include <string>

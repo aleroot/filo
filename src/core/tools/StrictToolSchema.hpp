@@ -25,7 +25,7 @@
  *    everything else.
  */
 
-#include "Tool.hpp"
+#include "ToolDefinition.hpp"
 
 #include <optional>
 #include <string>

@@ -16,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 

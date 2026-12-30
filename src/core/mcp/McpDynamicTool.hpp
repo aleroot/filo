@@ -1,9 +1,10 @@
 #pragma once
 
 #include "../tools/Tool.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "McpClientSession.hpp"
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <string>
 #include <stdexcept>

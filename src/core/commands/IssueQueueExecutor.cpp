@@ -1,4 +1,5 @@
 #include "IssueQueueExecutor.hpp"
+#include "../agent/Agent.hpp"
 
 #include "../goal/IssueHost.hpp"
 #include "../goal/IssueQueue.hpp"

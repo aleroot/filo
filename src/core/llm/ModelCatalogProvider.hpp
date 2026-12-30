@@ -2,7 +2,7 @@
 
 #include "ModelRegistry.hpp"
 #include "core/auth/ICredentialSource.hpp"
-#include "core/config/ConfigManager.hpp"
+#include "core/config/ApiType.hpp"
 
 #include <memory>
 #include <string>

@@ -1,4 +1,10 @@
 cmake_minimum_required(VERSION 3.28...4.3)
+# Only the Makefiles presets use the job limiter. A generator override
+# (e.g. -G Ninja in CI) must still find its own build tool.
+if(CMAKE_GENERATOR STREQUAL "Unix Makefiles" AND FILO_MAKE_PROGRAM)
+    set(CMAKE_MAKE_PROGRAM "${FILO_MAKE_PROGRAM}" CACHE FILEPATH "Make program" FORCE)
+endif()
+
 project(filo VERSION 0.1.0 LANGUAGES CXX)
 
 if(APPLE)

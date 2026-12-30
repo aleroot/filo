@@ -3,7 +3,7 @@
 #include "../../utils/AsciiUtils.hpp"
 #include "../../utils/StringUtils.hpp"
 
-#include <cpr/cpr.h>
+#include <cpr/cprtypes.h>
 
 #include <algorithm>
 #include <cstdint>

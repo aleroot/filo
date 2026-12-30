@@ -5,6 +5,7 @@
 #include "core/utils/StringUtils.hpp"
 #include "core/utils/TimeUtils.hpp"
 
+#include <cpr/cpr.h>
 #include <simdjson.h>
 
 #include <algorithm>

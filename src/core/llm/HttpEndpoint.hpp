@@ -3,7 +3,7 @@
 #include "ModelCatalogSelector.hpp"
 #include "transport/StreamResilience.hpp"
 #include "../auth/ICredentialSource.hpp"
-#include "../config/ConfigManager.hpp"
+#include "../config/ApiType.hpp"
 
 #include <cstdint>
 #include <memory>

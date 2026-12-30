@@ -1,4 +1,5 @@
 #include "ReviewExecutor.hpp"
+#include "../agent/Agent.hpp"
 
 #include "../review/Fallback.hpp"
 #include "../review/Findings.hpp"

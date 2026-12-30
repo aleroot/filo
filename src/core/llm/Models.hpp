@@ -3,7 +3,7 @@
 #include "../changes/FileChange.hpp"
 #include "../context/PromptPlan.hpp"
 #include "../tools/StrictToolSchema.hpp"
-#include "../tools/Tool.hpp"
+#include "../tools/ToolDefinition.hpp"
 #include "Advisor.hpp"
 #include "AudioFormat.hpp"
 #include "CatalogSku.hpp"

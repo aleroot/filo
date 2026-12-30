@@ -19,6 +19,9 @@
       "hidden": true,
       "inherits": "common",
       "generator": "Unix Makefiles",
+      "cacheVariables": {
+        "FILO_MAKE_PROGRAM": "${sourceDir}/cmake/filo-make"
+      },
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -79,18 +82,15 @@
   "buildPresets": [
     {
       "name": "linux-debug",
-      "configurePreset": "linux-debug",
-      "jobs": 2
+      "configurePreset": "linux-debug"
     },
     {
       "name": "linux-release",
-      "configurePreset": "linux-release",
-      "jobs": 2
+      "configurePreset": "linux-release"
     },
     {
       "name": "linux-tsan",
-      "configurePreset": "linux-tsan",
-      "jobs": 2
+      "configurePreset": "linux-tsan"
     },
     {
       "name": "xcode-debug",

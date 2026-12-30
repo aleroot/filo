@@ -4,7 +4,7 @@
 #include "ToolCallScheduler.hpp"
 #include "../tools/ToolNames.hpp"
 #include "../tools/ToolSchema.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/Uuid.hpp"
 
 #include <algorithm>

@@ -3,7 +3,7 @@
 #include "../auth/ICredentialSource.hpp"
 #include "MiniMaxEndpoints.hpp"
 #include "QwenSubscription.hpp"
-#include "core/config/ConfigManager.hpp"
+#include "core/config/ApiType.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -10,8 +13,8 @@
 #include "Models.hpp"
 #include "PromptCacheProfile.hpp"
 #include "ReasoningCapabilities.hpp"
-#include "protocols/ApiProtocol.hpp"
-#include "../config/ConfigManager.hpp"
+#include "protocols/RateLimitInfo.hpp"
+#include "../config/ApiType.hpp"
 #include "../utils/AtomicSharedPtr.hpp"
 
 namespace core::auth {
@@ -20,7 +23,9 @@ class ICredentialSource;
 
 namespace core::llm {
 
+class IAdvisorSupport;
 class IProviderClientIdentitySource;
+class IUsageResets;
 struct ModelInfo;
 
 struct ProviderCapabilities {

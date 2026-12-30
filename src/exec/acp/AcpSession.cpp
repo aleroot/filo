@@ -35,6 +35,7 @@
 #include <map>
 #include <charconv>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <unordered_set>
 #include <utility>

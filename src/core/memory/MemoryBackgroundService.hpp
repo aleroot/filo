@@ -4,7 +4,7 @@
 #include "MemoryStore.hpp"
 #include "../context/SessionContext.hpp"
 #include "../llm/Models.hpp"
-#include "../llm/protocols/ApiProtocol.hpp"
+#include "../llm/protocols/RateLimitInfo.hpp"
 
 #include <filesystem>
 #include <functional>

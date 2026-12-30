@@ -1,0 +1,15 @@
+#!/bin/sh
+# Respect CMake's --parallel, an explicit MAKEFLAGS and any parent jobserver.
+set -eu
+case " ${MAKEFLAGS-} " in
+    *" -j"*|*" --jobs"*|*" --jobserver-"*) exec make "$@" ;;
+esac
+for arg in "$@"; do
+    case "$arg" in
+        -j*|--jobs|--jobs=*) exec make "$@" ;;
+    esac
+done
+
+. "$(dirname "$0")/build-jobs.sh"
+jobs=$(filo_build_jobs nproc)
+exec make -j"$jobs" "$@"

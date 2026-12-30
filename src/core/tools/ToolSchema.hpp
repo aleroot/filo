@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Tool.hpp"
+#include "ToolDefinition.hpp"
 
 #include <cstddef>
 #include <expected>

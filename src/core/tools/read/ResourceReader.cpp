@@ -4,7 +4,7 @@
 #include "../ToolPolicy.hpp"
 #include "../shell/ShellUtils.hpp"
 #include "../../utils/ImageHeader.hpp"
-#include "../../utils/JsonUtils.hpp"
+#include "../../utils/JsonText.hpp"
 #include <fstream>
 #include <algorithm>
 #include <cerrno>

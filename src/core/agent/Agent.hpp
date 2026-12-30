@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../changes/TurnChangeTracker.hpp"
+#include "../changes/FileChange.hpp"
 #include "../context/ContextBuilder.hpp"
 #include "../context/PromptFraming.hpp"
 #include "../context/ContextGauge.hpp"
@@ -57,6 +57,10 @@
 
 namespace core::budget {
 class BudgetTracker;
+}
+
+namespace core::changes {
+class TurnChangeTracker;
 }
 
 namespace core::session {

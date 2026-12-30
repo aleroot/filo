@@ -5,7 +5,7 @@
 #include "read/SerializedPathRecovery.hpp"
 #include "ToolArgumentUtils.hpp"
 #include "../logging/Logger.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/JsonWriter.hpp"
 #include <algorithm>
 #include <cstdint>

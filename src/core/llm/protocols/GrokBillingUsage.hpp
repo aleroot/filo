@@ -1,6 +1,8 @@
 #pragma once
 
-#include "ApiProtocol.hpp"
+#include "RateLimitInfo.hpp"
+
+#include <cpr/cprtypes.h>
 
 #include <memory>
 #include <string_view>

@@ -4,7 +4,7 @@
 #include "core/llm/protocols/DashScopeProtocol.hpp"
 #include "core/llm/protocols/QwenSubscriptionProtocol.hpp"
 #include "core/llm/protocols/ThinkingTagLeak.hpp"
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 
 #include <format>
 #include <string>

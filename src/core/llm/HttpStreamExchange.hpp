@@ -6,7 +6,7 @@
 #include "protocols/ApiProtocol.hpp"
 #include "../auth/ICredentialSource.hpp"
 
-#include <cpr/cpr.h>
+#include <cpr/cprtypes.h>
 
 #include <atomic>
 #include <functional>

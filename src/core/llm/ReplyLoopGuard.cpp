@@ -54,7 +54,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 
 #include "uni_algo/case.h"
 #include "uni_algo/conv.h"
@@ -64,6 +64,7 @@
 #include <array>
 #include <format>
 #include <regex>
+#include <tuple>
 #include <utility>
 
 namespace core::llm {

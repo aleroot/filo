@@ -12,6 +12,7 @@
 #include "../../utils/TimeUtils.hpp"
 #include "../../utils/Uuid.hpp"
 
+#include <cpr/cpr.h>
 #include <simdjson.h>
 
 #include <algorithm>

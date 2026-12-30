@@ -6,7 +6,7 @@
 #include "../llm/SideRequest.hpp"
 #include "../llm/advisor/AdvisorBriefing.hpp"
 #include "../session/SessionStats.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/StringUtils.hpp"
 

@@ -3,7 +3,7 @@
 #include "ToolDiffUtils.hpp"
 #include "ToolNames.hpp"
 #include "read/ReadTypes.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/JsonWriter.hpp"
 #include <algorithm>
 #include <array>

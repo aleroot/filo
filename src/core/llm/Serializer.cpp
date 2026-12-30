@@ -2,7 +2,7 @@
 #include "AudioInput.hpp"
 
 #include "../tools/ToolSchema.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 #include <algorithm>
 #include <charconv>

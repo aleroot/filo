@@ -4,8 +4,10 @@
 #include "core/llm/routing/ProviderHealth.hpp"
 
 #include <chrono>
+#include <initializer_list>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;

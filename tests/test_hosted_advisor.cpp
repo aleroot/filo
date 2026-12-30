@@ -14,7 +14,7 @@
 #include "core/tools/AdvisorTool.hpp"
 #include "core/tools/ToolNames.hpp"
 #include "core/tools/ToolManager.hpp"
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 
 #include <algorithm>
 #include <atomic>

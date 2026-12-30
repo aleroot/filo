@@ -18,7 +18,7 @@
 //  • std::inplace_vector used by callers for zero-heap required-field lists.
 // ---------------------------------------------------------------------------
 
-#include "JsonUtils.hpp"    // append_escaped
+#include "JsonText.hpp"    // append_escaped
 #include <charconv>         // std::to_chars
 #include <concepts>         // std::integral
 #include <string>

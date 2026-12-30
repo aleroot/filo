@@ -10,13 +10,8 @@ for arg in "$@"; do
     fi
 done
 
-cores=$(sysctl -n hw.physicalcpu 2>/dev/null || echo 1)
-case "$cores" in
-    ''|*[!0-9]*) cores=1 ;;
-esac
-jobs=$((cores / 3))
-if [ "$jobs" -lt 1 ]; then jobs=1; fi
-if [ "$jobs" -gt 6 ]; then jobs=6; fi
+. "$(dirname "$0")/build-jobs.sh"
+jobs=$(filo_build_jobs sysctl -n hw.physicalcpu)
 
 # Keep foreground work ahead of the build without background I/O throttling.
 exec /usr/sbin/taskpolicy -c utility /usr/bin/xcodebuild "$@" -jobs "$jobs"

@@ -5,7 +5,7 @@
 
 #include "core/tools/PythonInterpreterTool.hpp"
 #include "core/tools/PythonManager.hpp"
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 #include "TestSessionContext.hpp"
 
 #include <atomic>

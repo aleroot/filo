@@ -2,12 +2,13 @@
 #include "../agent/PermissionGate.hpp"
 #include "CommandPolicy.hpp"
 #include "../tools/ToolNames.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/StringUtils.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <format>
+#include <utility>
 
 namespace core::permissions {
 

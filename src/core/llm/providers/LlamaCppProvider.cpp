@@ -1,6 +1,6 @@
 #include "LlamaCppProvider.hpp"
 
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 
 #include "chat.h"
 #include "common.h"
@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>

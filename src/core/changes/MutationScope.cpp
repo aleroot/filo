@@ -3,7 +3,7 @@
 #include "../tools/ForkActions.hpp"
 #include "../tools/PatchTargets.hpp"
 #include "../tools/ToolNames.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 #include <array>
 #include <optional>

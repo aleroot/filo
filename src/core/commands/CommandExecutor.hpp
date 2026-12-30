@@ -8,7 +8,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include "../../core/agent/Agent.hpp"
+#include "../context/SteeringLoader.hpp"
+#include "../llm/DisplaySection.hpp"
 #include "../../core/config/ConfigManager.hpp"
 #include "../../core/history/PromptHistoryStore.hpp"
 #include "../../core/memory/MemoryPolicy.hpp"
@@ -16,6 +17,10 @@
 #include "../../core/review/Types.hpp"
 #include "../../core/session/SessionData.hpp"
 #include "../../core/session/SessionStats.hpp"
+
+namespace core::agent {
+class Agent;
+}
 
 namespace core::commands {
 

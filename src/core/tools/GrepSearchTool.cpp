@@ -1,5 +1,6 @@
 #include "GrepSearchTool.hpp"
 #include "ToolArgumentUtils.hpp"
+#include "ToolObjectArguments.hpp"
 #include "ToolNames.hpp"
 #include "shell/FsUtils.hpp"
 #include "../utils/JsonUtils.hpp"

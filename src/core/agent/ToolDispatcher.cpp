@@ -17,7 +17,7 @@
 #include "../tools/TodoTool.hpp"
 #include "../tools/ToolManager.hpp"
 #include "../tools/ToolNames.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 #include <chrono>
 #include <format>

@@ -38,7 +38,7 @@
 #include "core/tools/ActivateSkillTool.hpp"
 #include "core/tools/SkillRegistry.hpp"
 #include "core/utils/JsonWriter.hpp"
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 #include "core/utils/InterruptSignal.hpp"
 #include "core/utils/StringUtils.hpp"
 #ifdef FILO_ENABLE_PYTHON

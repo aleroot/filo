@@ -1,5 +1,6 @@
 #include "ListDirectoryTool.hpp"
 #include "ToolArgumentUtils.hpp"
+#include "ToolObjectArguments.hpp"
 #include "ToolNames.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "../utils/JsonUtils.hpp"

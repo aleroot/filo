@@ -1,7 +1,9 @@
 #pragma once
 
 #include "UsageResets.hpp"
-#include "protocols/ApiProtocol.hpp"
+#include "protocols/RateLimitInfo.hpp"
+
+#include <cpr/cprtypes.h>
 
 #include <functional>
 #include <memory>

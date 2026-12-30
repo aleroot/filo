@@ -1,5 +1,6 @@
 #include "FileSearchTool.hpp"
 #include "ToolArgumentUtils.hpp"
+#include "ToolObjectArguments.hpp"
 #include "ToolNames.hpp"
 #include "shell/FsUtils.hpp"
 #include "../utils/JsonWriter.hpp"

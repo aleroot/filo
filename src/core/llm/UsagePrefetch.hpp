@@ -1,5 +1,5 @@
 #pragma once
-#include "protocols/ApiProtocol.hpp"
+#include "protocols/RateLimitInfo.hpp"
 #include "core/utils/DetachedWorkTracker.hpp"
 #include <exception>
 #include <future>

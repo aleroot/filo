@@ -1,8 +1,11 @@
 #pragma once
-#include "protocols/ApiProtocol.hpp"
+#include "protocols/RateLimitInfo.hpp"
+
+#include <cpr/cprtypes.h>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace core::llm {
 /// Pure decoder. Missing or inconsistent quota is unknown, never zero usage.

@@ -7,6 +7,7 @@
 #include "../llm/protocols/MimoProtocol.hpp"
 #include "../llm/protocols/SseUtils.hpp"
 
+#include <cpr/cpr.h>
 #include <algorithm>
 #include <memory>
 #include <string>

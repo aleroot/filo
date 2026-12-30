@@ -5,6 +5,7 @@
 #include <simdjson.h>
 
 #include <cctype>
+#include <exception>
 #include <format>
 #include <string_view>
 

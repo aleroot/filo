@@ -1,4 +1,5 @@
 #include "CommandExecutor.hpp"
+#include "../agent/Agent.hpp"
 #include "../session/RecurringPrompts.hpp"
 #include "../memory/MemoryRelevance.hpp"
 #include "../context/SteeringLoader.hpp"
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cctype>
+#include <exception>
 #include <iostream>
 #include <optional>
 #include <string>

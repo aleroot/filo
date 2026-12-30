@@ -7,6 +7,7 @@
 #include "WorkerCompletionSupport.hpp"
 #include "core/agent/Agent.hpp"
 #include "core/agent/RepositoryContextMessage.hpp"
+#include "core/changes/TurnChangeTracker.hpp"
 #include "core/scm/GitWorkspaceCoordinator.hpp"
 #include "core/context/PromptFramingFactory.hpp"
 #include "core/context/SessionContext.hpp"

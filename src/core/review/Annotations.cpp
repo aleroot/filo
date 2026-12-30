@@ -1,4 +1,5 @@
 #include "Annotations.hpp"
+#include <simdjson.h>
 
 #include "../utils/JsonWriter.hpp"
 

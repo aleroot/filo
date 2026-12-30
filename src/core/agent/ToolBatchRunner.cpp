@@ -5,6 +5,7 @@
 #include "ToolCallScheduler.hpp"
 #include "ToolOutputHistory.hpp"
 #include "ToolRecovery.hpp"
+#include "../changes/TurnChangeTracker.hpp"
 #include "../budget/BudgetTracker.hpp"
 #include "../config/ConfigManager.hpp"
 #include "../hooks/HookManager.hpp"
@@ -17,7 +18,7 @@
 #include "../tools/ToolResultMedia.hpp"
 #include "../tools/read/ImageFile.hpp"
 #include "../tools/read/MediaFile.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 #include <algorithm>
 #include <atomic>

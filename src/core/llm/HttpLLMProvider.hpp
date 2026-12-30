@@ -36,7 +36,7 @@
 #include "protocols/ApiProtocol.hpp"
 #include "transport/StreamResilience.hpp"
 #include "transport/WebSocketLane.hpp"
-#include "../config/ConfigManager.hpp"
+#include "../config/ApiType.hpp"
 #include "../auth/ICredentialSource.hpp"
 #include <atomic>
 #include <memory>

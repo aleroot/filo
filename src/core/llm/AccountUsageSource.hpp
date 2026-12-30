@@ -12,7 +12,9 @@
  */
 
 #include "UsagePrefetch.hpp"
-#include "protocols/ApiProtocol.hpp"
+#include "protocols/RateLimitInfo.hpp"
+
+#include <cpr/cprtypes.h>
 
 #include <chrono>
 #include <functional>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cpr/cpr.h>
+#include <cpr/cprtypes.h>
 
 #include <algorithm>
 #include <chrono>

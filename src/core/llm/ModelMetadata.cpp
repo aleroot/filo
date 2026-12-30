@@ -1,6 +1,6 @@
 #include "ModelMetadata.hpp"
 
-#include "core/config/ConfigManager.hpp"
+#include "core/config/ApiType.hpp"
 #include "ProviderDefinition.hpp"
 
 #include <algorithm>

@@ -7,6 +7,7 @@
 #include "core/llm/ProviderManager.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <format>
 
 namespace exec {

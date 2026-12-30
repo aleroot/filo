@@ -1,6 +1,6 @@
 #include "ForkTool.hpp"
 
-#include "ToolArgumentUtils.hpp"
+#include "ToolObjectArguments.hpp"
 #include "ToolNames.hpp"
 #include "../power/WakeHold.hpp"
 #include "../utils/JsonUtils.hpp"

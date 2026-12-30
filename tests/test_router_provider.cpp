@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <simdjson.h>
 
 #include "core/llm/providers/RouterProvider.hpp"
 #include "core/llm/routing/CacheAffinity.hpp"

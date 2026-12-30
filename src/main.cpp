@@ -41,6 +41,7 @@
 #include <chrono>
 #include <format>
 #include <charconv>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <cstdio>

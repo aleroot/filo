@@ -2,7 +2,7 @@
 #include "ReadTypes.hpp"
 #include "../../net/NetworkTraffic.hpp"  // format_bytes: unit-agnostic size text.
 #include "../../utils/AsciiUtils.hpp"
-#include "../../utils/JsonUtils.hpp"
+#include "../../utils/JsonText.hpp"
 #include "../../utils/JsonWriter.hpp"
 
 #include <array>

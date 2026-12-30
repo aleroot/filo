@@ -5,7 +5,7 @@
 #include "core/tools/ToolNames.hpp"
 #include "core/tools/read/ReadTypes.hpp"
 #include "core/utils/AsciiUtils.hpp"
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 #include "core/utils/StringUtils.hpp"
 #include "core/workspace/SessionWorkspace.hpp"
 

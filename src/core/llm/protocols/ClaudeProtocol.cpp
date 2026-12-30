@@ -15,6 +15,7 @@
 #include "../../tools/ToolSchema.hpp"
 #include "../StrictToolPolicy.hpp"
 #include "../transport/HttpHeaderUtils.hpp"
+#include <cpr/cpr.h>
 #include <simdjson.h>
 #include <curl/curl.h>
 #include <cmath>

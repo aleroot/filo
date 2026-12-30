@@ -14,6 +14,7 @@
 #include "../utils/StringUtils.hpp"
 #include "../utils/UriUtils.hpp"
 
+#include <cpr/cpr.h>
 #include <curl/curl.h>
 
 #include <algorithm>

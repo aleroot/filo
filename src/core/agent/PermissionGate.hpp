@@ -3,7 +3,7 @@
 #include "../permissions/CommandPolicy.hpp"
 #include "../tools/ForkActions.hpp"
 #include "../tools/ToolNames.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 #include <string>
 #include <string_view>
@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace core::agent {
 

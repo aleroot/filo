@@ -10,6 +10,7 @@
 #include "../utils/StringUtils.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <format>
 #include <optional>
 #include <string>

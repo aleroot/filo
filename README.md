@@ -63,6 +63,14 @@ Switch models with `--model` or `/model` — local, hybrid, or remote, no lock-i
 
 ### Build and run
 
+The Linux Makefiles and macOS Xcode build presets reserve most of the CPU
+for other work. They use one build job per four cores, rounded down with a
+minimum of one. Linux counts available processors and macOS counts physical
+cores. A four-core Raspberry Pi uses one job and a 12-core Mac uses three.
+Rerun the configure preset once for existing build directories. To override
+the default, pass `--parallel N` to `cmake --build` or set
+`CMAKE_BUILD_PARALLEL_LEVEL=N`.
+
 <details>
 <summary><b>Linux</b></summary>
 
@@ -87,13 +95,9 @@ cmake --build --preset xcode-debug --target run_integration_tests
 ./build/Darwin/xcode-debug/Debug/filo
 ```
 
-The macOS build presets run `xcodebuild` at utility priority with one
-job per three physical cores, rounded down and limited to 1–6 jobs. An
-18-core Mac uses six jobs. Run `cmake --preset xcode-debug` or
-`cmake --preset xcode-release` once to update an existing build directory.
-Pass `--parallel N` to `cmake --build` or set `CMAKE_BUILD_PARALLEL_LEVEL=N`
-to choose a job count and run at normal priority. Builds launched inside
-Xcode keep their own settings.
+On macOS, the default also runs `xcodebuild` at utility priority. An explicit
+job count restores normal priority. Builds launched inside Xcode keep their
+own settings.
 
 </details>
 

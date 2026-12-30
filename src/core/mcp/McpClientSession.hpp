@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <optional>
 #include <chrono>
-#include <cpr/cpr.h>
+#include <cpr/cprtypes.h>
 #include <memory>
 #include "../config/ConfigManager.hpp"
 #include "../tools/Tool.hpp"

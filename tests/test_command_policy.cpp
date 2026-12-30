@@ -6,6 +6,7 @@
 #include "core/permissions/PermissionSystem.hpp"
 #include "core/permissions/ShellCommandParser.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 

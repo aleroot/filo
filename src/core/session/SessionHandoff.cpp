@@ -3,7 +3,7 @@
 #include "../agent/RepositoryContextMessage.hpp"
 #include "../tools/PatchTargets.hpp"
 #include "../tools/ToolNames.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/StringUtils.hpp"
 #include <algorithm>
 #include <array>

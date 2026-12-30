@@ -1,4 +1,5 @@
 #include "GoalExecutor.hpp"
+#include "../agent/Agent.hpp"
 #include "GoalToolEvidence.hpp"
 
 #include "core/goal/GoalVerifier.hpp"

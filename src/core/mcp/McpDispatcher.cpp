@@ -32,6 +32,7 @@
 #include "../utils/Base64.hpp"
 #include "../utils/MimeUtils.hpp"
 #include "../utils/UriUtils.hpp"
+#include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"
 #include "core/version/Version.hpp"
 #include <simdjson.h>

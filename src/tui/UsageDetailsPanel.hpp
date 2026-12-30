@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/llm/Models.hpp"
-#include "core/llm/protocols/ApiProtocol.hpp"
+#include "core/llm/protocols/RateLimitInfo.hpp"
 #include "UsageResetView.hpp"
 #include <ftxui/dom/elements.hpp>
 #include <cstdint>

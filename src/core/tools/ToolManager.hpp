@@ -18,7 +18,6 @@
 #include <stdexcept>
 #include <optional>
 #include <expected>
-#include "../utils/JsonUtils.hpp"
 #include "../llm/Models.hpp"
 
 namespace core::changes { class WorkspaceMutationGate; class MutationObservations; }

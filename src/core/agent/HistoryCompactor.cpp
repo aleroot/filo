@@ -4,6 +4,7 @@
 #include "../utils/StringUtils.hpp"
 
 #include <atomic>
+#include <exception>
 #include <format>
 #include <future>
 #include <thread>

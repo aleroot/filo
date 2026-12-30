@@ -1,6 +1,7 @@
 #include "ActivateSkillTool.hpp"
 #include "SkillRegistry.hpp"
 #include "ToolArgumentUtils.hpp"
+#include "ToolObjectArguments.hpp"
 #include "ToolNames.hpp"
 #include "../utils/JsonUtils.hpp"
 #include "../utils/JsonWriter.hpp"

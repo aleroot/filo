@@ -16,6 +16,19 @@ namespace core::utils {
 
 namespace {
 
+// ---------------------------------------------------------------------------
+// Compile-time escape classification table (C++20 constexpr lambda).
+//
+// kEscapeTable[c] != 0  iff  the byte c must be escaped in a JSON string.
+// ---------------------------------------------------------------------------
+constexpr auto kEscapeTable = [] noexcept {
+    std::array<unsigned char, 256> t{};
+    for (unsigned i = 0; i < 0x20u; ++i) t[i] = 1u;   // control characters
+    t[static_cast<unsigned>('"')]  = 1u;
+    t[static_cast<unsigned>('\\')] = 1u;
+    return t;
+}();
+
 [[nodiscard]] bool is_utf8_continuation(unsigned char byte) noexcept {
     return (byte & 0xC0u) == 0x80u;
 }

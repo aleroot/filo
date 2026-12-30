@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../protocols/ApiProtocol.hpp"
+#include "../protocols/RateLimitInfo.hpp"
 
 #include "../../config/ModelChain.hpp"
 

@@ -12,7 +12,7 @@
 #include "core/commands/GoalToolEvidence.hpp"
 #include "core/utils/Utf8.hpp"
 #include "core/session/SessionStore.hpp"
-#include "core/utils/JsonUtils.hpp"
+#include "core/utils/JsonText.hpp"
 
 #include <algorithm>
 #include <atomic>

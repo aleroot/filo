@@ -1,6 +1,7 @@
 #pragma once
 
-#include <cpr/cpr.h>
+#include <cpr/cprtypes.h>
+#include <cpr/multipart.h>
 
 #include <chrono>
 #include <cstddef>

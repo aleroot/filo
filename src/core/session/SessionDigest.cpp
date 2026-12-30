@@ -1,7 +1,7 @@
 #include "SessionDigest.hpp"
 
 #include "ThreadCatalog.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 #include "../utils/StringUtils.hpp"
 #include "../utils/TextRelevance.hpp"
 

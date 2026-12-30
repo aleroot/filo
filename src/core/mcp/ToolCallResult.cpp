@@ -3,7 +3,7 @@
 #include "../tools/ToolNames.hpp"
 #include "../utils/Base64.hpp"
 #include "../utils/JsonWriter.hpp"
-#include "../utils/JsonUtils.hpp"
+#include "../utils/JsonText.hpp"
 
 namespace core::mcp {
 

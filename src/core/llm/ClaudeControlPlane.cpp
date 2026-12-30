@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <exception>
 #include <format>
 #include <functional>
 #include <stdexcept>

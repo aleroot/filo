@@ -3,7 +3,7 @@
 #include "PathDiagnostics.hpp"
 #include "../ToolArgumentUtils.hpp"
 #include "../ToolNames.hpp"
-#include "../../utils/JsonUtils.hpp"
+#include "../../utils/JsonText.hpp"
 #include <fstream>
 #include <format>
 #include <filesystem>

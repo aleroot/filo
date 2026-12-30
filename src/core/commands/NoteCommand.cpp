@@ -1,4 +1,5 @@
 #include "NoteCommand.hpp"
+#include "../agent/Agent.hpp"
 
 #include "ModelInUseNotice.hpp"
 #include "core/context/ContextMentions.hpp"
