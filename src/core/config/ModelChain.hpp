@@ -84,6 +84,8 @@ struct ModelChain {
 
     /// The first usable candidate; null when there is none.
     [[nodiscard]] const ModelCandidate* first_usable() const noexcept;
+    /// Runs every candidate at @p effort, when it is set.
+    void set_effort(const std::optional<std::string>& effort);
     /// Every problem, one sentence each, joined by spaces.
     [[nodiscard]] std::string problems() const;
 };

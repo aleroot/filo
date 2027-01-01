@@ -1793,7 +1793,7 @@ TEST_CASE("A task runs on the model it asks for, with the profile's tools, and r
     };
 
     const auto first = run(
-        R"({"description":"pin","prompt":"look","subagent_type":"explore","provider":"test-pin-requested","model":"asked-model"})");
+        R"({"description":"pin","prompt":"look","subagent_type":"explore","provider":"test-pin-requested","model":"asked-model","reasoning_effort":"high"})");
     CHECK_THAT(first, Catch::Matchers::ContainsSubstring(R"("model":"test-pin-requested · asked-model")"));
     REQUIRE(requested->requests_snapshot().size() == 1);
     CHECK(requested->requests_snapshot().front().model == "asked-model");
@@ -1810,12 +1810,27 @@ TEST_CASE("A task runs on the model it asks for, with the profile's tools, and r
     INFO(resumed);
     REQUIRE(requested->requests_snapshot().size() == 2);
     CHECK(requested->requests_snapshot().back().model == "asked-model");
+    CHECK(requested->requests_snapshot().front().effort == "high");
+    CHECK(requested->requests_snapshot().back().effort == "high");
     CHECK(configured->requests_snapshot().empty());
     CHECK(parent_provider->requests_snapshot().empty());
 
     const auto unknown = run(
         R"({"description":"pin","prompt":"look","subagent_type":"explore","provider":"test-pin-nowhere","model":"m"})");
     CHECK_THAT(unknown, Catch::Matchers::ContainsSubstring("Unknown provider 'test-pin-nowhere'"));
+
+    // An effort alone runs the profile's own model at it.
+    (void)run(R"({"description":"effort","prompt":"look","subagent_type":"explore","reasoning_effort":"X-High"})");
+    REQUIRE(configured->requests_snapshot().size() == 1);
+    CHECK(configured->requests_snapshot().front().model == "configured-model");
+    CHECK(configured->requests_snapshot().front().effort == "xhigh");
+
+    for (const auto* effort : {"extreme", "persistent"}) {
+        const auto refused = run(std::format(
+            R"({{"description":"effort","prompt":"look","subagent_type":"explore","reasoning_effort":"{}"}})", effort));
+        CHECK_THAT(refused, Catch::Matchers::ContainsSubstring("is not one of auto, off, low"));
+    }
+    CHECK(configured->requests_snapshot().size() == 1);
 }
 
 TEST_CASE("A task whose requested model fails is not run on another one",

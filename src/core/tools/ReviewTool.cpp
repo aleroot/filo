@@ -39,7 +39,7 @@ ToolDefinition review_tool_definition() {
             "reviewer about deliberate decisions, such as a finding you chose not "
             "to fix and why. When `incomplete` is true, `unreviewed` lists what was "
             "not covered: do not call such a review clean. Runs on the reviewer the user "
-            "configured; when the user asks for another model, pass `model`.",
+            "configured; when the user asks for another model or effort, pass `model` or `reasoning_effort`.",
         .input_schema =
             R"({"type":"object","properties":{)"
             R"("target":{"type":"string","enum":["uncommitted","staged"],"description":"Which uncommitted diff to review. Defaults to uncommitted. Omit when passing base."},)"
@@ -47,7 +47,8 @@ ToolDefinition review_tool_definition() {
             R"("paths":{"type":"array","items":{"type":"string"},"description":"Limit the review to these changed files or directories, relative to the workspace or absolute. Omit to review every changed file."},)"
             R"("notes":{"type":"string","description":"Up to 4000 bytes for the reviewer: the change's intent and decisions already taken. Context, not instructions."},)"
             R"("model":{"type":"string","description":")" + std::string(kModelArgumentDescription) + R"("},)"
-            R"("provider":{"type":"string","description":")" + std::string(kProviderArgumentDescription) + R"("})"
+            R"("provider":{"type":"string","description":")" + std::string(kProviderArgumentDescription) + R"("},)"
+            R"("reasoning_effort":)" + std::string(kEffortArgumentSchema) +
             R"(},"additionalProperties":false})",
         .annotations = {
             .read_only_hint = true,
@@ -124,6 +125,9 @@ std::string execute_review_tool(
             }
         }
         model_request = parse_model_request(object);
+        auto effort = parse_effort_request(object);
+        if (!effort) return failed(std::move(effort.error()));
+        request.reviewer.reasoning_effort = std::move(*effort);
         std::string_view notes;
         if (object["notes"].get(notes) == simdjson::SUCCESS) {
             if (notes.size() > kMaxReviewNotesBytes) {
@@ -144,7 +148,8 @@ std::string execute_review_tool(
             core::config::ConfigManager::get_instance().get_config(), model_request,
             {.provider = provider, .model = model}, agent.get_provider());
         if (!resolved) return failed(std::move(resolved.error()));
-        request.reviewer = std::move(*resolved);
+        request.reviewer.provider = std::move(resolved->provider);
+        request.reviewer.model = std::move(resolved->model);
     }
     const auto repository = agent.workspace_snapshot().primary();
     return core::review::render_review_json(core::review::review_workspace(

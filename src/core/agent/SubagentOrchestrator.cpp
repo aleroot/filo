@@ -283,6 +283,13 @@ core::llm::Tool SubagentOrchestrator::task_tool_definition(
             .required = false,
         },
         {
+            .name = "reasoning_effort",
+            .type = "string",
+            .description = "Reasoning effort to run this at, in place of the configured one.",
+            .required = false,
+            .schema = std::string(core::tools::kEffortArgumentSchema),
+        },
+        {
             .name = "command",
             .type = "string",
             .description = "Optional command or trigger label for traceability.",
@@ -319,6 +326,8 @@ std::string SubagentOrchestrator::execute_task(
     if (obj["subagent_type"].get(value) == simdjson::SUCCESS) subagent_type = std::string(value);
     if (obj["task_id"].get(value) == simdjson::SUCCESS) task_id = core::utils::str::trim_ascii_copy(value);
     const auto model_request = core::tools::parse_model_request(obj);
+    const auto effort_request = core::tools::parse_effort_request(obj);
+    if (!effort_request) return render_error_json(effort_request.error());
     // Unset: the profile decides (ExecutionPlan::inherit_conversation).
     std::optional<bool> fork_parent;
     if (obj["fork_turns"].get(value) == simdjson::SUCCESS
@@ -349,12 +358,14 @@ std::string SubagentOrchestrator::execute_task(
 
     const core::config::ConversationModel conversation{
         .provider = context.active_provider_name, .model = context.active_model};
-    auto requested_model = requested_model_of(task_id);
+    auto requested = requested_choice_of(task_id);
     if (!model_request.empty()) {
         auto resolved = core::llm::resolve_requested_model(active_config(), model_request, conversation, provider);
         if (!resolved) return render_error_json(resolved.error());
-        requested_model = std::move(*resolved);
+        requested.provider = std::move(resolved->provider);
+        requested.model = std::move(resolved->model);
     }
+    if (*effort_request) requested.reasoning_effort = *effort_request;
 
     ExecutionRequest base_request{
         .worker = subagent_type,
@@ -364,17 +375,19 @@ std::string SubagentOrchestrator::execute_task(
         .inherited_provider_name = context.active_provider_name,
         .inherited_model = context.active_model,
         .prefer_inherited_provider = true,
+        .effort_override = requested.reasoning_effort,
         .max_steps_override = *max_steps,
         .workspace_roots = context.session_context.workspace_view().ordered_roots(),
     };
     // The models this worker may run on, in order. One asked for by name has
     // no stand-in: a run on another model is not what was asked.
     core::config::ModelChain models;
-    if (requested_model) {
-        base_request.provider_override = requested_model->provider;
-        base_request.model_override = requested_model->model;
+    if (!requested.model.empty()) {
+        base_request.provider_override = requested.provider;
+        base_request.model_override = requested.model;
     } else {
         models = worker_model_chain(subagent_type, base_request.workspace_roots, conversation);
+        models.set_effort(requested.reasoning_effort);
     }
     WorkerChain worker_chain(*this, base_request, std::move(models));
     auto plan = worker_chain.first_plan();
@@ -540,7 +553,7 @@ std::string SubagentOrchestrator::execute_task(
     {
         std::lock_guard session_lock(session->mutex);
         session->model = outcome->plan.model_name;
-        session->requested_model = requested_model;
+        session->requested = requested;
         session->history = std::move(result.history);
         session->context_summary = std::move(result.context_summary);
     }
@@ -973,7 +986,8 @@ std::string SubagentOrchestrator::build_task_description(
         "Select the matching profile with subagent_type. It runs on the model the user "
         "configured for it; when the user asks for another one, pass `model` (any profile "
         "takes it, and keeps its own tools and limits). The task then runs on that model or "
-        "fails, and a resume stays on it. "
+        "fails, and a resume stays on it. `reasoning_effort` likewise replaces the configured "
+        "effort when the user asks for one. "
         "Task calls in one response run concurrently, writers included; all subagents "
         "share this checkout, so give parallel writing tasks disjoint sets of files and "
         "have each list the files it changed.";
@@ -990,16 +1004,16 @@ std::string SubagentOrchestrator::create_task_id() {
     return id;
 }
 
-std::optional<core::config::ModelChoice> SubagentOrchestrator::requested_model_of(const std::string& task_id) {
+core::config::ModelChoice SubagentOrchestrator::requested_choice_of(const std::string& task_id) {
     std::shared_ptr<TaskSession> session;
     {
         std::lock_guard lock(sessions_mutex_);
         const auto it = sessions_.find(task_id);
-        if (it == sessions_.end()) return std::nullopt;
+        if (it == sessions_.end()) return {};
         session = it->second;
     }
     std::lock_guard lock(session->mutex);
-    return session->requested_model;
+    return session->requested;
 }
 
 std::shared_ptr<SubagentOrchestrator::TaskSession> SubagentOrchestrator::get_or_create_session(

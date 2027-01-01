@@ -211,8 +211,9 @@ private:
         std::string profile_name;
         std::string description;
         std::string model;
-        /// The model a task call asked for by name; a resume keeps it.
-        std::optional<core::config::ModelChoice> requested_model;
+        /// What task calls asked for in place of the profile's model and
+        /// effort (empty = the profile's); a resume keeps it.
+        core::config::ModelChoice requested;
         std::string context_summary;
         std::vector<core::llm::Message> history;
         std::mutex mutex;
@@ -241,8 +242,8 @@ private:
     [[nodiscard]] static Profile profile_from(const AgentDefinition& definition);
     static void apply_config_overrides(std::vector<Profile>& profiles,
                                        const core::config::AppConfig& app_config);
-    /// The model an earlier call pinned @p task_id to, if it did.
-    [[nodiscard]] std::optional<core::config::ModelChoice> requested_model_of(const std::string& task_id);
+    /// TaskSession::requested of @p task_id; empty for a new task.
+    [[nodiscard]] core::config::ModelChoice requested_choice_of(const std::string& task_id);
     [[nodiscard]] std::shared_ptr<TaskSession> get_or_create_session(
         const std::string& description,
         const Profile& profile,

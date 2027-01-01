@@ -24,9 +24,20 @@ ReviewedConversation reviewed_conversation(const core::agent::Agent& session_age
 core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
                                         std::string_view session_provider,
                                         std::string_view session_model,
-                                        const core::config::CandidateCheck& unavailable) {
+                                        const core::config::CandidateCheck& unavailable,
+                                        const core::config::ModelChoice& requested) {
+    const auto configured = core::config::model_preference(config, kReviewerProfile);
+    if (!requested.model.empty()) {
+        return {.candidates = {core::config::ModelCandidate{
+            .provider = requested.provider,
+            .model = requested.model,
+            .reasoning_effort = requested.reasoning_effort ? requested.reasoning_effort
+                                                           : configured.primary.reasoning_effort,
+            .conversation = requested.provider == session_provider && requested.model == session_model,
+        }}};
+    }
     auto chain = core::config::resolve_model_chain(
-        config, kReviewerProfile, core::config::model_preference(config, kReviewerProfile),
+        config, kReviewerProfile, configured,
         {.provider = session_provider, .model = session_model}, unavailable);
     // A conversation whose provider has no name still reviews on its own
     // provider instance (acquire_reviewer matches it by that empty name).
@@ -37,19 +48,8 @@ core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
             .conversation = true,
         });
     }
+    chain.set_effort(requested.reasoning_effort);
     return chain;
-}
-
-core::config::ModelChain requested_reviewer(const core::config::AppConfig& config,
-                                            const core::config::ModelChoice& requested,
-                                            std::string_view session_provider,
-                                            std::string_view session_model) {
-    return {.candidates = {core::config::ModelCandidate{
-        .provider = requested.provider,
-        .model = requested.model,
-        .reasoning_effort = core::config::model_preference(config, kReviewerProfile).primary.reasoning_effort,
-        .conversation = requested.provider == session_provider && requested.model == session_model,
-    }}};
 }
 
 ReviewerSelection selection_of(const core::config::ModelCandidate& candidate) {

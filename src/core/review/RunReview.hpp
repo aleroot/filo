@@ -61,7 +61,7 @@ struct ReviewRequest {
     /// reviewer as context.
     std::string notes = {};
     /// ReviewRunOptions::reviewer.
-    std::optional<core::config::ModelChoice> reviewer = {};
+    core::config::ModelChoice reviewer = {};
 };
 
 // `target` is "uncommitted", "staged", "against" (`against_ref` against the

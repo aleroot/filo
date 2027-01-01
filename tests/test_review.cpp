@@ -644,6 +644,29 @@ TEST_CASE("a review run by another model names it in the summary", "[review][fin
     CHECK_THAT(render_report(report), ContainsSubstring("**Reviewed by:** gpt-6.1-terra"));
 }
 
+TEST_CASE("A requested reviewer or effort replaces the configured one", "[review][requested-model]") {
+    core::config::AppConfig config;
+    auto& reviewer = config.subagents["code-review"];
+    reviewer.provider = "minimax";
+    reviewer.model = "M4";
+    reviewer.reasoning_effort = "low";
+
+    const auto efforts = reviewer_chain(config, "openai", "gpt-6.2", {}, {.reasoning_effort = "high"});
+    REQUIRE(efforts.candidates.size() == 2);
+    CHECK(efforts.candidates[0].label() == "minimax · M4");
+    CHECK(efforts.candidates[0].reasoning_effort == "high");
+    CHECK(efforts.candidates[1].reasoning_effort == "high");
+
+    const auto model = reviewer_chain(config, "openai", "gpt-6.2", {}, {.provider = "claude", .model = "opus"});
+    REQUIRE(model.candidates.size() == 1);
+    CHECK(model.candidates[0].label() == "claude · opus");
+    CHECK(model.candidates[0].reasoning_effort == "low");
+
+    const auto both = reviewer_chain(config, "openai", "gpt-6.2", {},
+                                     {.provider = "claude", .model = "opus", .reasoning_effort = "max"});
+    CHECK(both.candidates.at(0).reasoning_effort == "max");
+}
+
 TEST_CASE("reviewer_chain follows subagents.code-review and ends on the conversation",
           "[review][reviewer]") {
     core::config::AppConfig config;

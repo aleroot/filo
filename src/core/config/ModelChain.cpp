@@ -107,6 +107,11 @@ const ModelCandidate* ModelChain::first_usable() const noexcept {
     return it == candidates.end() ? nullptr : &*it;
 }
 
+void ModelChain::set_effort(const std::optional<std::string>& effort) {
+    if (!effort) return;
+    for (auto& candidate : candidates) candidate.reasoning_effort = effort;
+}
+
 std::string ModelChain::problems() const {
     std::string text;
     for (const auto& candidate : candidates) {

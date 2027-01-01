@@ -9,7 +9,6 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -97,9 +96,9 @@ struct ReviewRunOptions {
     bool summarize = false;
     /// Called before each model that takes over.
     std::function<void(const FallbackNotice&)> on_fallback = {};
-    /// The one model to review on, in place of the configured chain: no other
-    /// model answers for it.
-    std::optional<core::config::ModelChoice> reviewer = {};
+    /// What the caller asks for in place of the configured reviewer
+    /// (reviewer_chain). No other model answers for one asked for by name.
+    core::config::ModelChoice reviewer = {};
 };
 
 /// Reviews @p input along reviewer_chain, pointed at @p root. When a

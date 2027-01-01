@@ -47,18 +47,15 @@ struct ReviewedConversation {
 /// model, then its `alternatives`, with `avoid_conversation` applied) closed
 /// by the conversation's own model. A provider @p unavailable names is passed
 /// over; the reviews pass core::llm::routing::model_chain_cooldowns().
+/// @p requested replaces what it sets: a model asked for by name is the only
+/// reviewer, since another one's review is not what was asked, and an effort
+/// is every reviewer's.
 [[nodiscard]] core::config::ModelChain
 reviewer_chain(const core::config::AppConfig& config,
                std::string_view session_provider,
                std::string_view session_model,
-               const core::config::CandidateCheck& unavailable = {});
-
-/// @p requested alone, at the configured reviewer's effort: a model asked for
-/// by name has no stand-in.
-[[nodiscard]] core::config::ModelChain requested_reviewer(const core::config::AppConfig& config,
-                                                          const core::config::ModelChoice& requested,
-                                                          std::string_view session_provider,
-                                                          std::string_view session_model);
+               const core::config::CandidateCheck& unavailable = {},
+               const core::config::ModelChoice& requested = {});
 
 /// A usable candidate as a reviewer: the review runs at its effort, else at
 /// kReviewEffort.
