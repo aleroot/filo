@@ -288,6 +288,7 @@ set(FILO_CORE_SOURCES
     src/tui/EffortSettingsPage.cpp
     src/tui/ToolSettingsPage.cpp
     src/tui/KeyInput.cpp
+    src/tui/MidTurnSubmit.cpp
     src/tui/MouseWheel.cpp
     src/tui/BookmarksPanel.cpp
     src/tui/InlineLineEdit.cpp
@@ -1263,6 +1264,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_question_dialog.cpp
     tests/test_history_component.cpp
     tests/test_key_input.cpp
+    tests/test_mid_turn_submit.cpp
     tests/test_selection_drag.cpp
     tests/test_model_catalog_watch.cpp
     tests/test_prompt_editor.cpp
@@ -1611,6 +1613,7 @@ source_group(
         tests/test_question_dialog.cpp
         tests/test_history_component.cpp
         tests/test_key_input.cpp
+        tests/test_mid_turn_submit.cpp
         tests/test_selection_drag.cpp
         tests/test_model_catalog_watch.cpp
         tests/test_prompt_editor.cpp

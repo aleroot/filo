@@ -62,6 +62,7 @@ enum class ManagedSettingKey {
     WorkPick,
     WorkEndTime,
     ForkTabAutoClose,
+    MidTurnSubmit,
 };
 
 /// The managed `prompt_cache_notice_seconds` value that selects the lead
@@ -117,6 +118,8 @@ struct ManagedSettings {
     std::optional<std::string> work_end_time;
     /// See AppConfig::fork_tab_auto_close.
     std::optional<std::string> fork_tab_auto_close;
+    /// See AppConfig::mid_turn_submit.
+    std::optional<std::string> mid_turn_submit;
     /// One provider's own effort, by provider name. Stored the way
     /// config.json spells it: `"providers": {"<name>": {"reasoning_effort": …}}`.
     std::map<std::string, std::string, std::less<>> provider_efforts;
@@ -480,6 +483,9 @@ struct AppConfig {
     // delivered and nobody touched it: whole seconds, "off" (or "0") for
     // never, empty for the default (tui::fork_tab_close_delay).
     std::string fork_tab_auto_close;
+    // How Enter submits a prompt while a turn is already running: "steer"
+    // (default) or "queue" (wait for the active turn to finish).
+    std::string mid_turn_submit;
     // The advisor the session asks for ("model" or "provider/model"),
     // empty for none.
     std::string advisor_model;

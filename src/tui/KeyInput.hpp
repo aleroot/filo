@@ -58,9 +58,18 @@ bool is_ctrl_n_event(const ftxui::Event& event);
 bool is_ctrl_j_event(const ftxui::Event& event);
 bool is_ctrl_h_event(const ftxui::Event& event);
 
-/// True when @p event is a Ctrl+Enter keypress (modifyOtherKeys CSI sequence
-/// ESC[27;5;13~). Used by list pickers that distinguish Enter (activate) from
-/// Ctrl+Enter (copy-to-clipboard).
+/// True when @p event is a Shift+Enter keypress (modifyOtherKeys ESC[27;2;13~
+/// or kitty keyboard protocol ESC[13;2u).
+bool is_shift_enter_event(const ftxui::Event& event);
+
+/// True when @p event is an Option+Enter / Alt+Enter keypress: legacy
+/// Meta+CR / Meta+LF (ESC\r as sent by Apple Terminal with Option-as-Meta, or
+/// ESC\n), modifyOtherKeys ESC[27;3;13~, or kitty keyboard protocol ESC[13;3u.
+bool is_alt_enter_event(const ftxui::Event& event);
+
+/// True when @p event is a Ctrl+Enter keypress (modifyOtherKeys ESC[27;5;13~
+/// or kitty keyboard protocol ESC[13;5u). Used by the composer (newline) and
+/// list pickers that distinguish Enter (activate) from Ctrl+Enter (copy).
 bool is_ctrl_enter_event(const ftxui::Event& event);
 
 } // namespace tui

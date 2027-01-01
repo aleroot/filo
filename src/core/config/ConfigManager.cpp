@@ -90,7 +90,7 @@ struct ManagedSettingDescriptor {
     std::optional<std::string> ManagedSettings::*slot;
 };
 
-static constexpr std::array<ManagedSettingDescriptor, 32> kManagedSettingDescriptors{{
+static constexpr std::array<ManagedSettingDescriptor, 33> kManagedSettingDescriptors{{
     { ManagedSettingKey::DefaultMode, "default_mode", &ManagedSettings::default_mode },
     { ManagedSettingKey::DefaultApprovalMode,
       "default_approval_mode",
@@ -151,6 +151,7 @@ static constexpr std::array<ManagedSettingDescriptor, 32> kManagedSettingDescrip
     { ManagedSettingKey::WorkPick, "work_pick", &ManagedSettings::work_pick },
     { ManagedSettingKey::WorkEndTime, "work_end_time", &ManagedSettings::work_end_time },
     { ManagedSettingKey::ForkTabAutoClose, "fork_tab_auto_close", &ManagedSettings::fork_tab_auto_close },
+    { ManagedSettingKey::MidTurnSubmit, "mid_turn_submit", &ManagedSettings::mid_turn_submit },
 }};
 
 /// settings.json stores every managed value as a string; a numeric one that
@@ -312,6 +313,9 @@ void apply_managed_setting_value(ManagedSettingKey key,
             break;
         case ManagedSettingKey::ForkTabAutoClose:
             config.fork_tab_auto_close = value;
+            break;
+        case ManagedSettingKey::MidTurnSubmit:
+            config.mid_turn_submit = value;
             break;
         case ManagedSettingKey::SessionRetentionDays:
         case ManagedSettingKey::RevertHistoryDays:
@@ -1603,7 +1607,8 @@ void parse_config_object(simdjson::dom::object doc, AppConfig& parsed,
                               std::pair{"work_list_mode", &AppConfig::work_list_mode},
                               std::pair{"work_pick", &AppConfig::work_pick},
                               std::pair{"work_end_time", &AppConfig::work_end_time},
-                              std::pair{"fork_tab_auto_close", &AppConfig::fork_tab_auto_close}}) {
+                              std::pair{"fork_tab_auto_close", &AppConfig::fork_tab_auto_close},
+                              std::pair{"mid_turn_submit", &AppConfig::mid_turn_submit}}) {
         if (!doc[key].get(value)) parsed.*field = std::string(value);
     }
     if (!doc["advisor_model"].get(value)) {
@@ -2024,7 +2029,7 @@ void merge_into(AppConfig& base, const AppConfig& overlay) {
         base.context_compression = overlay.context_compression;
     }
     for (auto field : {&AppConfig::work_parallel_forks, &AppConfig::work_list_mode, &AppConfig::work_pick,
-                       &AppConfig::work_end_time, &AppConfig::fork_tab_auto_close}) {
+                       &AppConfig::work_end_time, &AppConfig::fork_tab_auto_close, &AppConfig::mid_turn_submit}) {
         if (!(overlay.*field).empty()) base.*field = overlay.*field;
     }
     if (!overlay.builtin_tools.empty()) {

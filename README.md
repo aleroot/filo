@@ -659,6 +659,7 @@ Preferences persist to `~/.config/filo/settings.json` (user) and `./.filo/settin
 | Start Mode | `default_mode` | `AUTO`, `BUILD`, `DEBUG`, `RESEARCH`, `EXECUTE` |
 | Approval Mode | `default_approval_mode` | `prompt`, `yolo` |
 | Default Router Policy | `default_router_policy` | configured policy names |
+| Mid-Turn Submit | `mid_turn_submit` | `steer` (default: redirect the active turn), `queue` (let the active turn finish, then run next); `Option+Enter` does the other |
 | Prompt Editor | `prompt_editor` | `system` (uses `$VISUAL` / `$EDITOR`), `lampo` (macOS), or an editor command |
 | Diff Comparer | `diff_comparer` | `builtin` (the transcript), `terminal` (uses `$PAGER`), `lampo` (macOS), or a pager command |
 | Startup Banner | `ui_banner` | `show`, `hide` |

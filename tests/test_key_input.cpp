@@ -104,11 +104,39 @@ TEST_CASE("KeyInput detects thread-management shortcuts", "[tui][key_input][thre
     REQUIRE_FALSE(tui::is_ctrl_h_event(ftxui::Event::Return));
 }
 
-TEST_CASE("KeyInput detects Ctrl+Enter events", "[tui][key_input]") {
+TEST_CASE("KeyInput distinguishes Shift+Enter, Option+Enter, and Ctrl+Enter",
+          "[tui][key_input]") {
+    // Shift+Enter: modifyOtherKeys (modifier 2) and kitty protocol.
+    REQUIRE(tui::is_shift_enter_event(ftxui::Event::Special("\x1B[27;2;13~")));
+    REQUIRE(tui::is_shift_enter_event(ftxui::Event::Special("\x1B[13;2u")));
+    REQUIRE(tui::is_shift_enter_event(ftxui::Event::Special("\x1B[13;2:1u")));
+    REQUIRE_FALSE(tui::is_shift_enter_event(ftxui::Event::Special("\x1B[13;2:3u"))); // release
+    REQUIRE_FALSE(tui::is_shift_enter_event(ftxui::Event::Special("\x1B[27;3;13~")));
+    REQUIRE_FALSE(tui::is_shift_enter_event(ftxui::Event::Special("\x1B[27;5;13~")));
+    REQUIRE_FALSE(tui::is_shift_enter_event(ftxui::Event::Return));
+
+    // Option+Enter / Alt+Enter: Apple Terminal Option-as-Meta (ESC+CR),
+    // ESC+LF, modifyOtherKeys (modifier 3), and kitty protocol.
+    REQUIRE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B\r")));
+    REQUIRE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B\n")));
+    REQUIRE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B[27;3;13~")));
+    REQUIRE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B[13;3u")));
+    REQUIRE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B[13;3:1u")));
+    REQUIRE_FALSE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B[13;3:3u"))); // release
+    REQUIRE_FALSE(tui::is_alt_enter_event(ftxui::Event::Return));
+    REQUIRE_FALSE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B[27;2;13~")));
+    REQUIRE_FALSE(tui::is_alt_enter_event(ftxui::Event::Special("\x1B[27;5;13~")));
+    REQUIRE_FALSE(tui::is_alt_enter_event(ftxui::Event::Escape));
+
     // modifyOtherKeys CSI: ESC[27;5;13~  (modifier 5 = Ctrl, key 13 = Enter)
+    // and kitty protocol ESC[13;5u.
     REQUIRE(tui::is_ctrl_enter_event(ftxui::Event::Special("\x1B[27;5;13~")));
+    REQUIRE(tui::is_ctrl_enter_event(ftxui::Event::Special("\x1B[13;5u")));
     // Shift+Enter (modifier 2) must not match.
     REQUIRE_FALSE(tui::is_ctrl_enter_event(ftxui::Event::Special("\x1B[27;2;13~")));
+    // Option+Enter (modifier 3 / ESC+CR) must not match.
+    REQUIRE_FALSE(tui::is_ctrl_enter_event(ftxui::Event::Special("\x1B[27;3;13~")));
+    REQUIRE_FALSE(tui::is_ctrl_enter_event(ftxui::Event::Special("\x1B\r")));
     // Plain Enter must not match.
     REQUIRE_FALSE(tui::is_ctrl_enter_event(ftxui::Event::Return));
     // Ctrl+Y (same modifier, different key) must not match.

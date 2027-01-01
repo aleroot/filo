@@ -81,7 +81,7 @@ void ConfigDocument::validate(const core::utils::JsonValue& root) {
                  "context_compression", "advisor_model", "fast_mode", "steering_mode", "prompt_cache_keep_warm", "active_profile",
                  "default_router_policy", "session_retention_days", "revert_history_days", "builtin_tools",
                  "work_parallel_forks", "work_list_mode", "work_pick", "work_end_time",
-                 "fork_tab_auto_close"},
+                 "fork_tab_auto_close", "mid_turn_submit"},
           string, "a string");
     check(root, {"tool_recovery", "strict_tool_schemas"}, boolean, "a boolean");
     check(root, {"tool_output_token_limit"}, integer, "an integer");

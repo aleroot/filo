@@ -15,6 +15,7 @@
 #include "FileSystemPickerView.hpp"
 #include "WorkspaceFolderPicker.hpp"
 #include "KeyInput.hpp"
+#include "MidTurnSubmit.hpp"
 #include "MemoryMenu.hpp"
 #include "MouseWheel.hpp"
 #include "NotesPanel.hpp"
@@ -1735,6 +1736,22 @@ RunResult run(RunOptions opts) {
                 SettingsChoice{.value = "prompt", .label = "PROMPT"},
                 SettingsChoice{.value = "yolo", .label = "YOLO"},
             },
+        });
+        std::vector<SettingsChoice> mid_turn_submit_choices;
+        for (const auto& option : mid_turn_submit_options()) {
+            mid_turn_submit_choices.push_back(SettingsChoice{
+                .value = std::string(option.token),
+                .label = std::string(option.label),
+            });
+        }
+        settings_definitions.push_back(SettingsDefinition{
+            .key = core::config::ManagedSettingKey::MidTurnSubmit,
+            .category = "General",
+            .label = "Mid-Turn Submit",
+            .description = "What Enter does while a turn is running. Steer redirects the active "
+                           "turn; Queue lets it finish and runs your message next. Option+Enter "
+                           "always does the other.",
+            .choices = std::move(mid_turn_submit_choices),
         });
         // Driven by the editor catalog, so a new backend shows up here (and only
         // on the platforms that ship it) without touching the settings pane.
@@ -6650,6 +6667,8 @@ RunResult run(RunOptions opts) {
                 return settings.work_end_time;
             case core::config::ManagedSettingKey::ForkTabAutoClose:
                 return settings.fork_tab_auto_close;
+            case core::config::ManagedSettingKey::MidTurnSubmit:
+                return settings.mid_turn_submit;
         }
         return std::nullopt;
     };
@@ -6748,6 +6767,9 @@ RunResult run(RunOptions opts) {
                                                         : effective.work_end_time;
             case core::config::ManagedSettingKey::ForkTabAutoClose:
                 return fork_tab_close_token(fork_tab_close_delay(effective.fork_tab_auto_close));
+            case core::config::ManagedSettingKey::MidTurnSubmit:
+                return std::string(mid_turn_submit_token(
+                    parse_mid_turn_submit_mode(effective.mid_turn_submit)));
         }
         return {};
     };
@@ -6812,6 +6834,7 @@ RunResult run(RunOptions opts) {
         config.prompt_cache_notice_seconds = after.prompt_cache_notice_seconds;
         config.prompt_cache_keep_warm = after.prompt_cache_keep_warm;
         config.fork_tab_auto_close = after.fork_tab_auto_close;
+        config.mid_turn_submit = after.mid_turn_submit;
         prompt_cache_settings.store(core::agent::prompt_cache_guard_settings(after));
         config.auto_compact_threshold = after.auto_compact_threshold;
         config.auto_compact_threshold_explicit = after.auto_compact_threshold_explicit;
@@ -10499,7 +10522,9 @@ RunResult run(RunOptions opts) {
     };
 
     auto submit_or_queue_agent_turn =
-        [&](std::string text, core::agent::Agent::TurnCallbacks turn_callbacks) {
+        [&](std::string text,
+            core::agent::Agent::TurnCallbacks turn_callbacks,
+            MidTurnSubmitMode mid_turn_mode = MidTurnSubmitMode::Steer) {
             if (text.empty()) {
                 return;
             }
@@ -10515,7 +10540,7 @@ RunResult run(RunOptions opts) {
                 && turn_callbacks.effort_override.empty()
                 && turn_callbacks.effort_floor.empty()
                 && turn_callbacks.allowed_tools.empty();
-            if (plain_prompt && runtime->turn_active()
+            if (mid_turn_mode == MidTurnSubmitMode::Steer && plain_prompt && runtime->turn_active()
                 && runtime->agent()->steer(make_prompt_message(
                     runtime, text, runtime->agent()->workspace_snapshot().primary()))) {
                 {
@@ -10533,10 +10558,17 @@ RunResult run(RunOptions opts) {
             const bool should_submit_now = runtime->begin_or_queue(pending);
 
             if (!should_submit_now) {
-                runtime->request_stop();
-                append_runtime_history(
-                    runtime,
-                    "\n↪  Steering queued; stopping the current turn.\n");
+                if (mid_turn_mode == MidTurnSubmitMode::Queue) {
+                    append_runtime_history(
+                        runtime,
+                        std::format("\n↪  Queued for after the current turn: {}\n",
+                                    compact_single_line(pending.text, 72)));
+                } else {
+                    runtime->request_stop();
+                    append_runtime_history(
+                        runtime,
+                        "\n↪  Steering queued; stopping the current turn.\n");
+                }
                 wake_ui();
                 return;
             }
@@ -11158,7 +11190,8 @@ RunResult run(RunOptions opts) {
 
     auto submit_skill_turn = [&](const std::string& text,
                                  const std::string& model_hint,
-                                 const std::vector<std::string>& allowed_tools) {
+                                 const std::vector<std::string>& allowed_tools,
+                                 MidTurnSubmitMode mid_turn_mode = MidTurnSubmitMode::Steer) {
         const auto resolution = core::commands::detail::resolve_skill_turn(
             model_hint,
             allowed_tools,
@@ -11166,7 +11199,7 @@ RunResult run(RunOptions opts) {
         if (!resolution.warning.empty()) {
             append_history(std::format("\n⚠  {}\n", resolution.warning));
         }
-        submit_or_queue_agent_turn(text, std::move(resolution.callbacks));
+        submit_or_queue_agent_turn(text, std::move(resolution.callbacks), mid_turn_mode);
     };
 
     auto submit_direct_shell_command = [&](std::string command) {
@@ -11441,7 +11474,7 @@ RunResult run(RunOptions opts) {
     input_option.multiline = false;
     input_option.cursor_position = &input_cursor_position;
 
-    input_option.on_enter = [&]() {
+    auto submit_composer_input = [&](SubmitGesture gesture) {
         // If permission overlay is active, ignore normal input submission
         {
             std::lock_guard lock(ui_mutex);
@@ -11475,7 +11508,11 @@ RunResult run(RunOptions opts) {
         if (input_text.empty()) return;
         std::string text = input_text;
         input_text.clear();
+        input_cursor_position = 0;
         prompt_history.save(prompt_history_scope(), text);
+
+        const MidTurnSubmitMode submit_mode = resolve_mid_turn_submit(
+            parse_mid_turn_submit_mode(config.mid_turn_submit), gesture);
 
         // /remote takes no arguments; tolerate trailing whitespace/arguments
         // so it behaves like every other picker-advertised command.
@@ -11625,8 +11662,8 @@ RunResult run(RunOptions opts) {
             // Skill commands (SkillCommand) use this to inject an expanded
             // prompt as a full agent turn with TUI message cards and tool
             // activity panels, identical to normal user input.
-            .send_user_message_fn = [&](const std::string& message) {
-                submit_or_queue_agent_turn(message, {});
+            .send_user_message_fn = [&, submit_mode](const std::string& message) {
+                submit_or_queue_agent_turn(message, {}, submit_mode);
             },
             .set_review_activity_fn = [origin_runtime, &apply_review_activity, &submit_agent_turn](
                                          bool active, const std::string& hint) {
@@ -11651,7 +11688,11 @@ RunResult run(RunOptions opts) {
                                       const core::review::Progress& progress) {
                 apply_review_progress(origin_runtime, progress);
             },
-            .send_user_skill_message_fn = submit_skill_turn,
+            .send_user_skill_message_fn = [&, submit_mode](const std::string& skill_text,
+                                                            const std::string& model_hint,
+                                                            const std::vector<std::string>& allowed_tools) {
+                submit_skill_turn(skill_text, model_hint, allowed_tools, submit_mode);
+            },
             .list_todos_fn = list_todos,
             .add_todo_fn = add_todo,
             .set_todo_completed_fn = set_todo_completed,
@@ -11716,7 +11757,11 @@ RunResult run(RunOptions opts) {
         if (core::llm::ultrathink_requested(text)) {
             typed_callbacks.effort_floor = core::llm::kUltrathinkEffort;
         }
-        submit_or_queue_agent_turn(std::move(text), std::move(typed_callbacks));
+        submit_or_queue_agent_turn(std::move(text), std::move(typed_callbacks), submit_mode);
+    };
+
+    input_option.on_enter = [&]() {
+        submit_composer_input(SubmitGesture::Default);
     };
 
     // Ctrl+G — hand the draft to the configured prompt editor.
@@ -14326,6 +14371,13 @@ RunResult run(RunOptions opts) {
             return true;
         }
 
+        // Option+Enter / Alt+Enter submits using the alternate mid-turn mode
+        // (queues when default is Steer; steers when default is Queue).
+        if (is_alt_enter_event(event)) {
+            submit_composer_input(SubmitGesture::Alternate);
+            return true;
+        }
+
         if (event == Event::F2) {
             current_mode_idx = (current_mode_idx + 1) % static_cast<int>(modes.size());
             agent->set_mode(modes[current_mode_idx].first);
@@ -14644,7 +14696,7 @@ RunResult run(RunOptions opts) {
         AgentsVisualizerPanelState      agents_visualizer_snapshot;
         tui::StatusQuickPickState       status_quick_pick_render;
         const Box*                      hovered_status_render = nullptr;
-        std::size_t                     queued_steering_count = 0;
+        std::size_t                     queued_turn_count = 0;
         std::string                     external_session_status;
         const int mcp_server_count = static_cast<int>(
             core::mcp::McpConnectionManager::get_instance().configured_count());
@@ -14778,7 +14830,7 @@ RunResult run(RunOptions opts) {
             }
             if (status_quick_pick_state.active) status_quick_pick_render = status_quick_pick_state;
             hovered_status_render = hovered_status_box;
-            queued_steering_count = current_runtime->queued_turn_count();
+            queued_turn_count = current_runtime->queued_turn_count();
         }
         auto remote_activity_snapshot = opts.remote_mcp_server_enabled
             ? remote_activity_hub.snapshot(remote_activity_panel_active)
@@ -15538,10 +15590,10 @@ RunResult run(RunOptions opts) {
             review_status_box = {0, -1, 0, -1};
         }
 
-        Element queued_steering_el = text("");
-        if (queued_steering_count > 0) {
-            queued_steering_el =
-                text(std::format(" steer queued:{} ", queued_steering_count))
+        Element queued_turn_el = text("");
+        if (queued_turn_count > 0) {
+            queued_turn_el =
+                text(std::format(" queued:{} ", queued_turn_count))
                 | bgcolor(FillWarn)
                 | color(Color::Black);
         }
@@ -15569,7 +15621,7 @@ RunResult run(RunOptions opts) {
             || response_in_progress
             || review_activity_active
             || opts.remote_mcp_server_enabled
-            || queued_steering_count > 0;
+            || queued_turn_count > 0;
 
         // One complete status bar per density, richest first; first_that_fits
         // draws the first one the terminal is wide enough for. Elements that
@@ -15605,7 +15657,7 @@ RunResult run(RunOptions opts) {
                 left_items.push_back(rate_limit_el | xflex_shrink);
                 left_items.push_back(turn_activity_el);
                 left_items.push_back(guardrail_el);
-                left_items.push_back(queued_steering_el);
+                left_items.push_back(queued_turn_el);
                 left_items.push_back(review_activity_el);
                 left_el = hbox(std::move(left_items));
             }

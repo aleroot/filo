@@ -324,6 +324,8 @@ TEST_CASE("PromptInput - Shift+Enter inserts newline without submitting",
     comp->OnEvent(Event::Special("\x1B[27;2;13~"));  // Shift+Enter
 
     REQUIRE(content == "hello\n");
+    comp->OnEvent(Event::Special("\x1B[13;2u"));     // Kitty Shift+Enter
+    REQUIRE(content == "hello\n\n");
     REQUIRE(!entered);  // must NOT submit
 }
 
@@ -341,12 +343,14 @@ TEST_CASE("PromptInput - Ctrl+Enter inserts newline without submitting",
     auto comp = tui::PromptInput(&content, "", opt);
 
     comp->OnEvent(Event::Special("\x1B[27;5;13~"));  // Ctrl+Enter
-
     REQUIRE(content == "hello\n");
+
+    comp->OnEvent(Event::Special("\x1B[13;5u"));     // Kitty Ctrl+Enter
+    REQUIRE(content == "hello\n\n");
     REQUIRE(!entered);
 }
 
-TEST_CASE("PromptInput - Alt+Enter inserts newline without submitting",
+TEST_CASE("PromptInput - Option+Enter is left unhandled for outer queue submit",
           "[prompt_input][newline]") {
     bool entered = false;
     std::string content = "hello";
@@ -359,9 +363,12 @@ TEST_CASE("PromptInput - Alt+Enter inserts newline without submitting",
     opt.on_enter = [&entered]() { entered = true; };
     auto comp = tui::PromptInput(&content, "", opt);
 
-    comp->OnEvent(Event::Special("\x1B\n"));  // Alt+Enter
+    REQUIRE_FALSE(comp->OnEvent(Event::Special("\x1B\r")));        // Apple Terminal Option+Enter
+    REQUIRE_FALSE(comp->OnEvent(Event::Special("\x1B\n")));        // Alt+Enter (ESC+LF)
+    REQUIRE_FALSE(comp->OnEvent(Event::Special("\x1B[27;3;13~"))); // modifyOtherKeys Alt+Enter
+    REQUIRE_FALSE(comp->OnEvent(Event::Special("\x1B[13;3u")));    // Kitty Alt+Enter
 
-    REQUIRE(content == "hello\n");
+    REQUIRE(content == "hello");
     REQUIRE(!entered);
 }
 

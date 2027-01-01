@@ -42,6 +42,10 @@ bool is_ctrl_modifier(int encoded_modifier) {
     return (modifier_bits & 4) != 0;
 }
 
+bool is_alt_modifier(int encoded_modifier) {
+    return encoded_modifier > 0 && ((encoded_modifier - 1) & 2) != 0;
+}
+
 bool is_shift_modifier(int encoded_modifier) {
     return encoded_modifier > 0 && ((encoded_modifier - 1) & 1) != 0;
 }
@@ -54,9 +58,9 @@ bool is_letter_codepoint(int codepoint, char letter) {
     return codepoint == static_cast<int>(lower) || codepoint == static_cast<int>(upper);
 }
 
-/// The encoded modifier a kitty keyboard protocol sequence (ESC [ code ; mod u)
-/// reports for `letter`, or nullopt when it is not that letter.
-std::optional<int> kitty_letter_modifier(std::string_view input, char letter) {
+/// Parses a kitty keyboard protocol sequence (ESC [ code ; mod[:event] u) into
+/// (codepoint, encoded_modifier), ignoring key-release events (event type 3).
+std::optional<std::pair<int, int>> parse_kitty_key(std::string_view input) {
     if (!input.starts_with("\x1B[") || !input.ends_with("u")) {
         return std::nullopt;
     }
@@ -71,16 +75,20 @@ std::optional<int> kitty_letter_modifier(std::string_view input, char letter) {
     std::string_view modifier_token = body.substr(semicolon + 1);
     if (const std::size_t colon = modifier_token.find(':');
         colon != std::string_view::npos) {
+        int event_type = 0;
+        if (!parse_decimal(modifier_token.substr(colon + 1), event_type)
+            || event_type == 3) {
+            return std::nullopt;
+        }
         modifier_token = modifier_token.substr(0, colon);
     }
 
     int codepoint = 0;
     int modifier = 0;
-    if (!parse_decimal(code_token, codepoint) || !parse_decimal(modifier_token, modifier)
-        || !is_letter_codepoint(codepoint, letter)) {
+    if (!parse_decimal(code_token, codepoint) || !parse_decimal(modifier_token, modifier)) {
         return std::nullopt;
     }
-    return modifier;
+    return std::make_pair(codepoint, modifier);
 }
 
 // Parse a modifyOtherKeys CSI sequence: ESC [ 27 ; <modifier> ; <key> ~
@@ -107,24 +115,34 @@ parse_modify_other_keys(std::string_view input) {
     return std::make_pair(key_code, modifier);
 }
 
-/// The encoded modifier a modifyOtherKeys sequence reports for `letter`, or
-/// nullopt when it is not that letter.
-std::optional<int> modify_other_keys_letter_modifier(std::string_view input, char letter) {
-    const auto parsed = parse_modify_other_keys(input);
-    if (!parsed || !is_letter_codepoint(parsed->first, letter)) {
-        return std::nullopt;
+/// Parses either enhanced keyboard protocol (kitty or modifyOtherKeys) into
+/// (codepoint, encoded_modifier).
+std::optional<std::pair<int, int>> parse_enhanced_key(std::string_view input) {
+    if (const auto parsed = parse_kitty_key(input)) {
+        return parsed;
     }
-    return parsed->second;
+    return parse_modify_other_keys(input);
 }
 
 /// The encoded modifier either enhanced-keyboard protocol reports for
 /// `letter`. Only these protocols can report Shift alongside Ctrl: a legacy
 /// terminal sends the same control byte for Ctrl+X and Ctrl+Shift+X.
 std::optional<int> enhanced_letter_modifier(std::string_view input, char letter) {
-    if (auto modifier = kitty_letter_modifier(input, letter)) {
-        return modifier;
+    const auto parsed = parse_enhanced_key(input);
+    if (!parsed || !is_letter_codepoint(parsed->first, letter)) {
+        return std::nullopt;
     }
-    return modify_other_keys_letter_modifier(input, letter);
+    return parsed->second;
+}
+
+/// The encoded modifier either enhanced-keyboard protocol reports for Enter
+/// (codepoint 13), or nullopt when @p input is not a modified Enter sequence.
+std::optional<int> enhanced_enter_modifier(std::string_view input) {
+    const auto parsed = parse_enhanced_key(input);
+    if (!parsed || parsed->first != 13) {
+        return std::nullopt;
+    }
+    return parsed->second;
 }
 
 bool is_ctrl_letter_enhanced_sequence(std::string_view input, char letter) {
@@ -256,14 +274,32 @@ bool is_ctrl_h_event(const ftxui::Event& event) {
     return is_ctrl_letter_enhanced_sequence(input, 'h');
 }
 
-bool is_ctrl_enter_event(const ftxui::Event& event) {
-    // modifyOtherKeys CSI: ESC[27;<modifier>;<key>~  where key 13 = Enter.
-    const auto parsed = parse_modify_other_keys(event.input());
-    if (!parsed) {
-        return false;
+bool is_shift_enter_event(const ftxui::Event& event) {
+    const auto modifier = enhanced_enter_modifier(event.input());
+    return modifier.has_value()
+        && is_shift_modifier(*modifier)
+        && !is_alt_modifier(*modifier)
+        && !is_ctrl_modifier(*modifier);
+}
+
+bool is_alt_enter_event(const ftxui::Event& event) {
+    const std::string_view input = event.input();
+    // Legacy Meta+Enter: Apple Terminal (Option as Meta key) emits ESC+CR;
+    // other terminals/layers normalize to ESC+LF. FTXUI passes both through
+    // verbatim as Event::Special.
+    if (input == "\x1B\r" || input == "\x1B\n") {
+        return true;
     }
-    const auto [key_code, modifier] = *parsed;
-    return key_code == 13 && is_ctrl_modifier(modifier);
+    const auto modifier = enhanced_enter_modifier(input);
+    return modifier.has_value()
+        && is_alt_modifier(*modifier)
+        && !is_ctrl_modifier(*modifier)
+        && !is_shift_modifier(*modifier);
+}
+
+bool is_ctrl_enter_event(const ftxui::Event& event) {
+    const auto modifier = enhanced_enter_modifier(event.input());
+    return modifier.has_value() && is_ctrl_modifier(*modifier);
 }
 
 } // namespace tui

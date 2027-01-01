@@ -133,6 +133,8 @@ const std::optional<std::string>& managed_overlay_value(
             return settings.work_end_time;
         case core::config::ManagedSettingKey::ForkTabAutoClose:
             return settings.fork_tab_auto_close;
+        case core::config::ManagedSettingKey::MidTurnSubmit:
+            return settings.mid_turn_submit;
     }
     return settings.default_mode;
 }
@@ -205,6 +207,8 @@ std::string effective_managed_value(const core::config::AppConfig& config,
             return config.work_end_time;
         case core::config::ManagedSettingKey::ForkTabAutoClose:
             return config.fork_tab_auto_close;
+        case core::config::ManagedSettingKey::MidTurnSubmit:
+            return config.mid_turn_submit;
     }
     return config.default_mode;
 }
@@ -1823,6 +1827,11 @@ TEST_CASE("ConfigManager managed settings table covers every persisted setting",
             core::config::ManagedSettingKey::ForkTabAutoClose,
             "fork_tab_auto_close",
             "600",
+        },
+        ManagedSettingCase{
+            core::config::ManagedSettingKey::MidTurnSubmit,
+            "mid_turn_submit",
+            "queue",
         },
     };
 

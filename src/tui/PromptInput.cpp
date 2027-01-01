@@ -1,5 +1,6 @@
 #include "PromptInput.hpp"
 #include "Constants.hpp"
+#include "KeyInput.hpp"
 #include "MouseWheel.hpp"
 #include "StringUtils.hpp"
 #include "core/context/MentionPathUtils.hpp"
@@ -125,10 +126,6 @@ private:
     static constexpr std::string_view kAltBackspace = "\x1B\x7f";
     static constexpr std::string_view kAltDelete = "\x1B[3;3~";
     static constexpr std::string_view kCtrlDelete = "\x1B[3;5~";
-    static constexpr std::string_view kShiftEnter = "\x1B[27;2;13~";
-    static constexpr std::string_view kCtrlEnter = "\x1B[27;5;13~";
-    static constexpr std::string_view kAltEnterCsi = "\x1B[27;3;13~";
-    static constexpr std::string_view kAltEnterEscLf = "\x1B\n";
 
     // ── Rendering ─────────────────────────────────────────────────────────────
 
@@ -616,7 +613,7 @@ private:
         return true;
     }
 
-    // Insert a newline without submitting (Shift+Enter, Ctrl+Enter, Alt+Enter).
+    // Insert a newline without submitting (Shift+Enter, Ctrl+Enter).
     bool HandleInsertNewline() {
         return HandleCharacter("\n");
     }
@@ -807,12 +804,10 @@ private:
             event == Event::Special(kAltDelete) ||
             event == Event::Special(kCtrlDelete)) return HandleDeleteWordRight();
 
-        // ── Newline insertion without submission (Gemini CLI compat) ─────────
-        // Shift+Enter / Ctrl+Enter / Alt+Enter
-        if (event == Event::Special(kShiftEnter) ||
-            event == Event::Special(kCtrlEnter) ||
-            event == Event::Special(kAltEnterCsi) ||
-            event == Event::Special(kAltEnterEscLf)) return HandleInsertNewline();
+        // ── Newline insertion without submission ─────────────────────────────
+        // Shift+Enter / Ctrl+Enter; Option+Enter is left to the outer composer.
+        if (is_shift_enter_event(event) || is_ctrl_enter_event(event))
+            return HandleInsertNewline();
 
         return false;
     }
