@@ -2,11 +2,14 @@
 
 #include "Types.hpp"
 
+#include "../config/ModelChain.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -94,6 +97,9 @@ struct ReviewRunOptions {
     bool summarize = false;
     /// Called before each model that takes over.
     std::function<void(const FallbackNotice&)> on_fallback = {};
+    /// The one model to review on, in place of the configured chain: no other
+    /// model answers for it.
+    std::optional<core::config::ModelChoice> reviewer = {};
 };
 
 /// Reviews @p input along reviewer_chain, pointed at @p root. When a

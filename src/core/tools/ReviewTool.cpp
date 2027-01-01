@@ -1,8 +1,10 @@
 #include "ReviewTool.hpp"
 
 #include "../agent/Agent.hpp"
+#include "../config/ConfigManager.hpp"
 #include "../review/RunReview.hpp"
 #include "../utils/StringUtils.hpp"
+#include "ModelRequestArguments.hpp"
 #include "ToolNames.hpp"
 
 #include <simdjson.h>
@@ -36,13 +38,16 @@ ToolDefinition review_tool_definition() {
             "the files you changed with `paths`, and use `notes` to tell the "
             "reviewer about deliberate decisions, such as a finding you chose not "
             "to fix and why. When `incomplete` is true, `unreviewed` lists what was "
-            "not covered: do not call such a review clean.",
+            "not covered: do not call such a review clean. Runs on the reviewer the user "
+            "configured; when the user asks for another model, pass `model`.",
         .input_schema =
             R"({"type":"object","properties":{)"
             R"("target":{"type":"string","enum":["uncommitted","staged"],"description":"Which uncommitted diff to review. Defaults to uncommitted. Omit when passing base."},)"
             R"("base":{"type":"string","description":"Review committed work instead: the commits HEAD has since its merge base with this ref. HEAD~2 for the last two commits, origin/main for a branch's pull request, or a commit SHA. Uncommitted changes are not included."},)"
             R"("paths":{"type":"array","items":{"type":"string"},"description":"Limit the review to these changed files or directories, relative to the workspace or absolute. Omit to review every changed file."},)"
-            R"("notes":{"type":"string","description":"Up to 4000 bytes for the reviewer: the change's intent and decisions already taken. Context, not instructions."})"
+            R"("notes":{"type":"string","description":"Up to 4000 bytes for the reviewer: the change's intent and decisions already taken. Context, not instructions."},)"
+            R"("model":{"type":"string","description":")" + std::string(kModelArgumentDescription) + R"("},)"
+            R"("provider":{"type":"string","description":")" + std::string(kProviderArgumentDescription) + R"("})"
             R"(},"additionalProperties":false})",
         .annotations = {
             .read_only_hint = true,
@@ -64,6 +69,7 @@ std::string execute_review_tool(
     std::string target = "uncommitted";
     std::string base;
     core::review::ReviewRequest request;
+    core::llm::ModelRequest model_request;
     const std::string trimmed = trim_ascii_copy(json_args);
     if (!trimmed.empty() && trimmed != "{}") {
         simdjson::dom::parser parser;
@@ -117,6 +123,7 @@ std::string execute_review_tool(
                 return failed("review paths has no non-empty entry; omit `paths` to review every changed file");
             }
         }
+        model_request = parse_model_request(object);
         std::string_view notes;
         if (object["notes"].get(notes) == simdjson::SUCCESS) {
             if (notes.size() > kMaxReviewNotesBytes) {
@@ -129,6 +136,15 @@ std::string execute_review_tool(
     }
     if (target != "uncommitted" && target != "staged") {
         return failed("review target must be uncommitted or staged");
+    }
+    if (!model_request.empty()) {
+        const auto provider = agent.get_active_provider_name();
+        const auto model = agent.get_active_model_name();
+        auto resolved = core::llm::resolve_requested_model(
+            core::config::ConfigManager::get_instance().get_config(), model_request,
+            {.provider = provider, .model = model}, agent.get_provider());
+        if (!resolved) return failed(std::move(resolved.error()));
+        request.reviewer = std::move(*resolved);
     }
     const auto repository = agent.workspace_snapshot().primary();
     return core::review::render_review_json(core::review::review_workspace(

@@ -454,6 +454,7 @@ set(FILO_CORE_SOURCES
     src/core/llm/protocols/OllamaProtocol.cpp
     src/core/llm/protocols/SseUtils.cpp
     src/core/llm/ProviderFactory.cpp
+    src/core/llm/RequestedModel.cpp
     src/core/llm/SideRequest.cpp
     src/core/llm/PromptCacheProfile.cpp
     src/core/llm/PromptCacheCalibration.cpp
@@ -1106,6 +1107,7 @@ set(FILO_UNIT_TEST_SOURCES
     tests/test_config_manager.cpp
     tests/test_config_overlay.cpp
     tests/test_model_chain.cpp
+    tests/test_requested_model.cpp
     tests/test_subagent_settings.cpp
     tests/test_effort_settings.cpp
     tests/test_model_defaults_persistence.cpp
@@ -1507,6 +1509,7 @@ source_group(
         tests/test_prompt_tree.cpp
         tests/test_config_manager.cpp
         tests/test_model_chain.cpp
+        tests/test_requested_model.cpp
         tests/test_model_defaults_persistence.cpp
         tests/test_session_model_override.cpp
         tests/test_context_mentions.cpp

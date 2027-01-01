@@ -137,9 +137,10 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
         return runs;
     }
     const auto [session_provider, session_model] = reviewed_conversation(*session_agent);
-    auto chain = reviewer_chain(core::config::ConfigManager::get_instance().get_config(),
-                                session_provider, session_model,
-                                core::llm::routing::model_chain_cooldowns());
+    const auto& config = core::config::ConfigManager::get_instance().get_config();
+    auto chain = options.reviewer
+        ? requested_reviewer(config, *options.reviewer, session_provider, session_model)
+        : reviewer_chain(config, session_provider, session_model, core::llm::routing::model_chain_cooldowns());
     if (!chain.candidates.empty() && chain.candidates.front().usable()) {
         runs.reviewer = reviewer_label(selection_of(chain.candidates.front()),
                                        session_provider, session_model);
@@ -175,7 +176,10 @@ ReviewRuns run_with_fallback(const std::shared_ptr<core::agent::Agent>& session_
             .reviewer = candidate.label(),
             .first_choice = !turn.falling_back,
             .result = run_campaign(agent, remaining, turn.has_successor, options,
-                                   hedge_factory(session_agent, root), reviewer->selection.effort,
+                                   options.reviewer
+                                       ? Engine::HedgeRunnerFactory{}
+                                       : hedge_factory(session_agent, root),
+                                   reviewer->selection.effort,
                                    candidate.conversation ? std::string() : candidate.label(),
                                    observing(candidate.provider)),
         });

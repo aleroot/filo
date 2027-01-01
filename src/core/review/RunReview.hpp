@@ -3,6 +3,8 @@
 #include "MergePolicy.hpp"
 #include "Types.hpp"
 
+#include "../config/ModelChain.hpp"
+
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -58,6 +60,8 @@ struct ReviewRequest {
     /// The author's notes on intent and settled decisions, shown to the
     /// reviewer as context.
     std::string notes = {};
+    /// ReviewRunOptions::reviewer.
+    std::optional<core::config::ModelChoice> reviewer = {};
 };
 
 // `target` is "uncommitted", "staged", "against" (`against_ref` against the

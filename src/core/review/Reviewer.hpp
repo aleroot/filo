@@ -53,6 +53,13 @@ reviewer_chain(const core::config::AppConfig& config,
                std::string_view session_model,
                const core::config::CandidateCheck& unavailable = {});
 
+/// @p requested alone, at the configured reviewer's effort: a model asked for
+/// by name has no stand-in.
+[[nodiscard]] core::config::ModelChain requested_reviewer(const core::config::AppConfig& config,
+                                                          const core::config::ModelChoice& requested,
+                                                          std::string_view session_provider,
+                                                          std::string_view session_model);
+
 /// A usable candidate as a reviewer: the review runs at its effort, else at
 /// kReviewEffort.
 [[nodiscard]] ReviewerSelection selection_of(const core::config::ModelCandidate& candidate);

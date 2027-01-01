@@ -1767,3 +1767,79 @@ TEST_CASE("Work carried on past quota survives a later model that fails before s
     CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("tool_calls":1)"));
     core::llm::routing::model_chain_health().observe_success("test-carry-quota-provider", {});
 }
+
+TEST_CASE("A task runs on the model it asks for, with the profile's tools, and resumes on it",
+          "[agent][orchestration][requested-model]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto configured = std::make_shared<RecordingProvider>();
+    auto requested = std::make_shared<RecordingProvider>();
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    core::llm::ProviderManager::get_instance().register_provider("test-pin-configured", configured);
+    core::llm::ProviderManager::get_instance().register_provider("test-pin-requested", requested);
+
+    core::config::AppConfig config;
+    config.subagents["explore"].provider = "test-pin-configured";
+    config.subagents["explore"].model = "configured-model";
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto run = [&](const std::string& arguments) {
+        return orchestrator.execute_task(arguments, parent_provider, {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = {},
+        });
+    };
+
+    const auto first = run(
+        R"({"description":"pin","prompt":"look","subagent_type":"explore","provider":"test-pin-requested","model":"asked-model"})");
+    CHECK_THAT(first, Catch::Matchers::ContainsSubstring(R"("model":"test-pin-requested · asked-model")"));
+    REQUIRE(requested->requests_snapshot().size() == 1);
+    CHECK(requested->requests_snapshot().front().model == "asked-model");
+    for (const auto& tool : requested->requests_snapshot().front().tools) {
+        CHECK(tool.function.name != "write_file");
+    }
+
+    constexpr std::string_view kIdKey = R"("task_id":")";
+    const auto at = first.find(kIdKey);
+    REQUIRE(at != std::string::npos);
+    const auto resumed = run(std::format(
+        R"({{"description":"pin","prompt":"more","subagent_type":"explore","task_id":"{}"}})",
+        first.substr(at + kIdKey.size(), 13)));
+    INFO(resumed);
+    REQUIRE(requested->requests_snapshot().size() == 2);
+    CHECK(requested->requests_snapshot().back().model == "asked-model");
+    CHECK(configured->requests_snapshot().empty());
+    CHECK(parent_provider->requests_snapshot().empty());
+
+    const auto unknown = run(
+        R"({"description":"pin","prompt":"look","subagent_type":"explore","provider":"test-pin-nowhere","model":"m"})");
+    CHECK_THAT(unknown, Catch::Matchers::ContainsSubstring("Unknown provider 'test-pin-nowhere'"));
+}
+
+TEST_CASE("A task whose requested model fails is not run on another one",
+          "[agent][orchestration][requested-model]") {
+    auto parent_provider = std::make_shared<RecordingProvider>();
+    auto failing = std::make_shared<ScriptedProvider>();
+    failing->responses.push_back(core::llm::StreamChunk::make_error("Usage limit reached."));
+    auto& tool_manager = core::tools::ToolManager::get_instance();
+    core::llm::ProviderManager::get_instance().register_provider("test-pin-failing", failing);
+    core::config::AppConfig config;
+    core::agent::SubagentOrchestrator orchestrator(tool_manager, &config);
+    const auto session_context = test_support::make_workspace_session_context();
+    const auto result = orchestrator.execute_task(
+        R"({"description":"pin","prompt":"go","subagent_type":"general","provider":"test-pin-failing","model":"m"})",
+        parent_provider,
+        {
+            .active_provider_name = "test-parent-provider",
+            .active_model = "claude-opus-5-5",
+            .parent_mode = "BUILD",
+            .session_context = session_context,
+            .permission_check = {},
+        });
+    CHECK(failing->calls == 1);
+    CHECK(parent_provider->requests_snapshot().empty());
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring(R"("status":"failed")"));
+    CHECK_THAT(result, Catch::Matchers::ContainsSubstring("Usage limit reached."));
+}

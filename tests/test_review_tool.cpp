@@ -851,6 +851,51 @@ TEST_CASE("A reviewer that cannot work hands its units to the conversation's mod
     CHECK_THAT(json, ContainsSubstring(R"("fallback":{"files":2,)"));
 }
 
+TEST_CASE("A review on a requested model is not handed to another one",
+          "[review][tool][requested-model]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    auto broken = std::make_shared<BrokenProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-pin-test-broken", broken);
+    auto agent = conversation_agent(std::make_shared<ConversationProvider>());
+
+    const auto review = review_workspace(
+        agent, repo.root(), "uncommitted", {}, {}, {},
+        {.reviewer = core::config::ModelChoice{.provider = "review-pin-test-broken", .model = "m"}});
+
+    CHECK(broken->calls.load() >= 1);
+    CHECK_FALSE(review.ok);
+    CHECK(review.reviewer == "review-pin-test-broken · m");
+    CHECK(review.files_reviewed == 0);
+    CHECK(review.fallback_files == 0);
+    CHECK_FALSE(review.failed_groups.empty());
+}
+
+TEST_CASE("The review tool runs on the model it is asked for", "[review][tool][requested-model]") {
+    GitRepo repo;
+    REQUIRE(repo.ok());
+    ScopedConfig config(
+        R"({"subagents":{"code-review":{"provider":"review-pin-test-configured","model":"broken-model"}}})");
+    auto configured = std::make_shared<BrokenProvider>();
+    auto requested = std::make_shared<ConversationProvider>();
+    core::llm::ProviderManager::get_instance().register_provider("review-pin-test-configured", configured);
+    core::llm::ProviderManager::get_instance().register_provider("review-pin-test-requested", requested);
+    auto agent = conversation_agent(std::make_shared<ConversationProvider>());
+    agent->update_session_context([&](core::context::SessionContext& context) {
+        (void)context.set_workspace_primary(repo.root());
+    });
+
+    const auto json = core::tools::execute_review_tool(
+        *agent, R"({"provider":"review-pin-test-requested","model":"asked-model"})", {});
+
+    CHECK_THAT(json, ContainsSubstring(R"("ok":true)"));
+    CHECK_THAT(json, ContainsSubstring("review-pin-test-requested · asked-model"));
+    CHECK(configured->calls.load() == 0);
+
+    const auto unknown = core::tools::execute_review_tool(*agent, R"({"provider":"review-pin-nowhere"})", {});
+    CHECK_THAT(unknown, ContainsSubstring("Unknown provider 'review-pin-nowhere'"));
+}
+
 TEST_CASE("A review names the models whose reviews it holds", "[review][fallback][model-chain]") {
     using core::review::ReviewCampaign;
     using core::review::ReviewRuns;

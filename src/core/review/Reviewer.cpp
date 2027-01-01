@@ -40,6 +40,18 @@ core::config::ModelChain reviewer_chain(const core::config::AppConfig& config,
     return chain;
 }
 
+core::config::ModelChain requested_reviewer(const core::config::AppConfig& config,
+                                            const core::config::ModelChoice& requested,
+                                            std::string_view session_provider,
+                                            std::string_view session_model) {
+    return {.candidates = {core::config::ModelCandidate{
+        .provider = requested.provider,
+        .model = requested.model,
+        .reasoning_effort = core::config::model_preference(config, kReviewerProfile).primary.reasoning_effort,
+        .conversation = requested.provider == session_provider && requested.model == session_model,
+    }}};
+}
+
 ReviewerSelection selection_of(const core::config::ModelCandidate& candidate) {
     return ReviewerSelection{
         .provider = candidate.provider,

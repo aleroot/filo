@@ -364,6 +364,7 @@ WorkspaceReview review_workspace(
         // Nothing here shows overall_explanation, so the campaign summary
         // would be a serial model turn whose answer is thrown away.
         .summarize = false,
+        .reviewer = request.reviewer,
     });
     review.reviewer = runs.reviewed_by();
     if (runs.campaigns.empty()) {

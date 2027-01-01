@@ -12,9 +12,11 @@
 #include "../fork/ConversationFork.hpp"
 #include "../llm/ProviderFactory.hpp"
 #include "../llm/ProviderManager.hpp"
+#include "../llm/RequestedModel.hpp"
 #include "../llm/routing/ModelChainHealth.hpp"
 #include "../logging/Logger.hpp"
 #include "../session/SessionStore.hpp"
+#include "../tools/ModelRequestArguments.hpp"
 #include "../tools/TaskTool.hpp"
 #include "../tools/ToolManager.hpp"
 #include "../tools/shell/ShellSessions.hpp"
@@ -269,6 +271,18 @@ core::llm::Tool SubagentOrchestrator::task_tool_definition(
             .schema = R"({"type":"integer","minimum":1,"maximum":64,"description":"Model-step budget for this run, including the final summary. Omit to keep the profile or previous run's budget; increase when resuming partial work."})",
         },
         {
+            .name = "model",
+            .type = "string",
+            .description = std::string(core::tools::kModelArgumentDescription),
+            .required = false,
+        },
+        {
+            .name = "provider",
+            .type = "string",
+            .description = std::string(core::tools::kProviderArgumentDescription),
+            .required = false,
+        },
+        {
             .name = "command",
             .type = "string",
             .description = "Optional command or trigger label for traceability.",
@@ -304,6 +318,7 @@ std::string SubagentOrchestrator::execute_task(
     if (obj["prompt"].get(value) == simdjson::SUCCESS) prompt = std::string(value);
     if (obj["subagent_type"].get(value) == simdjson::SUCCESS) subagent_type = std::string(value);
     if (obj["task_id"].get(value) == simdjson::SUCCESS) task_id = core::utils::str::trim_ascii_copy(value);
+    const auto model_request = core::tools::parse_model_request(obj);
     // Unset: the profile decides (ExecutionPlan::inherit_conversation).
     std::optional<bool> fork_parent;
     if (obj["fork_turns"].get(value) == simdjson::SUCCESS
@@ -332,7 +347,16 @@ std::string SubagentOrchestrator::execute_task(
             kMaxDelegationDepth));
     }
 
-    const ExecutionRequest base_request{
+    const core::config::ConversationModel conversation{
+        .provider = context.active_provider_name, .model = context.active_model};
+    auto requested_model = requested_model_of(task_id);
+    if (!model_request.empty()) {
+        auto resolved = core::llm::resolve_requested_model(active_config(), model_request, conversation, provider);
+        if (!resolved) return render_error_json(resolved.error());
+        requested_model = std::move(*resolved);
+    }
+
+    ExecutionRequest base_request{
         .worker = subagent_type,
         .worker_label = "subagent_type",
         .parent_mode = context.parent_mode,
@@ -343,10 +367,16 @@ std::string SubagentOrchestrator::execute_task(
         .max_steps_override = *max_steps,
         .workspace_roots = context.session_context.workspace_view().ordered_roots(),
     };
-    // The models this worker may run on, in order.
-    WorkerChain worker_chain(*this, base_request, worker_model_chain(
-        subagent_type, base_request.workspace_roots,
-        {.provider = context.active_provider_name, .model = context.active_model}));
+    // The models this worker may run on, in order. One asked for by name has
+    // no stand-in: a run on another model is not what was asked.
+    core::config::ModelChain models;
+    if (requested_model) {
+        base_request.provider_override = requested_model->provider;
+        base_request.model_override = requested_model->model;
+    } else {
+        models = worker_model_chain(subagent_type, base_request.workspace_roots, conversation);
+    }
+    WorkerChain worker_chain(*this, base_request, std::move(models));
     auto plan = worker_chain.first_plan();
     if (!plan) {
         return render_error_json(plan.error());
@@ -510,6 +540,7 @@ std::string SubagentOrchestrator::execute_task(
     {
         std::lock_guard session_lock(session->mutex);
         session->model = outcome->plan.model_name;
+        session->requested_model = requested_model;
         session->history = std::move(result.history);
         session->context_summary = std::move(result.context_summary);
     }
@@ -939,8 +970,10 @@ std::string SubagentOrchestrator::build_task_description(
         "(fork_turns defaults to `all`), so the prompt can focus on the task: state the "
         "concrete output you need next. A subagent that starts without this conversation "
         "sees only your prompt: make it self-contained. "
-        "Select the matching profile with subagent_type. A profile's provider and model are "
-        "fixed by user configuration and cannot be overridden in a task prompt. "
+        "Select the matching profile with subagent_type. It runs on the model the user "
+        "configured for it; when the user asks for another one, pass `model` (any profile "
+        "takes it, and keeps its own tools and limits). The task then runs on that model or "
+        "fails, and a resume stays on it. "
         "Task calls in one response run concurrently, writers included; all subagents "
         "share this checkout, so give parallel writing tasks disjoint sets of files and "
         "have each list the files it changed.";
@@ -955,6 +988,18 @@ std::string SubagentOrchestrator::create_task_id() {
     do { id = "task_" + core::session::SessionStore::generate_id(); }
     while (sessions_.contains(id));
     return id;
+}
+
+std::optional<core::config::ModelChoice> SubagentOrchestrator::requested_model_of(const std::string& task_id) {
+    std::shared_ptr<TaskSession> session;
+    {
+        std::lock_guard lock(sessions_mutex_);
+        const auto it = sessions_.find(task_id);
+        if (it == sessions_.end()) return std::nullopt;
+        session = it->second;
+    }
+    std::lock_guard lock(session->mutex);
+    return session->requested_model;
 }
 
 std::shared_ptr<SubagentOrchestrator::TaskSession> SubagentOrchestrator::get_or_create_session(
@@ -1080,6 +1125,8 @@ std::string SubagentOrchestrator::render_success_json(
         }
         writer.comma();
         writer.kv_str("subagent_type", plan.worker_name);
+        writer.comma();
+        writer.kv_str("model", std::format("{} · {}", plan.provider_name, plan.model_name));
         writer.comma();
         writer.kv_str("description", session.description);
         writer.comma();

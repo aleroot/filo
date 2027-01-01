@@ -207,7 +207,7 @@ ask it to in its tab.
 <details>
 <summary><b>Execution profiles: subagents on another provider or model</b></summary>
 
-Subagent profiles can deliberately use a different configured provider and model from the parent conversation. Give the profile a descriptive, task-oriented name and ask the parent to select it with `subagent_type`. The parent cannot override a profile's provider or model in its prompt.
+Subagent profiles can deliberately use a different configured provider and model from the parent conversation. Give the profile a descriptive, task-oriented name and ask the parent to select it with `subagent_type`.
 
 ```json
 {
@@ -226,6 +226,8 @@ Subagent profiles can deliberately use a different configured provider and model
 ```
 
 Profiles inherit the parent provider/model when their respective fields are omitted.
+
+You can also ask for a model in the conversation: "use GPT-6.1 Terra for this in a subagent", "explore this with Luna" or "review it with the latest Opus". The `task` and `review` tools take an optional `model` (and `provider`, when several providers serve it) that replaces the configured one for that call. Any profile accepts it and keeps its own tools, permissions and step limit. The id must be exact; for a short name, the tool answers with the matching ids of your signed-in providers and the model picks one. A model you asked for has no fallback: if it cannot run, the call says so instead of using another one. Resuming the task stays on that model.
 
 A new subagent starts from the conversation that delegated to it, unless the `task` call passes `fork_turns: "none"`. A profile's `fork_turns` (`"all"` or `"none"`) sets what a call that omits it gets. The built-in `explore` profile uses `"none"`: a search task is self-contained, and a worker that inherits the whole request tends to redo the parts that went to other workers.
 
